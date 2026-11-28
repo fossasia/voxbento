@@ -27,9 +27,9 @@ logger = logging.getLogger(__name__)
 # Allow delayed finals after audio EOF without retaining a session indefinitely.
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 3.0
 
-# Whisper reads at most 224 prompt tokens, and Whisper hosts such as Groq refuse a longer prompt
-# (HTTP 400, every chunk). Each Whisper token is at least one byte, so a prompt of at most
-# 224 UTF-8 bytes fits in any script without a tokenizer.
+# OpenAI gives whisper-1 prompts a 224-token limit and doesn't say what happens past it (other
+# Whisper servers refuse the whole request). Each Whisper token is at least one byte, so a prompt
+# of at most 224 UTF-8 bytes fits in any script without a tokenizer.
 MAX_PROMPT_BYTES = 224
 PROMPT_PREFIX = "Glossary: "
 # What the terms may use once the prefix and the closing "." are in.

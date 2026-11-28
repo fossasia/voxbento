@@ -408,8 +408,8 @@ async def test_terms_given_in_the_config_are_used_without_a_room_lookup(monkeypa
 @pytest.mark.anyio
 @pytest.mark.usefixtures("db")
 async def test_a_callers_prompt_over_the_limit_is_never_sent(monkeypatch, requests):
-    # Hints too long for Whisper, built into a prompt by the caller: a Whisper host would refuse
-    # every chunk with HTTP 400, so the request goes without a prompt.
+    # Hints too long for Whisper's 224-token prompt, built into a prompt by the caller: nothing over
+    # the limit is sent, so the request goes without a prompt.
     config = ProviderConfig("key", prompt=f"Glossary: {'x' * 1000}.", keyterms=("x" * 1000,))
     await _run_batch(config, room_id=None)
     assert requests and all("prompt" not in _fields(r) for r in requests)
