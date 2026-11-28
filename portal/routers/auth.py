@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import re
 import secrets
 import urllib.parse
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import jwt
@@ -202,18 +201,18 @@ async def join_via_invite(request: Request, token: str) -> RedirectResponse:
     return response
 
 
-async def read_json_body(request: Request) -> dict[str, Any]:
+async def read_json_body(request: Request) -> dict[str, object]:
     """Return the JSON object in the request body, answering 400 instead of a 500 for anything else."""
     try:
         data = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be valid JSON")
     if not isinstance(data, dict):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be a JSON object")
     return data
 
 
-def read_string_field(data: dict[str, Any], field: str) -> str:
+def read_string_field(data: dict[str, object], field: str) -> str:
     """Return a string field from a JSON object, or answer 400 when its type is invalid."""
     value = data.get(field, "")
     if not isinstance(value, str):

@@ -374,3 +374,24 @@ async def test_magic_link_rejects_non_string_next_url(bad_next_url):
         )
     assert res.status_code == 400
     assert res.json()["detail"] == "next_url must be a string"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/auth/set-password",
+        "/api/auth/remove-password",
+        "/api/auth/check-email",
+        "/api/auth/magic-link",
+        "/api/auth/forgot-password",
+    ],
+)
+async def test_auth_json_api_rejects_oversized_integer(path):
+    """JSON integers exceeding Python's 4,300-digit limit must return 400 rather than 500."""
+    _, cookies = await make_user()
+    payload = b'{"email": ' + b"1" * 5000 + b"}"
+    async with client() as http:
+        res = await http.post(path, content=payload, headers={"content-type": "application/json"}, cookies=cookies)
+    assert res.status_code == 400
+    assert res.json()["detail"] == "Request body must be valid JSON"
