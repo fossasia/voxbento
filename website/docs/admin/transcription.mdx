@@ -40,6 +40,8 @@ Uses OpenAI's speech transcription API. Requires an OpenAI API key stored in the
 
 The `gpt-4o-realtime-preview` and `gpt-4o-mini-realtime-preview` models use OpenAI's real-time streaming API and deliver very low-latency captions.
 
+All three models also get the event's glossary as their [prompt](https://developers.openai.com/api/docs/guides/speech-to-text#prompting), in the form `Glossary: Eventyay, VoxBento, MediaMTX.`: the source terms of every glossary entry for the event or room, highest priority first, as many as fit in Whisper's 224-token prompt (about 15 to 20 terms in Latin script, fewer in other scripts). With a prompt, Whisper answers silence with an invented line such as "Thank you for watching!", so while the glossary is in use `whisper-1` skips audio with no speech in it. Whisper also reads the prompt as words already said, so it can drop speech or add glossary words nobody said. To catch that, while the glossary is in use each spoken chunk is transcribed twice, with and without the prompt, and the glossary version is kept only when it says the same thing apart from spelling. This doubles the OpenAI transcription cost for rooms that use the glossary. Turning off the room's glossary switch turns this off too, and glossary changes apply the next time captions start.
+
 :::tip
 For the lowest latency captions, use `gpt-4o-realtime-preview` when budget allows.
 :::
@@ -89,7 +91,7 @@ Best suited for deployments that already operate NVIDIA GPU infrastructure.
 | Provider | Models | Notes |
 | --- | --- | --- |
 | Local (Whisper) | `tiny`, `base`, `small`, `medium`, `large-v2`, `large-v3` | Runs on-server, no API key needed |
-| OpenAI | `whisper-1`, `gpt-4o-realtime-preview`, `gpt-4o-mini-realtime-preview` | Requires OpenAI API key |
+| OpenAI | `whisper-1`, `gpt-4o-realtime-preview`, `gpt-4o-mini-realtime-preview` | Requires OpenAI API key; uses the glossary |
 | Deepgram | `nova-3`, `nova-2` | Requires Deepgram API key, WebSocket streaming; both use the glossary |
 | ElevenLabs | `scribe_v2` | Requires ElevenLabs API key |
 | NVIDIA Riva | `parakeet-rnnt`, `parakeet-ctc` | Requires NVIDIA API key and optional dependency |

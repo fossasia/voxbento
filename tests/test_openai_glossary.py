@@ -1,0 +1,452 @@
+"""The event glossary reaches OpenAI captions as the transcription prompt (#1168)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import numpy as np
+import pytest
+import websockets
+
+import portal.globals as pg
+from portal.database import configure, dispose, get_session, init_db
+from portal.live_demo import AudioPipe
+from portal.models import AIVocabularyEntry, Event, Room
+from portal.transcription.providers import base
+from portal.transcription.providers import openai as stt
+from portal.transcription.providers.base import ProviderConfig
+
+CHUNK = 24000 * 2 * 3  # one 3 s request at OpenAI's 24 kHz
+#: 100 ms of a speaking level, and room noise below it.
+SPEECH = np.full(2400, 3000, dtype=np.int16).tobytes()
+rng = np.random.default_rng(1)
+ROOM_NOISE = rng.normal(0, 300, 72000).astype(np.int16).tobytes()
+
+
+@pytest.fixture
+async def db():
+    # Captions of a room are saved, so every stream here needs a database of its own.
+    configure("sqlite+aiosqlite://")
+    await init_db()
+    yield
+    await dispose()
+
+
+# ── The prompt ───────────────────────────────────────────────────────────
+
+
+def test_no_terms_give_no_prompt():
+    assert stt.glossary_prompt([]) is None
+    assert stt.glossary_prompt(["", " \n "]) is None
+
+
+def test_the_prompt_lists_the_terms_in_order():
+    assert stt.glossary_prompt(["Eventyay", "Media\nMTX", "eventyay"]) == "Glossary: Eventyay, Media MTX."
+
+
+@pytest.mark.parametrize(
+    "term",
+    ["Productname", "X.Y.Z", "語音翻譯會議", "การประชุมนานาชาติ", "सम्मेलन", "\U0001f600\U0001f389"],
+)
+def test_a_long_glossary_is_trimmed_to_whispers_limit_in_any_script(term):
+    prompt = stt.glossary_prompt([f"{term}{n:03}" for n in range(200)])
+    assert prompt.startswith("Glossary: ") and prompt.endswith(".")
+    # At most 224 bytes, so at most 224 Whisper tokens whatever the script.
+    assert len(prompt.encode()) <= stt.MAX_PROMPT_BYTES
+    # Trimming drops the least important terms, never the first.
+    assert prompt.startswith(f"Glossary: {term}000")
+
+
+def test_a_term_that_does_not_fit_is_skipped_and_shorter_ones_still_go_in():
+    prompt = stt.glossary_prompt(["x" * 150, "y" * 150, "VoxBento"])
+    assert prompt == f"Glossary: {'x' * 150}, VoxBento."
+
+
+# ── Batch path (whisper-1) ───────────────────────────────────────────────
+
+
+@pytest.fixture
+def requests():
+    """The real multipart requests the provider sends, answered like OpenAI does."""
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"text": "Welcome to Eventyay."})
+
+    pg.shared_http_client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    yield sent
+    pg.shared_http_client = None
+
+
+def _fields(request: httpx.Request) -> dict[str, str]:
+    """The form fields of a multipart request, without the audio file."""
+    boundary = request.headers["content-type"].split("boundary=")[1].encode()
+    fields = {}
+    for part in request.content.split(b"--" + boundary):
+        head, _, body = part.partition(b"\r\n\r\n")
+        if b'name="' in head and b"filename=" not in head:
+            name = head.split(b'name="')[1].split(b'"')[0].decode()
+            fields[name] = body.rstrip(b"\r\n").decode()
+    return fields
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_process_chunk_sends_the_prompt_from_the_config(requests):
+    config = ProviderConfig("key", prompt="Glossary: Eventyay.")
+    assert await stt.OpenAIProvider().process_chunk(SPEECH, "en", "whisper-1", config) == "Welcome to Eventyay."
+    # The same chunk with the prompt and without it, to check the prompt did not change what was said.
+    assert sorted((_fields(r) for r in requests), key=len) == [
+        {"model": "whisper-1", "language": "en"},
+        {"model": "whisper-1", "language": "en", "prompt": "Glossary: Eventyay."},
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_process_chunk_without_a_prompt_sends_the_same_fields_as_before(requests):
+    # Silence too, as before: the silence check only comes with a prompt.
+    await stt.OpenAIProvider().process_chunk(b"\x00" * 3200, "en", "whisper-1", ProviderConfig("key"))
+    assert _fields(requests[0]) == {"model": "whisper-1", "language": "en"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("audio", [b"", b"\x00" * 144000, ROOM_NOISE], ids=["empty", "silence", "room noise"])
+async def test_a_chunk_without_speech_is_not_sent_with_a_prompt(requests, audio):
+    # Whisper would answer it with "Thank you for watching!" because of the prompt.
+    config = ProviderConfig("key", prompt="Glossary: Eventyay.")
+    assert await stt.OpenAIProvider().process_chunk(audio, "en", "whisper-1", config) == ""
+    assert requests == []
+
+
+@pytest.mark.anyio
+async def test_a_short_word_in_a_quiet_chunk_is_still_sent(requests):
+    config = ProviderConfig("key", prompt="Glossary: Eventyay.")
+    chunk = bytes(72000) + SPEECH + bytes(72000 - len(SPEECH)) + b"\x01"  # odd length, as a cut read can be
+    await stt.OpenAIProvider().process_chunk(chunk, "en", "whisper-1", config)
+    assert len(requests) == 2
+
+
+@pytest.fixture
+def answers():
+    """Answer a prompted request with ``answers["prompted"]`` and a plain one with ``answers["plain"]``."""
+    replies = {"prompted": "", "plain": "", "sent": []}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        fields = _fields(request)
+        replies["sent"].append(fields)
+        return httpx.Response(200, json={"text": replies["prompted" if "prompt" in fields else "plain"]})
+
+    pg.shared_http_client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    yield replies
+    pg.shared_http_client = None
+
+
+THREE_SECONDS_OF_SPEECH = SPEECH * 30
+PROMPTED = ProviderConfig("key", prompt="Glossary: VoxBento, MediaMTX, Jitsi.")
+
+
+async def _chunk(answers, prompted: str, plain: str, language: str = "en") -> str:
+    answers.update(prompted=prompted, plain=plain)
+    text = await stt.OpenAIProvider().process_chunk(THREE_SECONDS_OF_SPEECH, language, "whisper-1", PROMPTED)
+    assert sorted("prompt" in sent for sent in answers["sent"]) == [False, True]
+    return text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("prompted", "plain"),
+    [
+        # Real whisper-large-v3 answers to the same chunk, with and without the glossary prompt.
+        (" Today we talk about VoxBento, MediaMTX and Jitsi.", " Today we talk about Vox Bento, Media RMTX and Jitsi."),
+        (" Welcome to Eventyay. Today we talk about VoxBento.", " event IA. Today we talk about Vox Bento."),
+        (" วันนี้เราจะพูดถึง VoxBento, MediaMTX และ Jitsi", "วันนี้เราจะพูดถึงวาดเบนโตMediaMTSและ Gipsy"),
+    ],
+    ids=["english", "cut sentence", "thai"],
+)
+async def test_the_prompted_text_is_kept_when_it_only_fixes_spellings(answers, prompted, plain):
+    assert await _chunk(answers, prompted, plain) == prompted.strip()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("prompted", "plain"),
+    [
+        # The prompt swallowed the words that repeat it.
+        (" The", " about Vox Bento, Media RMTX and Jitsi."),
+        # It wrote words from the glossary in place of what was said.
+        (" Our speakers are", " Media are MTX and Jitsi. Ava speak."),
+    ],
+    ids=["swallowed", "replaced"],
+)
+async def test_the_plain_text_is_used_when_the_prompt_changed_what_was_said(answers, prompted, plain):
+    assert await _chunk(answers, prompted, plain) == plain.strip()
+
+
+@pytest.fixture
+def one_fails():
+    """Answer one kind of request with HTTP 500 and the other with a caption."""
+    state = {"failing": "prompted"}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        prompted = "prompt" in _fields(request)
+        if (state["failing"] == "prompted") == prompted or state["failing"] == "both":
+            return httpx.Response(500, json={"error": "boom"})
+        return httpx.Response(200, json={"text": "Glossary caption." if prompted else "Plain caption."})
+
+    pg.shared_http_client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    yield state
+    pg.shared_http_client = None
+
+
+@pytest.mark.anyio
+async def test_when_one_request_fails_the_other_answer_is_used(one_fails):
+    provider = stt.OpenAIProvider()
+    one_fails["failing"] = "prompted"
+    assert await provider.process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED) == "Plain caption."
+    one_fails["failing"] = "plain"
+    assert await provider.process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED) == "Glossary caption."
+
+
+@pytest.mark.anyio
+async def test_when_both_requests_fail_the_error_is_raised(one_fails):
+    one_fails["failing"] = "both"
+    with pytest.raises(httpx.HTTPStatusError):
+        await stt.OpenAIProvider().process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED)
+
+
+@pytest.mark.anyio
+async def test_cancelling_the_chunk_cancels_both_requests(monkeypatch):
+    started = asyncio.Event()
+    cancelled: list[bool] = []
+
+    async def hang(self, api_key, files, data):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(stt.OpenAIProvider, "_transcribe", hang)
+    task = asyncio.create_task(stt.OpenAIProvider().process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED))
+    await started.wait()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled == [True, True]
+
+
+def _room_terms(monkeypatch, terms: list[str]) -> list[int | None]:
+    looked_up: list[int | None] = []
+
+    async def load(room_id, **limits):
+        looked_up.append(room_id)
+        assert limits["budget"] == stt.PROMPT_TERM_BUDGET
+        return terms
+
+    monkeypatch.setattr(stt, "load_glossary_terms", load)
+    return looked_up
+
+
+def _pipe(chunks: int = 2) -> AudioPipe:
+    pipe = AudioPipe()
+    pipe.write(SPEECH * (CHUNK // len(SPEECH)) * chunks)
+    pipe.close()
+    return pipe
+
+
+async def _run_batch(config: ProviderConfig, room_id: int | None = 7) -> list[dict]:
+    messages: list[dict] = []
+
+    async def broadcast(_booth, message):
+        messages.append(message)
+
+    await asyncio.wait_for(
+        stt.OpenAIProvider().run_stream(_pipe(), "en", "whisper-1", config, broadcast, "booth", room_id), 5
+    )
+    return messages
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_every_chunk_carries_the_room_glossary(monkeypatch, requests):
+    looked_up = _room_terms(monkeypatch, ["Eventyay", "VoxBento"])
+    await _run_batch(ProviderConfig("key"))
+    # Looked up once for the stream, sent with every chunk (each chunk also goes once without it).
+    assert looked_up == [7]
+    prompts = [_fields(r).get("prompt") for r in requests]
+    assert sorted(prompts, key=str) == ["Glossary: Eventyay, VoxBento."] * 2 + [None] * 2
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_no_glossary_sends_the_same_requests_as_before(monkeypatch, requests):
+    _room_terms(monkeypatch, [])
+    await _run_batch(ProviderConfig("key"))
+    assert requests and all(_fields(r) == {"model": "whisper-1", "language": "en"} for r in requests)
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_terms_given_in_the_config_are_used_without_a_room_lookup(monkeypatch, requests):
+    looked_up = _room_terms(monkeypatch, ["Must not be used"])
+    # The live demo passes its hints as terms and as a ready-made prompt.
+    config = ProviderConfig("key", prompt="Glossary: Eventyay.", keyterms=("Eventyay", "VoxBento"))
+    await _run_batch(config, room_id=None)
+    assert looked_up == []
+    assert {_fields(r).get("prompt") for r in requests} == {"Glossary: Eventyay, VoxBento.", None}
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_a_callers_prompt_over_the_limit_is_never_sent(monkeypatch, requests):
+    # Hints too long for Whisper, built into a prompt by the caller: a Whisper host would refuse
+    # every chunk with HTTP 400, so the request goes without a prompt.
+    config = ProviderConfig("key", prompt=f"Glossary: {'x' * 1000}.", keyterms=("x" * 1000,))
+    await _run_batch(config, room_id=None)
+    assert requests and all("prompt" not in _fields(r) for r in requests)
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_a_failed_lookup_starts_captions_without_a_prompt(monkeypatch, requests, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    async def broken(*_):
+        raise OperationalError("select", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(base, "_read_glossary_terms", broken)
+    messages = await _run_batch(ProviderConfig("key"))
+    # The lookup really ran and failed, and the captions still went out.
+    assert "Could not load glossary terms for room 7" in caplog.text
+    assert requests and all("prompt" not in _fields(r) for r in requests)
+    assert any(m.get("text") == "Welcome to Eventyay." for m in messages if isinstance(m, dict))
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_the_room_glossary_switch_turns_the_prompt_off():
+    async with get_session() as session:
+        event = Event(slug="oa-glossary", display_name="OpenAI glossary")
+        session.add(event)
+        await session.flush()
+        room = Room(event_id=event.id, display_name="Main Hall")
+        session.add(room)
+        await session.flush()
+        session.add(
+            AIVocabularyEntry(
+                event_id=event.id, room_id=room.id, source_term="Eventyay", target_language="all", target_term="x"
+            )
+        )
+        room_id = room.id
+
+    assert await stt.load_prompt(ProviderConfig("key"), room_id) == "Glossary: Eventyay."
+
+    async with get_session() as session:
+        (await session.get(Room, room_id)).floor_ai_vocabulary_enabled = False
+    assert await stt.load_prompt(ProviderConfig("key"), room_id) is None
+
+
+# ── Realtime path ────────────────────────────────────────────────────────
+
+
+class _Socket:
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return None
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await asyncio.Future()
+
+
+async def _session_transcription(monkeypatch, config: ProviderConfig) -> dict:
+    socket = _Socket()
+    monkeypatch.setattr(websockets, "connect", lambda *args, **kwargs: socket)
+    monkeypatch.setattr(stt, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 0.01)
+
+    async def broadcast(*_):
+        pass
+
+    await asyncio.wait_for(
+        stt.OpenAIProvider().run_stream(_pipe(1), "en", "gpt-4o-realtime-preview", config, broadcast, "booth", 7), 5
+    )
+    return socket.sent[0]["session"]["audio"]["input"]["transcription"]
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_the_realtime_session_gets_the_prompt(monkeypatch):
+    _room_terms(monkeypatch, ["Eventyay", "VoxBento"])
+    transcription = await _session_transcription(monkeypatch, ProviderConfig("key"))
+    assert transcription == {
+        "model": "gpt-4o-realtime-preview",
+        "language": "en",
+        "prompt": "Glossary: Eventyay, VoxBento.",
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_the_realtime_session_without_a_glossary_is_unchanged(monkeypatch):
+    _room_terms(monkeypatch, [])
+    transcription = await _session_transcription(monkeypatch, ProviderConfig("key"))
+    assert transcription == {"model": "gpt-4o-realtime-preview", "language": "en"}
+
+
+class _DroppedSocket(_Socket):
+    """A session the server ends without warning, as a network drop does."""
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
+@pytest.mark.anyio
+async def test_a_dropped_realtime_session_reconnects_with_the_same_prompt(monkeypatch):
+    _room_terms(monkeypatch, ["Eventyay", "VoxBento"])
+    real_sleep = asyncio.sleep
+
+    async def no_delay(_delay):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_delay)
+    monkeypatch.setattr(stt, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 0.01)
+    pipe = AudioPipe()
+    pipe.write(SPEECH * 10)
+    sockets: list[_Socket] = []
+
+    def connect(url, **kwargs):
+        if sockets:
+            pipe.close()  # the audio ends during the second session
+        sockets.append(_Socket() if sockets else _DroppedSocket())
+        return sockets[-1]
+
+    monkeypatch.setattr(websockets, "connect", connect)
+
+    async def broadcast(*_):
+        pass
+
+    await asyncio.wait_for(
+        stt.OpenAIProvider().run_stream(
+            pipe, "en", "gpt-4o-realtime-preview", ProviderConfig("key"), broadcast, "b", 7
+        ),
+        2,
+    )
+    assert len(sockets) == 2
+    prompts = [s.sent[0]["session"]["audio"]["input"]["transcription"].get("prompt") for s in sockets]
+    assert prompts == ["Glossary: Eventyay, VoxBento."] * 2

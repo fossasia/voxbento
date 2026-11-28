@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import difflib
 import json
 import logging
+import re
+from collections.abc import Sequence
 
+import numpy as np
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 from portal.globals import get_http_client
@@ -12,13 +17,72 @@ from portal.transcription.providers.base import (
     ProviderConfig,
     TranscriptionProvider,
     is_retryable_transcription_error,
+    load_glossary_terms,
     pcm_to_wav,
 )
+from portal.translations.vocabulary import MAX_KEYTERMS, fit_speech_terms
 
 logger = logging.getLogger(__name__)
 
 # Allow delayed finals after audio EOF without retaining a session indefinitely.
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 3.0
+
+# Whisper reads at most 224 prompt tokens, and Whisper hosts such as Groq refuse a longer prompt
+# (HTTP 400, every chunk). Each Whisper token is at least one byte, so a prompt of at most
+# 224 UTF-8 bytes fits in any script without a tokenizer.
+MAX_PROMPT_BYTES = 224
+PROMPT_PREFIX = "Glossary: "
+# What the terms may use once the prefix and the closing "." are in.
+PROMPT_TERM_BUDGET = MAX_PROMPT_BYTES - len(PROMPT_PREFIX) - len(".")
+# With a prompt, Whisper answers a chunk with no speech with a stock line ("Thank you for
+# watching!") that would become a caption, so such a chunk is not sent. A 100 ms frame above
+# this level counts as speech; it is the level the realtime path below treats as silence.
+SILENCE_RMS = 500.0
+# The prompt is only meant to fix spellings, but Whisper reads it as words already said: on a chunk
+# cut mid-sentence it can drop speech ("The" for "about VoxBento, MediaMTX and Jitsi") or add
+# glossary words nobody said. So each spoken chunk is also sent without the prompt, and the prompted
+# text is kept only when it matches the plain one this closely apart from spelling. 0.6 was measured
+# on six English accents, German, Thai and Spanish: it kept the spelling fixes and dropped most
+# invented text.
+MIN_AGREEMENT = 0.6
+
+
+def prompt_term_cost(term: str) -> int:
+    # The term's bytes and the ", " before it; the first term has none, so this never undercounts.
+    return len(term.encode()) + 2
+
+
+def glossary_prompt(terms: Sequence[str]) -> str | None:
+    """The terms as Whisper's prompt, in the form the live demo uses; None without terms."""
+    # Whisper has no limit on the number of terms; the byte budget ends the list long before 100.
+    kept = fit_speech_terms(terms, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost)
+    return f"{PROMPT_PREFIX}{', '.join(kept)}." if kept else None
+
+
+def has_speech(pcm: bytes, sample_rate: int) -> bool:
+    """Whether any 100 ms of this 16-bit PCM is louder than silence or room noise."""
+    samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    if not samples.size:
+        return False
+    frames = np.array_split(samples, max(1, samples.size // (sample_rate // 10)))
+    return max(float(np.sqrt(np.mean(frame * frame))) for frame in frames) >= SILENCE_RMS
+
+
+def _letters(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text.casefold())
+
+
+def agrees(prompted: str, plain: str) -> bool:
+    """Whether the prompted text says what the plain one says, apart from spelling and punctuation."""
+    return difflib.SequenceMatcher(None, _letters(prompted), _letters(plain)).ratio() >= MIN_AGREEMENT
+
+
+async def load_prompt(config: ProviderConfig, room_id: int | None) -> str | None:
+    """The glossary prompt from the config's terms (the live demo) or else the room's glossary."""
+    terms = config.keyterms or await load_glossary_terms(
+        room_id, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost
+    )
+    return glossary_prompt(terms)
 
 
 class OpenAIProvider(TranscriptionProvider):
@@ -37,10 +101,34 @@ class OpenAIProvider(TranscriptionProvider):
         if not api_key:
             logger.error("OpenAI API key missing")
             return ""
-        wav_data = pcm_to_wav(chunk, sample_rate=self.sample_rate)
-        headers = {"Authorization": f"Bearer {api_key}"}
-        files = {"file": ("audio.wav", wav_data, "audio/wav")}
+        if config.prompt and not has_speech(chunk, self.sample_rate):
+            return ""
+        files = {"file": ("audio.wav", pcm_to_wav(chunk, sample_rate=self.sample_rate), "audio/wav")}
         data = {"model": model_variant, "language": language_code}
+        if not config.prompt:
+            return await self._transcribe(api_key, files, data)
+        prompted, plain = await asyncio.gather(
+            self._transcribe_or_error(api_key, files, {**data, "prompt": config.prompt}),
+            self._transcribe_or_error(api_key, files, data),
+        )
+        if isinstance(prompted, Exception):
+            if isinstance(plain, Exception):
+                raise prompted
+            return plain
+        if isinstance(plain, Exception) or agrees(prompted, plain):
+            return prompted
+        logger.debug("OpenAI text with the glossary prompt differs from the plain text; using the plain text")
+        return plain
+
+    async def _transcribe_or_error(self, api_key: str, files: dict, data: dict) -> str | Exception:
+        # One failed request must not lose the other's caption; cancellation still stops both.
+        try:
+            return await self._transcribe(api_key, files, data)
+        except Exception as e:
+            return e
+
+    async def _transcribe(self, api_key: str, files: dict, data: dict) -> str:
+        headers = {"Authorization": f"Bearer {api_key}"}
         client = get_http_client()
         try:
             async for attempt in AsyncRetrying(
@@ -70,7 +158,15 @@ class OpenAIProvider(TranscriptionProvider):
         booth_id: str,
         room_id: int | None = None,
     ) -> None:
+        prompt = await load_prompt(config, room_id)
+        if prompt:
+            logger.info(
+                "[%s] OpenAI %s prompted with the glossary (%d bytes)", booth_id, model_variant, len(prompt.encode())
+            )
         if model_variant in ("whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"):
+            # Each chunk is its own request, so the prompt rides on the config to process_chunk. It is
+            # always the fitted one: a caller's own prompt (the live demo's) could be over the limit.
+            config = dataclasses.replace(config, prompt=prompt)
             await super().run_stream(
                 process, language_code, model_variant, config, broadcast_callback, booth_id, room_id
             )
@@ -82,6 +178,9 @@ class OpenAIProvider(TranscriptionProvider):
         if not api_key:
             logger.error("OpenAI API key missing")
             return
+        transcription = {"model": model_variant, "language": language_code}
+        if prompt:
+            transcription["prompt"] = prompt
         url = f"wss://api.openai.com/v1/realtime?model={model_variant}"
         headers = {"Authorization": f"Bearer {api_key}", "OpenAI-Beta": "realtime=v1"}
         consecutive_errors = 0
@@ -89,7 +188,6 @@ class OpenAIProvider(TranscriptionProvider):
             try:
                 import base64
 
-                import numpy as np
                 import websockets
 
                 async with websockets.connect(url, additional_headers=headers) as ws:
@@ -101,7 +199,7 @@ class OpenAIProvider(TranscriptionProvider):
                             "audio": {
                                 "input": {
                                     "format": {"type": "audio/pcm", "rate": 24000},
-                                    "transcription": {"model": model_variant, "language": language_code},
+                                    "transcription": transcription,
                                 }
                             },
                         },
