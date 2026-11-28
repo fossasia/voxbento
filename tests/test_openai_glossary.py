@@ -158,7 +158,18 @@ def answers():
 
 
 THREE_SECONDS_OF_SPEECH = SPEECH * 30
-PROMPTED = ProviderConfig("key", prompt="Glossary: VoxBento, MediaMTX, Jitsi.")
+TERMS = (
+    "VoxBento",
+    "MediaMTX",
+    "Jitsi",
+    "Eventyay",
+    "Arnav Angarkar",
+    "Hong Phuc Dang",
+    "SUSI.AI",
+    "TeamViewer",
+    "APAC",
+)
+PROMPTED = ProviderConfig("key", prompt=stt.glossary_prompt(TERMS), keyterms=TERMS)
 
 
 async def _chunk(answers, prompted: str, plain: str, language: str = "en") -> str:
@@ -170,19 +181,45 @@ async def _chunk(answers, prompted: str, plain: str, language: str = "en") -> st
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("prompted", "plain"),
+    ("prompted", "plain", "caption"),
     [
-        # Real whisper-large-v3 answers to the same chunk, with and without the glossary prompt.
-        (" Today we talk about VoxBento, MediaMTX and Jitsi.", " Today we talk about Vox Bento, Media RMTX and Jitsi."),
-        (" Welcome to Eventyay. Today we talk about VoxBento.", " event IA. Today we talk about Vox Bento."),
-        (" วันนี้เราจะพูดถึง VoxBento, MediaMTX และ Jitsi", "วันนี้เราจะพูดถึงวาดเบนโตMediaMTSและ Gipsy"),
-        # The speaker said the prompt's own word, so it is in both answers.
-        (" The glossary has VoxBento in it.", " The glossary has Vox Bento in it."),
+        # Real Whisper answers to the same chunk, with and without the glossary prompt.
+        (
+            " Today we talk about VoxBento, MediaMTX and Jitsi.",
+            " Today we talk about Vox Bento, Media RMTX and Jitsi.",
+            "Today we talk about VoxBento, MediaMTX and Jitsi.",
+        ),
+        # The prompted text also added "Welcome to", which this chunk's audio didn't have.
+        (
+            " Welcome to Eventyay. Today we talk about VoxBento.",
+            " event IA. Today we talk about Vox Bento.",
+            "Eventyay. Today we talk about VoxBento.",
+        ),
+        (
+            " Please welcome Hong Phuc Dang, I'm",
+            " Please welcome Hong Phuc Dong and",
+            "Please welcome Hong Phuc Dang and",
+        ),
+        (" and SUSI.AI and then about", " and suci.ai and then about", "and SUSI.AI and then about"),
+        # The name is right even though the prompt was copied in around it.
+        (" Glossary, Jitsi, Arnav Angarkar.", " Parnavangarkar.", "Arnav Angarkar."),
+        # A Latin term inside Thai text; the Thai spelling of VoxBento is too unlike it to swap.
+        (
+            " วันนี้เราจะพูดถึง VoxBento, MediaMTX และ Jitsi",
+            "วันนี้เราจะพูดถึงวาดเบนโตMediaMTSและ Gipsy",
+            "วันนี้เราจะพูดถึงวาดเบนโตMediaMTXและ Gipsy",
+        ),
+        # The prompted text repeated the glossary; only the term that was said is kept.
+        (
+            " And finally, this leaves TeamViewer, APAC, EMEA, EBITDA, SMB, NRR, SMB, NRR,",
+            " And finally, this leaves team viewers.",
+            "And finally, this leaves TeamViewer.",
+        ),
     ],
-    ids=["english", "cut sentence", "thai", "glossary said"],
+    ids=["english", "cut sentence", "part of a name", "dotted name", "copied prompt", "thai", "repeated glossary"],
 )
-async def test_the_prompted_text_is_kept_when_it_only_fixes_spellings(answers, prompted, plain):
-    assert await _chunk(answers, prompted, plain) == prompted.strip()
+async def test_only_the_glossary_spellings_are_taken_from_the_prompted_text(answers, prompted, plain, caption):
+    assert await _chunk(answers, prompted, plain) == caption
 
 
 @pytest.mark.anyio
@@ -193,14 +230,30 @@ async def test_the_prompted_text_is_kept_when_it_only_fixes_spellings(answers, p
         (" The", " about Vox Bento, Media RMTX and Jitsi."),
         # It wrote words from the glossary in place of what was said.
         (" Our speakers are", " Media are MTX and Jitsi. Ava speak."),
-        # Real whisper-large-v3-turbo answers: it copied the prompt into a caption that otherwise agrees.
+        # It copied the prompt in where other words were said.
         (" Glossary, VoxBento page on their phones.", " to page on their phones"),
-        (" Glossary, Jitsi, Arnav Angarkar.", " Parnavangarkar."),
+        # It finished a sentence the chunk cut off (a real earnings call).
+        (
+            " I think now, with the leverage of 1.3 million, we're going to be able to do that.",
+            " and I think now with the leverage of 1.3%",
+        ),
+        # The plain words are too unlike the term to be sure they stand for it.
+        (" Jitsi.", " Gypsy."),
+        # Nothing was heard without the prompt, so nothing is added.
+        (" VoxBento.", ""),
     ],
-    ids=["swallowed", "replaced", "copied prompt", "copied prompt for a name"],
+    ids=["swallowed", "replaced", "copied prompt", "finished sentence", "too unlike", "nothing heard"],
 )
 async def test_the_plain_text_is_used_when_the_prompt_changed_what_was_said(answers, prompted, plain):
     assert await _chunk(answers, prompted, plain) == plain.strip()
+
+
+def test_two_terms_for_the_same_words_swap_once():
+    assert stt.with_glossary_terms("VoxBento VoxBento", "Vox Bento", TERMS) == "VoxBento"
+
+
+def test_without_terms_the_plain_text_is_used():
+    assert stt.with_glossary_terms("VoxBento", "Vox Bento", ()) == "Vox Bento"
 
 
 @pytest.fixture
@@ -258,6 +311,29 @@ async def test_cancelling_the_chunk_cancels_both_requests(monkeypatch):
     assert cancelled == [True, True]
 
 
+@pytest.mark.anyio
+async def test_a_late_prompted_answer_is_not_waited_for(monkeypatch):
+    stopped: list[bool] = []
+
+    async def answer(self, api_key, files, data):
+        if "prompt" not in data:
+            return "Plain caption."
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            stopped.append(True)
+            raise
+
+    monkeypatch.setattr(stt.OpenAIProvider, "_transcribe", answer)
+    monkeypatch.setattr(stt, "PROMPTED_GRACE_SECONDS", 0.01)
+    text = await asyncio.wait_for(
+        stt.OpenAIProvider().process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED), 1
+    )
+    # The chunk doesn't hold up the ones behind it, and the late request is stopped.
+    assert text == "Plain caption."
+    assert stopped == [True]
+
+
 def _room_terms(monkeypatch, terms: list[str]) -> list[int | None]:
     looked_up: list[int | None] = []
 
@@ -298,6 +374,16 @@ async def test_every_chunk_carries_the_room_glossary(monkeypatch, requests):
     assert looked_up == [7]
     prompts = [_fields(r).get("prompt") for r in requests]
     assert sorted(prompts, key=str) == ["Glossary: Eventyay, VoxBento."] * 2 + [None] * 2
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+async def test_the_room_glossary_spells_the_stream_captions(monkeypatch, answers):
+    _room_terms(monkeypatch, ["Eventyay"])
+    answers.update(prompted="Welcome to Eventyay.", plain="Welcome to Event IA.")
+    messages = await _run_batch(ProviderConfig("key"))
+    assert any(m.get("text") == "Welcome to Eventyay." for m in messages if isinstance(m, dict))
+    assert not any("Event IA" in str(m.get("text")) for m in messages if isinstance(m, dict))
 
 
 @pytest.mark.anyio
@@ -362,11 +448,11 @@ async def test_the_room_glossary_switch_turns_the_prompt_off():
         )
         room_id = room.id
 
-    assert await stt.load_prompt(ProviderConfig("key"), room_id) == "Glossary: Eventyay."
+    assert await stt.load_prompt_terms(ProviderConfig("key"), room_id) == ["Eventyay"]
 
     async with get_session() as session:
         (await session.get(Room, room_id)).floor_ai_vocabulary_enabled = False
-    assert await stt.load_prompt(ProviderConfig("key"), room_id) is None
+    assert await stt.load_prompt_terms(ProviderConfig("key"), room_id) == []
 
 
 # ── Realtime path ────────────────────────────────────────────────────────

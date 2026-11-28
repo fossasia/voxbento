@@ -38,19 +38,24 @@ PROMPT_TERM_BUDGET = MAX_PROMPT_BYTES - len(PROMPT_PREFIX) - len(".")
 # watching!") that would become a caption, so such a chunk is not sent. A 100 ms frame above
 # this level (about -55 dBFS) counts as sound. It is kept this low so a quiet microphone still
 # gets captions: at the realtime path's 500, speech at -42 dBFS was dropped entirely. Room noise
-# and hum above it are sent, and the checks below keep the plain answer for them.
+# and hum above it are sent, and the plain answer decides what was said in them.
 SILENCE_RMS = 60.0
-# The prompt is only meant to fix spellings, but Whisper reads it as words already said: on a chunk
-# cut mid-sentence it can drop speech ("The" for "about VoxBento, MediaMTX and Jitsi") or add
-# glossary words nobody said. So each spoken chunk is also sent without the prompt, and the prompted
-# text is kept only when it matches the plain one this closely apart from spelling. 0.6 was measured
-# on six English accents, German, Thai and Spanish: it kept the spelling fixes and dropped most
-# invented text.
-MIN_AGREEMENT = 0.6
-# Whisper can also copy the prompt into an otherwise right caption ("Nuestro ponente es Glossary,
-# Jitsi, Arnav Angarkar."), which the agreement check lets through. The prompt's own first word
-# marks such a copy.
-PROMPT_WORD = PROMPT_PREFIX.rstrip(": ").casefold()
+# The prompt is only meant to fix spellings, but Whisper reads it as words already said. On real
+# speech cut into 3 s chunks it finishes sentences nobody finished ("... 1.3 million, we're going to
+# be able to do that."), drops speech ("The" for "about VoxBento, MediaMTX and Jitsi") and copies the
+# glossary in. So each spoken chunk is also sent without the prompt, and the caption is the plain
+# text with only the glossary terms taken from the prompted one: a term replaces the plain words it
+# lines up with when their letters are this alike, and they are at most this many words longer.
+# Measured on a real earnings call, a far-field meeting recording, a talk read in a room and
+# synthetic speech in four languages, this had fewer word errors than no prompt on every one.
+MIN_TERM_LIKENESS = 0.6
+MAX_EXTRA_WORDS = 2
+# A chunk waits for the slower of its two answers, and the 3 s chunks queue up behind it: on a slow
+# Whisper host the worker started dropping audio. So the prompted answer gets this long after the
+# plain one, and the plain text is the caption without it.
+PROMPTED_GRACE_SECONDS = 1.0
+# Latin words, runs of other scripts and numbers, so a term inside non-Latin text is still its own word.
+_TOKEN = re.compile(r"[A-Za-z]+|[^\W\d_A-Za-z]+|\d+")
 
 
 def prompt_term_cost(term: str) -> int:
@@ -58,10 +63,15 @@ def prompt_term_cost(term: str) -> int:
     return len(term.encode()) + 2
 
 
+def prompt_terms(terms: Sequence[str]) -> list[str]:
+    """The terms that fit in Whisper's prompt, most important first."""
+    # Whisper has no limit on the number of terms; the byte budget ends the list long before 100.
+    return fit_speech_terms(terms, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost)
+
+
 def glossary_prompt(terms: Sequence[str]) -> str | None:
     """The terms as Whisper's prompt, in the form the live demo uses; None without terms."""
-    # Whisper has no limit on the number of terms; the byte budget ends the list long before 100.
-    kept = fit_speech_terms(terms, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost)
+    kept = prompt_terms(terms)
     return f"{PROMPT_PREFIX}{', '.join(kept)}." if kept else None
 
 
@@ -78,22 +88,67 @@ def _letters(text: str) -> str:
     return re.sub(r"[\W_]+", "", text.casefold())
 
 
-def agrees(prompted: str, plain: str) -> bool:
-    """Whether the prompted text says what the plain one says, apart from spelling and punctuation."""
-    return difflib.SequenceMatcher(None, _letters(prompted), _letters(plain)).ratio() >= MIN_AGREEMENT
+def _words(text: str) -> list[re.Match[str]]:
+    return [m for m in _TOKEN.finditer(text) if _letters(m.group())]
 
 
-def copies_prompt(prompted: str, plain: str) -> bool:
-    """Whether the prompted text has the prompt's own words in it that were not said."""
-    return prompted.casefold().count(PROMPT_WORD) > plain.casefold().count(PROMPT_WORD)
+def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
+    """The plain text, with each glossary term of the prompted text in place of the plain words that stand for it."""
+    wanted = {_letters(term) for term in terms} - {""}
+    # Words only: punctuation would line up by itself and pull the words out of place.
+    p, q = _words(prompted), _words(plain)
+    if not wanted or not q:
+        return plain.strip()
+    pk, qk = [_letters(m.group()) for m in p], [_letters(m.group()) for m in q]
+    longest = max(len(_words(term)) for term in terms)
+    # The plain tokens each prompted token lines up with.
+    lines_up = [(0, 0)] * len(p)
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, qk, pk, autojunk=False).get_opcodes():
+        for j in range(j1, j2):
+            lines_up[j] = (i1 + j - j1, i1 + j - j1 + 1) if tag == "equal" else (i1, i2)
+    swaps = []
+    j = 0
+    while j < len(p):
+        size = next(
+            (n for n in range(min(longest, len(p) - j), 0, -1) if "".join(pk[j : j + n]) in wanted),
+            0,
+        )
+        if not size:
+            j += 1
+            continue
+        term_key = "".join(pk[j : j + size])
+        most_words = size + MAX_EXTRA_WORDS
+        lo, hi = lines_up[j][0], lines_up[j + size - 1][1]
+        # The run of plain words that looks most like the term.
+        best = max(
+            (
+                (difflib.SequenceMatcher(None, "".join(qk[a:b]), term_key).ratio(), a, b)
+                for a in range(lo, hi)
+                for b in range(a + 1, hi + 1)
+                if b - a <= most_words
+            ),
+            default=None,
+        )
+        text = prompted[p[j].start() : p[j + size - 1].end()]
+        if best and best[0] >= MIN_TERM_LIKENESS and plain[q[best[1]].start() : q[best[2] - 1].end()] != text:
+            swaps.append((best[1], best[2], text))
+        j += size
+    out, at = [], 0
+    for a, b, text in sorted(swaps):
+        if a < at:
+            continue
+        out += [plain[q[at - 1].end() if at else 0 : q[a].start()], text]
+        at = b
+    out.append(plain[q[at - 1].end() if at else 0 :])
+    return "".join(out).strip()
 
 
-async def load_prompt(config: ProviderConfig, room_id: int | None) -> str | None:
-    """The glossary prompt from the config's terms (the live demo) or else the room's glossary."""
-    terms = config.keyterms or await load_glossary_terms(
-        room_id, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost
+async def load_prompt_terms(config: ProviderConfig, room_id: int | None) -> list[str]:
+    """The prompt's terms from the config (the live demo) or else the room's glossary."""
+    return prompt_terms(
+        config.keyterms
+        or await load_glossary_terms(room_id, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost)
     )
-    return glossary_prompt(terms)
 
 
 class OpenAIProvider(TranscriptionProvider):
@@ -118,18 +173,31 @@ class OpenAIProvider(TranscriptionProvider):
         data = {"model": model_variant, "language": language_code}
         if not config.prompt:
             return await self._transcribe(api_key, files, data)
-        prompted, plain = await asyncio.gather(
-            self._transcribe_or_error(api_key, files, {**data, "prompt": config.prompt}),
-            self._transcribe_or_error(api_key, files, data),
+        prompted_call = asyncio.ensure_future(
+            self._transcribe_or_error(api_key, files, {**data, "prompt": config.prompt})
         )
+        plain_call = asyncio.ensure_future(self._transcribe_or_error(api_key, files, data))
+        try:
+            plain = await plain_call
+            if isinstance(plain, Exception):
+                prompted = await prompted_call
+            else:
+                try:
+                    prompted = await asyncio.wait_for(prompted_call, PROMPTED_GRACE_SECONDS)
+                except TimeoutError:
+                    logger.debug("OpenAI text with the glossary prompt is late; using the plain text")
+                    return plain
+        finally:
+            for call in (prompted_call, plain_call):
+                call.cancel()
+            await asyncio.gather(prompted_call, plain_call, return_exceptions=True)
         if isinstance(prompted, Exception):
             if isinstance(plain, Exception):
                 raise prompted
             return plain
-        if isinstance(plain, Exception) or (agrees(prompted, plain) and not copies_prompt(prompted, plain)):
+        if isinstance(plain, Exception):
             return prompted
-        logger.debug("OpenAI text with the glossary prompt differs from the plain text; using the plain text")
-        return plain
+        return with_glossary_terms(prompted, plain, config.keyterms)
 
     async def _transcribe_or_error(self, api_key: str, files: dict, data: dict) -> str | Exception:
         # One failed request must not lose the other's caption; cancellation still stops both.
@@ -169,15 +237,16 @@ class OpenAIProvider(TranscriptionProvider):
         booth_id: str,
         room_id: int | None = None,
     ) -> None:
-        prompt = await load_prompt(config, room_id)
+        terms = await load_prompt_terms(config, room_id)
+        prompt = glossary_prompt(terms)
         if prompt:
             logger.info(
                 "[%s] OpenAI %s prompted with the glossary (%d bytes)", booth_id, model_variant, len(prompt.encode())
             )
         if model_variant in ("whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"):
-            # Each chunk is its own request, so the prompt rides on the config to process_chunk. It is
-            # always the fitted one: a caller's own prompt (the live demo's) could be over the limit.
-            config = dataclasses.replace(config, prompt=prompt)
+            # Each chunk is its own request, so the prompt and its terms ride on the config to process_chunk.
+            # They are always the fitted ones: a caller's own prompt (the live demo's) could be over the limit.
+            config = dataclasses.replace(config, prompt=prompt, keyterms=tuple(terms))
             await super().run_stream(
                 process, language_code, model_variant, config, broadcast_callback, booth_id, room_id
             )
