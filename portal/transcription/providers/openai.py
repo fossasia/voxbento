@@ -34,10 +34,12 @@ MAX_PROMPT_BYTES = 224
 PROMPT_PREFIX = "Glossary: "
 # What the terms may use once the prefix and the closing "." are in.
 PROMPT_TERM_BUDGET = MAX_PROMPT_BYTES - len(PROMPT_PREFIX) - len(".")
-# With a prompt, Whisper answers a chunk with no speech with a stock line ("Thank you for
+# With a prompt, Whisper answers a chunk with no sound with a stock line ("Thank you for
 # watching!") that would become a caption, so such a chunk is not sent. A 100 ms frame above
-# this level counts as speech; it is the level the realtime path below treats as silence.
-SILENCE_RMS = 500.0
+# this level (about -55 dBFS) counts as sound. It is kept this low so a quiet microphone still
+# gets captions: at the realtime path's 500, speech at -42 dBFS was dropped entirely. Room noise
+# and hum above it are sent, and the checks below keep the plain answer for them.
+SILENCE_RMS = 60.0
 # The prompt is only meant to fix spellings, but Whisper reads it as words already said: on a chunk
 # cut mid-sentence it can drop speech ("The" for "about VoxBento, MediaMTX and Jitsi") or add
 # glossary words nobody said. So each spoken chunk is also sent without the prompt, and the prompted
@@ -45,6 +47,10 @@ SILENCE_RMS = 500.0
 # on six English accents, German, Thai and Spanish: it kept the spelling fixes and dropped most
 # invented text.
 MIN_AGREEMENT = 0.6
+# Whisper can also copy the prompt into an otherwise right caption ("Nuestro ponente es Glossary,
+# Jitsi, Arnav Angarkar."), which the agreement check lets through. The prompt's own first word
+# marks such a copy.
+PROMPT_WORD = PROMPT_PREFIX.rstrip(": ").casefold()
 
 
 def prompt_term_cost(term: str) -> int:
@@ -60,7 +66,7 @@ def glossary_prompt(terms: Sequence[str]) -> str | None:
 
 
 def has_speech(pcm: bytes, sample_rate: int) -> bool:
-    """Whether any 100 ms of this 16-bit PCM is louder than silence or room noise."""
+    """Whether any 100 ms of this 16-bit PCM is louder than silence."""
     samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
     if not samples.size:
         return False
@@ -75,6 +81,11 @@ def _letters(text: str) -> str:
 def agrees(prompted: str, plain: str) -> bool:
     """Whether the prompted text says what the plain one says, apart from spelling and punctuation."""
     return difflib.SequenceMatcher(None, _letters(prompted), _letters(plain)).ratio() >= MIN_AGREEMENT
+
+
+def copies_prompt(prompted: str, plain: str) -> bool:
+    """Whether the prompted text has the prompt's own words in it that were not said."""
+    return prompted.casefold().count(PROMPT_WORD) > plain.casefold().count(PROMPT_WORD)
 
 
 async def load_prompt(config: ProviderConfig, room_id: int | None) -> str | None:
@@ -115,7 +126,7 @@ class OpenAIProvider(TranscriptionProvider):
             if isinstance(plain, Exception):
                 raise prompted
             return plain
-        if isinstance(plain, Exception) or agrees(prompted, plain):
+        if isinstance(plain, Exception) or (agrees(prompted, plain) and not copies_prompt(prompted, plain)):
             return prompted
         logger.debug("OpenAI text with the glossary prompt differs from the plain text; using the plain text")
         return plain

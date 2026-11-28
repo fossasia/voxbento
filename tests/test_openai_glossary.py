@@ -23,6 +23,9 @@ CHUNK = 24000 * 2 * 3  # one 3 s request at OpenAI's 24 kHz
 SPEECH = np.full(2400, 3000, dtype=np.int16).tobytes()
 rng = np.random.default_rng(1)
 ROOM_NOISE = rng.normal(0, 300, 72000).astype(np.int16).tobytes()
+#: Speech at about -45 dBFS, a quiet microphone, and a hiss well below any speaking level.
+QUIET_SPEECH = (185 * np.sin(np.arange(72000) / 8)).astype(np.int16).tobytes()
+FAINT_HISS = rng.normal(0, 20, 72000).astype(np.int16).tobytes()
 
 
 @pytest.fixture
@@ -114,12 +117,21 @@ async def test_process_chunk_without_a_prompt_sends_the_same_fields_as_before(re
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("audio", [b"", b"\x00" * 144000, ROOM_NOISE], ids=["empty", "silence", "room noise"])
-async def test_a_chunk_without_speech_is_not_sent_with_a_prompt(requests, audio):
+@pytest.mark.parametrize("audio", [b"", b"\x00" * 144000, FAINT_HISS], ids=["empty", "silence", "faint hiss"])
+async def test_a_chunk_without_sound_is_not_sent_with_a_prompt(requests, audio):
     # Whisper would answer it with "Thank you for watching!" because of the prompt.
     config = ProviderConfig("key", prompt="Glossary: Eventyay.")
     assert await stt.OpenAIProvider().process_chunk(audio, "en", "whisper-1", config) == ""
     assert requests == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("audio", [QUIET_SPEECH, ROOM_NOISE], ids=["quiet speaker", "room noise"])
+async def test_a_quiet_chunk_is_still_sent_with_a_prompt(requests, audio):
+    # A quiet microphone must keep its captions; noise goes through the checks on the two answers.
+    config = ProviderConfig("key", prompt="Glossary: Eventyay.")
+    await stt.OpenAIProvider().process_chunk(audio, "en", "whisper-1", config)
+    assert len(requests) == 2
 
 
 @pytest.mark.anyio
@@ -164,8 +176,10 @@ async def _chunk(answers, prompted: str, plain: str, language: str = "en") -> st
         (" Today we talk about VoxBento, MediaMTX and Jitsi.", " Today we talk about Vox Bento, Media RMTX and Jitsi."),
         (" Welcome to Eventyay. Today we talk about VoxBento.", " event IA. Today we talk about Vox Bento."),
         (" วันนี้เราจะพูดถึง VoxBento, MediaMTX และ Jitsi", "วันนี้เราจะพูดถึงวาดเบนโตMediaMTSและ Gipsy"),
+        # The speaker said the prompt's own word, so it is in both answers.
+        (" The glossary has VoxBento in it.", " The glossary has Vox Bento in it."),
     ],
-    ids=["english", "cut sentence", "thai"],
+    ids=["english", "cut sentence", "thai", "glossary said"],
 )
 async def test_the_prompted_text_is_kept_when_it_only_fixes_spellings(answers, prompted, plain):
     assert await _chunk(answers, prompted, plain) == prompted.strip()
@@ -179,8 +193,11 @@ async def test_the_prompted_text_is_kept_when_it_only_fixes_spellings(answers, p
         (" The", " about Vox Bento, Media RMTX and Jitsi."),
         # It wrote words from the glossary in place of what was said.
         (" Our speakers are", " Media are MTX and Jitsi. Ava speak."),
+        # Real whisper-large-v3-turbo answers: it copied the prompt into a caption that otherwise agrees.
+        (" Glossary, VoxBento page on their phones.", " to page on their phones"),
+        (" Glossary, Jitsi, Arnav Angarkar.", " Parnavangarkar."),
     ],
-    ids=["swallowed", "replaced"],
+    ids=["swallowed", "replaced", "copied prompt", "copied prompt for a name"],
 )
 async def test_the_plain_text_is_used_when_the_prompt_changed_what_was_said(answers, prompted, plain):
     assert await _chunk(answers, prompted, plain) == plain.strip()
