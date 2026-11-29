@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
+import secrets
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 
@@ -26,12 +28,13 @@ _REJECTED_STATUSES = {400, 422}
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 
 _MAX_REFUSED_KEY_ENTRIES = 256
-# Keyed by a short non-secret SHA-256 digest of the API key, mapping to refused model IDs.
+_DIGEST_KEY = secrets.token_bytes(32)
+# Keyed by a short per-process HMAC-SHA256 digest of the API key, mapping to refused model IDs.
 _refused_models: OrderedDict[str, set[str]] = OrderedDict()
 
 
 def _key_digest(api_key: str) -> str:
-    return hashlib.sha256(api_key.encode()).hexdigest()[:16]
+    return hmac.new(_DIGEST_KEY, api_key.encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def _get_refused_models(key_digest: str) -> set[str]:
