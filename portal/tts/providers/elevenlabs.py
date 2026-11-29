@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
 import logging
-import secrets
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 
@@ -28,32 +25,27 @@ _REJECTED_STATUSES = {400, 422}
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 
 _MAX_REFUSED_KEY_ENTRIES = 256
-_DIGEST_KEY = secrets.token_bytes(32)
-# Keyed by a short per-process HMAC-SHA256 digest of the API key, mapping to refused model IDs.
+# Keyed by API key in process memory (never logged or serialized), mapping to refused model IDs.
 _refused_models: OrderedDict[str, set[str]] = OrderedDict()
 
 
-def _key_digest(api_key: str) -> str:
-    return hmac.new(_DIGEST_KEY, api_key.encode(), hashlib.sha256).hexdigest()[:16]
-
-
-def _get_refused_models(key_digest: str) -> set[str]:
-    models = _refused_models.get(key_digest)
+def _get_refused_models(api_key: str) -> set[str]:
+    models = _refused_models.get(api_key)
     if models is not None:
-        _refused_models.move_to_end(key_digest)
+        _refused_models.move_to_end(api_key)
         return models
     return set()
 
 
-def _mark_model_refused(key_digest: str, model: str) -> None:
-    models = _refused_models.get(key_digest)
+def _mark_model_refused(api_key: str, model: str) -> None:
+    models = _refused_models.get(api_key)
     if models is None:
         if len(_refused_models) >= _MAX_REFUSED_KEY_ENTRIES:
             _refused_models.popitem(last=False)
         models = set()
-        _refused_models[key_digest] = models
+        _refused_models[api_key] = models
     else:
-        _refused_models.move_to_end(key_digest)
+        _refused_models.move_to_end(api_key)
     models.add(model)
 
 
@@ -80,8 +72,7 @@ class ElevenLabsTTSProvider(TTSProvider):
         if not text:
             return
         language = language_code.split("-")[0].lower()
-        key_digest = _key_digest(self.api_key)
-        refused_for_key = _get_refused_models(key_digest)
+        refused_for_key = _get_refused_models(self.api_key)
         pending_refusal: str | None = None
         for model in MODELS:
             if model in refused_for_key and model != MODELS[-1]:
@@ -89,7 +80,7 @@ class ElevenLabsTTSProvider(TTSProvider):
             succeeded, refused = await self._stream(model, text, language, on_audio)
             if succeeded:
                 if pending_refusal is not None:
-                    _mark_model_refused(key_digest, pending_refusal)
+                    _mark_model_refused(self.api_key, pending_refusal)
                 return
             if refused:
                 pending_refusal = model
