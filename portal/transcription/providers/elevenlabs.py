@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from urllib.parse import urlencode
 
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 
@@ -19,6 +20,21 @@ logger = logging.getLogger(__name__)
 
 # Allow delayed finals after audio EOF without retaining a session indefinitely.
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 3.0
+REALTIME_URL = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+
+
+def build_realtime_url(model: str, language_code: str | None) -> str:
+    """Build the ElevenLabs realtime WebSocket URL, omitting language_code for auto-detection."""
+    params: list[tuple[str, str]] = [("model_id", model)]
+    if language_code and language_code != "floor":
+        params.append(("language_code", language_code))
+    params.extend(
+        [
+            ("audio_format", "pcm_16000"),
+            ("commit_strategy", "vad"),
+        ]
+    )
+    return f"{REALTIME_URL}?{urlencode(params)}"
 
 
 class ElevenLabsProvider(TranscriptionProvider):
@@ -85,7 +101,7 @@ class ElevenLabsProvider(TranscriptionProvider):
         # Normalise any legacy "scribe_v2" value stored in the DB.
         model_variant = "scribe_v2_realtime"
 
-        url = f"wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id={model_variant}&language_code={language_code}&audio_format=pcm_16000&commit_strategy=vad"
+        url = build_realtime_url(model_variant, language_code)
         headers = {"xi-api-key": api_key}
 
         consecutive_errors = 0
