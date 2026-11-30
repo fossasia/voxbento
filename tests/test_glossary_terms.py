@@ -49,6 +49,15 @@ async def test_a_failed_slow_or_missing_lookup_gives_no_terms(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_a_refused_database_connection_gives_no_terms(monkeypatch):
+    async def refused(*_):
+        raise ConnectionRefusedError(61, "Connect call failed")
+
+    monkeypatch.setattr(base, "_read_glossary_terms", refused)
+    assert await base.load_glossary_terms(1, **LIMITS) == []
+
+
+@pytest.mark.anyio
 async def test_the_lookup_reads_the_room_within_the_limits_and_respects_the_switch():
     configure("sqlite+aiosqlite://")
     await init_db()
