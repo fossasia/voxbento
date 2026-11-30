@@ -3608,6 +3608,10 @@ def test_build_embed_context_keys_and_fallbacks():
         "postmessage_target_origin",
         "allowed_origins_list",
         "audio_delay_ms",
+        "channels",
+        "session_url",
+        "compact",
+        "initial_channel_key",
     }
     assert ctx["audio_mode"] == "whep"
     assert ctx["tts_url"] == ""
@@ -3618,6 +3622,11 @@ def test_build_embed_context_keys_and_fallbacks():
     assert ctx["captions_enabled"] is True
     assert ctx["audio_delay_ms"] == 250
     assert ctx["custom_css_url"] is None
+    # Widget extension keys default to empty / falsy
+    assert ctx["channels"] == []
+    assert ctx["session_url"] == ""
+    assert ctx["compact"] is False
+    assert ctx["initial_channel_key"] == ""
 
     # An explicit target_lang must win and be lower-cased
     ctx2 = _build_embed_context(

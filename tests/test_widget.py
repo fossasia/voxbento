@@ -8,22 +8,40 @@ import uuid
 from types import SimpleNamespace
 
 import anyio
+import pytest
 from fastapi.testclient import TestClient
 
 from fastapi_app import app
 from portal.auth import create_user_token, decode_token
 from portal.database import (
+    configure,
     create_booth,
     create_event,
     create_room,
     create_user,
+    dispose,
     get_room_by_id,
     get_session,
+    init_db,
 )
 from portal.models import EventMembership, RoomTranslationLanguage
 from portal.roles import EVENT_OWNER, ROOM_COORDINATOR
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def setup_db(monkeypatch):
+    """Initialise an in-memory SQLite database before each test, matching the
+    pattern used by test_fastapi_app.py so the widget tests work in CI where
+    there is no pre-existing database."""
+    from portal.config import settings
+
+    monkeypatch.setattr(settings, "debug", True)
+    configure("sqlite+aiosqlite://")
+    anyio.run(init_db)
+    yield
+    anyio.run(dispose)
 
 
 def _seed_widget_fixture(slug_prefix: str) -> SimpleNamespace:
