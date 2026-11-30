@@ -65,7 +65,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `floor_transcription_provider` | String(20) | Default `'local'` |
 | `floor_transcription_model` | String(40) | Default `'tiny'` |
 | `floor_language_code` | String(10) nullable | — |
-| `floor_language_override` | String(10) nullable | Migration 052; Mission Control's choice of the language spoken on the floor right now, None for `floor_language_code`; cleared when `floor_language_code` changes (#1397, `portal/floor_language.py`) |
+| `floor_language_override` | String(10) nullable | Migration 053; Mission Control's choice of the language spoken on the floor right now, None for `floor_language_code`; cleared when `floor_language_code` changes (#1397, `portal/floor_language.py`) |
 | `floor_translation_enabled` | Boolean | Default False |
 | `floor_translation_provider` | String(50) nullable | — |
 | `floor_translation_model` | String(100) nullable | — |
@@ -184,7 +184,7 @@ Unique on `(user_id, booth_id)`.
 | `event_id` | FK → events.id CASCADE | — |
 | `channel_id` | String(100) | `floor-{room_id}` or `{booth_id}` |
 | `text` | Text | The final canonical transcription text |
-| `source_language_code` | String(10) nullable | Migration 052; the language the worker transcribed the segment in, while `language_code` stays the channel (`floor` or a booth language). None on older rows (#1397) |
+| `source_language_code` | String(10) nullable | Migration 053; the language the worker transcribed the segment in, while `language_code` stays the channel (`floor` or a booth language). None on older rows (#1397) |
 | `start_time` | Float | Timestamp from audio stream |
 | `end_time` | Float | Timestamp from audio stream |
 | `created_at` | DateTime(tz) | UTC |
