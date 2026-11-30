@@ -16,10 +16,18 @@ class TranslationProviderEnum(str, Enum):
     GROQ = "groq"
     GOOGLE_TRANSLATE = "google_translate"
     SELF_HOSTED = "self_hosted"
+    LIBRETRANSLATE = "libretranslate"
 
+
+#: Model id stored on rooms and booths when LibreTranslate is the provider. LibreTranslate
+#: runs one engine, so it has no model allow-list the operator picks from.
+LIBRETRANSLATE_MODEL_ID = "libretranslate"
+
+
+RETIRED_TRANSLATION_MODELS = frozenset({"gpt-4-turbo", "gpt-4-turbo-2024-04-09", "gpt-4o-mini-realtime-preview"})
 
 TRANSLATION_MODELS: Dict[str, List[str]] = {
-    TranslationProviderEnum.OPENAI.value: ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-4o-mini-realtime-preview"],
+    TranslationProviderEnum.OPENAI.value: ["gpt-4o", "gpt-4o-mini"],
     TranslationProviderEnum.OPENROUTER.value: [
         "meta-llama/llama-3.3-70b-instruct",
         "google/gemini-flash-1.5",

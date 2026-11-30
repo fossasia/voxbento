@@ -24,6 +24,7 @@ from portal.database import create_booth, delete_booth, list_booths_for_room
 from portal.models import DBBooth, Event, Room, RoomTranslationLanguage
 from portal.roles import INTERPRETER
 from portal.transcription.constants import ALLOWED_MODELS, ProviderEnum
+from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import supported_languages, unsupported_languages
 from portal.tts.constants import DEEPGRAM_VOICE_MAPPING, ELEVENLABS_SUPPORTED_LANGS, SUPERTONIC_SUPPORTED_LANGS
 from portal.utils import _make_jitsi_url
@@ -243,6 +244,8 @@ _BRANDS = {
     "groq": "Groq",
     "openrouter": "OpenRouter",
     "google_translate": "Google Cloud Translation",
+    "self_hosted": "Self-hosted LLM",
+    "libretranslate": "LibreTranslate",
 }
 
 
@@ -291,18 +294,27 @@ def engine_catalog(event: Event) -> EngineCatalog:
             locked_translation.append(_BRANDS[provider])
     default_local_model = settings.local_translation_model_or_default(None)
     if default_local_model:
-        translation.append(Engine("local", default_local_model, "NLLB (built in)", _ADMIN_DOWNLOADS))
+        translation.append(Engine("local", default_local_model, "Built-in translator", _ADMIN_DOWNLOADS))
     else:
-        reason = "NLLB (built in) needs LOCAL_TRANSLATION_MODELS"
+        reason = "Built-in translator needs LOCAL_TRANSLATION_MODELS"
         unavailable.append(reason)
         unavailable_reasons["local"] = reason
-    # After NLLB so new rooms keep the built-in default; the operator's server may be slow or stopped.
+    # After the built-in translator so new rooms keep it as the default; the operator's server may be slow or stopped.
     if settings.self_hosted_llm_enabled:
         translation.append(
             Engine("self_hosted", settings.self_hosted_llm_model_list[0], "Self-hosted LLM", _SERVER_MODEL)
         )
     elif settings.self_hosted_llm_base_url:
         unavailable.append("Self-hosted LLM needs SELF_HOSTED_LLM_MODELS")
+    if settings.libretranslate_enabled:
+        translation.append(
+            Engine(
+                TranslationProviderEnum.LIBRETRANSLATE.value,
+                LIBRETRANSLATE_MODEL_ID,
+                "LibreTranslate",
+                _SERVER_MODEL,
+            )
+        )
 
     if event.encrypted_deepgram_api_key:
         voice.append(Engine("deepgram", "aura", "Deepgram Aura", _KEY_ADDED))
@@ -691,10 +703,10 @@ AUDIO_DESK = "desk"
 def room_audio_choice(room: Room) -> str:
     """Which way VoxBento hears the room today, so the Room audio tab opens on it ('' if none yet)."""
     if room.floor_source == "program_ingest":
-        if room.program_key_hash:
-            return AUDIO_ENCODER
         if room.program_session_secret_hash:
             return AUDIO_DESK
+        if room.program_key_hash:
+            return AUDIO_ENCODER
     if room.meeting_agent_enabled:
         return AUDIO_MEETING
     return ""
