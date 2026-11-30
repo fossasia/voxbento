@@ -125,11 +125,20 @@ async def start(room: Room, connection: YouTubeConnection, language: str) -> Non
     Raises ValueError (organiser-facing), ``YouTubeAuthError`` or ``YouTubeAPIError``. Whatever ran
     before for the room is stopped first, so captions never go to an obsolete stream.
     """
+    await _activate(room, language, await caption_url(room, connection))
+
+
+async def caption_url(room: Room, connection: YouTubeConnection) -> str:
+    """Set the broadcast up for posted captions and return its stream's caption URL (YouTube calls only)."""
     await enable(room, connection)
     stream = await yt.get_stream(connection, room.youtube_stream_id)
     if stream is None or not stream.captions_url:
         raise ValueError(NO_CAPTION_ADDRESS)
-    await youtube_captions.activate(room.id, language, stream.captions_url)
+    return stream.captions_url
+
+
+async def _activate(room: Room, language: str, url: str) -> None:
+    await youtube_captions.activate(room.id, language, url)
     _running[room.id] = _Running(
         event_id=room.event_id,
         language=language,
@@ -164,10 +173,34 @@ def _set_failing(room_id: int, reason: str) -> None:
 async def reconcile_room(room_id: int, now: float | None = None) -> None:
     """Bring one room's delivery in line with its saved choice.
 
-    Holds the same room and event locks as the owner routes, so a link, unlink or disconnect never
-    interleaves with a start that is talking to YouTube.
+    Decides under the same room and event locks as the owner routes, then talks to YouTube without
+    them: the floor's MediaMTX auth hook waits on the room lock and must not wait on YouTube. The
+    answer is acted on only after re-checking under the locks that the room, its broadcast and the
+    connection did not change meanwhile, so a link, unlink or disconnect always wins over this start.
     """
     now = _now() if now is None else now
+    planned = await _plan(room_id, now)
+    if planned is None:
+        return
+    room, connection, running = planned
+    result = None
+    error: Exception | None = None
+    try:
+        if running is None:
+            result = await caption_url(room, connection)
+        else:
+            result = await yt.get_broadcast(connection, running.broadcast_id)
+    except (ValueError, yt.YouTubeAuthError, yt.YouTubeAPIError) as exc:
+        error = exc
+    await _finish(room, connection, running, result, error, now)
+
+
+async def _plan(room_id: int, now: float) -> tuple[Room, YouTubeConnection, _Running | None] | None:
+    """Under the locks: act on everything that needs no YouTube call, or say which call to make.
+
+    Returns the (detached) room and connection with the running target to verify, or None as the
+    running target when delivery must start.
+    """
     async with room_lock(room_id):
         async with get_session() as session:
             room = await session.get(Room, room_id)
@@ -177,56 +210,85 @@ async def reconcile_room(room_id: int, now: float | None = None) -> None:
                 if room_id in _running or room_id in youtube_captions.targets:
                     await stop(room_id)
                 _retry_at.pop(room_id, None)
-                return
+                return None
             async with yt.event_lock(room.event_id):
-                await _reconcile(session, room, now)
+                connection = await yt.get_connection(session, room.event_id)
+                languages = await enabled_languages(session, room.id)
+                reason = problem(room, connection, languages)
+                running = _running.get(room.id)
+                if running is not None and room.id not in youtube_captions.targets:
+                    running = None  # the engine was stopped elsewhere; start again
+                    _running.pop(room.id, None)
+                if reason:
+                    if running is not None:
+                        await stop(room.id, reason)
+                    else:
+                        _set_failing(room.id, reason)
+                    return None
+                if running is not None and running.key == _key(room):
+                    if now - running.verified_at >= VERIFY_INTERVAL_SECS:
+                        return room, connection, running
+                    return None
+                if _retry_at.get(room.id, 0.0) > now:
+                    return None
+                return room, connection, None
 
 
-async def _reconcile(session, room: Room, now: float) -> None:
-    connection = await yt.get_connection(session, room.event_id)
-    languages = await enabled_languages(session, room.id)
-    reason = problem(room, connection, languages)
-    running = _running.get(room.id)
-    if running is not None and room.id not in youtube_captions.targets:
-        running = None  # the engine was stopped elsewhere; start again
-        _running.pop(room.id, None)
-    if reason:
-        if running is not None:
-            await stop(room.id, reason)
-        else:
-            _set_failing(room.id, reason)
-        return
-    if running is not None and running.key == _key(room):
-        if now - running.verified_at >= VERIFY_INTERVAL_SECS:
-            await _verify(room, connection, running, now)
-        return
-    if _retry_at.get(room.id, 0.0) > now:
-        return
-    language = room.youtube_captions_language
-    try:
-        await start(room, connection, language)
-    except ValueError as exc:
-        await stop(room.id, str(exc))
+async def _finish(
+    planned: Room,
+    asked: YouTubeConnection,
+    running: _Running | None,
+    result,
+    error: Exception | None,
+    now: float,
+) -> None:
+    """Under the locks again: apply YouTube's answer unless the room or connection changed meanwhile."""
+    async with room_lock(planned.id):
+        async with get_session() as session:
+            room = await session.get(Room, planned.id)
+            event = await session.get(Event, planned.event_id)
+            if room is None or event is None or event.deleted_at is not None or _key(room) != _key(planned):
+                return  # the next reconcile works from the new choice
+            async with yt.event_lock(room.event_id):
+                connection = await yt.get_connection(session, room.event_id)
+                if connection is None or connection.refresh_token_enc != asked.refresh_token_enc:
+                    return  # disconnected or switched channel: this answer belongs to the old grant
+                if asked.last_error:
+                    # Google refused the grant: record it so the room page asks for a sign-in.
+                    connection.last_error = asked.last_error
+                if running is not None:
+                    if _running.get(room.id) is running:
+                        await _apply_verify(room, running, result, error, now)
+                    return
+                await _apply_start(session, room, connection, result, error, now)
+
+
+async def _apply_start(session, room: Room, connection: YouTubeConnection, url, error, now: float) -> None:
+    if isinstance(error, (ValueError, yt.YouTubeAuthError)):
+        await stop(room.id, str(error))
         _retry_at[room.id] = now + RETRY_AFTER_REFUSAL_SECS
-    except yt.YouTubeAuthError as exc:
-        await stop(room.id, str(exc))
-        _retry_at[room.id] = now + RETRY_AFTER_REFUSAL_SECS
-    except yt.YouTubeAPIError as exc:
-        await stop(room.id, yt.describe(exc))
-        quota = exc.reason in yt.QUOTA_REASONS
+        return
+    if isinstance(error, yt.YouTubeAPIError):
+        await stop(room.id, yt.describe(error))
+        quota = error.reason in yt.QUOTA_REASONS
         _retry_at[room.id] = now + (yt.QUOTA_BACKOFF_SECS if quota else RECONCILE_INTERVAL_SECS)
-
-
-async def _verify(room: Room, connection: YouTubeConnection, running: _Running, now: float) -> None:
-    """Re-check a running target at YouTube: revoked access, an ended broadcast or a rebound stream."""
-    try:
-        broadcast = await yt.get_broadcast(connection, running.broadcast_id)
-    except yt.YouTubeAuthError as exc:
-        await stop(room.id, str(exc))
         return
-    except yt.YouTubeAPIError as exc:
+    current = _running.get(room.id)
+    if current is not None and current.key == _key(room) and room.id in youtube_captions.targets:
+        return  # the owner (or another reconcile) started it meanwhile
+    if problem(room, connection, await enabled_languages(session, room.id)):
+        return  # the next reconcile reports it
+    await _activate(room, room.youtube_captions_language, url)
+
+
+async def _apply_verify(room: Room, running: _Running, broadcast, error, now: float) -> None:
+    """Act on a re-check at YouTube: revoked access, an ended broadcast or a rebound stream."""
+    if isinstance(error, yt.YouTubeAuthError):
+        await stop(room.id, str(error))
+        return
+    if isinstance(error, yt.YouTubeAPIError):
         # Transient or quota: keep posting and look again next window.
-        logger.warning("youtube_captions room_id=%s action=verify_failed reason=%s", room.id, exc.reason)
+        logger.warning("youtube_captions room_id=%s action=verify_failed reason=%s", room.id, error.reason)
         running.verified_at = now
         return
     if broadcast is None:

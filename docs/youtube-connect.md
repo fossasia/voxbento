@@ -95,7 +95,11 @@ the broadcast at most every five minutes, so revoked access, an ended broadcast 
 rebound in Studio stops delivery within that time (a rebound broadcast stays stopped until it is
 chosen again) (sooner when the room page's status poll
 finds the error). After YouTube refuses to set a broadcast up, it is asked again after five
-minutes. Unlinking the broadcast, switching channel or **Disconnect** turns captions off.
+minutes; a temporary YouTube error is retried at the next check (after a quota error, in five
+minutes). The background check never holds the room's lock while it waits for YouTube, and drops
+YouTube's answer when the room's broadcast, choice or connection changed meanwhile. If the room's
+YouTube status cannot be read (quota, outage), the caption control stays on the page so captions can
+still be turned off. Unlinking the broadcast, switching channel or **Disconnect** turns captions off.
 
 Captions appear in the player after YouTube's own viewer delay. The end-to-end delay on a
 real broadcast has not been measured yet; the plan 006 rehearsal records it here.

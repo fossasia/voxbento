@@ -271,6 +271,17 @@ const whipStatus = () => [200, { enabled: true, mode: 'whip', destination: { con
   });
   assert.equal(elements['youtube-captions-status'].textContent, 'Not posting: YouTube rejected the caption (HTTP 403).');
 }
+// A failed YouTube status (quota, outage) still shows the caption control, so captions can be turned off.
+{
+  const posting = { language: 'floor', state: 'posting', reason: '', last_ok_at: null, choices: [{ value: 'floor', label: 'Spoken language (en)' }] };
+  const { elements } = await page({
+    'GET /yt': connected, 'GET /yt/broadcasts': broadcasts,
+    'GET /room/status': () => [200, { enabled: false, mode: 'whip', destination: {}, youtube: { error: 'Quota used up.', captions: posting } }],
+  });
+  assert.equal(elements['youtube-status-line'].textContent, 'Quota used up.');
+  assert.equal(elements['youtube-captions'].hidden, false);
+  assert.equal(elements['youtube-captions-select'].value, 'floor');
+}
 {
   const { elements } = await page({ 'GET /yt': connected, 'GET /yt/broadcasts': broadcasts, 'GET /room/status': whipStatus });
   assert.equal(elements['youtube-captions'].hidden, true);
