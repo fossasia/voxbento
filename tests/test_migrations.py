@@ -170,3 +170,50 @@ def test_boolean_columns_use_portable_server_defaults() -> None:
         if "sa.Boolean()" in line and integer_default.search(line)
     ]
     assert not offenders, f"use sa.true()/sa.false() for Boolean server_default: {offenders}"
+
+
+def _create_010_transcript_segments(db_path: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE transcript_segments (
+                id INTEGER PRIMARY KEY,
+                room_id INTEGER NOT NULL,
+                booth_id INTEGER,
+                language_code VARCHAR(10) NOT NULL,
+                text TEXT NOT NULL,
+                created_at DATETIME NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _index_columns(db_path: str, table: str) -> dict[str, list[str]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        names = [row[1] for row in conn.execute(f"PRAGMA index_list({table})")]
+        return {n: [r[2] for r in conn.execute(f"PRAGMA index_info({n})")] for n in names}
+    finally:
+        conn.close()
+
+
+def test_050_indexes_transcript_segments_idempotently() -> None:
+    migration = _load_migration("050_add_transcript_segment_indexes.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = os.path.join(tmp, "t.db")
+        _create_010_transcript_segments(db_path)
+
+        _run(db_path, migration.upgrade)
+        _run(db_path, migration.upgrade)
+        assert _index_columns(db_path, "transcript_segments") == {
+            migration.ROOM_LANGUAGE_CREATED: ["room_id", "language_code", "created_at", "id"],
+            migration.BOOTH_ID: ["booth_id"],
+        }
+
+        _run(db_path, migration.downgrade)
+        _run(db_path, migration.downgrade)
+        assert _index_columns(db_path, "transcript_segments") == {}
