@@ -48,8 +48,15 @@ export function initWidgetBuilder(rootId = 'widget-builder') {
     if (floatingOpts) floatingOpts.hidden = !isFloating;
 
     const url = buildWidgetUrl();
-    if (previewFrame && previewFrame.getAttribute('src') !== url) {
-      previewFrame.setAttribute('src', url);
+    if (previewFrame) {
+      let previewUrl = url;
+      try {
+        const parsed = new URL(url, window.location.origin);
+        previewUrl = parsed.pathname + parsed.search;
+      } catch (_) {}
+      if (previewFrame.getAttribute('src') !== previewUrl) {
+        previewFrame.setAttribute('src', previewUrl);
+      }
     }
 
     if (codeOutput) {
