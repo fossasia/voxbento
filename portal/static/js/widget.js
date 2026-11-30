@@ -11,6 +11,7 @@
     scriptUrl = new URL(script.src, window.location.href);
     iframeUrl = new URL(rawSrc, scriptUrl.origin);
   } catch (_) {
+    console.error('VoxBento widget: invalid script or data-src URL.');
     return;
   }
 
@@ -22,7 +23,7 @@
   var position = script.getAttribute('data-position') === 'bottom-left' ? 'bottom-left' : 'bottom-right';
   var label = script.getAttribute('data-label') || 'Live Audio & Captions';
   var color = script.getAttribute('data-color') || '#3b82f6';
-  if (!/^#[0-9a-fA-F]{3,6}$/.test(color)) color = '#3b82f6';
+  if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(color)) color = '#3b82f6';
   var width = parseInt(script.getAttribute('data-width') || '360', 10);
   var height = parseInt(script.getAttribute('data-height') || '320', 10);
   if (!Number.isFinite(width) || width < 260 || width > 640) width = 360;

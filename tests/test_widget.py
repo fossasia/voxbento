@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fastapi_app import app
-from portal.auth import create_user_token, decode_token
+from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token
 from portal.database import (
     configure,
     create_booth,
@@ -59,6 +59,7 @@ def _seed_widget_fixture(slug_prefix: str) -> SimpleNamespace:
             session.add(EventMembership(user_id=owner.id, event_id=ev.id, role=EVENT_OWNER))
             session.add(EventMembership(user_id=coord.id, event_id=ev.id, role=ROOM_COORDINATOR))
             room = await create_room(session, event_id=ev.id, display_name="Main Hall")
+            room.meeting_agent_enabled = True
             room.floor_translation_enabled = True
             room.floor_tts_enabled = True
             session.add(
@@ -110,13 +111,14 @@ def _extract_embed_config(html: str) -> dict:
 def test_widget_enable_rotate_disable_and_permissions():
     fx = _seed_widget_fixture("widget-perm")
     owner_cookies, csrf = _csrf_cookie_and_token(fx.owner_token, fx.event_id, fx.room_id)
-    coord_cookies = {"user_token": fx.coord_token}
+    coord_csrf = generate_admin_csrf_token(str(decode_token(fx.coord_token)["jti"]))
+    coord_cookies = {"user_token": fx.coord_token, ADMIN_CSRF_COOKIE: coord_csrf}
 
-    # Coordinator cannot enable widget
+    # Coordinator cannot enable widget (valid CSRF, rejected by owner permission check)
     res = client.post(
         f"/admin/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
         cookies=coord_cookies,
-        data={"csrf_token": csrf},
+        data={"csrf_token": coord_csrf},
         follow_redirects=False,
     )
     assert res.status_code == 403
@@ -139,11 +141,21 @@ def test_widget_enable_rotate_disable_and_permissions():
     key1 = anyio.run(read_key)
     assert key1 and len(key1) >= 20
 
-    # Rotating produces a new key
+    # Re-enabling without rotate=1 preserves the existing key
     res = client.post(
         f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
         cookies=owner_cookies,
-        data={"csrf_token": csrf, "booth_id": str(fx.booth_id)},
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert res.status_code == 303
+    assert anyio.run(read_key) == key1
+
+    # Rotating with rotate=1 produces a new key
+    res = client.post(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+        cookies=owner_cookies,
+        data={"csrf_token": csrf, "booth_id": str(fx.booth_id), "rotate": "1"},
         follow_redirects=False,
     )
     assert res.status_code == 303
@@ -201,6 +213,7 @@ def test_widget_routes_auth_headers_channels_and_session_refresh():
     payload = decode_token(cfg["token"])
     assert payload["purpose"] == "embed"
     assert payload["event_slug"] == fx.event_slug
+    assert payload["room_id"] == fx.room_id
     assert cfg["session_url"] == f"/widget/{fx.event_slug}/{fx.room_id}/session"
     keys = [c["key"] for c in cfg["channels"]]
     assert "floor" in keys and "es" in keys and "fr" in keys
@@ -210,11 +223,13 @@ def test_widget_routes_auth_headers_channels_and_session_refresh():
     assert res_booth.status_code == 200
     assert 'id="embed-channel-select"' not in res_booth.text
 
-    # Session refresh endpoint mints fresh embed JWT
+    # Session refresh endpoint mints fresh room-scoped embed JWT
     res_sess = client.get(f"/widget/{fx.event_slug}/{fx.room_id}/session?key={key}")
     assert res_sess.status_code == 200
     refreshed = decode_token(res_sess.json()["token"])
-    assert refreshed["purpose"] == "embed" and refreshed["event_slug"] == fx.event_slug
+    assert refreshed["purpose"] == "embed"
+    assert refreshed["event_slug"] == fx.event_slug
+    assert refreshed["room_id"] == fx.room_id
 
     # Room & Booth detail pages render widget builders
     room_page = client.get(

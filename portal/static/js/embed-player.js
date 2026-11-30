@@ -484,15 +484,16 @@ export function initEmbedPlayer(env = {}) {
     };
   }
 
-  const audioController =
+  let audioController =
     AUDIO_MODE === 'tts'
       ? createTtsController()
       : AUDIO_MODE === 'none'
         ? createNoneController()
         : createWhepController();
 
-  if (playBtn && AUDIO_MODE !== 'none') {
+  if (playBtn) {
     playBtn.addEventListener('click', function () {
+      if (AUDIO_MODE === 'none') return;
       if (!playing) {
         audioController.play().catch((err) => {
           console.error('Playback blocked:', err);
@@ -506,144 +507,144 @@ export function initEmbedPlayer(env = {}) {
 
   // ── Captions WebSocket ─────────────────────────────────────────────────
 
-  if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
-    let captionRetryDelayMs = 1000;
-    const historyEl = doc.getElementById('embed-caption-history');
-    const currentEl = doc.getElementById('embed-caption-current');
-    const maxHistoryDOM = 50;
-    const FOLLOW_THRESHOLD_PX = 40;
-    let captionHistoryHeadless = [];
-    const maxHistoryHeadless = 2;
+  let captionRetryDelayMs = 1000;
+  const historyEl = doc.getElementById('embed-caption-history');
+  const currentEl = doc.getElementById('embed-caption-current');
+  const maxHistoryDOM = 50;
+  const FOLLOW_THRESHOLD_PX = 40;
+  let captionHistoryHeadless = [];
+  const maxHistoryHeadless = 2;
 
-    function isCaptionRelevant(msg) {
-      if (config.headless) {
-        if (msg.type === 'caption') return true;
-        if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
-        if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
-        return false;
-      }
-      const isTranslating = Boolean(TARGET_LANG && TARGET_LANG !== SOURCE_LANG) || AUDIO_MODE !== 'whep';
-      if (isTranslating) {
-        if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
-        if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
-        return false;
-      }
-      return msg.type === 'caption';
+  function isCaptionRelevant(msg) {
+    if (config.headless) {
+      if (msg.type === 'caption') return true;
+      if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
+      if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
+      return false;
     }
+    const isTranslating = Boolean(TARGET_LANG && TARGET_LANG !== SOURCE_LANG) || AUDIO_MODE !== 'whep';
+    if (isTranslating) {
+      if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
+      if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
+      return false;
+    }
+    return msg.type === 'caption';
+  }
 
-    function handleCaptionMessage(ev) {
-      let msg;
-      try {
-        msg = JSON.parse(ev.data);
-      } catch (err) {
-        console.error('Invalid caption JSON:', err);
-        return;
-      }
-      if (!isCaptionRelevant(msg)) return;
+  function handleCaptionMessage(ev) {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch (err) {
+      console.error('Invalid caption JSON:', err);
+      return;
+    }
+    if (!isCaptionRelevant(msg)) return;
 
-      const status = (msg.type === 'translation' || msg.type === 'translated_caption')
-        ? 'final'
-        : (msg.status || 'final');
-      let text = (msg.text || '').trim();
+    const status = (msg.type === 'translation' || msg.type === 'translated_caption')
+      ? 'final'
+      : (msg.status || 'final');
+    let text = (msg.text || '').trim();
 
-      if (config.headless) {
-        if (status === 'clear') {
-          captionHistoryHeadless = [];
-          text = '';
-        } else if (status === 'final') {
-          if (text) {
-            captionHistoryHeadless.push(text);
-            if (captionHistoryHeadless.length > maxHistoryHeadless) {
-              captionHistoryHeadless.shift();
-            }
-          }
-          text = '';
-        }
-        const displayText = captionHistoryHeadless.concat(text ? [text] : []).join(' ');
-        postToParent('subtitle', {
-          text: displayText,
-          language: msg.language_code || TARGET_LANG || SOURCE_LANG,
-          msg_type: msg.type,
-          raw_status: status,
-          raw_text: msg.text,
-        });
-        return;
-      }
-
-      const followLatest =
-        captionsEl.scrollHeight - captionsEl.scrollTop - captionsEl.clientHeight <= FOLLOW_THRESHOLD_PX;
+    if (config.headless) {
       if (status === 'clear') {
-        currentEl.textContent = '';
+        captionHistoryHeadless = [];
+        text = '';
       } else if (status === 'final') {
         if (text) {
-          const p = doc.createElement('div');
-          p.textContent = text;
-          historyEl.appendChild(p);
-          while (historyEl.children.length > maxHistoryDOM) {
-            historyEl.removeChild(historyEl.firstChild);
+          captionHistoryHeadless.push(text);
+          if (captionHistoryHeadless.length > maxHistoryHeadless) {
+            captionHistoryHeadless.shift();
           }
         }
-        currentEl.textContent = '';
-      } else if (status === 'partial') {
-        currentEl.textContent = text;
+        text = '';
       }
-
-      if (historyEl.children.length === 0 && !currentEl.textContent) {
-        captionsEl.classList.add('empty');
-      } else {
-        captionsEl.classList.remove('empty');
-      }
-      if (followLatest) {
-        captionsEl.scrollTop = captionsEl.scrollHeight;
-      }
+      const displayText = captionHistoryHeadless.concat(text ? [text] : []).join(' ');
+      postToParent('subtitle', {
+        text: displayText,
+        language: msg.language_code || TARGET_LANG || SOURCE_LANG,
+        msg_type: msg.type,
+        raw_status: status,
+        raw_text: msg.text,
+      });
+      return;
     }
+
+    const followLatest =
+      captionsEl.scrollHeight - captionsEl.scrollTop - captionsEl.clientHeight <= FOLLOW_THRESHOLD_PX;
+    if (status === 'clear') {
+      currentEl.textContent = '';
+    } else if (status === 'final') {
+      if (text) {
+        const p = doc.createElement('div');
+        p.textContent = text;
+        historyEl.appendChild(p);
+        while (historyEl.children.length > maxHistoryDOM) {
+          historyEl.removeChild(historyEl.firstChild);
+        }
+      }
+      currentEl.textContent = '';
+    } else if (status === 'partial') {
+      currentEl.textContent = text;
+    }
+
+    if (historyEl.children.length === 0 && !currentEl.textContent) {
+      captionsEl.classList.add('empty');
+    } else {
+      captionsEl.classList.remove('empty');
+    }
+    if (followLatest) {
+      captionsEl.scrollTop = captionsEl.scrollHeight;
+    }
+  }
 
   function openCaptionWs() {
-      if (expired || !CAPTION_URL) return;
-      const ws = new WebSocketCtor(buildWsUrl(CAPTION_URL));
-      captionWs = ws;
-      ws.onopen = function () {
-        if (captionWs !== ws) return;
-        if (AUDIO_MODE === 'none') {
-          setStatus('captions', 'Captions only');
-          postToParent('booth_state', { state: 'connected' });
-        }
-      };
-      ws.onmessage = function (ev) {
-        if (captionWs !== ws) return;
-        captionRetryDelayMs = 1000;
-        handleCaptionMessage(ev);
-      };
-      ws.onclose = function (ev) {
-        if (captionWs !== ws) return;
-        if (ev.code === 4001) {
-          if (SESSION_URL) {
-            captionWs = null;
-            refreshWidgetSession().then((ok) => {
-              if (ok) openCaptionWs();
-              else setExpired();
-            });
-            return;
-          }
-          setExpired();
-          return;
-        }
-        if (ev.code === 4003) {
+    if (expired || !CAPTIONS_ON || !captionsEl || !CAPTION_URL) return;
+    const ws = new WebSocketCtor(buildWsUrl(CAPTION_URL));
+    captionWs = ws;
+    ws.onopen = function () {
+      if (captionWs !== ws) return;
+      if (AUDIO_MODE === 'none') {
+        setStatus('captions', 'Captions only');
+        postToParent('booth_state', { state: 'connected' });
+      }
+    };
+    ws.onmessage = function (ev) {
+      if (captionWs !== ws) return;
+      captionRetryDelayMs = 1000;
+      handleCaptionMessage(ev);
+    };
+    ws.onclose = function (ev) {
+      if (captionWs !== ws) return;
+      if (ev.code === 4001) {
+        if (SESSION_URL) {
           captionWs = null;
-          if (AUDIO_MODE === 'none') setStatus('error', 'Access denied');
-          postToParent('error', { code: 'access_denied', message: 'Captions access denied' });
+          refreshWidgetSession().then((ok) => {
+            if (ok) openCaptionWs();
+            else setExpired();
+          });
           return;
         }
+        setExpired();
+        return;
+      }
+      if (ev.code === 4003) {
         captionWs = null;
-        if (AUDIO_MODE === 'none') {
-          setStatus('connecting', 'Reconnecting\u2026');
-          postToParent('booth_state', { state: 'connecting' });
-        }
-        captionRetryTimer = schedule(openCaptionWs, captionRetryDelayMs * (0.5 + Math.random() / 2));
-        captionRetryDelayMs = Math.min(captionRetryDelayMs * 2, 15000);
-      };
-    }
+        if (AUDIO_MODE === 'none') setStatus('error', 'Access denied');
+        postToParent('error', { code: 'access_denied', message: 'Captions access denied' });
+        return;
+      }
+      captionWs = null;
+      if (AUDIO_MODE === 'none') {
+        setStatus('connecting', 'Reconnecting\u2026');
+        postToParent('booth_state', { state: 'connecting' });
+      }
+      captionRetryTimer = schedule(openCaptionWs, captionRetryDelayMs * (0.5 + Math.random() / 2));
+      captionRetryDelayMs = Math.min(captionRetryDelayMs * 2, 15000);
+    };
+  }
 
+  if (CAPTIONS_ON && captionsEl && CAPTION_URL) {
     openCaptionWs();
   }
 
@@ -652,6 +653,7 @@ export function initEmbedPlayer(env = {}) {
   const channelSelect = doc.getElementById('embed-channel-select');
   if (channelSelect && Array.isArray(config.channels) && config.channels.length > 1) {
     channelSelect.addEventListener('change', function () {
+      if (expired) return;
       const next = config.channels.find((c) => c.key === channelSelect.value);
       if (!next) return;
       if (audioController && audioController.stop) audioController.stop();
@@ -686,9 +688,7 @@ export function initEmbedPlayer(env = {}) {
       } else {
         audioController = createWhepController();
       }
-      if (CAPTIONS_ON && captionsEl && CAPTION_URL && typeof openCaptionWs === 'function') {
-        openCaptionWs();
-      }
+      openCaptionWs();
     });
   }
 

@@ -591,11 +591,12 @@ def _verify_widget_key(request: Request, room: Room, key: str) -> None:
 async def _resolve_widget_channels(session: AsyncSession, ev: Event, room: Room) -> list[dict[str, Any]]:
     """Build all playable and captioned channels for a room's website widget."""
     from portal.booth_identity import make_mediamtx_path
+    from portal.room_setup import room_audio_choice
 
     host = settings.public_base_url.replace("https://", "").replace("http://", "")
     channels: list[dict[str, Any]] = []
 
-    if room.has_floor_captions or room.floor_source:
+    if room.has_floor_captions or bool(room_audio_choice(room)):
         floor_path = make_mediamtx_path(ev.slug, room.id, "floor")
         floor_booth_id = make_booth_id(ev.slug, room.id, "floor")
         channels.append(
@@ -688,7 +689,7 @@ async def widget_session_refresh(
         _verify_widget_key(request, room, key)
 
     return JSONResponse(
-        {"token": create_embed_token(event_slug=ev.slug)},
+        {"token": create_embed_token(event_slug=ev.slug, room_id=room.id)},
         headers={"Cache-Control": "no-store, private", "Referrer-Policy": "no-referrer"},
     )
 
@@ -725,7 +726,7 @@ async def widget_room_player(
 
     req_lang = lang.lower() if lang else ""
     active = next((c for c in channels if c["key"] == req_lang), channels[0])
-    token = create_embed_token(event_slug=ev.slug)
+    token = create_embed_token(event_slug=ev.slug, room_id=room.id)
     safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(
         theme, font, primary_color, custom_css_url
     )
@@ -799,7 +800,7 @@ async def widget_channel_player(
         else ""
     )
     captions_effective = captions or (channel.audio_mode == "none" and not headless)
-    token = create_embed_token(event_slug=ev.slug)
+    token = create_embed_token(event_slug=ev.slug, room_id=room.id)
     safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(
         theme, font, primary_color, custom_css_url
     )

@@ -1763,6 +1763,16 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "widget_channels": [
                 {"key": ch.code, "label": f"{ch.name} · {ch.source}"}
                 for ch in overlay_channels([room], db_booths)
+                if ch.code.lower()
+                in (
+                    {"floor"}
+                    | {b.language_code.lower() for b in db_booths}
+                    | (
+                        {lang.language_code.lower() for lang in room.translation_languages if lang.enabled}
+                        if room.floor_translation_enabled
+                        else set()
+                    )
+                )
             ],
             **admin_flags,
         },
@@ -1774,13 +1784,21 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
     dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
 )
 async def admin_enable_room_widget(request: Request, event_id: int, room_id: int):
-    """Enable or rotate the room's website widget key."""
+    """Enable the room's website widget, or rotate its key when rotate=1."""
     form = await request.form()
     booth_id_raw = str(form.get("booth_id", "")).strip()
+    rotate = str(form.get("rotate", "")).strip() == "1"
     async with get_session() as session:
         room = await room_in_event(session, event_id, room_id)
-        room.widget_key = secrets.token_urlsafe(24)
-        await session.flush()
+        new_key = secrets.token_urlsafe(24)
+        if rotate:
+            room.widget_key = new_key
+            await session.flush()
+        else:
+            await session.execute(
+                update(Room).where(Room.id == room.id, Room.widget_key.is_(None)).values(widget_key=new_key)
+            )
+            await session.refresh(room)
     if booth_id_raw.isdigit():
         target = f"/events/{event_id}/rooms/{room_id}/booths/{int(booth_id_raw)}/"
     else:

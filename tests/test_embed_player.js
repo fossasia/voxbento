@@ -602,12 +602,14 @@ async function runTests() {
       session_url: '/widget/ev/5/session',
     });
 
+    let requestedUrl = '';
     mod.initEmbedPlayer({
       document: doc,
       window: { location: { protocol: 'https:', host: 'example.com', search: '?key=wk123' }, setTimeout, clearTimeout },
       WebSocket: FakeWS,
-      fetch: () => {
+      fetch: (url) => {
         fetchCalls++;
+        requestedUrl = url;
         return Promise.resolve({ ok: true, json: () => Promise.resolve({ token: refreshedTok }) });
       },
     });
@@ -616,7 +618,104 @@ async function runTests() {
     sockets[0].onclose({ code: 4001 });
     await new Promise((r) => setTimeout(r, 0));
     assert(fetchCalls === 1, 'Calls session_url on 4001 when session_url is configured');
+    assert(requestedUrl === '/widget/ev/5/session?key=wk123', 'Session refresh requests configured session path with key=wk123');
     assert(sockets.length === 2 && sockets[1].url.includes(encodeURIComponent(refreshedTok)), 'Reconnects WS with refreshed token');
+  }
+
+  // Test 8: Channel switcher from captions-only ("none") to TTS audio + captions
+  console.log('\nTest 8: Channel switcher from captions-only to TTS');
+  {
+    const sockets = [];
+    class FakeWS {
+      constructor(url) {
+        this.url = url;
+        this.closed = false;
+        sockets.push(this);
+      }
+      close() { this.closed = true; }
+    }
+    let resumeCalls = 0;
+    class FakeAudioCtx {
+      constructor() { this.state = 'suspended'; }
+      createGain() { return { gain: { value: 1 }, connect() {} }; }
+      resume() { resumeCalls++; this.state = 'running'; return Promise.resolve(); }
+      suspend() { this.state = 'suspended'; return Promise.resolve(); }
+    }
+
+    const tok = makeFakeJwt(Math.floor(Date.now() / 1000) + 600);
+    const channels = [
+      {
+        key: 'de',
+        label: 'German (AI Captions)',
+        audio_mode: 'none',
+        whep_url: '',
+        tts_url: '',
+        caption_url: 'wss://example.com/ws/captions/ev-5-de',
+        source_lang_code: 'de',
+        target_lang_code: 'de',
+      },
+      {
+        key: 'fr',
+        label: 'French (AI Voice)',
+        audio_mode: 'tts',
+        whep_url: '',
+        tts_url: 'wss://example.com/ws/tts/5/fr/ev-5-floor',
+        caption_url: 'wss://example.com/ws/captions/ev-5-fr',
+        source_lang_code: 'fr',
+        target_lang_code: 'fr',
+      },
+    ];
+    const doc = makeFakeDoc({
+      audio_mode: 'none',
+      whep_url: '',
+      tts_url: '',
+      caption_url: 'wss://example.com/ws/captions/ev-5-de',
+      captions_enabled: true,
+      token: tok,
+      audio_delay_ms: 0,
+      source_lang_code: 'de',
+      target_lang_code: 'de',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+      channels,
+      initial_channel_key: 'de',
+    });
+    const channelSelect = {
+      value: 'de',
+      listeners: {},
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+    };
+    doc.elements.set('embed-channel-select', channelSelect);
+
+    mod.initEmbedPlayer({
+      document: doc,
+      window: { location: { protocol: 'https:', host: 'example.com', search: '' }, setTimeout, clearTimeout },
+      WebSocket: FakeWS,
+      AudioContext: FakeAudioCtx,
+      AudioScheduler: { create() { return { scheduleBuffer() {}, stopAll() {}, reset() {} }; } },
+      TTSParser: { parseFrame() { return { header: { seq: 1 }, audioBytes: new Uint8Array(0) }; } },
+    });
+
+    assert(sockets.length === 1 && sockets[0].url.includes('/ws/captions/ev-5-de'), 'Opens initial captions-only socket');
+    assert(doc.getElementById('play-btn').hidden === true, 'Play button starts hidden in captions-only mode');
+
+    channelSelect.value = 'fr';
+    channelSelect.listeners.change();
+    assert(sockets[0].closed === true, 'Closes previous caption socket on channel switch');
+    assert(
+      sockets.some((s) => !s.closed && s.url.includes('/ws/tts/5/fr/ev-5-floor')),
+      'Opens new TTS socket on channel switch'
+    );
+    assert(
+      sockets.some((s) => !s.closed && s.url.includes('/ws/captions/ev-5-fr')),
+      'Opens new caption socket for switched channel'
+    );
+    const playBtn = doc.getElementById('play-btn');
+    assert(playBtn.hidden === false, 'Shows play button after switching to TTS channel');
+    playBtn.listeners.click();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    assert(resumeCalls === 1, 'Clicking Play after switching from none to TTS starts audio controller');
   }
 
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

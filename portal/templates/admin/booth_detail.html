@@ -439,6 +439,8 @@
     "selected_codes": {{ enabled_translation_language_codes | tojson }}
   }
 </script>
+{% endif %}
+{% if is_event_owner or widget_key %}
 <script type="module" src="{{ url_for('static', path='js/booth-detail.js') }}?v={{ asset_version }}"></script>
 {% endif %}
 

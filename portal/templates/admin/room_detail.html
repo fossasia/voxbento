@@ -442,6 +442,7 @@
         {% if widget_key %}
         <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/widget/enable" data-confirm="Regenerate widget key? Existing embedded widgets on websites will stop working until updated.">
           <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
+          <input type="hidden" name="rotate" value="1" />
           <button type="submit" class="btn btn-outline btn-sm">Regenerate key</button>
         </form>
         <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/widget/disable" data-confirm="Disable website widget? Existing embedded widgets will stop working.">
