@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, sta
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -3033,6 +3033,14 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         booth.translation_provider,
                         booth.translation_model,
                         (language_code, *_enabled_codes(booth.translation_languages)),
+                    )
+                if language_code != booth.language_code:
+                    # The transcript so far stays under the language it was spoken in, no longer
+                    # tied to this booth, so deleting the relabelled booth can't remove it (#1366).
+                    await session.execute(
+                        update(TranscriptSegment)
+                        .where(TranscriptSegment.booth_id == booth.id, TranscriptSegment.language_code != language_code)
+                        .values(booth_id=None)
                     )
                 booth.language_code = language_code
             await session.flush()
