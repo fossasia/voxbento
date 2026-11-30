@@ -276,6 +276,21 @@ class TextFormatter(logging.Formatter):
         return f"{line} {extras}" if extras else line
 
 
+# Libraries that log a concrete URL or request path. Those carry credentials the
+# redaction filter cannot recognise: it matches sensitive *names*, and an opaque
+# password-reset token in `/auth/reset/{token}` or a private webhook destination
+# has no name attached to match. They are silenced to WARNING rather than
+# redacted, because nothing is lost by doing so:
+#
+#   uvicorn.access  — RequestLoggingMiddleware already logs every request with
+#                     its route *template*, method, status and duration.
+#   httpx/httpcore  — outbound delivery is logged by the caller with safe fields
+#                     (delivery id, response status).
+#
+# A real failure in either still reaches the log, since WARNING and above pass.
+_URL_BEARING_LOGGERS = ("uvicorn.access", "httpx", "httpcore")
+
+
 class HealthCheckFilter(logging.Filter):
     """Drop the load balancer's /healthz polling from the access log."""
 
@@ -341,3 +356,9 @@ def configure_logging(*, level: str | None = None, json_output: bool | None = No
         uvicorn_logger.setLevel(logging.NOTSET)
         uvicorn_logger.propagate = True
     logging.getLogger("uvicorn.access").addFilter(HealthCheckFilter())
+
+    # Set after the loop above, which resets the uvicorn loggers to NOTSET: the
+    # access log is the one that must not inherit the root level, because its
+    # records carry the concrete request path. See _URL_BEARING_LOGGERS.
+    for name in _URL_BEARING_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)

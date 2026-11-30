@@ -574,3 +574,50 @@ def test_configure_logging_routes_uvicorn_through_our_handler(isolated_logging):
     access = logging.getLogger("uvicorn.access")
     assert access.handlers == []
     assert access.propagate is True
+
+
+def test_the_access_log_cannot_leak_a_credential_in_the_request_path(isolated_logging, capsys):
+    """uvicorn.access emits the concrete path, which can carry a reset token.
+
+    Redaction matches sensitive field *names*, and an opaque token sitting in a
+    path segment has none, so the record is suppressed instead. The request is
+    still logged by RequestLoggingMiddleware, using its route template.
+    """
+    configure_logging(level="DEBUG", json_output=True)
+    access = logging.getLogger("uvicorn.access")
+    access.info(
+        '%s - "%s %s HTTP/%s" %d',
+        "127.0.0.1:54321",
+        "GET",
+        "/auth/reset/s3cr3t-reset-token-abc123",
+        "1.1",
+        200,
+    )
+    output = "".join(capsys.readouterr())
+    assert "s3cr3t-reset-token-abc123" not in output
+    assert "/auth/reset/" not in output
+    # Positive control: a real access-layer failure is still reported.
+    access.error("boom at the access layer")
+    assert "boom at the access layer" in "".join(capsys.readouterr())
+
+
+def test_httpx_does_not_log_the_full_outbound_url(isolated_logging, capsys):
+    """httpx logs `HTTP Request: POST <full url> "200 OK"` at INFO.
+
+    A webhook destination is private and its path can itself be the credential,
+    so those records are suppressed; the delivery is logged by the caller with
+    safe fields instead.
+    """
+    configure_logging(level="DEBUG", json_output=True)
+    httpx_logger = logging.getLogger("httpx")
+    httpx_logger.info(
+        'HTTP Request: POST %s "%s"',
+        "https://hooks.example.com/t/aV3ryPriv4teHookPath",
+        "200 OK",
+    )
+    output = "".join(capsys.readouterr())
+    assert "aV3ryPriv4teHookPath" not in output
+    assert "hooks.example.com" not in output
+    # Positive control: a transport-level failure still surfaces.
+    httpx_logger.warning("connection pool exhausted")
+    assert "connection pool exhausted" in "".join(capsys.readouterr())

@@ -98,6 +98,20 @@ before startup — and rewrites the message, its args, every `extra` field
   (`password`, `api_key`, `cookie`, `email`, `phone`, `full_name`, `postal`,
   `address`, …), whose value need not look like a secret on its own
 
+### Loggers that are silenced rather than redacted
+
+Redaction matches sensitive *names*. A credential that is simply a path segment
+has no name to match: an opaque reset token in `/auth/reset/{token}`, or a
+private webhook destination whose path is itself the secret. Those records are
+suppressed to `WARNING` instead, in `_URL_BEARING_LOGGERS`:
+
+| Logger | Why it is safe to silence |
+|---|---|
+| `uvicorn.access` | `RequestLoggingMiddleware` already logs every request with its route *template*, method, status and duration |
+| `httpx`, `httpcore` | Outbound delivery is logged by the caller with safe fields (delivery id, response status) |
+
+Genuine failures still appear, because `WARNING` and above pass.
+
 ### The filter matches labels, not bare values
 
 Redaction works on a credential's *context*, not its appearance. `code=ROOM42`
@@ -169,7 +183,9 @@ after per-field redaction it interpolates once, and if the pattern catches
 anything the per-field pass missed, it overwrites `record.msg` with the
 redacted interpolated form and clears `record.args`. The result is that even a
 foreign handler reading `record.getMessage()` directly sees the redacted
-string. The uvicorn.access path is unaffected because each of its args carries
-its own credential context (the URL *is* the arg), so per-arg redaction
-already covers it and the fallback finds nothing new; `args` stays intact for
-AccessFormatter's positional access.
+string. `args` stays intact for AccessFormatter's positional access.
+
+Per-arg redaction does *not* make the access record safe on its own: the path
+is one arg, and a credential sitting in a path segment has no field name to
+match on. That is why `uvicorn.access` is silenced outright rather than relied
+on to redact — see "Loggers that are silenced rather than redacted" above.
