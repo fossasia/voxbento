@@ -76,7 +76,21 @@ async def _check_mediamtx() -> bool:
 _created_paths: dict[str, float] = {}
 _PATH_RECHECK_SECS = 30.0
 
-_path_outage = OutageLog(logger, "mediamtx_path_ensure_failed")
+# Keyed by path so one path's success never closes another path's outage.
+_path_outages: dict[str, OutageLog] = {}
+
+
+def _path_failed(channel_id: str) -> None:
+    if channel_id not in _path_outages:
+        _path_outages[channel_id] = OutageLog(logger, f"mediamtx_path_ensure_failed path={channel_id}")
+    _path_outages[channel_id].failed()
+
+
+def _path_confirmed(channel_id: str, now: float) -> None:
+    _created_paths[channel_id] = now
+    outage = _path_outages.pop(channel_id, None)
+    if outage is not None:
+        outage.recovered()
 
 
 async def _ensure_mediamtx_path(channel_id: str) -> None:
@@ -112,11 +126,10 @@ async def _ensure_mediamtx_path(channel_id: str) -> None:
         if confirmed_at is not None:
             r = await client.get(f"{api_base}/v3/config/paths/get/{channel_id}", timeout=3.0)
             if r.status_code == 200:
-                _created_paths[channel_id] = now
-                _path_outage.recovered()
+                _path_confirmed(channel_id, now)
                 return
             if r.status_code != 404:
-                _path_outage.failed()
+                _path_failed(channel_id)
                 return
             logger.warning("mediamtx_path_missing path=%s recreating", channel_id)
         r = await client.post(
@@ -132,12 +145,11 @@ async def _ensure_mediamtx_path(channel_id: str) -> None:
                 timeout=3.0,
             )
         if r.status_code == 200:
-            _created_paths[channel_id] = now
-            _path_outage.recovered()
+            _path_confirmed(channel_id, now)
         else:
-            _path_outage.failed()
+            _path_failed(channel_id)
     except (httpx.ConnectError, httpx.TimeoutException, httpx.RequestError, RuntimeError):
-        _path_outage.failed()  # Non-fatal; path will use all_others defaults
+        _path_failed(channel_id)  # Non-fatal; path will use all_others defaults
 
 
 def _require_access(

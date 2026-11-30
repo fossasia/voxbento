@@ -7,12 +7,12 @@ import httpx
 import pytest
 
 import portal.utils as utils_mod
-from portal.outage_log import OutageLog
 
 pytestmark = pytest.mark.anyio
 
 API_BASE = "http://mediamtx:9997"
 CHANNEL = "demo/14/en"
+FAILED = f"mediamtx_path_ensure_failed path={CHANNEL}"
 
 
 class _FakeResponse:
@@ -80,12 +80,7 @@ def mtx(monkeypatch):
     monkeypatch.setattr(utils_mod, "get_http_client", lambda: fake)
     monkeypatch.setattr(utils_mod, "time", SimpleNamespace(monotonic=lambda: _clock.now))
     utils_mod._created_paths.clear()
-    monkeypatch.setattr(
-        utils_mod,
-        "_path_outage",
-        OutageLog(logging.getLogger("portal.utils"), "mediamtx_path_ensure_failed"),
-        raising=False,
-    )
+    monkeypatch.setattr(utils_mod, "_path_outages", {}, raising=False)
     yield fake
     utils_mod._created_paths.clear()
 
@@ -165,7 +160,7 @@ async def test_control_api_outage_is_non_fatal_logged_once_and_recovers(mtx, cap
     await utils_mod._ensure_mediamtx_path(CHANNEL)
     await utils_mod._ensure_mediamtx_path(CHANNEL)
 
-    failures = [r for r in caplog.records if r.getMessage() == "mediamtx_path_ensure_failed"]
+    failures = [r for r in caplog.records if r.getMessage() == FAILED]
     assert len(failures) == 1
     assert CHANNEL in utils_mod._created_paths
 
@@ -173,7 +168,7 @@ async def test_control_api_outage_is_non_fatal_logged_once_and_recovers(mtx, cap
     await utils_mod._ensure_mediamtx_path(CHANNEL)
 
     assert mtx.paths[CHANNEL]["alwaysAvailable"] is True
-    assert any(r.getMessage().startswith("mediamtx_path_ensure_failed recovered") for r in caplog.records)
+    assert any(r.getMessage().startswith(f"{FAILED} recovered") for r in caplog.records)
 
 
 async def test_unexpected_recheck_status_keeps_entry_for_retry(mtx, caplog):
@@ -187,7 +182,7 @@ async def test_unexpected_recheck_status_keeps_entry_for_retry(mtx, caplog):
     await utils_mod._ensure_mediamtx_path(CHANNEL)
 
     assert [m for m, _ in mtx.calls] == ["GET", "GET"]
-    assert any(r.getMessage() == "mediamtx_path_ensure_failed" for r in caplog.records)
+    assert any(r.getMessage() == FAILED for r in caplog.records)
 
 
 async def test_rejected_add_is_logged_and_not_cached(mtx, caplog, monkeypatch):
@@ -201,7 +196,7 @@ async def test_rejected_add_is_logged_and_not_cached(mtx, caplog, monkeypatch):
     await utils_mod._ensure_mediamtx_path(CHANNEL)
 
     assert CHANNEL not in utils_mod._created_paths
-    assert any(r.getMessage() == "mediamtx_path_ensure_failed" for r in caplog.records)
+    assert any(r.getMessage() == FAILED for r in caplog.records)
 
 
 async def test_without_api_base_is_a_no_op(mtx, monkeypatch):
@@ -211,3 +206,23 @@ async def test_without_api_base_is_a_no_op(mtx, monkeypatch):
 
     assert mtx.calls == []
     assert not utils_mod._created_paths
+
+
+async def test_other_path_success_does_not_end_a_path_outage(mtx, caplog, monkeypatch):
+    caplog.set_level(logging.WARNING, logger="portal.utils")
+    real_post = mtx.post
+
+    async def reject_channel(url, json=None, timeout=None):
+        if url.endswith(CHANNEL):
+            return _FakeResponse(400, text="invalid path name")
+        return await real_post(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(mtx, "post", reject_channel)
+
+    await utils_mod._ensure_mediamtx_path(CHANNEL)
+    await utils_mod._ensure_mediamtx_path("demo/14/de")
+    await utils_mod._ensure_mediamtx_path(CHANNEL)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages.count(FAILED) == 1
+    assert not any("recovered" in m for m in messages)
