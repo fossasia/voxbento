@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.auth import coordinates_room, load_membership_scope, require_oauth_scope
 from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_language_code
-from portal.booth_publish import stop_booth_publish, take_booth_publishers
 from portal.config import settings
 from portal.database import delete_room as delete_db_room
 from portal.database import get_db_session
@@ -38,6 +37,7 @@ from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
+from portal.websockets.manager import manager
 from portal.websockets.revocation import revoke_booths_for_deleted_entity
 
 logger = logging.getLogger(__name__)
@@ -492,6 +492,13 @@ async def delete_event(
             status_code=status.HTTP_409_CONFLICT, detail="Cannot delete event while active booths are running."
         )
 
+    # A worker started from the booth row alone has no booth in memory, so read the rows too.
+    event_booth_keys = {(b["room_id"], b["language_code"]) for b in active_booths} | {
+        (room_id, code)
+        for room_id, code in await db.execute(
+            select(DBBooth.room_id, DBBooth.language_code).where(DBBooth.event_id == event.id)
+        )
+    }
     await revoke_booths_for_deleted_entity(db, level="event", target_id=event.id)
     event.deleted_at = datetime.now(timezone.utc)
 
@@ -505,10 +512,10 @@ async def delete_event(
     db.add(audit)
     # Commit first, so a failed delete leaves the booths running.
     await db.commit()
-    for b in active_booths:
-        await booths.remove_booth(event_slug, b["room_id"], b["language_code"])
-    for b in active_booths:
-        await stop_transcription_worker(b["booth_id"])
+    for room_id, code in event_booth_keys:
+        await booths.remove_booth(event_slug, room_id, code)
+    for room_id, code in event_booth_keys:
+        await stop_transcription_worker(make_booth_id(event_slug, room_id, code))
     return None
 
 
@@ -738,9 +745,8 @@ async def _delete_removed_languages_and_booths(
 ) -> list[str]:
     """Delete unrequested booths and languages, enforcing active-session safety checks.
 
-    Returns the removed language codes; the caller stops their transcription after the commit.
+    Returns the removed language codes; the caller ends their sessions, media and transcription after the commit.
     """
-    from portal.booth_identity import make_booth_id
     from portal.globals import booths
 
     # Safe Delete Removed Booths & Languages
@@ -753,9 +759,6 @@ async def _delete_removed_languages_and_booths(
             detail=f"Cannot remove language '{live_code}' while it has an active session running.",
         )
     for code, b in removed_booths:
-        booth_id = make_booth_id(event.slug, room.id, code)
-        await stop_booth_publish(booth_id, take_booth_publishers(booth_id))
-        await revoke_booths_for_deleted_entity(db, level="booth", target_id=b.id)
         await db.delete(b)
         db.add(
             OAuthAuditLog(
@@ -903,11 +906,13 @@ async def upsert_room(
 
     returned_booths = await _build_booths_response(db, event.slug, room.id)
 
-    # Commit first, so a failed update leaves the removed booths' transcription running.
+    # Commit first, so a failed update leaves the removed booths' sessions, media and transcription running.
     await db.commit()
     # A join before the commit can bring a removed booth back in memory, so clear it again.
     for code in removed_codes:
         await booths.remove_booth(event_slug, room.id, code)
+    for code in removed_codes:
+        await manager.close_booth_sessions(make_booth_id(event_slug, room.id, code))
     for code in removed_codes:
         await stop_transcription_worker(make_booth_id(event_slug, room.id, code))
     return {"status": "success", "room_id": room.id, "booths": returned_booths}

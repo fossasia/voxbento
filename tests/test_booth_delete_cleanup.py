@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -346,6 +347,18 @@ async def test_api_v1_event_delete_stops_its_captions(site):
         assert await s.get(Room, site["hall"]) is not None  # soft delete: the rows stay
 
 
+async def test_api_v1_event_delete_stops_a_worker_whose_booth_is_not_in_memory(site):
+    """The legacy transcription start runs a worker from the booth row without adding the booth to memory."""
+    nl = site["booth_ids"]["nl"]
+    active_workers[nl] = TranscriptionWorkerSession(
+        "main", "nl", nl, _noop, "local", "tiny", ProviderConfig(api_key=None), room_id=site["hall"]
+    )
+    async with _client() as c:
+        resp = await c.delete("/api/v1/events/main", headers=API_HEADERS)
+    assert resp.status_code == 204
+    assert nl not in active_workers
+
+
 async def test_api_v1_room_delete_that_fails_leaves_its_booths_running(site, monkeypatch):
     ids = site["booth_ids"]
 
@@ -421,6 +434,31 @@ async def test_api_v1_room_update_closes_the_sockets_of_dropped_languages(site, 
     assert resp.status_code == 200, resp.text
     ids = site["booth_ids"]
     assert sorted(closed) == sorted([ids["es"], ids["nl"]])
+
+
+async def test_api_v1_room_update_that_fails_to_commit_keeps_the_dropped_booths_connected(site, monkeypatch):
+    from portal.websockets import revocation
+
+    closed = []
+
+    async def close(booth_id):
+        closed.append(booth_id)
+
+    async def locked(_self):
+        raise SQLAlchemyError("database is locked")
+
+    monkeypatch.setattr(revocation.manager, "close_booth_sessions", close)
+    monkeypatch.setattr(AsyncSession, "commit", locked)
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        resp = await c.put("/api/v1/events/main/rooms/hall", json={"target_languages": ["fr"]}, headers=API_HEADERS)
+    assert resp.status_code == 500
+    assert closed == []
+    assert site["booth_ids"]["es"] in active_workers
+    monkeypatch.undo()
+    async with get_session() as s:
+        codes = (await s.execute(select(DBBooth.language_code).where(DBBooth.room_id == site["hall"]))).scalars()
+        assert sorted(codes) == ["es", "fr", "nl"]
 
 
 async def test_api_v1_room_update_refused_for_one_language_leaves_every_booth_running(site):
