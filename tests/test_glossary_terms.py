@@ -31,7 +31,7 @@ def test_fit_speech_terms_uses_the_given_limits():
 
 
 @pytest.mark.anyio
-async def test_a_failed_slow_or_missing_lookup_gives_no_terms(monkeypatch):
+async def test_a_failed_slow_or_missing_lookup_gives_no_terms(monkeypatch, caplog):
     async def broken(*_):
         raise OperationalError("select", {}, Exception("database is locked"))
 
@@ -44,7 +44,10 @@ async def test_a_failed_slow_or_missing_lookup_gives_no_terms(monkeypatch):
 
     monkeypatch.setattr(base, "_read_glossary_terms", slow)
     monkeypatch.setattr(base, "GLOSSARY_LOOKUP_TIMEOUT", 0.05)
+    caplog.clear()
     assert await base.load_glossary_terms(1, **LIMITS) == []
+    # A slow lookup is a warning, not an error with a traceback.
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
     assert await base.load_glossary_terms(None, **LIMITS) == []
 
 

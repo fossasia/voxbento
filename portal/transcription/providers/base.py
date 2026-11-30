@@ -286,11 +286,12 @@ async def load_glossary_terms(
         return await asyncio.wait_for(
             _read_glossary_terms(room_id, max_terms, budget, cost), timeout=GLOSSARY_LOOKUP_TIMEOUT
         )
-    # A refused or dropped database connection is an OSError, not a SQLAlchemyError.
-    except (SQLAlchemyError, OSError):
-        logger.exception("Could not load glossary terms for room %s", room_id)
+    # Before OSError, which TimeoutError is a kind of.
     except TimeoutError:
         logger.warning(
             "Glossary lookup for room %s took over %ss; captions start without it", room_id, GLOSSARY_LOOKUP_TIMEOUT
         )
+    # A refused or dropped database connection is an OSError, not a SQLAlchemyError.
+    except (SQLAlchemyError, OSError):
+        logger.exception("Could not load glossary terms for room %s", room_id)
     return []
