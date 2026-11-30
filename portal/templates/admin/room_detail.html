@@ -39,6 +39,7 @@
   <button type="button" class="room-tab" role="tab" id="room-tab-overview" aria-controls="room-panel-overview" data-room-tab="overview">Languages</button>
   <button type="button" class="room-tab" role="tab" id="room-tab-audio" aria-controls="room-panel-audio" data-room-tab="audio">Room audio</button>
   <button type="button" class="room-tab" role="tab" id="room-tab-ai" aria-controls="room-panel-ai" data-room-tab="ai">AI settings</button>
+  <button type="button" class="room-tab" role="tab" id="room-tab-widget" aria-controls="room-panel-widget" data-room-tab="widget">Website widget</button>
   <button type="button" class="room-tab" role="tab" id="room-tab-settings" aria-controls="room-panel-settings" data-room-tab="settings">Settings</button>
 </div>
 {% endif %}
@@ -163,6 +164,14 @@
 </div>
 
 {# The event's Team page manages everyone with a role (#757). #}
+<div class="room-card room-card--row">
+  <div>
+    <h2>Website widget</h2>
+    <p class="room-card-sub">{% if widget_key %}Enabled — copy an embeddable player or floating button for your website.{% else %}Embed live audio and captions into any external website.{% endif %}</p>
+  </div>
+  <a href="#widget" class="btn btn-outline" data-room-tab-link="widget">{{ 'Copy code' if widget_key else 'Set up' }}</a>
+</div>
+
 <div class="room-card room-card--row">
   <div>
     <h2>People</h2>
@@ -420,6 +429,107 @@
   </section>
   {% endif %}
 {% endif %}
+</section>
+
+<section class="room-panel rs" id="room-panel-widget" role="tabpanel" aria-labelledby="room-tab-widget" data-room-panel="widget">
+  <div class="room-card">
+    <div class="room-card-head">
+      <div>
+        <h2>Website widget</h2>
+        <p class="room-card-sub">Embed live audio and captions from <strong>{{ room.display_name }}</strong> into any website.</p>
+      </div>
+      <div class="room-header-actions">
+        {% if widget_key %}
+        <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/widget/enable" data-confirm="Regenerate widget key? Existing embedded widgets on websites will stop working until updated.">
+          <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
+          <button type="submit" class="btn btn-outline btn-sm">Regenerate key</button>
+        </form>
+        <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/widget/disable" data-confirm="Disable website widget? Existing embedded widgets will stop working.">
+          <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
+          <button type="submit" class="btn btn-danger btn-sm">Disable</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if not widget_key %}
+    <p class="muted">Website embedding is currently off for this room. Enable it to generate a revocable widget key and copyable embed code.</p>
+    <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/widget/enable">
+      <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
+      <button type="submit" class="btn btn-primary">Enable website widget</button>
+    </form>
+    {% else %}
+    <div id="room-widget-builder"
+         data-widget-base-url="{{ widget_base_url }}"
+         data-widget-key="{{ widget_key }}"
+         data-widget-script-url="{{ widget_script_url }}">
+      <div class="field-row">
+        <div class="field">
+          <label for="room-widget-format">Widget type</label>
+          <select id="room-widget-format" data-widget-format>
+            <option value="iframe">Inline player (&lt;iframe&gt;)</option>
+            <option value="floating">Floating corner button (&lt;script&gt;)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="room-widget-channel">Language</label>
+          <select id="room-widget-channel" data-widget-channel>
+            <option value="">All room languages (with switcher)</option>
+            {% for ch in widget_channels %}
+            <option value="{{ ch.key }}">{{ ch.label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="room-widget-theme">Theme</label>
+          <select id="room-widget-theme" data-widget-theme>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="room-widget-color">Accent color</label>
+          <input type="color" id="room-widget-color" value="#3b82f6" data-widget-color />
+        </div>
+      </div>
+
+      <div class="field-row">
+        <label><input type="checkbox" checked data-widget-captions /> Show live captions</label>
+        <label><input type="checkbox" data-widget-compact /> Compact padding</label>
+      </div>
+
+      <div class="field-row" data-widget-floating-opts hidden>
+        <div class="field">
+          <label for="room-widget-position">Corner position</label>
+          <select id="room-widget-position" data-widget-position>
+            <option value="bottom-right">Bottom right</option>
+            <option value="bottom-left">Bottom left</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="room-widget-label">Button label</label>
+          <input type="text" id="room-widget-label" value="Live Audio &amp; Captions" data-widget-label />
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="room-widget-code">Embed code</label>
+        <textarea id="room-widget-code" rows="7" readonly data-widget-code onclick="this.select()"></textarea>
+        <div class="room-save-bar">
+          <button type="button" class="btn btn-primary btn-copy" data-copy-target="room-widget-code" data-copy-toast="Widget code copied to clipboard.">Copy widget code</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>Live preview</label>
+        <iframe title="Website widget preview" data-widget-preview allow="autoplay" style="width:100%;max-width:480px;height:320px;border:0;border-radius:12px;"></iframe>
+      </div>
+    </div>
+    {% endif %}
+  </div>
 </section>
 
 <section class="room-panel rs" id="room-panel-settings" role="tabpanel" aria-labelledby="room-tab-settings" data-room-panel="settings">

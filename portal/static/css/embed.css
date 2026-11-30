@@ -36,6 +36,27 @@ body {
   display: none !important;
 }
 
+.player.compact {
+  padding: 14px 16px;
+  gap: 10px;
+}
+
+.channel-select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13px;
+  font-weight: 600;
+}
+.channel-select:focus {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
 .embed-audio {
   display: none;
 }

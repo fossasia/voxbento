@@ -55,12 +55,20 @@
 
   <audio id="embed-audio" class="embed-audio"></audio>
 
-  <div class="player {% if headless %}headless{% endif %}">
+  <div class="player {% if headless %}headless{% endif %}{% if compact %} compact{% endif %}">
 
     <div class="status-row">
       <div class="status-dot connecting" id="status-dot"></div>
       <span id="status-text">Connecting&hellip;</span>
     </div>
+
+    {% if channels and channels|length > 1 %}
+    <select id="embed-channel-select" class="channel-select" aria-label="Language">
+      {% for ch in channels %}
+      <option value="{{ ch.key }}"{% if ch.key == initial_channel_key %} selected{% endif %}>{{ ch.label }}</option>
+      {% endfor %}
+    </select>
+    {% endif %}
 
     <button class="play-btn" id="play-btn" {% if audio_mode == 'none' %}hidden{% endif %} disabled>
       &#9654;&nbsp; Play Audio
@@ -97,7 +105,10 @@
       "target_lang_code": "{{ target_lang_code }}",
       "headless": {{ headless | tojson }},
       "target_origin": {{ postmessage_target_origin | tojson }},
-      "allowed_origins": {{ allowed_origins_list | tojson }}
+      "allowed_origins": {{ allowed_origins_list | tojson }},
+      "channels": {{ channels | tojson }},
+      "initial_channel_key": {{ initial_channel_key | tojson }},
+      "session_url": {{ session_url | tojson }}
     }
   </script>
   <script type="module" src="/static/js/embed-player.js?v={{ js_version }}"></script>

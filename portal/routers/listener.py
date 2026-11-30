@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import JSONResponse, Response
 
 from portal.auth import (
+    create_embed_token,
     create_listener_token,
     decode_token,
     get_current_user,
@@ -401,6 +402,10 @@ def _build_embed_context(
     audio_delay_ms: int,
     audio_mode: str = "whep",
     tts_url: str = "",
+    channels: list[dict[str, Any]] | None = None,
+    session_url: str = "",
+    compact: bool = False,
+    initial_channel_key: str = "",
 ) -> dict[str, Any]:
     """Assemble the Jinja2 context for the embed template."""
     return {
@@ -422,6 +427,10 @@ def _build_embed_context(
         "postmessage_target_origin": postmessage_target_origin,
         "allowed_origins_list": allowed_origins_list,
         "audio_delay_ms": audio_delay_ms,
+        "channels": channels or [],
+        "session_url": session_url,
+        "compact": compact,
+        "initial_channel_key": initial_channel_key,
     }
 
 
@@ -561,3 +570,264 @@ async def embed_listener_scoped(
         headless,
         target_lang,
     )
+
+
+def _verify_widget_key(request: Request, room: Room, key: str) -> None:
+    """Validate a room-scoped widget key with per-IP rate limiting."""
+    if not room.widget_key:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Website widget is disabled for this room.")
+    try:
+        ok = verify_join_code(_client_ip(request), key, room.widget_key)
+    except JoinCodeThrottled as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many widget access attempts. Please try again later.",
+            headers={"Retry-After": str(exc.retry_after), "Cache-Control": "no-store"},
+        ) from exc
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid widget key.")
+
+
+async def _resolve_widget_channels(session: AsyncSession, ev: Event, room: Room) -> list[dict[str, Any]]:
+    """Build all playable and captioned channels for a room's website widget."""
+    from portal.booth_identity import make_mediamtx_path
+
+    host = settings.public_base_url.replace("https://", "").replace("http://", "")
+    channels: list[dict[str, Any]] = []
+
+    if room.has_floor_captions or room.floor_source:
+        floor_path = make_mediamtx_path(ev.slug, room.id, "floor")
+        floor_booth_id = make_booth_id(ev.slug, room.id, "floor")
+        channels.append(
+            {
+                "key": "floor",
+                "label": "Floor Audio (Original)",
+                "audio_mode": "whep",
+                "whep_url": f"{settings.mediamtx_whip_base}/{floor_path}/whep",
+                "tts_url": "",
+                "caption_url": f"wss://{host}/ws/captions/{floor_booth_id}",
+                "source_lang_code": "floor",
+                "target_lang_code": "floor",
+            }
+        )
+
+    db_booths = await list_booths_for_room(session, room.id)
+    booth_langs: set[str] = set()
+    for b in db_booths:
+        code = b.language_code.lower()
+        booth_langs.add(code)
+        mtx_path = make_mediamtx_path(ev.slug, room.id, code)
+        bid = make_booth_id(ev.slug, room.id, code)
+        channels.append(
+            {
+                "key": code,
+                "label": f"{b.language_name} (Interpreter)",
+                "audio_mode": "whep",
+                "whep_url": f"{settings.mediamtx_whip_base}/{mtx_path}/whep",
+                "tts_url": "",
+                "caption_url": f"wss://{host}/ws/captions/{bid}",
+                "source_lang_code": code,
+                "target_lang_code": code,
+            }
+        )
+
+    if room.floor_translation_enabled:
+        floor_booth_id = make_booth_id(ev.slug, room.id, "floor")
+        for lang in room.translation_languages:
+            if not lang.enabled:
+                continue
+            code = lang.language_code.lower()
+            if code in booth_langs:
+                continue
+            bid = make_booth_id(ev.slug, room.id, code)
+            if room.floor_tts_enabled and lang.tts_enabled:
+                channels.append(
+                    {
+                        "key": code,
+                        "label": f"{lang.language_name} (AI Voice)",
+                        "audio_mode": "tts",
+                        "whep_url": "",
+                        "tts_url": f"wss://{host}/ws/tts/{room.id}/{code}/{floor_booth_id}",
+                        "caption_url": f"wss://{host}/ws/captions/{bid}",
+                        "source_lang_code": code,
+                        "target_lang_code": code,
+                    }
+                )
+            else:
+                channels.append(
+                    {
+                        "key": code,
+                        "label": f"{lang.language_name} (AI Captions)",
+                        "audio_mode": "none",
+                        "whep_url": "",
+                        "tts_url": "",
+                        "caption_url": f"wss://{host}/ws/captions/{bid}",
+                        "source_lang_code": code,
+                        "target_lang_code": code,
+                    }
+                )
+
+    return channels
+
+
+@router.get("/widget/{event_slug}/{room_id}/session")
+async def widget_session_refresh(
+    request: Request,
+    event_slug: str,
+    room_id: int,
+    key: str = Query(""),
+) -> JSONResponse:
+    """Mint a fresh short-lived embed JWT for an active website widget."""
+    async with get_session() as session:
+        ev = await get_event_by_slug(session, event_slug)
+        if not ev:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+        room = await get_room_by_id(session, room_id)
+        if not room or room.event_id != ev.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found.")
+        _verify_widget_key(request, room, key)
+
+    return JSONResponse(
+        {"token": create_embed_token(event_slug=ev.slug)},
+        headers={"Cache-Control": "no-store, private", "Referrer-Policy": "no-referrer"},
+    )
+
+
+@router.get("/widget/{event_slug}/{room_id}")
+async def widget_room_player(
+    request: Request,
+    event_slug: str,
+    room_id: int,
+    key: str = Query(""),
+    lang: str | None = Query(None),
+    theme: str = Query("dark"),
+    primary_color: str = Query(_DEFAULT_PRIMARY, alias="primaryColor"),
+    font: str = Query("inter"),
+    captions: bool = Query(True),
+    custom_css_url: str | None = Query(None, alias="customCssUrl"),
+    headless: bool = Query(False),
+    compact: bool = Query(False),
+):
+    """Serve a multi-language website embed widget for a room."""
+    async with get_session() as session:
+        ev = await get_event_by_slug(session, event_slug)
+        if not ev:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+        room = await get_room_by_id(session, room_id)
+        if not room or room.event_id != ev.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found.")
+        _verify_widget_key(request, room, key)
+        channels = await _resolve_widget_channels(session, ev, room)
+        audio_delay_ms = room.audio_delay_ms
+
+    if not channels:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No channels configured for this room.")
+
+    req_lang = lang.lower() if lang else ""
+    active = next((c for c in channels if c["key"] == req_lang), channels[0])
+    token = create_embed_token(event_slug=ev.slug)
+    safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(
+        theme, font, primary_color, custom_css_url
+    )
+    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_embed_frame_policy()
+    response_headers = {
+        "Cache-Control": "no-store, private",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": frame_ancestors,
+    }
+    captions_effective = captions or (active["audio_mode"] == "none" and not headless)
+    context = _build_embed_context(
+        event_slug=event_slug,
+        language_code=active["source_lang_code"],
+        whep_url=active["whep_url"],
+        caption_url=active["caption_url"],
+        token=token,
+        safe_theme=safe_theme,
+        safe_primary=safe_primary,
+        safe_font=safe_font,
+        captions=captions_effective,
+        safe_custom_css=safe_custom_css,
+        target_lang=active["target_lang_code"],
+        headless=headless,
+        postmessage_target_origin=postmessage_target_origin,
+        allowed_origins_list=allowed_origins_list,
+        audio_delay_ms=audio_delay_ms,
+        audio_mode=active["audio_mode"],
+        tts_url=active["tts_url"],
+        channels=channels,
+        session_url=f"/widget/{event_slug}/{room_id}/session",
+        compact=compact,
+        initial_channel_key=active["key"],
+    )
+    return templates.TemplateResponse(request=request, name="embed.html", context=context, headers=response_headers)
+
+
+@router.get("/widget/{event_slug}/{room_id}/{language_code}")
+async def widget_channel_player(
+    request: Request,
+    event_slug: str,
+    room_id: int,
+    language_code: str,
+    key: str = Query(""),
+    theme: str = Query("dark"),
+    primary_color: str = Query(_DEFAULT_PRIMARY, alias="primaryColor"),
+    font: str = Query("inter"),
+    captions: bool = Query(True),
+    custom_css_url: str | None = Query(None, alias="customCssUrl"),
+    headless: bool = Query(False),
+    target_lang: str | None = Query(None, alias="targetLang"),
+    compact: bool = Query(False),
+):
+    """Serve a single-channel website embed widget (locked to a booth or AI language)."""
+    async with get_session() as session:
+        ev = await get_event_by_slug(session, event_slug)
+        if not ev:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+        room = await get_room_by_id(session, room_id)
+        if not room or room.event_id != ev.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found.")
+        _verify_widget_key(request, room, key)
+        channel = await _resolve_embed_channel(session, ev, event_slug, room, language_code)
+        audio_delay_ms = room.audio_delay_ms
+
+    whep_url = f"{settings.mediamtx_whip_base}/{channel.channel_id}/whep" if channel.audio_mode == "whep" else ""
+    host = settings.public_base_url.replace("https://", "").replace("http://", "")
+    caption_url = f"wss://{host}/ws/captions/{channel.booth_id}"
+    tts_url = (
+        f"wss://{host}/ws/tts/{room.id}/{channel.tts_language_code}/{channel.tts_booth_id}"
+        if channel.audio_mode == "tts"
+        else ""
+    )
+    captions_effective = captions or (channel.audio_mode == "none" and not headless)
+    token = create_embed_token(event_slug=ev.slug)
+    safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(
+        theme, font, primary_color, custom_css_url
+    )
+    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_embed_frame_policy()
+    response_headers = {
+        "Cache-Control": "no-store, private",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": frame_ancestors,
+    }
+    context = _build_embed_context(
+        event_slug=event_slug,
+        language_code=language_code,
+        whep_url=whep_url,
+        caption_url=caption_url,
+        token=token,
+        safe_theme=safe_theme,
+        safe_primary=safe_primary,
+        safe_font=safe_font,
+        captions=captions_effective,
+        safe_custom_css=safe_custom_css,
+        target_lang=target_lang,
+        headless=headless,
+        postmessage_target_origin=postmessage_target_origin,
+        allowed_origins_list=allowed_origins_list,
+        audio_delay_ms=audio_delay_ms,
+        audio_mode=channel.audio_mode,
+        tts_url=tts_url,
+        session_url=f"/widget/{event_slug}/{room_id}/session",
+        compact=compact,
+    )
+    return templates.TemplateResponse(request=request, name="embed.html", context=context, headers=response_headers)

@@ -574,6 +574,51 @@ async function runTests() {
     );
   }
 
+  // Test 7b: Widget session refresh on 4001 keeps player alive
+  console.log('\nTest 7b: Widget session refresh on 4001');
+  {
+    const sockets = [];
+    const refreshedTok = makeFakeJwt(Math.floor(Date.now() / 1000) + 1800);
+    let fetchCalls = 0;
+
+    class FakeWS {
+      constructor(url) { this.url = url; sockets.push(this); }
+      close() {}
+    }
+
+    const doc = makeFakeDoc({
+      audio_mode: 'none',
+      whep_url: '',
+      tts_url: '',
+      caption_url: 'wss://example.com/ws/captions/ev-5-de',
+      captions_enabled: true,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 60),
+      audio_delay_ms: 0,
+      source_lang_code: 'de',
+      target_lang_code: 'de',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+      session_url: '/widget/ev/5/session',
+    });
+
+    mod.initEmbedPlayer({
+      document: doc,
+      window: { location: { protocol: 'https:', host: 'example.com', search: '?key=wk123' }, setTimeout, clearTimeout },
+      WebSocket: FakeWS,
+      fetch: () => {
+        fetchCalls++;
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ token: refreshedTok }) });
+      },
+    });
+
+    assert(sockets.length === 1, 'Opens initial caption WS');
+    sockets[0].onclose({ code: 4001 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert(fetchCalls === 1, 'Calls session_url on 4001 when session_url is configured');
+    assert(sockets.length === 2 && sockets[1].url.includes(encodeURIComponent(refreshedTok)), 'Reconnects WS with refreshed token');
+  }
+
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

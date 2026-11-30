@@ -41,15 +41,39 @@ export function initEmbedPlayer(env = {}) {
     return null;
   }
 
-  const AUDIO_MODE = config.audio_mode || 'whep';
-  const WHEP_URL = config.whep_url || '';
-  const TTS_URL = config.tts_url || '';
-  const CAPTION_URL = config.caption_url || '';
+  let AUDIO_MODE = config.audio_mode || 'whep';
+  let WHEP_URL = config.whep_url || '';
+  let TTS_URL = config.tts_url || '';
+  let CAPTION_URL = config.caption_url || '';
   const CAPTIONS_ON = Boolean(config.captions_enabled);
-  const EMBED_TOKEN = config.token || '';
-  const TARGET_LANG = config.target_lang_code || '';
-  const SOURCE_LANG = config.source_lang_code || '';
+  let EMBED_TOKEN = config.token || '';
+  let TARGET_LANG = config.target_lang_code || '';
+  let SOURCE_LANG = config.source_lang_code || '';
   const AUDIO_DELAY_MS = Math.min(Math.max(Number(config.audio_delay_ms) || 0, 0), 10000);
+  const SESSION_URL = config.session_url || '';
+  const fetchFn = env.fetch || (typeof win.fetch === 'function' ? win.fetch.bind(win) : null);
+  let refreshPromise = null;
+
+  function refreshWidgetSession() {
+    if (!SESSION_URL || !fetchFn || expired) return Promise.resolve(false);
+    if (refreshPromise) return refreshPromise;
+    const widgetKey = new URLSearchParams(win.location.search || '').get('key') || '';
+    const url = SESSION_URL + '?key=' + encodeURIComponent(widgetKey);
+    refreshPromise = fetchFn(url, { cache: 'no-store' })
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && data.token) {
+          EMBED_TOKEN = data.token;
+          return true;
+        }
+        return false;
+      })
+      .catch(() => false)
+      .finally(() => {
+        refreshPromise = null;
+      });
+    return refreshPromise;
+  }
 
   const audioEl = doc.getElementById('embed-audio');
   const playBtn = doc.getElementById('play-btn');
@@ -352,7 +376,18 @@ export function initEmbedPlayer(env = {}) {
         if (ttsWs !== ws) return;
         ttsWs = null;
         clearPendingPlayback();
-        if (ev.code === 4001 || ev.code === 4003 || (ev.code === 1006 && isJwtExpired(EMBED_TOKEN))) {
+        if (ev.code === 4001 || (ev.code === 1006 && isJwtExpired(EMBED_TOKEN))) {
+          if (SESSION_URL) {
+            refreshWidgetSession().then((ok) => {
+              if (ok) openTtsWs();
+              else setExpired();
+            });
+            return;
+          }
+          setExpired();
+          return;
+        }
+        if (ev.code === 4003) {
           setExpired();
           return;
         }
@@ -472,7 +507,6 @@ export function initEmbedPlayer(env = {}) {
   // ── Captions WebSocket ─────────────────────────────────────────────────
 
   if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
-    const wsUrl = buildWsUrl(CAPTION_URL);
     let captionRetryDelayMs = 1000;
     const historyEl = doc.getElementById('embed-caption-history');
     const currentEl = doc.getElementById('embed-caption-current');
@@ -564,9 +598,9 @@ export function initEmbedPlayer(env = {}) {
       }
     }
 
-    function openCaptionWs() {
-      if (expired) return;
-      const ws = new WebSocketCtor(wsUrl);
+  function openCaptionWs() {
+      if (expired || !CAPTION_URL) return;
+      const ws = new WebSocketCtor(buildWsUrl(CAPTION_URL));
       captionWs = ws;
       ws.onopen = function () {
         if (captionWs !== ws) return;
@@ -582,7 +616,18 @@ export function initEmbedPlayer(env = {}) {
       };
       ws.onclose = function (ev) {
         if (captionWs !== ws) return;
-        if (ev.code === 4001) { setExpired(); return; }
+        if (ev.code === 4001) {
+          if (SESSION_URL) {
+            captionWs = null;
+            refreshWidgetSession().then((ok) => {
+              if (ok) openCaptionWs();
+              else setExpired();
+            });
+            return;
+          }
+          setExpired();
+          return;
+        }
         if (ev.code === 4003) {
           captionWs = null;
           if (AUDIO_MODE === 'none') setStatus('error', 'Access denied');
@@ -600,6 +645,51 @@ export function initEmbedPlayer(env = {}) {
     }
 
     openCaptionWs();
+  }
+
+  // ── Channel Switcher (Multi-Language Room Widget) ─────────────────────
+
+  const channelSelect = doc.getElementById('embed-channel-select');
+  if (channelSelect && Array.isArray(config.channels) && config.channels.length > 1) {
+    channelSelect.addEventListener('change', function () {
+      const next = config.channels.find((c) => c.key === channelSelect.value);
+      if (!next) return;
+      if (audioController && audioController.stop) audioController.stop();
+      if (ttsRetryTimer) { cancel(ttsRetryTimer); ttsRetryTimer = null; }
+      if (captionRetryTimer) { cancel(captionRetryTimer); captionRetryTimer = null; }
+      if (ttsWs) { const ws = ttsWs; ttsWs = null; ws.close(); }
+      if (captionWs) { const ws = captionWs; captionWs = null; ws.close(); }
+
+      AUDIO_MODE = next.audio_mode || 'whep';
+      WHEP_URL = next.whep_url || '';
+      TTS_URL = next.tts_url || '';
+      CAPTION_URL = next.caption_url || '';
+      SOURCE_LANG = next.source_lang_code || '';
+      TARGET_LANG = next.target_lang_code || '';
+
+      if (playBtn) {
+        playBtn.hidden = AUDIO_MODE === 'none';
+        playBtn.textContent = '\u25b6  Play Audio';
+      }
+      if (captionsEl) {
+        const hist = doc.getElementById('embed-caption-history');
+        const curr = doc.getElementById('embed-caption-current');
+        if (hist) hist.textContent = '';
+        if (curr) curr.textContent = '';
+        captionsEl.classList.add('empty');
+      }
+
+      if (AUDIO_MODE === 'none') {
+        audioController = createNoneController();
+      } else if (AUDIO_MODE === 'tts') {
+        audioController = createTtsController();
+      } else {
+        audioController = createWhepController();
+      }
+      if (CAPTIONS_ON && captionsEl && CAPTION_URL && typeof openCaptionWs === 'function') {
+        openCaptionWs();
+      }
+    });
   }
 
   // ── Headless Parent Commands ───────────────────────────────────────────
