@@ -6,8 +6,10 @@ import asyncio
 import hashlib
 import inspect
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -2238,10 +2240,16 @@ async def test_get_access_flags_room_coordinator_on_event_page():
 @pytest.mark.anyio
 async def test_request_demo_button_visibility_starts_at_tablet_breakpoint():
     async with client() as http:
-        response = await http.get('/')
+        response = await http.get("/")
 
     assert response.status_code == 200, response.text
-    button = next(line for line in response.text.splitlines() if 'data-demo-modal-open' in line)
+    button = next(line for line in response.text.splitlines() if "data-demo-modal-open" in line)
     classes = button.split('class="', 1)[1].split('"', 1)[0].split()
-    assert '!hidden' in classes
-    assert 'md:!inline-flex' in classes
+    assert "home-nav-demo-btn" in classes
+
+    home_css = (Path(__file__).resolve().parent.parent / "portal" / "static" / "css" / "home.css").read_text(
+        encoding="utf-8"
+    )
+    assert re.search(r"\.home-nav-demo-btn\s*{[^}]*display:\s*none\b", home_css)
+    tablet_block = home_css.split("@media (min-width: 768px)", 1)[1].split("@media (min-width: 1024px)", 1)[0]
+    assert re.search(r"\.home-nav-demo-btn\s*{[^}]*display:\s*inline-flex\b", tablet_block)

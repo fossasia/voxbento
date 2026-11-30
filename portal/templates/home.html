@@ -1,978 +1,788 @@
 <!DOCTYPE html>
-<html lang="en" class="scroll-smooth">
+<html lang="en" class="home-root">
 
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VoxBento — Real-Time AI Interpretation for Global Events</title>
-    <link rel="icon" type="image/x-icon" href="{{ url_for('static', path='img/favicon.ico') }}" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VoxBento — Real-Time AI Interpretation for Global Events</title>
+  <link rel="icon" type="image/x-icon" href="{{ url_for('static', path='img/favicon.ico') }}" />
 
-    <!-- Tailwind CSS CDN -->
-    <script src="https://cdn.tailwindcss.com"></script>
-
-    <!-- Custom CSS for animations and overrides -->
-    <link rel="stylesheet" href="{{ url_for('static', path='css/tokens.css') }}?v={{ js_version }}" />
-    <link rel="stylesheet" href="{{ url_for('static', path='css/fonts.css') }}?v={{ js_version }}" />
-    <link rel="stylesheet" href="{{ url_for('static', path='css/landing.css') }}?v={{ js_version }}" />
-    <link rel="stylesheet" href="{{ url_for('static', path='css/home.css') }}?v={{ js_version }}" />
-    <link rel="stylesheet" href="{{ url_for('static', path='css/demo-modal.css') }}?v={{ js_version }}" />
-    <link rel="stylesheet" href="{{ url_for('static', path='css/live-demo.css') }}?v={{ js_version }}" />
-
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['Inter', 'sans-serif'],
-                    },
-                    colors: {
-                        brand: {
-                            50: '#eff6ff',
-                            100: '#dbeafe',
-                            400: '#60a5fa',
-                            500: '#3b82f6',
-                            600: '#2563eb',
-                            700: '#1d4ed8',
-                            900: '#1e3a8a',
-                        }
-                    }
-                }
-            }
-        }
-    </script>
+  <!-- Stylesheets (tokens.css must stay first) -->
+  <link rel="stylesheet" href="{{ url_for('static', path='css/tokens.css') }}?v={{ js_version }}" />
+  <link rel="stylesheet" href="{{ url_for('static', path='css/fonts.css') }}?v={{ js_version }}" />
+  <link rel="stylesheet" href="{{ url_for('static', path='css/landing.css') }}?v={{ js_version }}" />
+  <link rel="stylesheet" href="{{ url_for('static', path='css/home.css') }}?v={{ js_version }}" />
+  <link rel="stylesheet" href="{{ url_for('static', path='css/demo-modal.css') }}?v={{ js_version }}" />
+  <link rel="stylesheet" href="{{ url_for('static', path='css/live-demo.css') }}?v={{ js_version }}" />
 </head>
 
-<body class="bg-[#eef2f6] text-[#0d0f10] antialiased overflow-x-hidden selection:bg-brand-500 selection:text-white">
+<body class="home-page">
 
-    <!-- Premium Navbar -->
-    <header class="fixed top-0 w-full z-50 bg-[#eef2f6] border-b-[3px] border-[#0d0f10] transition-all duration-300" id="navbar">
-        <div class="max-w-7xl mx-auto px-4 md:px-6 h-16 flex items-center justify-between gap-3 sm:gap-6 md:gap-2 lg:gap-6">
-            <div class="flex items-center gap-4 lg:gap-8 xl:gap-10 min-w-0">
-                <a href="/" class="flex items-center gap-2 md:gap-3 flex-shrink-0">
-                    <img src="{{ url_for('static', path='img/app_icon.png') }}" alt="VoxBento Icon" class="w-7 h-7 md:w-8 md:h-8 brutal-border rounded shadow-none">
-                    <span class="text-lg md:text-[1.35rem] font-black tracking-tight text-[#0d0f10] whitespace-nowrap">VoxBento</span>
-                </a>
-                <nav class="hidden md:flex items-center gap-3 md:gap-1 lg:gap-6 xl:gap-8 text-xs xl:text-sm font-bold text-[#0d0f10] whitespace-nowrap flex-shrink-0">
-                    <a href="#solutions"
-                        class="hover:text-brand-600 transition-colors uppercase tracking-wider whitespace-nowrap">Solutions</a>
-                    <a href="#interactive-demo"
-                        class="hover:text-brand-600 transition-colors uppercase tracking-wider whitespace-nowrap">Demo</a>
-                    <a href="#open-source" class="hover:text-brand-600 transition-colors uppercase tracking-wider whitespace-nowrap">Open Source</a>
-                    <a href="/local" class="hover:text-brand-600 transition-colors uppercase tracking-wider inline-flex items-center gap-1.5 whitespace-nowrap">
-                        <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse flex-shrink-0"></span>
-                        <span>Local App</span>
-                    </a>
-                </nav>
-            </div>
-            <div class="flex items-center gap-1.5 sm:gap-2.5 md:gap-3 text-[10px] sm:text-xs md:text-sm font-bold flex-shrink-0">
-                {% if not current_user %}
-                <button type="button" data-demo-modal-open class="brutal-btn brutal-btn-secondary brutal-btn-nav !bg-[#fbbf24] !border-[#0d0f10] hover:!bg-[#f59e0b] !px-2.5 sm:!px-3 !py-1 sm:!py-1.5 md:!px-3 md:!py-2 rounded-full whitespace-nowrap !hidden md:!inline-flex">
-                    <span>Request a demo</span>
-                </button>
-                <a href="/login" class="brutal-btn brutal-btn-primary brutal-btn-nav !px-2.5 sm:!px-3 !py-1 sm:!py-1.5 md:!px-4 md:!py-2 whitespace-nowrap">Sign in</a>
-                {% else %}
-                <a href="/developer" class="brutal-btn brutal-btn-outline brutal-btn-nav !hidden xl:!inline-flex !px-2.5 !py-1.5 md:!px-4 md:!py-2 whitespace-nowrap">Developer</a>
-                {% if management_home != "/account" %}
-                <a href="/account" class="brutal-btn brutal-btn-outline brutal-btn-nav !hidden lg:!inline-flex !px-2.5 !py-1.5 md:!px-4 md:!py-2 whitespace-nowrap">Account</a>
-                <a href="{{ management_home }}" class="brutal-btn brutal-btn-primary brutal-btn-nav !px-2.5 sm:!px-3 !py-1 sm:!py-1.5 md:!px-4 md:!py-2 whitespace-nowrap">
-                    <span class="max-sm:hidden">Dashboard</span>
-                    <span class="sm:hidden">Dash</span>
-                </a>
-                {% else %}
-                <a href="/account" class="brutal-btn brutal-btn-primary brutal-btn-nav !px-2.5 sm:!px-3 !py-1 sm:!py-1.5 md:!px-4 md:!py-2 whitespace-nowrap">Account</a>
-                {% endif %}
-                <a href="/logout" class="brutal-btn brutal-btn-outline brutal-btn-nav !px-2 sm:!px-2.5 !py-1 sm:!py-1.5 md:!px-3 md:!py-2 whitespace-nowrap">
-                    <span class="max-sm:hidden">Logout</span>
-                    <span class="sm:hidden">Exit</span>
-                </a>
-                {% endif %}
-                <button id="mobile-menu-btn" type="button" class="md:!hidden brutal-btn brutal-btn-outline !p-1.5 sm:!p-2 !inline-flex items-center justify-center text-[#0d0f10]" aria-label="Toggle navigation menu" aria-expanded="false">
-                    <svg id="menu-icon-open" class="w-4 h-4 sm:w-5 sm:h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4 6h16M4 12h16M4 18h16"></path></svg>
-                    <svg id="menu-icon-close" class="w-4 h-4 sm:w-5 sm:h-5 !hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12"></path></svg>
-                </button>
-            </div>
+  <!-- Navbar -->
+  <header class="home-navbar" id="navbar">
+    <div class="home-navbar-inner">
+      <div class="home-navbar-left">
+        <a href="/" class="home-brand">
+          <img src="{{ url_for('static', path='img/app_icon.png') }}" alt="VoxBento Icon" class="home-brand-icon brutal-border">
+          <span class="home-brand-text">VoxBento</span>
+        </a>
+        <nav class="home-nav">
+          <a href="#solutions" class="home-nav-link">Solutions</a>
+          <a href="#interactive-demo" class="home-nav-link">Demo</a>
+          <a href="#open-source" class="home-nav-link">Open Source</a>
+          <a href="/local" class="home-nav-link home-nav-link--local">
+            <span class="home-pulse-dot"></span>
+            <span>Local App</span>
+          </a>
+        </nav>
+      </div>
+      <div class="home-navbar-actions">
+        {% if not current_user %}
+        <button type="button" data-demo-modal-open class="brutal-btn brutal-btn-nav home-nav-demo-btn">
+          <span>Request a demo</span>
+        </button>
+        <a href="/login" class="brutal-btn brutal-btn-primary brutal-btn-nav home-nav-btn-primary">Sign in</a>
+        {% else %}
+        <a href="/developer" class="brutal-btn brutal-btn-outline brutal-btn-nav home-nav-btn-dev">Developer</a>
+        {% if management_home != "/account" %}
+        <a href="/account" class="brutal-btn brutal-btn-outline brutal-btn-nav home-nav-btn-account">Account</a>
+        <a href="{{ management_home }}" class="brutal-btn brutal-btn-primary brutal-btn-nav home-nav-btn-primary">
+          <span class="home-label-desktop">Dashboard</span>
+          <span class="home-label-mobile">Dash</span>
+        </a>
+        {% else %}
+        <a href="/account" class="brutal-btn brutal-btn-primary brutal-btn-nav home-nav-btn-primary">Account</a>
+        {% endif %}
+        <a href="/logout" class="brutal-btn brutal-btn-outline brutal-btn-nav home-nav-btn-logout">
+          <span class="home-label-desktop">Logout</span>
+          <span class="home-label-mobile">Exit</span>
+        </a>
+        {% endif %}
+        <button id="mobile-menu-btn" type="button" class="brutal-btn brutal-btn-outline home-menu-btn" aria-label="Toggle navigation menu" aria-expanded="false">
+          <svg id="menu-icon-open" class="home-menu-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+          <svg id="menu-icon-close" class="home-menu-icon hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12"></path></svg>
+        </button>
+      </div>
+    </div>
+    <!-- Mobile Dropdown Menu -->
+    <div id="mobile-menu" class="home-mobile-menu hidden">
+      <div class="home-mobile-nav">
+        <a href="#solutions" class="mobile-nav-link home-mobile-link">Solutions</a>
+        <a href="#interactive-demo" class="mobile-nav-link home-mobile-link">Demo</a>
+        <a href="#open-source" class="mobile-nav-link home-mobile-link">Open Source</a>
+        <a href="/local" class="mobile-nav-link home-mobile-link home-mobile-link--local">
+          <span class="home-pulse-dot"></span>
+          <span>Local App</span>
+        </a>
+      </div>
+      <div class="home-mobile-actions">
+        {% if current_user %}
+        <a href="/account" class="brutal-btn brutal-btn-outline home-mobile-action-btn">Account</a>
+        <a href="/developer" class="brutal-btn brutal-btn-outline home-mobile-action-btn">Developer</a>
+        {% else %}
+        <button id="mobile-request-demo-btn" type="button" data-demo-modal-open class="brutal-btn home-mobile-action-btn home-mobile-demo-btn">
+          Request a demo
+        </button>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  <main class="home-main">
+
+    <!-- Hero Section -->
+    <section class="home-hero">
+      <!-- Left Text -->
+      <div class="home-hero-copy">
+        <div class="home-hero-badge">
+          <span class="home-pulse-dot"></span>
+          <span>NEW: VoxBento Local for macOS, Windows &amp; Linux</span>
+          <a href="/local" class="home-hero-badge-link">Download &rarr;</a>
         </div>
-        <!-- Mobile Dropdown Menu -->
-        <div id="mobile-menu" class="hidden md:hidden border-t-[3px] border-[#0d0f10] bg-[#eef2f6] px-5 py-4 space-y-3 font-bold text-xs sm:text-sm shadow-[0_4px_0_#0d0f10]">
-            <div class="flex flex-col space-y-2">
-                <a href="#solutions" class="mobile-nav-link hover:text-brand-600 transition-colors uppercase tracking-wider py-1">Solutions</a>
-                <a href="#interactive-demo" class="mobile-nav-link hover:text-brand-600 transition-colors uppercase tracking-wider py-1">Demo</a>
-                <a href="#open-source" class="mobile-nav-link hover:text-brand-600 transition-colors uppercase tracking-wider py-1">Open Source</a>
-                <a href="/local" class="mobile-nav-link hover:text-brand-600 transition-colors uppercase tracking-wider inline-flex items-center gap-1.5 py-1">
-                    <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                    <span>Local App</span>
-                </a>
-            </div>
-            <div class="pt-2 border-t-2 border-zinc-300 flex flex-col gap-2">
-                {% if current_user %}
-                <a href="/account" class="brutal-btn brutal-btn-outline text-center py-2 text-xs uppercase tracking-wider font-bold">Account</a>
-                <a href="/developer" class="brutal-btn brutal-btn-outline text-center py-2 text-xs uppercase tracking-wider font-bold">Developer</a>
-                {% else %}
-                <button id="mobile-request-demo-btn" type="button" data-demo-modal-open class="brutal-btn brutal-btn-secondary !bg-[#fbbf24] !border-[#0d0f10] text-center py-2 text-xs uppercase tracking-wider font-bold">
-                    Request a demo
-                </button>
-                {% endif %}
-            </div>
+        <h1 class="home-hero-title">
+          <span id="rotator-capability" class="home-rotator">Interpretation</span>
+          <span class="home-hero-title-mid">Built for</span>
+          <span id="rotator-audience" class="home-rotator">Enterprise</span>
+        </h1>
+        <p class="home-hero-lead">
+          VoxBento helps organizations communicate across languages with real-time interpretation, AI voice
+          translation, speech-to-text, captions, subtitles, dubbing, and accessibility services — all from a
+          single platform.
+        </p>
+        <div class="home-hero-ctas">
+          <a href="{% if current_user %}{{ management_home }}{% else %}/register{% endif %}"
+            class="brutal-btn brutal-btn-primary home-hero-cta">
+            Start Hosting
+          </a>
+          <a href="/local" class="brutal-btn home-hero-cta home-hero-cta--download">
+            <svg class="home-hero-cta-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
+            Download App
+          </a>
+          <a href="#interactive-demo" class="brutal-btn brutal-btn-outline home-hero-cta">
+            Interactive Demo
+          </a>
         </div>
-    </header>
+      </div>
 
-    <main class="pt-24">
+      <!-- Right Visual -->
+      <div class="home-hero-visual">
+        <div class="home-hero-stage">
+          <div class="home-hero-photo-frame brutal-border brutal-shadow">
+            <img src="https://images.unsplash.com/photo-1541829070764-84a7d30dd3f3?q=80&w=1200&auto=format&fit=crop"
+              alt="Empty lecture hall with rows of wooden desks and seats" class="home-hero-photo">
+            <div class="home-hero-photo-scrim"></div>
+          </div>
 
-        <!-- Hero Section -->
-        <section
-            class="relative max-w-7xl mx-auto px-6 pt-12 pb-24 lg:pt-20 lg:pb-32 flex flex-col lg:flex-row items-center gap-8 lg:gap-12 animate-fade-in-up">
-            <!-- Left Text -->
-            <div class="flex-1 lg:flex-[1.15] text-center lg:text-left z-10">
-                <div class="mb-6 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full border-2 border-[#0d0f10] bg-white shadow-[2px_2px_0px_#0d0f10] text-xs font-bold text-[#0d0f10]">
-                    <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                    <span>NEW: VoxBento Local for macOS, Windows & Linux</span>
-                    <a href="/local" class="text-brand-600 hover:underline flex items-center gap-0.5 font-extrabold ml-1">Download &rarr;</a>
+          <!-- Floating Elements -->
+          <div class="home-hero-live-badge brutal-border brutal-shadow">
+            <span class="home-hero-live-dot"></span> LIVE
+          </div>
+
+          <!-- Hero audio selector — clicking rows plays the pre-baked demo audio -->
+          <div class="home-hero-audio-card brutal-shadow">
+            <div class="home-hero-audio-header">
+              <span class="home-hero-audio-title">Audio Channel</span>
+              <label class="toggle-cont" title="Play audio" id="hero-audio-toggle">
+                <input class="toggle-input" type="checkbox" id="hero-audio-toggle-input">
+                <div class="toggle-label">
+                  <div class="cont-label-play">
+                    <span class="label-play"></span>
+                  </div>
                 </div>
-                <h1
-                    class="text-[2.75rem] md:text-6xl lg:text-7xl font-extrabold tracking-tight text-[#0d0f10] mb-8 leading-[1.15] flex flex-col items-center lg:items-start text-center lg:text-left w-full">
-                    <span id="rotator-capability"
-                        class="text-[#2563eb] transition-all duration-700 ease-[cubic-bezier(0.25,1,0.5,1)] opacity-100 translate-y-0 blur-0 min-h-[1.15em] inline-block">Interpretation</span>
-                    <span class="block text-[#0d0f10] my-1 lg:my-2">Built for</span>
-                    <span id="rotator-audience"
-                        class="text-[#2563eb] transition-all duration-700 ease-[cubic-bezier(0.25,1,0.5,1)] opacity-100 translate-y-0 blur-0 min-h-[1.15em] inline-block">Enterprise</span>
-                </h1>
-                <p class="text-lg text-[#0d0f10] opacity-80 mb-10 max-w-xl mx-auto lg:mx-0 leading-relaxed font-bold">
-                    VoxBento helps organizations communicate across languages with real-time interpretation, AI voice
-                    translation, speech-to-text, captions, subtitles, dubbing, and accessibility services — all from a
-                    single platform.
-                </p>
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3 w-full max-w-xl lg:max-w-none">
-                    <a href="{% if current_user %}{{ management_home }}{% else %}/register{% endif %}"
-                        class="brutal-btn brutal-btn-primary w-full text-center whitespace-nowrap !px-2 sm:!px-2.5 xl:!px-4 !py-3.5 text-xs md:text-sm tracking-normal">
-                        Start Hosting
-                    </a>
-                    <a href="/local" class="brutal-btn brutal-btn-secondary w-full text-center flex items-center justify-center gap-1.5 !bg-[#fbbf24] !text-[#0d0f10] whitespace-nowrap !px-2 sm:!px-2.5 xl:!px-4 !py-3.5 text-xs md:text-sm tracking-normal">
-                        <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
-                        Download App
-                    </a>
-                    <a href="#interactive-demo" class="brutal-btn brutal-btn-outline w-full text-center whitespace-nowrap !px-2 sm:!px-2.5 xl:!px-4 !py-3.5 text-xs md:text-sm tracking-normal">
-                        Interactive Demo
-                    </a>
+              </label>
+            </div>
+            <div class="home-hero-lang-list">
+              <button data-hero-lang="en" class="hero-lang-row is-active">
+                <span class="hero-lang-label">English (Original)</span>
+                <svg class="hero-check" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7"></path>
+                </svg>
+              </button>
+              <button data-hero-lang="fr" class="hero-lang-row">
+                <span class="hero-lang-label">French <span class="hero-ai-badge">AI</span></span>
+                <svg class="hero-check" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7"></path>
+                </svg>
+              </button>
+              <button data-hero-lang="es" class="hero-lang-row">
+                <span class="hero-lang-label">Spanish <span class="hero-ai-badge">AI</span></span>
+                <svg class="hero-check" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="home-hero-greeting-pill brutal-shadow brutal-border">
+            <div class="home-hero-greeting-emoji">🗣️</div>
+            <div class="home-hero-greeting-body">
+              <p class="home-hero-greeting-text">你好 <span class="home-hero-greeting-badge">AI</span></p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Solutions Section -->
+    <section id="solutions" class="home-solutions">
+      <div class="home-container">
+        <div class="home-section-header">
+          <h2 class="home-section-title">Make Every Event Multilingual</h2>
+          <p class="home-section-subtitle">
+            Give every attendee access to real-time captions, translations, and interpretation in their
+            preferred language.
+          </p>
+        </div>
+
+        <div class="home-solutions-grid">
+          <!-- Card 1: Human Interpretation -->
+          <div class="home-solution-slot">
+            <div class="solution-card">
+              <div class="solution-card-content">
+                <!-- Back side -->
+                <div class="solution-card-back">
+                  <div class="solution-card-back-content">
+                    <p class="home-solution-desc">Empower professional interpreters with
+                      our latency-free virtual booths. Enable seamless handoffs, dedicated chat,
+                      and intuitive controls designed for human-led events.</p>
+                    <span class="brutal-btn brutal-btn-primary home-solution-cta">Explore More &rarr;</span>
+                  </div>
                 </div>
+
+                <!-- Front side -->
+                <div class="solution-card-front">
+                  <div class="circle circle-1"></div>
+                  <div class="circle circle-2"></div>
+                  <img src="https://images.unsplash.com/photo-1540575467063-178a50c2df87?q=80&w=800&auto=format&fit=crop"
+                    class="img-bg" alt="Audience seated in a dark auditorium, watching a talk">
+                  <div class="front-content">
+                    <div class="badge">Professional</div>
+                    <div class="description">
+                      <div class="title">
+                        <p>Human Interpretation</p>
+                      </div>
+                      <p class="card-footer">Virtual Booths &amp; Controls</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 2: AI Speech Translation -->
+          <div class="home-solution-slot">
+            <div class="solution-card">
+              <div class="solution-card-content">
+                <!-- Back side -->
+                <div class="solution-card-back">
+                  <div class="solution-card-back-content">
+                    <p class="home-solution-desc">Bridge language gaps instantly with
+                      state-of-the-art neural translation models. Deliver precise, context-aware
+                      audio streams without the overhead of physical booths.</p>
+                    <span class="brutal-btn brutal-btn-primary home-solution-cta">Explore More &rarr;</span>
+                  </div>
+                </div>
+
+                <!-- Front side -->
+                <div class="solution-card-front">
+                  <div class="circle circle-1"></div>
+                  <div class="circle circle-2"></div>
+                  <img src="https://images.unsplash.com/photo-1516321318423-f06f85e504b3?q=80&w=800&auto=format&fit=crop"
+                    class="img-bg" alt="Two people pointing at a laptop screen">
+                  <div class="front-content">
+                    <div class="badge">Automated</div>
+                    <div class="description">
+                      <div class="title">
+                        <p>AI Speech Translation</p>
+                      </div>
+                      <p class="card-footer">Neural Machine Models</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 3: Live Captions & Subtitles -->
+          <div class="home-solution-slot">
+            <div class="solution-card">
+              <div class="solution-card-content">
+                <!-- Back side -->
+                <div class="solution-card-back">
+                  <div class="solution-card-back-content">
+                    <p class="home-solution-desc">Boost accessibility and comprehension
+                      with real-time, highly accurate captioning. Generate readable text streams
+                      dynamically as your speakers deliver their message.</p>
+                    <span class="brutal-btn brutal-btn-primary home-solution-cta">Explore More &rarr;</span>
+                  </div>
+                </div>
+
+                <!-- Front side -->
+                <div class="solution-card-front">
+                  <div class="circle circle-1"></div>
+                  <div class="circle circle-2"></div>
+                  <img src="https://images.unsplash.com/photo-1551818255-e6e10975bc17?q=80&w=800&auto=format&fit=crop"
+                    class="img-bg" alt="Large audience filling a conference hall in front of a stage">
+                  <div class="front-content">
+                    <div class="badge">Accessible</div>
+                    <div class="description">
+                      <div class="title">
+                        <p>Live Captions &amp; Subtitles</p>
+                      </div>
+                      <p class="card-footer">Real-time Text Streams</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 4: Media Routing -->
+          <div class="home-solution-slot">
+            <div class="solution-card">
+              <div class="solution-card-content">
+                <!-- Back side -->
+                <div class="solution-card-back">
+                  <div class="solution-card-back-content">
+                    <p class="home-solution-desc">Leverage our robust WebRTC
+                      infrastructure to broadcast low-latency audio to thousands of concurrent
+                      listeners globally. No dedicated apps or complex hardware needed.</p>
+                    <span class="brutal-btn brutal-btn-primary home-solution-cta">Explore More &rarr;</span>
+                  </div>
+                </div>
+
+                <!-- Front side -->
+                <div class="solution-card-front">
+                  <div class="circle circle-1"></div>
+                  <div class="circle circle-2"></div>
+                  <img src="https://images.unsplash.com/photo-1598488035139-bdbb2231ce04?q=80&w=800&auto=format&fit=crop"
+                    class="img-bg" alt="Audio studio with a mixing console, monitors and racks of equipment">
+                  <div class="front-content">
+                    <div class="badge">Infrastructure</div>
+                    <div class="description">
+                      <div class="title">
+                        <p>Global Media Routing</p>
+                      </div>
+                      <p class="card-footer">Low-Latency WebRTC</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Demo Section -->
+    <section id="interactive-demo" class="home-demo">
+      <div class="home-demo-inner">
+        <div class="home-demo-header">
+          <h2 class="home-demo-title">VoxBento Demo</h2>
+          <p class="home-demo-subtitle">
+            Real-time AI translation isn't something you can fully grasp from a product page — you have to
+            hear it. Press the mic and talk: your words are captioned, translated and spoken back in
+            other languages by the models running on our own servers.
+          </p>
+        </div>
+
+        <!-- Demo mode switch; shown by live-demo.js when the live demo is available -->
+        <div id="demo-mode-tabs" class="live-demo-tabs" role="tablist" aria-label="Demo type" hidden>
+          <button type="button" role="tab" id="demo-tab-voice" class="live-demo-tabs__tab"
+            data-demo-mode="voice" aria-controls="live-demo-panel" aria-selected="false" tabindex="-1">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><path d="M12 18v4"/></svg>
+            Your voice
+          </button>
+          <button type="button" role="tab" id="demo-tab-recording" class="live-demo-tabs__tab"
+            data-demo-mode="recording" aria-controls="demo-player-root" aria-selected="false" tabindex="-1">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="m10 9 5 3-5 3V9Z"/></svg>
+            A recording
+          </button>
+        </div>
+
+        <!-- Live demo: microphone -> captions -> translations -> voice (live-demo.js) -->
+        <div id="live-demo-panel" role="tabpanel" aria-labelledby="demo-tab-voice" hidden
+          data-worklet-url="{{ url_for('static', path='js/live-demo-capture.js') }}?v={{ js_version }}">
+          <div class="live-demo" data-phase="idle">
+            <div class="live-demo__top">
+              <span class="live-demo__badge"><span class="live-demo__dot" aria-hidden="true"></span>Live demo</span>
+              <span class="live-demo__meta" id="live-demo-meta">headphones recommended</span>
             </div>
 
-            <!-- Right Visual -->
-            <div class="flex-1 w-full relative max-md:hidden">
-                <div class="relative w-full aspect-[4/3]">
-                    <div class="absolute inset-0 rounded-lg brutal-border brutal-shadow overflow-hidden bg-slate-900">
-                        <img src="https://images.unsplash.com/photo-1541829070764-84a7d30dd3f3?q=80&w=1200&auto=format&fit=crop"
-                            alt="Empty lecture hall with rows of wooden desks and seats" class="w-full h-full object-cover opacity-90">
-                        <div class="absolute inset-0 bg-slate-900 opacity-10"></div>
-                    </div>
-
-                    <!-- Floating Elements -->
-                    <div
-                        class="absolute top-8 right-8 bg-[#2563eb] text-white px-4 py-2 brutal-border brutal-shadow rounded font-bold flex items-center gap-2 animate-bounce">
-                        <span class="w-2 h-2 rounded-full bg-white animate-pulse"></span> LIVE
-                    </div>
-
-                    <!-- Hero audio selector — clicking rows plays the pre-baked demo audio -->
-                    <div
-                        class="absolute bottom-8 left-8 bg-[#ffffff] border-4 border-[#0d0f10] p-5 rounded-lg brutal-shadow w-72 text-[#0d0f10]">
-                        <div class="flex justify-between items-center mb-4">
-                            <span class="text-xs font-bold uppercase tracking-widest text-[#0d0f10]">Audio
-                                Channel</span>
-                            <label class="toggle-cont" title="Play audio" id="hero-audio-toggle">
-                                <input class="toggle-input" type="checkbox" id="hero-audio-toggle-input">
-                                <div class="toggle-label">
-                                    <div class="cont-label-play">
-                                        <span class="label-play"></span>
-                                    </div>
-                                </div>
-                            </label>
-                        </div>
-                        <div class="space-y-2">
-                            <button data-hero-lang="en"
-                                class="hero-lang-row w-full bg-[#2563eb] text-white rounded px-3 py-2 flex items-center justify-between border-[3px] border-[#2563eb]">
-                                <span class="text-sm font-bold">English (Original)</span>
-                                <svg class="hero-check w-4 h-4 text-white" fill="none" stroke="currentColor"
-                                    viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3"
-                                        d="M5 13l4 4L19 7"></path>
-                                </svg>
-                            </button>
-                            <button data-hero-lang="fr"
-                                class="hero-lang-row w-full px-3 py-2 flex items-center justify-between text-[#0d0f10] bg-white border-2 border-[#0d0f10] hover:bg-slate-100 rounded transition-colors">
-                                <span class="text-sm font-bold">French <span
-                                        class="ml-2 bg-[#2563eb] text-white text-[10px] px-1.5 py-0.5 rounded font-extrabold border border-[#0d0f10]">AI</span></span>
-                                <svg class="hero-check w-4 h-4 opacity-0" fill="none" stroke="currentColor"
-                                    viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3"
-                                        d="M5 13l4 4L19 7"></path>
-                                </svg>
-                            </button>
-                            <button data-hero-lang="es"
-                                class="hero-lang-row w-full px-3 py-2 flex items-center justify-between text-[#0d0f10] bg-white border-2 border-[#0d0f10] hover:bg-slate-100 rounded transition-colors">
-                                <span class="text-sm font-bold">Spanish <span
-                                        class="ml-2 bg-[#2563eb] text-white text-[10px] px-1.5 py-0.5 rounded font-extrabold border border-[#0d0f10]">AI</span></span>
-                                <svg class="hero-check w-4 h-4 opacity-0" fill="none" stroke="currentColor"
-                                    viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3"
-                                        d="M5 13l4 4L19 7"></path>
-                                </svg>
-                            </button>
-                        </div>
-                    </div>
-
-                    <div
-                        class="absolute top-12 -left-8 bg-white p-3 rounded-lg brutal-shadow brutal-border flex items-center gap-3 animate-float z-10">
-                        <div class="w-8 h-8 rounded bg-[#0d0f10] flex items-center justify-center text-lg text-white">
-                            🗣️</div>
-                        <div class="pr-3">
-                            <p class="text-sm font-extrabold text-[#0d0f10] flex items-center gap-2">你好 <span
-                                    class="bg-[#2563eb] text-white text-[10px] px-1.5 py-0.5 rounded font-extrabold border border-[#0d0f10]">AI</span>
-                            </p>
-                        </div>
-                    </div>
-                </div>
+            <div class="live-demo__controls">
+              <button type="button" id="live-demo-mic" class="live-demo__mic" aria-pressed="false">
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><path d="M12 18v4"/></svg>
+                <span id="live-demo-mic-label">Start speaking</span>
+              </button>
+              <p class="live-demo__route">
+                <span id="live-demo-from" class="live-demo__route-from">English</span>
+                <span aria-hidden="true" class="live-demo__arrow">&rarr;</span>
+                <span id="live-demo-to">Spanish · French</span>
+              </p>
+              <button type="button" id="live-demo-change" class="live-demo__change"
+                aria-expanded="false" aria-controls="live-demo-settings">
+                <span id="live-demo-change-label">Change</span>
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
             </div>
-        </section>
 
-        <!-- Solutions Section -->
-        <section id="solutions" class="py-24 bg-white relative z-10 border-t-[3px] border-[#0d0f10]">
-            <div class="max-w-7xl mx-auto px-6">
-                <div class="text-center mb-16">
-                    <h2 class="text-4xl md:text-5xl font-extrabold text-[#0d0f10] mb-6">Make Every Event Multilingual
-                    </h2>
-                    <p class="text-[#0d0f10] opacity-80 max-w-3xl mx-auto text-lg leading-relaxed font-bold">
-                        Give every attendee access to real-time captions, translations, and interpretation in their
-                        preferred language.
-                    </p>
-                </div>
-
-                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8">
-                    <!-- Card 1: Human Interpretation -->
-                    <div class="h-80 lg:h-96 w-full"
-                        onclick="if(window.innerWidth < 1024) this.querySelector('.solution-card').classList.toggle('rotate-active')">
-                        <div class="solution-card group">
-                            <div class="solution-card-content">
-                                <!-- Back side -->
-                                <div class="solution-card-back">
-                                    <div class="solution-card-back-content">
-                                        <p class="font-bold leading-snug text-sm">Empower professional interpreters with
-                                            our latency-free virtual booths. Enable seamless handoffs, dedicated chat,
-                                            and intuitive controls designed for human-led events.</p>
-                                        <span
-                                            class="brutal-btn brutal-btn-primary w-full text-sm py-2 px-0 border-2">Explore
-                                            More &rarr;</span>
-                                    </div>
-                                </div>
-
-                                <!-- Front side -->
-                                <div class="solution-card-front">
-                                    <div class="circle circle-1"></div>
-                                    <div class="circle circle-2"></div>
-                                    <img src="https://images.unsplash.com/photo-1540575467063-178a50c2df87?q=80&w=800&auto=format&fit=crop"
-                                        class="img-bg" alt="Audience seated in a dark auditorium, watching a talk">
-                                    <div class="front-content">
-                                        <div class="badge">Professional</div>
-                                        <div class="description">
-                                            <div class="title">
-                                                <p>Human Interpretation</p>
-                                            </div>
-                                            <p class="card-footer">Virtual Booths & Controls</p>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Card 2: AI Speech Translation -->
-                    <div class="h-80 lg:h-96 w-full"
-                        onclick="if(window.innerWidth < 1024) this.querySelector('.solution-card').classList.toggle('rotate-active')">
-                        <div class="solution-card group">
-                            <div class="solution-card-content">
-                                <!-- Back side -->
-                                <div class="solution-card-back">
-                                    <div class="solution-card-back-content">
-                                        <p class="font-bold leading-snug text-sm">Bridge language gaps instantly with
-                                            state-of-the-art neural translation models. Deliver precise, context-aware
-                                            audio streams without the overhead of physical booths.</p>
-                                        <span
-                                            class="brutal-btn brutal-btn-primary w-full text-sm py-2 px-0 border-2">Explore
-                                            More &rarr;</span>
-                                    </div>
-                                </div>
-
-                                <!-- Front side -->
-                                <div class="solution-card-front">
-                                    <div class="circle circle-1"></div>
-                                    <div class="circle circle-2"></div>
-                                    <img src="https://images.unsplash.com/photo-1516321318423-f06f85e504b3?q=80&w=800&auto=format&fit=crop"
-                                        class="img-bg" alt="Two people pointing at a laptop screen">
-                                    <div class="front-content">
-                                        <div class="badge">Automated</div>
-                                        <div class="description">
-                                            <div class="title">
-                                                <p>AI Speech Translation</p>
-                                            </div>
-                                            <p class="card-footer">Neural Machine Models</p>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Card 3: Live Captions & Subtitles -->
-                    <div class="h-80 lg:h-96 w-full"
-                        onclick="if(window.innerWidth < 1024) this.querySelector('.solution-card').classList.toggle('rotate-active')">
-                        <div class="solution-card group">
-                            <div class="solution-card-content">
-                                <!-- Back side -->
-                                <div class="solution-card-back">
-                                    <div class="solution-card-back-content">
-                                        <p class="font-bold leading-snug text-sm">Boost accessibility and comprehension
-                                            with real-time, highly accurate captioning. Generate readable text streams
-                                            dynamically as your speakers deliver their message.</p>
-                                        <span
-                                            class="brutal-btn brutal-btn-primary w-full text-sm py-2 px-0 border-2">Explore
-                                            More &rarr;</span>
-                                    </div>
-                                </div>
-
-                                <!-- Front side -->
-                                <div class="solution-card-front">
-                                    <div class="circle circle-1"></div>
-                                    <div class="circle circle-2"></div>
-                                    <img src="https://images.unsplash.com/photo-1551818255-e6e10975bc17?q=80&w=800&auto=format&fit=crop"
-                                        class="img-bg" alt="Large audience filling a conference hall in front of a stage">
-                                    <div class="front-content">
-                                        <div class="badge">Accessible</div>
-                                        <div class="description">
-                                            <div class="title">
-                                                <p>Live Captions & Subtitles</p>
-                                            </div>
-                                            <p class="card-footer">Real-time Text Streams</p>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Card 4: Media Routing -->
-                    <div class="h-80 lg:h-96 w-full"
-                        onclick="if(window.innerWidth < 1024) this.querySelector('.solution-card').classList.toggle('rotate-active')">
-                        <div class="solution-card group">
-                            <div class="solution-card-content">
-                                <!-- Back side -->
-                                <div class="solution-card-back">
-                                    <div class="solution-card-back-content">
-                                        <p class="font-bold leading-snug text-sm">Leverage our robust WebRTC
-                                            infrastructure to broadcast low-latency audio to thousands of concurrent
-                                            listeners globally. No dedicated apps or complex hardware needed.</p>
-                                        <span
-                                            class="brutal-btn brutal-btn-primary w-full text-sm py-2 px-0 border-2">Explore
-                                            More &rarr;</span>
-                                    </div>
-                                </div>
-
-                                <!-- Front side -->
-                                <div class="solution-card-front">
-                                    <div class="circle circle-1"></div>
-                                    <div class="circle circle-2"></div>
-                                    <img src="https://images.unsplash.com/photo-1598488035139-bdbb2231ce04?q=80&w=800&auto=format&fit=crop"
-                                        class="img-bg" alt="Audio studio with a mixing console, monitors and racks of equipment">
-                                    <div class="front-content">
-                                        <div class="badge">Infrastructure</div>
-                                        <div class="description">
-                                            <div class="title">
-                                                <p>Global Media Routing</p>
-                                            </div>
-                                            <p class="card-footer">Low-Latency WebRTC</p>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
+            <div id="live-demo-settings" class="live-demo__settings" hidden>
+              <div class="live-demo__inline">
+                <label for="live-demo-source" class="live-demo__eyebrow">You speak</label>
+                <select id="live-demo-source" class="live-demo__select live-demo__select--compact"></select>
+              </div>
+              <p class="live-demo__eyebrow" id="live-demo-targets-label">Translate into · up to 3</p>
+              <div id="live-demo-targets" class="live-demo__chips" role="group" aria-labelledby="live-demo-targets-label"></div>
+              <p class="live-demo__eyebrow live-demo__tip">Tip: click a language below to choose what you hear</p>
             </div>
-        </section>
 
-        <!-- Interactive Demo Section -->
-        <section id="interactive-demo" class="py-24 bg-white border-t-[3px] border-[#0d0f10]">
-            <div class="max-w-4xl mx-auto px-6">
-                <div class="text-center mb-10">
-                    <h2 class="text-5xl font-extrabold text-brand-600 mb-6">VoxBento Demo</h2>
-                    <p class="text-slate-600 max-w-3xl mx-auto text-lg leading-relaxed font-medium">
-                        Real-time AI translation isn't something you can fully grasp from a product page — you have to
-                        hear it. Press the mic and talk: your words are captioned, translated and spoken back in
-                        other languages by the models running on our own servers.
-                    </p>
+            <div class="live-demo__fields">
+              <div id="live-demo-script-row" class="live-demo__field">
+                <label for="live-demo-script" class="live-demo__label">Suggested script</label>
+                <select id="live-demo-script" class="live-demo__select"></select>
+              </div>
+              <div class="live-demo__field">
+                <label for="live-demo-names" class="live-demo__label">Names you'll say</label>
+                <div class="live-demo__field-body">
+                  <input id="live-demo-names" type="text" maxlength="240" autocomplete="off"
+                    class="live-demo__input" placeholder="Optional: your event, people, places"
+                    aria-describedby="live-demo-names-hint">
+                  <p id="live-demo-names-hint" class="live-demo__hint">Type names first so VoxBento listens for them and keeps them as they are.</p>
                 </div>
+              </div>
+              <div class="live-demo__field">
+                <span class="live-demo__label" id="live-demo-glossary-label">Glossary</span>
+                <div class="live-demo__field-body">
+                  <div class="live-demo__glossary-form" role="group" aria-labelledby="live-demo-glossary-label" aria-describedby="live-demo-glossary-hint">
+                    <input id="live-demo-term" type="text" maxlength="80" autocomplete="off"
+                      class="live-demo__input" placeholder="Term, e.g. keynote" aria-label="Term">
+                    <select id="live-demo-term-lang" class="live-demo__select live-demo__select--compact" aria-label="Translate it in"></select>
+                    <input id="live-demo-term-translation" type="text" maxlength="80" autocomplete="off"
+                      class="live-demo__input" placeholder="Translation (blank keeps it)" aria-label="Translation">
+                    <button type="button" id="live-demo-term-add" class="live-demo__add">Add</button>
+                  </div>
+                  <ul id="live-demo-glossary-list" class="live-demo__glossary-list" aria-label="Your glossary"></ul>
+                  <p id="live-demo-glossary-hint" class="live-demo__hint">Set how a term is translated, e.g. keynote → French "séance plénière". Glossary terms are highlighted in the captions.</p>
+                  <p id="live-demo-site-glossary" class="live-demo__hint" hidden></p>
+                </div>
+              </div>
+            </div>
 
-                <!-- Demo mode switch; shown by live-demo.js when the live demo is available -->
-                <div id="demo-mode-tabs" class="live-demo-tabs" role="tablist" aria-label="Demo type" hidden>
-                    <button type="button" role="tab" id="demo-tab-voice" class="live-demo-tabs__tab"
-                        data-demo-mode="voice" aria-controls="live-demo-panel" aria-selected="false" tabindex="-1">
-                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><path d="M12 18v4"/></svg>
-                        Your voice
+            <div id="live-demo-read" class="live-demo__read">
+              <span class="live-demo__eyebrow">Read</span>
+              <p id="live-demo-read-line" class="live-demo__read-line"></p>
+              <button type="button" id="live-demo-next" class="live-demo__next">
+                Next
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+              </button>
+            </div>
+
+            <div class="live-demo__rows">
+              <div class="live-demo__row live-demo__row--source">
+                <span class="live-demo__code" id="live-demo-source-code">EN</span>
+                <p class="live-demo__text" id="live-demo-source-text" data-kind="placeholder">your words appear here</p>
+              </div>
+              <div id="live-demo-target-rows"></div>
+            </div>
+
+            <p id="live-demo-status" class="live-demo__status" role="status" aria-live="polite"></p>
+          </div>
+          <p class="live-demo__footnote">It's a live demo on VoxBento's own speech, translation and voice models — press the mic and just talk. Click a language to choose what you hear.</p>
+        </div>
+
+        <!-- Demo player — pre-rendered, JS attaches behaviour only -->
+        <div id="demo-player-root" class="home-demo-player-root" role="tabpanel" aria-labelledby="demo-tab-recording">
+
+          <!-- ===== LOADING STATE ===== -->
+          <!-- Mobile phone loading -->
+          <div id="demo-loading">
+            <div class="home-phone-wrap">
+              <div class="home-phone-bezel">
+                <div class="home-phone-screen--loading demo-phone-screen">
+                  <div class="home-phone-loading-body">
+                    <div class="home-wave-row home-wave-row--loading-phone demo-wave demo-wave--loading-phone">
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                    </div>
+                    <p class="home-phone-loading-text">Generating audio&hellip;</p>
+                  </div>
+                </div>
+                <div class="home-phone-footer">
+                  <span class="home-phone-brand">VoxBento</span>
+                  <p class="home-phone-loading-caption">Generating&hellip;</p>
+                </div>
+              </div>
+            </div>
+            <!-- MacBook loading -->
+            <div class="home-laptop-wrap">
+              <div class="home-laptop-bezel">
+                <div class="home-laptop-screen--loading">
+                  <div class="home-wave-row home-wave-row--loading-laptop demo-wave demo-wave--loading-laptop">
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                    <div class="home-wave-bar"></div>
+                  </div>
+                  <p class="home-laptop-loading-title">Generating demo audio&hellip;</p>
+                  <p class="home-laptop-loading-sub">VoxBento TTS — takes ~30s on first run</p>
+                </div>
+                <div class="home-laptop-caption-bar">
+                  <span class="home-laptop-brand">VoxBento</span>
+                  <div class="home-laptop-divider"></div>
+                  <p class="home-laptop-loading-caption">Generating audio in English, French, Spanish &amp; German&hellip;</p>
+                </div>
+              </div>
+              <div class="home-laptop-hinge"></div>
+              <div class="home-laptop-base">
+                <div class="home-laptop-base-top">
+                  <div class="home-laptop-base-notch"></div>
+                </div>
+                <div class="home-laptop-base-bottom"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ===== ACTUAL PLAYER (hidden until audio ready) ===== -->
+
+          <!-- Mobile phone player -->
+          <div id="demo-player" class="hidden">
+            <div class="home-phone-wrap home-phone-wrap--interactive">
+              <div class="home-phone-bezel">
+                <div class="home-phone-notch">
+                  <div class="home-phone-speaker"></div>
+                </div>
+                <div class="home-phone-screen--player demo-phone-screen">
+                  <img src="https://images.unsplash.com/photo-1540575467063-178a50c2df87?q=80&w=800&auto=format&fit=crop"
+                    class="home-phone-bg-img" alt="">
+                  <div class="home-demo-live-wrap">
+                    <span class="home-demo-live-badge--sm">
+                      <span class="home-demo-live-dot--sm"></span> LIVE
+                    </span>
+                  </div>
+                  <div id="demo-waveform-mobile" class="home-demo-waveform-overlay">
+                    <div class="home-wave-row home-wave-row--phone demo-wave demo-wave--phone">
+                      <div class="home-wave-bar--thin"></div>
+                      <div class="home-wave-bar--thin"></div>
+                      <div class="home-wave-bar--thin"></div>
+                      <div class="home-wave-bar--thin"></div>
+                      <div class="home-wave-bar--thin"></div>
+                    </div>
+                  </div>
+                  <div class="home-phone-spacer"></div>
+                  <div class="home-phone-controls">
+                    <div class="home-phone-controls-row">
+                      <button id="demo-play-btn-mobile" class="home-demo-play-btn--mobile" aria-label="Play">
+                        <svg id="demo-play-icon-mobile" class="home-demo-play-icon--sm home-demo-play-icon--offset"
+                          fill="currentColor" viewBox="0 0 24 24">
+                          <path d="M8 5v14l11-7z" />
+                        </svg>
+                        <svg id="demo-pause-icon-mobile" class="home-demo-play-icon--sm hidden"
+                          fill="currentColor" viewBox="0 0 24 24">
+                          <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
+                        </svg>
+                      </button>
+                      <div class="home-demo-lang-group--mobile">
+                        <button data-demo-lang="en" class="demo-lang-btn demo-lang-btn--sm is-active">EN</button>
+                        <button data-demo-lang="fr" class="demo-lang-btn demo-lang-btn--sm">FR</button>
+                        <button data-demo-lang="es" class="demo-lang-btn demo-lang-btn--sm">ES</button>
+                        <button data-demo-lang="de" class="demo-lang-btn demo-lang-btn--sm">DE</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="home-phone-footer">
+                  <span class="home-phone-brand">VoxBento</span>
+                  <p id="demo-caption-mobile" class="home-phone-caption">VoxBento translating live&hellip;</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- MacBook desktop player -->
+            <div class="home-laptop-wrap home-laptop-wrap--interactive">
+              <div class="home-laptop-bezel home-laptop-bezel--player">
+                <div class="home-laptop-notch">
+                  <div class="home-laptop-camera">
+                    <div class="home-laptop-camera-lens"></div>
+                  </div>
+                  <div class="home-laptop-camera-led"></div>
+                </div>
+                <!-- Screen -->
+                <div class="home-laptop-screen--player">
+                  <img src="https://images.unsplash.com/photo-1540575467063-178a50c2df87?q=80&w=1200&auto=format&fit=crop"
+                    class="home-laptop-bg-img" alt="">
+                  <!-- Waveform -->
+                  <div id="demo-waveform" class="home-demo-waveform-overlay">
+                    <div class="home-wave-row home-wave-row--laptop demo-wave demo-wave--laptop">
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                      <div class="home-wave-bar"></div>
+                    </div>
+                  </div>
+                  <!-- LIVE badge -->
+                  <div class="home-demo-live-wrap">
+                    <span class="home-demo-live-badge--lg">
+                      <span class="home-demo-live-dot--lg"></span> LIVE DEMO
+                    </span>
+                  </div>
+                  <!-- Controls -->
+                  <div class="home-laptop-controls">
+                    <button id="demo-play-btn" class="home-demo-play-btn--desktop" aria-label="Play">
+                      <svg id="demo-play-icon" class="home-demo-play-icon--lg home-demo-play-icon--offset"
+                        fill="currentColor" viewBox="0 0 24 24">
+                        <path d="M8 5v14l11-7z" />
+                      </svg>
+                      <svg id="demo-pause-icon" class="home-demo-play-icon--lg hidden"
+                        fill="currentColor" viewBox="0 0 24 24">
+                        <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
+                      </svg>
                     </button>
-                    <button type="button" role="tab" id="demo-tab-recording" class="live-demo-tabs__tab"
-                        data-demo-mode="recording" aria-controls="demo-player-root" aria-selected="false" tabindex="-1">
-                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="m10 9 5 3-5 3V9Z"/></svg>
-                        A recording
-                    </button>
-                </div>
-
-                <!-- Live demo: microphone -> captions -> translations -> voice (live-demo.js) -->
-                <div id="live-demo-panel" role="tabpanel" aria-labelledby="demo-tab-voice" hidden
-                    data-worklet-url="{{ url_for('static', path='js/live-demo-capture.js') }}?v={{ js_version }}">
-                    <div class="live-demo" data-phase="idle">
-                        <div class="live-demo__top">
-                            <span class="live-demo__badge"><span class="live-demo__dot" aria-hidden="true"></span>Live demo</span>
-                            <span class="live-demo__meta" id="live-demo-meta">headphones recommended</span>
-                        </div>
-
-                        <div class="live-demo__controls">
-                            <button type="button" id="live-demo-mic" class="live-demo__mic" aria-pressed="false">
-                                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><path d="M12 18v4"/></svg>
-                                <span id="live-demo-mic-label">Start speaking</span>
-                            </button>
-                            <p class="live-demo__route">
-                                <span id="live-demo-from" class="live-demo__route-from">English</span>
-                                <span aria-hidden="true" class="live-demo__arrow">&rarr;</span>
-                                <span id="live-demo-to">Spanish · French</span>
-                            </p>
-                            <button type="button" id="live-demo-change" class="live-demo__change"
-                                aria-expanded="false" aria-controls="live-demo-settings">
-                                <span id="live-demo-change-label">Change</span>
-                                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-                            </button>
-                        </div>
-
-                        <div id="live-demo-settings" class="live-demo__settings" hidden>
-                            <div class="live-demo__inline">
-                                <label for="live-demo-source" class="live-demo__eyebrow">You speak</label>
-                                <select id="live-demo-source" class="live-demo__select live-demo__select--compact"></select>
-                            </div>
-                            <p class="live-demo__eyebrow" id="live-demo-targets-label">Translate into · up to 3</p>
-                            <div id="live-demo-targets" class="live-demo__chips" role="group" aria-labelledby="live-demo-targets-label"></div>
-                            <p class="live-demo__eyebrow live-demo__tip">Tip: click a language below to choose what you hear</p>
-                        </div>
-
-                        <div class="live-demo__fields">
-                            <div id="live-demo-script-row" class="live-demo__field">
-                                <label for="live-demo-script" class="live-demo__label">Suggested script</label>
-                                <select id="live-demo-script" class="live-demo__select"></select>
-                            </div>
-                            <div class="live-demo__field">
-                                <label for="live-demo-names" class="live-demo__label">Names you'll say</label>
-                                <div class="live-demo__field-body">
-                                    <input id="live-demo-names" type="text" maxlength="240" autocomplete="off"
-                                        class="live-demo__input" placeholder="Optional: your event, people, places"
-                                        aria-describedby="live-demo-names-hint">
-                                    <p id="live-demo-names-hint" class="live-demo__hint">Type names first so VoxBento listens for them and keeps them as they are.</p>
-                                </div>
-                            </div>
-                            <div class="live-demo__field">
-                                <span class="live-demo__label" id="live-demo-glossary-label">Glossary</span>
-                                <div class="live-demo__field-body">
-                                    <div class="live-demo__glossary-form" role="group" aria-labelledby="live-demo-glossary-label" aria-describedby="live-demo-glossary-hint">
-                                        <input id="live-demo-term" type="text" maxlength="80" autocomplete="off"
-                                            class="live-demo__input" placeholder="Term, e.g. keynote" aria-label="Term">
-                                        <select id="live-demo-term-lang" class="live-demo__select live-demo__select--compact" aria-label="Translate it in"></select>
-                                        <input id="live-demo-term-translation" type="text" maxlength="80" autocomplete="off"
-                                            class="live-demo__input" placeholder="Translation (blank keeps it)" aria-label="Translation">
-                                        <button type="button" id="live-demo-term-add" class="live-demo__add">Add</button>
-                                    </div>
-                                    <ul id="live-demo-glossary-list" class="live-demo__glossary-list" aria-label="Your glossary"></ul>
-                                    <p id="live-demo-glossary-hint" class="live-demo__hint">Set how a term is translated, e.g. keynote → French "séance plénière". Glossary terms are highlighted in the captions.</p>
-                                    <p id="live-demo-site-glossary" class="live-demo__hint" hidden></p>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div id="live-demo-read" class="live-demo__read">
-                            <span class="live-demo__eyebrow">Read</span>
-                            <p id="live-demo-read-line" class="live-demo__read-line"></p>
-                            <button type="button" id="live-demo-next" class="live-demo__next">
-                                Next
-                                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
-                            </button>
-                        </div>
-
-                        <div class="live-demo__rows">
-                            <div class="live-demo__row live-demo__row--source">
-                                <span class="live-demo__code" id="live-demo-source-code">EN</span>
-                                <p class="live-demo__text" id="live-demo-source-text" data-kind="placeholder">your words appear here</p>
-                            </div>
-                            <div id="live-demo-target-rows"></div>
-                        </div>
-
-                        <p id="live-demo-status" class="live-demo__status" role="status" aria-live="polite"></p>
+                    <div class="home-demo-lang-group--desktop">
+                      <button data-demo-lang="en" class="demo-lang-btn is-active">English</button>
+                      <button data-demo-lang="fr" class="demo-lang-btn">French</button>
+                      <button data-demo-lang="es" class="demo-lang-btn">Spanish</button>
+                      <button data-demo-lang="de" class="demo-lang-btn">German</button>
                     </div>
-                    <p class="live-demo__footnote">It's a live demo on VoxBento's own speech, translation and voice models — press the mic and just talk. Click a language to choose what you hear.</p>
+                  </div>
                 </div>
-
-                <!-- Demo player — pre-rendered, JS attaches behaviour only -->
-                <div id="demo-player-root" class="w-full" role="tabpanel" aria-labelledby="demo-tab-recording">
-
-                    <!-- ===== LOADING STATE ===== -->
-                    <!-- Mobile phone loading -->
-                    <div id="demo-loading" class="">
-                        <div class="md:hidden relative mx-auto w-full max-w-[280px] sm:max-w-[320px]">
-                            <div
-                                class="bg-slate-900 rounded-[2.5rem] p-2 shadow-2xl border-[8px] border-slate-800 flex flex-col">
-                                <div class="bg-slate-800 w-full rounded-[1.5rem] overflow-hidden demo-phone-screen">
-                                    <div class="w-full h-full flex flex-col items-center justify-center gap-3">
-                                        <div class="flex items-end gap-1 h-8 demo-wave demo-wave--loading-phone">
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                        </div>
-                                        <p class="text-white/50 text-xs font-medium px-4 text-center">Generating
-                                            audio&hellip;</p>
-                                    </div>
-                                </div>
-                                <div class="bg-white p-3 rounded-[1rem] flex items-center justify-center gap-2 mt-2">
-                                    <span class="text-lg font-black tracking-tight text-[#0d0f10]">VoxBento</span>
-                                    <p class="text-xs font-bold text-slate-500">Generating&hellip;</p>
-                                </div>
-                            </div>
-                        </div>
-                        <!-- MacBook loading -->
-                        <div class="max-md:hidden relative mx-auto w-full max-w-4xl mt-16">
-                            <div
-                                class="bg-black rounded-[1.5rem] p-3 pb-4 shadow-2xl ring-1 ring-white/20 flex flex-col">
-                                <div
-                                    class="bg-slate-800 w-full aspect-video rounded-xl flex flex-col items-center justify-center gap-4">
-                                    <div class="flex items-end gap-1 h-10 demo-wave demo-wave--loading-laptop">
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                        <div class="w-1.5 bg-brand-500 rounded-full">
-                                        </div>
-                                    </div>
-                                    <p class="text-white/60 text-sm font-medium">Generating demo audio&hellip;</p>
-                                    <p class="text-white/30 text-xs">VoxBento TTS — takes ~30s on first run</p>
-                                </div>
-                                <div class="bg-white p-4 rounded-[0.5rem] flex items-center gap-4 mt-2">
-                                    <span class="text-xl font-black tracking-tight text-[#0d0f10]">VoxBento</span>
-                                    <div class="w-px h-6 bg-slate-200"></div>
-                                    <p class="text-sm font-bold text-slate-500">Generating audio in English, French,
-                                        Spanish &amp; German&hellip;</p>
-                                </div>
-                            </div>
-                            <div class="w-full h-1"></div>
-                            <div class="relative z-20 w-[104%] -ml-[2%]">
-                                <div
-                                    class="bg-gradient-to-b from-[#e5e7eb] to-[#d1d5db] h-3.5 rounded-t-md w-full shadow-[inset_0_1px_1px_rgba(255,255,255,0.8)] border-b border-[#9ca3af] relative">
-                                    <div
-                                        class="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-1.5 bg-gradient-to-b from-[#d1d5db] to-[#9ca3af] rounded-b-lg">
-                                    </div>
-                                </div>
-                                <div
-                                    class="bg-gradient-to-b from-[#9ca3af] to-[#4b5563] h-2 rounded-b-2xl w-full shadow-[0_20px_40px_rgba(0,0,0,0.5)]">
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- ===== ACTUAL PLAYER (hidden until audio ready) ===== -->
-
-                    <!-- Mobile phone player -->
-                    <div id="demo-player" class="hidden">
-                        <div
-                            class="md:hidden relative mx-auto w-full max-w-[280px] sm:max-w-[320px] hover:scale-[1.02] transition-transform duration-500 group/mockup">
-                            <div
-                                class="bg-slate-900 rounded-[2.5rem] p-2 shadow-2xl relative border-[8px] border-slate-800 flex flex-col">
-                                <div
-                                    class="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-6 bg-slate-800 rounded-b-xl z-20 flex justify-center items-end pb-1.5">
-                                    <div class="w-12 h-1 bg-slate-900 rounded-full"></div>
-                                </div>
-                                <div class="bg-black w-full rounded-[1.5rem] relative overflow-hidden flex flex-col border border-white/5 demo-phone-screen">
-                                    <img src="https://images.unsplash.com/photo-1540575467063-178a50c2df87?q=80&w=800&auto=format&fit=crop"
-                                        class="absolute inset-0 w-full h-full object-cover opacity-30" alt="">
-                                    <div class="absolute top-4 left-4 z-20">
-                                        <span
-                                            class="bg-red-600 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase tracking-widest flex items-center gap-1">
-                                            <span class="w-1 h-1 bg-white rounded-full animate-pulse"></span> LIVE
-                                        </span>
-                                    </div>
-                                    <div id="demo-waveform-mobile"
-                                        class="absolute inset-0 flex items-center justify-center z-10 pointer-events-none opacity-0 transition-opacity duration-500">
-                                        <div class="flex items-end gap-1 h-8 demo-wave demo-wave--phone">
-                                            <div class="w-1 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1 bg-brand-500 rounded-full">
-                                            </div>
-                                        </div>
-                                    </div>
-                                    <div class="flex-1"></div>
-                                    <div
-                                        class="relative z-10 bg-gradient-to-t from-black/95 via-black/80 to-transparent p-3 w-full">
-                                        <div class="flex items-center justify-between gap-2">
-                                            <button id="demo-play-btn-mobile"
-                                                class="w-9 h-9 bg-brand-600 text-white rounded-full flex items-center justify-center shadow-lg flex-shrink-0"
-                                                aria-label="Play">
-                                                <svg id="demo-play-icon-mobile" class="w-4 h-4 ml-0.5"
-                                                    fill="currentColor" viewBox="0 0 24 24">
-                                                    <path d="M8 5v14l11-7z" />
-                                                </svg>
-                                                <svg id="demo-pause-icon-mobile" class="w-4 h-4 hidden"
-                                                    fill="currentColor" viewBox="0 0 24 24">
-                                                    <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
-                                                </svg>
-                                            </button>
-                                            <div class="flex items-center gap-1.5 flex-wrap justify-end">
-                                                <button data-demo-lang="en"
-                                                    class="demo-lang-btn bg-brand-600 border border-brand-500 text-white text-[10px] font-bold px-2 py-1 rounded-full transition-all">EN</button>
-                                                <button data-demo-lang="fr"
-                                                    class="demo-lang-btn border border-white/20 text-white/60 text-[10px] font-bold px-2 py-1 rounded-full bg-white/5 transition-all">FR</button>
-                                                <button data-demo-lang="es"
-                                                    class="demo-lang-btn border border-white/20 text-white/60 text-[10px] font-bold px-2 py-1 rounded-full bg-white/5 transition-all">ES</button>
-                                                <button data-demo-lang="de"
-                                                    class="demo-lang-btn border border-white/20 text-white/60 text-[10px] font-bold px-2 py-1 rounded-full bg-white/5 transition-all">DE</button>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="bg-white p-3 rounded-[1rem] flex items-center justify-center gap-2 mt-2">
-                                    <span class="text-lg font-black tracking-tight text-[#0d0f10]">VoxBento</span>
-                                    <p id="demo-caption-mobile" class="text-xs font-bold text-slate-500 truncate">
-                                        VoxBento translating live&hellip;</p>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- MacBook desktop player -->
-                        <div
-                            class="max-md:hidden relative mx-auto w-full max-w-4xl hover:scale-[1.02] transition-transform duration-500 group/mockup mt-16">
-                            <div
-                                class="bg-black rounded-[1.5rem] p-3 pb-4 shadow-2xl relative ring-1 ring-white/20 shadow-[0_0_50px_rgba(0,0,0,0.25)] flex flex-col">
-                                <div
-                                    class="absolute top-0 left-1/2 -translate-x-1/2 w-36 h-7 bg-black rounded-b-[1rem] z-20 flex justify-center items-center gap-3">
-                                    <div
-                                        class="w-2 h-2 rounded-full bg-[#1a1a24] shadow-inner border border-[#2a2a35] flex items-center justify-center">
-                                        <div class="w-0.5 h-0.5 rounded-full bg-blue-900/50"></div>
-                                    </div>
-                                    <div
-                                        class="w-1 h-1 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.8)]">
-                                    </div>
-                                </div>
-                                <!-- Screen -->
-                                <div
-                                    class="bg-black w-full aspect-video rounded-xl relative overflow-hidden border border-white/5">
-                                    <img src="https://images.unsplash.com/photo-1540575467063-178a50c2df87?q=80&w=1200&auto=format&fit=crop"
-                                        class="absolute inset-0 w-full h-full object-cover opacity-35 group-hover/mockup:scale-105 transition-transform duration-1000"
-                                        alt="">
-                                    <!-- Waveform -->
-                                    <div id="demo-waveform"
-                                        class="absolute inset-0 flex items-center justify-center z-10 pointer-events-none opacity-0 transition-opacity duration-500">
-                                        <div class="flex items-end gap-1 h-12 demo-wave demo-wave--laptop">
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                            <div class="w-1.5 bg-brand-500 rounded-full">
-                                            </div>
-                                        </div>
-                                    </div>
-                                    <!-- LIVE badge -->
-                                    <div class="absolute top-4 left-4 z-20">
-                                        <span
-                                            class="bg-red-600 text-white text-[11px] font-extrabold px-3 py-1 rounded-full uppercase tracking-widest flex items-center gap-1.5">
-                                            <span class="w-1.5 h-1.5 bg-white rounded-full animate-pulse"></span> LIVE
-                                            DEMO
-                                        </span>
-                                    </div>
-                                    <!-- Controls -->
-                                    <div
-                                        class="absolute bottom-0 left-0 right-0 z-20 bg-gradient-to-t from-black/95 via-black/80 to-transparent p-6 pt-16 flex items-end justify-between gap-4">
-                                        <button id="demo-play-btn"
-                                            class="w-12 h-12 bg-brand-600 hover:bg-brand-500 text-white rounded-full flex items-center justify-center shadow-lg transition-colors flex-shrink-0"
-                                            aria-label="Play">
-                                            <svg id="demo-play-icon" class="w-5 h-5 ml-0.5" fill="currentColor"
-                                                viewBox="0 0 24 24">
-                                                <path d="M8 5v14l11-7z" />
-                                            </svg>
-                                            <svg id="demo-pause-icon" class="w-5 h-5 hidden" fill="currentColor"
-                                                viewBox="0 0 24 24">
-                                                <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
-                                            </svg>
-                                        </button>
-                                        <div class="flex items-center gap-2 flex-wrap justify-end">
-                                            <button data-demo-lang="en"
-                                                class="demo-lang-btn bg-brand-600 border border-brand-500 text-white text-xs font-bold px-3 py-1.5 rounded-full shadow-lg transition-all">English</button>
-                                            <button data-demo-lang="fr"
-                                                class="demo-lang-btn border border-white/20 text-white/60 hover:text-white hover:border-white/50 bg-white/5 text-xs font-bold px-3 py-1.5 rounded-full transition-all">French</button>
-                                            <button data-demo-lang="es"
-                                                class="demo-lang-btn border border-white/20 text-white/60 hover:text-white hover:border-white/50 bg-white/5 text-xs font-bold px-3 py-1.5 rounded-full transition-all">Spanish</button>
-                                            <button data-demo-lang="de"
-                                                class="demo-lang-btn border border-white/20 text-white/60 hover:text-white hover:border-white/50 bg-white/5 text-xs font-bold px-3 py-1.5 rounded-full transition-all">German</button>
-                                        </div>
-                                    </div>
-                                </div>
-                                <!-- Caption / subtitle bar (inside bezel) -->
-                                <div class="bg-white p-4 rounded-[0.5rem] flex items-center gap-4 mt-2">
-                                    <span
-                                        class="text-xl font-black tracking-tight text-[#0d0f10] flex-shrink-0">VoxBento</span>
-                                    <div class="w-px h-6 bg-slate-200 flex-shrink-0"></div>
-                                    <p id="demo-caption" class="text-sm font-bold text-slate-600 flex-1 truncate">Press
-                                        play to hear VoxBento translate live&hellip;</p>
-                                </div>
-                            </div>
-                            <!-- Hinge -->
-                            <div class="w-full h-1"></div>
-                            <!-- Base -->
-                            <div class="relative z-20 w-[104%] -ml-[2%]">
-                                <div
-                                    class="bg-gradient-to-b from-[#e5e7eb] to-[#d1d5db] h-3.5 rounded-t-md w-full relative shadow-[inset_0_1px_1px_rgba(255,255,255,0.8)] border-b border-[#9ca3af]">
-                                    <div
-                                        class="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-1.5 bg-gradient-to-b from-[#d1d5db] to-[#9ca3af] rounded-b-lg shadow-[inset_0_1px_2px_rgba(0,0,0,0.15)]">
-                                    </div>
-                                </div>
-                                <div
-                                    class="bg-gradient-to-b from-[#9ca3af] to-[#4b5563] h-2 rounded-b-2xl w-full shadow-[0_20px_40px_rgba(0,0,0,0.5)]">
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
+                <!-- Caption / subtitle bar (inside bezel) -->
+                <div class="home-laptop-caption-bar">
+                  <span class="home-laptop-brand">VoxBento</span>
+                  <div class="home-laptop-divider"></div>
+                  <p id="demo-caption" class="home-laptop-caption">Press play to hear VoxBento translate live&hellip;</p>
                 </div>
+              </div>
+              <!-- Hinge -->
+              <div class="home-laptop-hinge"></div>
+              <!-- Base -->
+              <div class="home-laptop-base">
+                <div class="home-laptop-base-top">
+                  <div class="home-laptop-base-notch"></div>
+                </div>
+                <div class="home-laptop-base-bottom"></div>
+              </div>
             </div>
-        </section>
+          </div>
 
-        <!-- Open Source Highlight -->
-        <section id="open-source" class="py-24 bg-white border-t-[3px] border-[#0d0f10]">
-            <div class="max-w-7xl mx-auto px-6 flex flex-col md:flex-row items-center gap-16">
-                <div class="flex-1 space-y-8">
-                    <h2 class="text-4xl md:text-5xl font-extrabold text-[#0d0f10]">Proudly Open Source</h2>
-                    <p class="text-[#0d0f10] opacity-80 text-xl leading-relaxed font-bold">
-                        VoxBento is built on transparent, community-driven principles. Host it on your own
-                        infrastructure for maximum privacy, or integrate it with your existing tools via our open APIs.
-                    </p>
-                    <div class="flex gap-4 pt-4">
-                        <a href="https://github.com/fossasia/voxbento" target="_blank" rel="noopener noreferrer"
-                            class="brutal-btn bg-[#0d0f10] text-white hover:bg-slate-800 flex items-center gap-3">
-                            <svg class="w-6 h-6" fill="currentColor" viewBox="0 0 24 24">
-                                <path
-                                    d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.865 8.166 6.839 9.489.5.092.682-.217.682-.482 0-.237-.008-.866-.013-1.7-2.782.603-3.369-1.34-3.369-1.34-.454-1.156-1.11-1.463-1.11-1.463-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.831.092-.646.35-1.086.636-1.336-2.22-.253-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.647 0 0 .84-.269 2.75 1.025A9.578 9.578 0 0112 6.836c.85.004 1.705.114 2.504.336 1.909-1.294 2.747-1.025 2.747-1.025.546 1.377.203 2.394.1 2.647.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.743 0 .267.18.578.688.48C19.138 20.161 22 16.416 22 12c0-5.523-4.477-10-10-10z" />
-                            </svg>
-                            View on GitHub
-                        </a>
-                    </div>
-                </div>
-                <div class="flex-1 w-full relative max-md:hidden">
-                    <!-- GitHub style contribution graph mockup -->
-                    <div
-                        class="bg-white brutal-border rounded-lg p-8 brutal-shadow transform rotate-3 hover:rotate-0 transition-transform duration-500">
-                        <div class="flex gap-2 flex-wrap">
-                            <!-- Generate some randomish colored blocks for the mockup -->
-                            <div class="w-4 h-4 bg-green-200 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-400 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-slate-100 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-500 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-slate-100 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-300 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-600 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-slate-100 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-400 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-slate-100 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-200 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-500 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-slate-100 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-400 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-slate-100 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-700 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-200 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-400 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-slate-100 border border-[#0d0f10] rounded-sm"></div>
-                            <div class="w-4 h-4 bg-green-500 border border-[#0d0f10] rounded-sm"></div>
-                        </div>
-                        <p class="text-sm font-extrabold text-[#0d0f10] mt-6 text-right">2,412 contributions in the last
-                            year</p>
-                    </div>
-                </div>
-            </div>
-        </section>
-
-        <!-- Final CTA -->
-        <section class="bg-[#2563eb] py-32 text-center text-white px-6 border-y-[3px] border-[#0d0f10]">
-            <h2 class="text-5xl md:text-6xl font-extrabold mb-8 leading-tight text-white">Break Language Barriers<br>at
-                Your Next Event</h2>
-            <p class="text-white opacity-90 text-xl mb-12 max-w-2xl mx-auto font-bold">Launch multilingual events in
-                minutes with VoxBento. No complex setups, no hardware.</p>
-            <div class="flex flex-col sm:flex-row justify-center gap-6">
-                <a href="{% if current_user %}{{ management_home }}{% else %}/register{% endif %}"
-                    class="brutal-btn bg-white text-[#0d0f10] hover:bg-slate-100 w-full sm:w-auto text-lg py-5 px-10">Get
-                    Started Now</a>
-            </div>
-        </section>
-
-    </main>
-
-    <!-- Unified Footer -->
-    <footer class="bg-[#eef2f6] border-t-[3px] border-[#0d0f10] py-16 text-[#0d0f10] relative z-10 font-bold">
-        <div class="max-w-7xl mx-auto px-6 sm:px-8 lg:px-12">
-            <div class="grid grid-cols-2 md:grid-cols-5 gap-8 lg:gap-12">
-                <div class="col-span-2 md:col-span-1">
-                    <a href="/" class="flex items-center gap-2 mb-6">
-                        <span class="text-2xl font-black tracking-tight text-[#0d0f10]">VoxBento</span>
-                    </a>
-                    <p class="text-sm mb-6 opacity-80">Production-grade browser-first interpretation console for live
-                        events.</p>
-                    <div class="flex gap-4">
-                        <a href="https://github.com/fossasia/voxbento"
-                            class="text-[#0d0f10] hover:text-[#2563eb] transition-colors">
-                            <span class="sr-only">GitHub</span>
-                            <svg class="h-6 w-6" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                                <path fill-rule="evenodd"
-                                    d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"
-                                    clip-rule="evenodd" />
-                            </svg>
-                        </a>
-                    </div>
-                </div>
-                <div>
-                    <h3 class="text-[#0d0f10] font-extrabold mb-4 text-sm uppercase tracking-wider">Product</h3>
-                    <ul class="space-y-3 text-sm opacity-80">
-                        <li><a href="/local"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2 flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>VoxBento Local (Desktop)</a>
-                        </li>
-                        <li><a href="#solutions"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Solutions</a>
-                        </li>
-                        <li><a href="#interactive-demo"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Interactive
-                                Demo</a></li>
-                        <li><a href="https://docs.voxbento.com"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Documentation</a>
-                        </li>
-                        <li><a href="/login"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Sign
-                                in</a></li>
-                    </ul>
-                </div>
-                <div>
-                    <h3 class="text-[#0d0f10] font-extrabold mb-4 text-sm uppercase tracking-wider">Research</h3>
-                    <ul class="space-y-3 text-sm opacity-80">
-                        <li><a href="/research"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Research
-                                Home</a></li>
-                        <li><a href="/research/streaming-stt-architecture"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">STT
-                                Architecture</a></li>
-                        <li><a href="/research/webrtc-vs-rtmp-vs-hls"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">WebRTC
-                                Latency</a></li>
-                        <li><a href="/research/stt-comparison"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">STT
-                                Comparison</a></li>
-                    </ul>
-                </div>
-                <div>
-                    <h3 class="text-[#0d0f10] font-extrabold mb-4 text-sm uppercase tracking-wider">Benchmarks</h3>
-                    <ul class="space-y-3 text-sm opacity-80">
-                        <li><a href="/research/whisper-benchmark"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Whisper
-                                RTF</a></li>
-                        <li><a href="/research/real-time-audio-latency"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Audio
-                                Latency</a></li>
-                        <li><a href="/research/speech-ai-statistics"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Speech
-                                AI Stats</a></li>
-                        <li><a href="/research/speech-ai-glossary"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Glossary</a>
-                        </li>
-                    </ul>
-                </div>
-                <div>
-                    <h3 class="text-[#0d0f10] font-extrabold mb-4 text-sm uppercase tracking-wider">Developers</h3>
-                    <ul class="space-y-3 text-sm opacity-80">
-                        <li><a href="/llms.txt"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">LLM
-                                Context</a></li>
-                        <li><a href="/llms-full.txt"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Full
-                                LLM Index</a></li>
-                        <li><a href="/sitemap.xml"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Sitemap</a>
-                        </li>
-                        <li><a href="https://github.com/fossasia/voxbento"
-                                class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">GitHub</a>
-                        </li>
-                    </ul>
-                </div>
-            </div>
-            <div
-                class="mt-16 pt-8 border-t-2 border-[#0d0f10] text-sm text-[#0d0f10] opacity-80 flex flex-col md:flex-row justify-between items-center gap-4">
-                <p>&copy; 2026 VoxBento. Open Source software by FOSSASIA.</p>
-                <div class="flex gap-6">
-                    <a href="https://voxbento.com/privacy"
-                        class="hover:text-[#2563eb] transition-colors underline decoration-2 underline-offset-2">Privacy
-                        Policy</a>
-                </div>
-            </div>
         </div>
-    </footer>
-    <script type="module" src="{{ url_for('static', path='js/home.js') }}?v={{ js_version }}"></script>
-    <script type="module" src="{{ url_for('static', path='js/demo-player.js') }}?v={{ js_version }}"></script>
-    <script type="module" src="{{ url_for('static', path='js/live-demo.js') }}?v={{ js_version }}"></script>
-    <script type="module" src="{{ url_for('static', path='js/demo-modal.js') }}?v={{ js_version }}"></script>
+      </div>
+    </section>
 
-    {% include "_demo_modal.html" %}
-    {% include "_auth_sync.html" %}
+    <!-- Open Source Highlight -->
+    <section id="open-source" class="home-open-source">
+      <div class="home-open-source-inner">
+        <div class="home-open-source-copy">
+          <h2 class="home-open-source-title">Proudly Open Source</h2>
+          <p class="home-open-source-desc">
+            VoxBento is built on transparent, community-driven principles. Host it on your own
+            infrastructure for maximum privacy, or integrate it with your existing tools via our open APIs.
+          </p>
+          <div class="home-open-source-actions">
+            <a href="https://github.com/fossasia/voxbento" target="_blank" rel="noopener noreferrer"
+              class="brutal-btn home-github-btn">
+              <svg class="home-github-icon" fill="currentColor" viewBox="0 0 24 24">
+                <path
+                  d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.865 8.166 6.839 9.489.5.092.682-.217.682-.482 0-.237-.008-.866-.013-1.7-2.782.603-3.369-1.34-3.369-1.34-.454-1.156-1.11-1.463-1.11-1.463-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.831.092-.646.35-1.086.636-1.336-2.22-.253-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.647 0 0 .84-.269 2.75 1.025A9.578 9.578 0 0112 6.836c.85.004 1.705.114 2.504.336 1.909-1.294 2.747-1.025 2.747-1.025.546 1.377.203 2.394.1 2.647.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.743 0 .267.18.578.688.48C19.138 20.161 22 16.416 22 12c0-5.523-4.477-10-10-10z" />
+              </svg>
+              View on GitHub
+            </a>
+          </div>
+        </div>
+        <div class="home-open-source-visual">
+          <!-- GitHub style contribution graph mockup -->
+          <div class="home-contrib-card brutal-border brutal-shadow">
+            <div class="home-contrib-grid">
+              <div class="home-contrib-cell home-contrib-cell--1"></div>
+              <div class="home-contrib-cell home-contrib-cell--3"></div>
+              <div class="home-contrib-cell home-contrib-cell--0"></div>
+              <div class="home-contrib-cell home-contrib-cell--4"></div>
+              <div class="home-contrib-cell home-contrib-cell--0"></div>
+              <div class="home-contrib-cell home-contrib-cell--2"></div>
+              <div class="home-contrib-cell home-contrib-cell--5"></div>
+              <div class="home-contrib-cell home-contrib-cell--0"></div>
+              <div class="home-contrib-cell home-contrib-cell--3"></div>
+              <div class="home-contrib-cell home-contrib-cell--0"></div>
+              <div class="home-contrib-cell home-contrib-cell--1"></div>
+              <div class="home-contrib-cell home-contrib-cell--4"></div>
+              <div class="home-contrib-cell home-contrib-cell--0"></div>
+              <div class="home-contrib-cell home-contrib-cell--3"></div>
+              <div class="home-contrib-cell home-contrib-cell--0"></div>
+              <div class="home-contrib-cell home-contrib-cell--6"></div>
+              <div class="home-contrib-cell home-contrib-cell--1"></div>
+              <div class="home-contrib-cell home-contrib-cell--3"></div>
+              <div class="home-contrib-cell home-contrib-cell--0"></div>
+              <div class="home-contrib-cell home-contrib-cell--4"></div>
+            </div>
+            <p class="home-contrib-caption">2,412 contributions in the last year</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Final CTA -->
+    <section class="home-cta">
+      <h2 class="home-cta-title">Break Language Barriers<br>at Your Next Event</h2>
+      <p class="home-cta-subtitle">Launch multilingual events in minutes with VoxBento. No complex setups, no hardware.</p>
+      <div class="home-cta-actions">
+        <a href="{% if current_user %}{{ management_home }}{% else %}/register{% endif %}"
+          class="brutal-btn home-cta-btn">Get Started Now</a>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Unified Footer -->
+  <footer class="home-footer">
+    <div class="home-footer-inner">
+      <div class="home-footer-grid">
+        <div class="home-footer-brand-col">
+          <a href="/" class="home-footer-brand">
+            <span class="home-footer-brand-name">VoxBento</span>
+          </a>
+          <p class="home-footer-tagline">Production-grade browser-first interpretation console for live events.</p>
+          <div class="home-footer-social">
+            <a href="https://github.com/fossasia/voxbento" class="home-footer-social-link">
+              <span class="home-sr-only">GitHub</span>
+              <svg class="home-footer-social-icon" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill-rule="evenodd"
+                  d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"
+                  clip-rule="evenodd" />
+              </svg>
+            </a>
+          </div>
+        </div>
+        <div>
+          <h3 class="home-footer-heading">Product</h3>
+          <ul class="home-footer-list">
+            <li><a href="/local" class="home-footer-link home-footer-link--local"><span class="home-footer-local-dot"></span>VoxBento Local (Desktop)</a></li>
+            <li><a href="#solutions" class="home-footer-link">Solutions</a></li>
+            <li><a href="#interactive-demo" class="home-footer-link">Interactive Demo</a></li>
+            <li><a href="https://docs.voxbento.com" class="home-footer-link">Documentation</a></li>
+            <li><a href="/login" class="home-footer-link">Sign in</a></li>
+          </ul>
+        </div>
+        <div>
+          <h3 class="home-footer-heading">Research</h3>
+          <ul class="home-footer-list">
+            <li><a href="/research" class="home-footer-link">Research Home</a></li>
+            <li><a href="/research/streaming-stt-architecture" class="home-footer-link">STT Architecture</a></li>
+            <li><a href="/research/webrtc-vs-rtmp-vs-hls" class="home-footer-link">WebRTC Latency</a></li>
+            <li><a href="/research/stt-comparison" class="home-footer-link">STT Comparison</a></li>
+          </ul>
+        </div>
+        <div>
+          <h3 class="home-footer-heading">Benchmarks</h3>
+          <ul class="home-footer-list">
+            <li><a href="/research/whisper-benchmark" class="home-footer-link">Whisper RTF</a></li>
+            <li><a href="/research/real-time-audio-latency" class="home-footer-link">Audio Latency</a></li>
+            <li><a href="/research/speech-ai-statistics" class="home-footer-link">Speech AI Stats</a></li>
+            <li><a href="/research/speech-ai-glossary" class="home-footer-link">Glossary</a></li>
+          </ul>
+        </div>
+        <div>
+          <h3 class="home-footer-heading">Developers</h3>
+          <ul class="home-footer-list">
+            <li><a href="/llms.txt" class="home-footer-link">LLM Context</a></li>
+            <li><a href="/llms-full.txt" class="home-footer-link">Full LLM Index</a></li>
+            <li><a href="/sitemap.xml" class="home-footer-link">Sitemap</a></li>
+            <li><a href="https://github.com/fossasia/voxbento" class="home-footer-link">GitHub</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="home-footer-bottom">
+        <p>&copy; 2026 VoxBento. Open Source software by FOSSASIA.</p>
+        <div class="home-footer-legal">
+          <a href="https://voxbento.com/privacy" class="home-footer-link">Privacy Policy</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+  <script type="module" src="{{ url_for('static', path='js/home.js') }}?v={{ js_version }}"></script>
+  <script type="module" src="{{ url_for('static', path='js/demo-player.js') }}?v={{ js_version }}"></script>
+  <script type="module" src="{{ url_for('static', path='js/live-demo.js') }}?v={{ js_version }}"></script>
+  <script type="module" src="{{ url_for('static', path='js/demo-modal.js') }}?v={{ js_version }}"></script>
+
+  {% include "_demo_modal.html" %}
+  {% include "_auth_sync.html" %}
 
 </body>
 

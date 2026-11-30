@@ -45,30 +45,20 @@ document.addEventListener("DOMContentLoaded", () => {
     let currentIndex = 0;
 
     setInterval(() => {
-      container.classList.remove("opacity-100", "translate-y-0", "blur-0");
-      container.classList.add("opacity-0");
-
-      if (!prefersReducedMotion) {
-        container.classList.add("-translate-y-4", "blur-sm");
-      }
+      container.classList.add(prefersReducedMotion ? "is-hidden" : "is-exiting");
 
       setTimeout(() => {
         currentIndex = (currentIndex + 1) % words.length;
         container.innerText = words[currentIndex];
 
         if (!prefersReducedMotion) {
-          container.classList.remove("-translate-y-4");
-          container.classList.add("translate-y-4");
+          container.classList.remove("is-exiting");
+          container.classList.add("is-entering");
         }
 
         void container.offsetWidth;
 
-        container.classList.remove("opacity-0", "translate-y-4", "blur-sm");
-        container.classList.add("opacity-100");
-
-        if (!prefersReducedMotion) {
-          container.classList.add("translate-y-0", "blur-0");
-        }
+        container.classList.remove("is-hidden", "is-entering");
       }, 700);
     }, interval);
   }
@@ -78,15 +68,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!navbar) return;
 
     const updateNavbar = () => {
-      if (window.scrollY > 20) {
-        navbar.classList.add("shadow-md");
-        navbar.classList.remove("border-transparent");
-        navbar.classList.add("border-slate-200/50");
-      } else {
-        navbar.classList.remove("shadow-md");
-        navbar.classList.remove("border-slate-200/50");
-        navbar.classList.add("border-transparent");
-      }
+      navbar.classList.toggle("is-scrolled", window.scrollY > 20);
     };
 
     updateNavbar();
@@ -137,6 +119,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("mobile-request-demo-btn")?.addEventListener("click", () => {
     closeMobileMenu();
+  });
+
+  document.querySelectorAll(".home-solution-slot").forEach((slot) => {
+    slot.addEventListener("click", () => {
+      if (window.innerWidth < 1024) {
+        slot.querySelector(".solution-card")?.classList.toggle("rotate-active");
+      }
+    });
   });
 
 });

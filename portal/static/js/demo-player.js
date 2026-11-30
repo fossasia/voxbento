@@ -1,10 +1,9 @@
 /**
  * VoxBento landing page demo player.
  *
- * All HTML is pre-rendered in home.html so Tailwind classes are picked up by
- * the CDN scanner. This module only attaches behaviour: fetches the manifest
- * for audio URLs, wires up play/pause and language switching, and hooks up the
- * hero audio selector. No innerHTML is ever set.
+ * All HTML is pre-rendered in home.html. This module only attaches behaviour:
+ * fetches the manifest for audio URLs, wires up play/pause and language
+ * switching, and hooks up the hero audio selector. No innerHTML is ever set.
  */
 
 const MANIFEST_URL = "/api/demo/manifest";
@@ -158,43 +157,15 @@ function switchLang(code) {
 }
 
 function activateLangButton(code) {
-    const activeTokens = ["bg-brand-600", "border-brand-500", "text-white", "shadow-lg"];
-    const inactiveTokens = ["border-white/20", "text-white/60", "hover:text-white", "hover:border-white/50", "bg-white/5"];
-
     document.querySelectorAll("[data-demo-lang]").forEach((btn) => {
-        const isActive = btn.dataset.demoLang === code;
-        btn.classList.remove(...activeTokens, ...inactiveTokens);
-        btn.classList.add(...(isActive ? activeTokens : inactiveTokens));
+        btn.classList.toggle("is-active", btn.dataset.demoLang === code);
     });
 
     document.querySelectorAll("[data-hero-lang]").forEach((btn) => {
         const isActive = btn.dataset.heroLang === code;
+        btn.classList.toggle("is-active", isActive);
         const check = btn.querySelector(".hero-check");
-        if (isActive) {
-            // Active: Blue background, white text, thick border
-            btn.classList.add("bg-[#2563eb]", "text-white", "border-[3px]", "border-[#2563eb]");
-            btn.classList.remove("bg-white", "text-[#0d0f10]", "border-2", "border-[#0d0f10]", "hover:bg-slate-100", "bg-[#0d0f10]");
-            if (check) check.style.opacity = "1";
-            
-            // Adjust AI badge to be readable on blue
-            const badge = btn.querySelector("span > span");
-            if (badge) {
-                badge.classList.remove("bg-[#2563eb]", "text-white", "border-[#0d0f10]");
-                badge.classList.add("bg-white", "text-[#2563eb]", "border-transparent");
-            }
-        } else {
-            // Inactive: White background, black text, standard border, hover effect
-            btn.classList.remove("bg-[#2563eb]", "bg-[#0d0f10]", "text-white", "border-[3px]", "border-[#2563eb]");
-            btn.classList.add("bg-white", "text-[#0d0f10]", "border-2", "border-[#0d0f10]", "hover:bg-slate-100");
-            if (check) check.style.opacity = "0";
-            
-            // Restore AI badge
-            const badge = btn.querySelector("span > span");
-            if (badge) {
-                badge.classList.add("bg-[#2563eb]", "text-white", "border-[#0d0f10]");
-                badge.classList.remove("bg-white", "text-[#2563eb]", "border-transparent");
-            }
-        }
+        if (check) check.style.opacity = isActive ? "1" : "0";
     });
 }
 
