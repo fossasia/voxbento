@@ -83,6 +83,7 @@ export function initEmbedPlayer(env = {}) {
 
   let playing = false;
   let expired = false;
+  let channelGeneration = 0;
   let captionWs = null;
   let ttsWs = null;
   let captionRetryTimer = null;
@@ -378,7 +379,9 @@ export function initEmbedPlayer(env = {}) {
         clearPendingPlayback();
         if (ev.code === 4001 || (ev.code === 1006 && isJwtExpired(EMBED_TOKEN))) {
           if (SESSION_URL) {
+            const gen = channelGeneration;
             refreshWidgetSession().then((ok) => {
+              if (gen !== channelGeneration) return;
               if (ok) openTtsWs();
               else setExpired();
             });
@@ -619,7 +622,9 @@ export function initEmbedPlayer(env = {}) {
       if (ev.code === 4001) {
         if (SESSION_URL) {
           captionWs = null;
+          const gen = channelGeneration;
           refreshWidgetSession().then((ok) => {
+            if (gen !== channelGeneration) return;
             if (ok) openCaptionWs();
             else setExpired();
           });
@@ -656,6 +661,7 @@ export function initEmbedPlayer(env = {}) {
       if (expired) return;
       const next = config.channels.find((c) => c.key === channelSelect.value);
       if (!next) return;
+      channelGeneration++;
       if (audioController && audioController.stop) audioController.stop();
       if (ttsRetryTimer) { cancel(ttsRetryTimer); ttsRetryTimer = null; }
       if (captionRetryTimer) { cancel(captionRetryTimer); captionRetryTimer = null; }
