@@ -77,7 +77,7 @@ class TestUtilsUseSharedClient:
         mock_client.is_closed = False
         mock_client.post = AsyncMock(return_value=mock_response)
         pg.shared_http_client = mock_client
-        utils_mod._created_paths.discard("chan-1")
+        utils_mod._created_paths.pop("chan-1", None)
 
         with patch.object(settings, "mediamtx_api_base", "http://mediamtx:9997"):
             with patch("httpx.AsyncClient", side_effect=AssertionError("must not create a new AsyncClient")):
