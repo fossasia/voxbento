@@ -101,15 +101,21 @@ def _words(text: str) -> list[re.Match[str]]:
     return [m for m in _TOKEN.finditer(text) if _letters(m.group())]
 
 
-def _span(text: str, words: list[re.Match[str]], a: int, b: int, terms: Sequence[str]) -> tuple[int, int]:
-    """Where words ``a`` to ``b`` are in the text, widened to a term written there with its symbols, like C++."""
+def _span(text: str, words: list[re.Match[str]], a: int, b: int, terms: Sequence[str]) -> tuple[int, int, str | None]:
+    """Where words ``a`` to ``b`` are in the text and the first of ``terms`` written there.
+
+    A term with symbols at its ends, like C++, only counts when the symbols are there too, and the
+    span then takes them in.
+    """
     start, end = words[a].start(), words[b - 1].end()
     for term in terms:
         term_words = _words(term)
         lead, trail = term_words[0].start(), len(term) - term_words[-1].end()
-        if (lead or trail) and start >= lead and text[start - lead : end + trail].casefold() == term.casefold():
-            return start - lead, end + trail
-    return start, end
+        if not (lead or trail):
+            return start, end, term
+        if start >= lead and text[start - lead : end + trail].casefold() == term.casefold():
+            return start - lead, end + trail, term
+    return start, end, None
 
 
 def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
@@ -151,11 +157,12 @@ def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
             default=None,
         )
         same_key = [term for term in terms if _letters(term) == term_key]
-        start, end = _span(prompted, p, j, j + size, same_key)
-        if best and best[0] >= MIN_TERM_LIKENESS:
-            plain_start, plain_end = _span(plain, q, best[1], best[2], same_key)
-            if plain[plain_start:plain_end] != prompted[start:end]:
-                swaps.append((plain_start, plain_end, prompted[start:end]))
+        # The glossary's own spelling: Whisper can write the term in another case.
+        spelling = _span(prompted, p, j, j + size, same_key)[2]
+        if spelling and best and best[0] >= MIN_TERM_LIKENESS:
+            plain_start, plain_end, _ = _span(plain, q, best[1], best[2], same_key)
+            if plain[plain_start:plain_end] != spelling:
+                swaps.append((plain_start, plain_end, spelling))
         j += size
     out, at = [], 0
     for start, end, text in sorted(swaps):
@@ -197,38 +204,23 @@ class OpenAIProvider(TranscriptionProvider):
         data = {"model": model_variant, "language": language_code}
         if not config.prompt:
             return await self._transcribe(api_key, files, data)
-        prompted_call = asyncio.ensure_future(
-            self._transcribe_or_error(api_key, files, {**data, "prompt": config.prompt})
-        )
-        plain_call = asyncio.ensure_future(self._transcribe_or_error(api_key, files, data))
+        prompted_call = asyncio.ensure_future(self._transcribe(api_key, files, {**data, "prompt": config.prompt}))
         try:
-            plain = await plain_call
-            if isinstance(plain, Exception):
-                prompted = await prompted_call
-            else:
-                try:
-                    prompted = await asyncio.wait_for(prompted_call, PROMPTED_GRACE_SECONDS)
-                except TimeoutError:
-                    logger.debug("OpenAI text with the glossary prompt is late; using the plain text")
-                    return plain
+            # The prompted text alone can hold words nobody said, so a failed plain request fails the
+            # chunk as it does without a glossary, and the worker counts it.
+            plain = await self._transcribe(api_key, files, data)
+            try:
+                prompted = await asyncio.wait_for(prompted_call, PROMPTED_GRACE_SECONDS)
+            except TimeoutError:
+                logger.debug("OpenAI text with the glossary prompt is late; using the plain text")
+                return plain
+            except Exception:
+                # Already logged by _transcribe; the plain text is the caption, as without a glossary.
+                return plain
         finally:
-            for call in (prompted_call, plain_call):
-                call.cancel()
-            await asyncio.gather(prompted_call, plain_call, return_exceptions=True)
-        if isinstance(prompted, Exception):
-            if isinstance(plain, Exception):
-                raise prompted
-            return plain
-        if isinstance(plain, Exception):
-            return prompted
+            prompted_call.cancel()
+            await asyncio.gather(prompted_call, return_exceptions=True)
         return with_glossary_terms(prompted, plain, config.keyterms)
-
-    async def _transcribe_or_error(self, api_key: str, files: dict, data: dict) -> str | Exception:
-        # One failed request must not lose the other's caption; cancellation still stops both.
-        try:
-            return await self._transcribe(api_key, files, data)
-        except Exception as e:
-            return e
 
     async def _transcribe(self, api_key: str, files: dict, data: dict) -> str:
         headers = {"Authorization": f"Bearer {api_key}"}
@@ -261,13 +253,16 @@ class OpenAIProvider(TranscriptionProvider):
         booth_id: str,
         room_id: int | None = None,
     ) -> None:
-        terms = await load_prompt_terms(config, room_id)
-        prompt = glossary_prompt(terms)
-        if prompt:
-            logger.info(
-                "[%s] OpenAI %s prompted with the glossary (%d bytes)", booth_id, model_variant, len(prompt.encode())
-            )
         if model_variant in ("whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"):
+            terms = await load_prompt_terms(config, room_id)
+            prompt = glossary_prompt(terms)
+            if prompt:
+                logger.info(
+                    "[%s] OpenAI %s prompted with the glossary (%d bytes)",
+                    booth_id,
+                    model_variant,
+                    len(prompt.encode()),
+                )
             # Each chunk is its own request, so the prompt and its terms ride on the config to process_chunk.
             # They are always the fitted ones: a caller's own prompt (the live demo's) could be over the limit.
             config = dataclasses.replace(config, prompt=prompt, keyterms=tuple(terms))
@@ -282,9 +277,6 @@ class OpenAIProvider(TranscriptionProvider):
         if not api_key:
             logger.error("OpenAI API key missing")
             return
-        transcription = {"model": model_variant, "language": language_code}
-        if prompt:
-            transcription["prompt"] = prompt
         url = f"wss://api.openai.com/v1/realtime?model={model_variant}"
         headers = {"Authorization": f"Bearer {api_key}", "OpenAI-Beta": "realtime=v1"}
         consecutive_errors = 0
@@ -303,7 +295,7 @@ class OpenAIProvider(TranscriptionProvider):
                             "audio": {
                                 "input": {
                                     "format": {"type": "audio/pcm", "rate": 24000},
-                                    "transcription": transcription,
+                                    "transcription": {"model": model_variant, "language": language_code},
                                 }
                             },
                         },

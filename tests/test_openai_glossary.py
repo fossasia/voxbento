@@ -290,6 +290,22 @@ def test_a_term_keeps_its_symbols(prompted, plain, terms, caption):
     assert stt.with_glossary_terms(prompted, plain, terms) == caption
 
 
+@pytest.mark.parametrize(
+    ("prompted", "plain", "caption"),
+    [
+        ("we use voxbento", "we use Vox Bento", "we use VoxBento"),
+        ("we use voxbento", "we use VoxBento", "we use VoxBento"),
+    ],
+    ids=["misheard", "already right"],
+)
+def test_the_glossary_spelling_is_used(prompted, plain, caption):
+    assert stt.with_glossary_terms(prompted, plain, ["VoxBento"]) == caption
+
+
+def test_a_term_without_its_symbols_in_the_prompted_text_is_not_swapped_in():
+    assert stt.with_glossary_terms("Use C.", "Use C.", ["C++", "C#"]) == "Use C."
+
+
 def test_without_terms_the_plain_text_is_used():
     assert stt.with_glossary_terms("VoxBento", "Vox Bento", ()) == "Vox Bento"
 
@@ -311,12 +327,19 @@ def one_fails():
 
 
 @pytest.mark.anyio
-async def test_when_one_request_fails_the_other_answer_is_used(one_fails):
-    provider = stt.OpenAIProvider()
+async def test_a_failed_prompted_request_leaves_the_plain_caption(one_fails):
     one_fails["failing"] = "prompted"
-    assert await provider.process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED) == "Plain caption."
+    assert await stt.OpenAIProvider().process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED) == (
+        "Plain caption."
+    )
+
+
+@pytest.mark.anyio
+async def test_a_failed_plain_request_fails_the_chunk(one_fails):
+    # The prompted text alone is never the caption: it can hold words nobody said.
     one_fails["failing"] = "plain"
-    assert await provider.process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED) == "Glossary caption."
+    with pytest.raises(httpx.HTTPStatusError):
+        await stt.OpenAIProvider().process_chunk(THREE_SECONDS_OF_SPEECH, "en", "whisper-1", PROMPTED)
 
 
 @pytest.mark.anyio
@@ -529,63 +552,9 @@ async def _session_transcription(monkeypatch, config: ProviderConfig) -> dict:
 
 
 @pytest.mark.anyio
-@pytest.mark.usefixtures("db")
-async def test_the_realtime_session_gets_the_prompt(monkeypatch):
-    _room_terms(monkeypatch, ["Eventyay", "VoxBento"])
-    transcription = await _session_transcription(monkeypatch, ProviderConfig("key"))
-    assert transcription == {
-        "model": "gpt-4o-realtime-preview",
-        "language": "en",
-        "prompt": "Glossary: Eventyay, VoxBento.",
-    }
-
-
-@pytest.mark.anyio
-@pytest.mark.usefixtures("db")
-async def test_the_realtime_session_without_a_glossary_is_unchanged(monkeypatch):
-    _room_terms(monkeypatch, [])
+async def test_the_realtime_session_is_unchanged_with_a_glossary(monkeypatch):
+    # The realtime connection gets the glossary in #1416, once it uses OpenAI's current API.
+    looked_up = _room_terms(monkeypatch, ["Eventyay", "VoxBento"])
     transcription = await _session_transcription(monkeypatch, ProviderConfig("key"))
     assert transcription == {"model": "gpt-4o-realtime-preview", "language": "en"}
-
-
-class _DroppedSocket(_Socket):
-    """A session the server ends without warning, as a network drop does."""
-
-    async def __anext__(self):
-        raise StopAsyncIteration
-
-
-@pytest.mark.anyio
-async def test_a_dropped_realtime_session_reconnects_with_the_same_prompt(monkeypatch):
-    _room_terms(monkeypatch, ["Eventyay", "VoxBento"])
-    real_sleep = asyncio.sleep
-
-    async def no_delay(_delay):
-        await real_sleep(0)
-
-    monkeypatch.setattr(asyncio, "sleep", no_delay)
-    monkeypatch.setattr(stt, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 0.01)
-    pipe = AudioPipe()
-    pipe.write(SPEECH * 10)
-    sockets: list[_Socket] = []
-
-    def connect(url, **kwargs):
-        if sockets:
-            pipe.close()  # the audio ends during the second session
-        sockets.append(_Socket() if sockets else _DroppedSocket())
-        return sockets[-1]
-
-    monkeypatch.setattr(websockets, "connect", connect)
-
-    async def broadcast(*_):
-        pass
-
-    await asyncio.wait_for(
-        stt.OpenAIProvider().run_stream(
-            pipe, "en", "gpt-4o-realtime-preview", ProviderConfig("key"), broadcast, "b", 7
-        ),
-        2,
-    )
-    assert len(sockets) == 2
-    prompts = [s.sent[0]["session"]["audio"]["input"]["transcription"].get("prompt") for s in sockets]
-    assert prompts == ["Glossary: Eventyay, VoxBento."] * 2
+    assert looked_up == []
