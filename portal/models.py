@@ -129,6 +129,8 @@ class Room(Base):
     display_name: Mapped[str] = mapped_column(String(200))
     eventyay_room_id: Mapped[str | None] = mapped_column(String(200), nullable=True, default=None)
     jitsi_url: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+    monitor_floor_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
+    monitor_meeting_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
     relay_booth_id: Mapped[int | None] = mapped_column(
         ForeignKey("booths.id", ondelete="SET NULL"), nullable=True, default=None
     )
@@ -292,6 +294,11 @@ class DBBooth(Base):
 
 class TranscriptSegment(Base):
     __tablename__ = "transcript_segments"
+    # The export filters on room + language and orders by (created_at, id); booth_id backs the cascade.
+    __table_args__ = (
+        Index("ix_transcript_segments_room_language_created", "room_id", "language_code", "created_at", "id"),
+        Index("ix_transcript_segments_booth_id", "booth_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
