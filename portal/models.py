@@ -237,6 +237,8 @@ class DBBooth(Base):
     translation_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     translation_provider: Mapped[str | None] = mapped_column(String(50), nullable=True, default=None)
     translation_model: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    # Last caption sequence published for this booth; survives handovers, reconnects and restarts (#1365).
+    caption_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

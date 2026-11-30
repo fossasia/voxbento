@@ -94,6 +94,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `translation_enabled` | Boolean | Default False |
 | `translation_provider` | String(50) nullable | — |
 | `translation_model` | String(100) nullable | — |
+| `caption_seq` | Integer | Default 0; last final-caption `seq` published for this booth, allocated atomically so it survives handovers, reconnects and restarts (#1365) |
 | `created_at` | DateTime(tz) | UTC |
 
 Unique index on `(event_id, language_code)` — one booth per language per event.
@@ -311,6 +312,7 @@ Tracks which languages the translation worker should generate for a given room o
 | 046 | `046_live_demo_room_ai.py` | Transitional room-linked demo settings and daily limit |
 | 047 | `047_live_demo_independent_ai.py` | Independent demo providers, models, encrypted keys, persona/style; removes room link |
 | 044 | `044_youtube_connections.py` | `youtube_connections` table (one per event), `rooms.youtube_broadcast_id`, `rooms.youtube_stream_id` (#1087) |
+| 051 | `051_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
 
 Run migrations: `uv run alembic upgrade head`
 

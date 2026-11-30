@@ -180,6 +180,16 @@ translation and TTS until allocation recovers. This avoids inventing a fallback
 counter that could conflict with the durable stream. Missing/deleted rooms drop
 pending finals rather than publishing an invalid sequence.
 
+Interpreter booth finals follow the same rules with their own counter,
+`DBBooth.caption_seq` (#1365), so a handover, WHIP reconnect or portal restart
+that builds a new aggregator continues the booth's sequence instead of restarting
+at 1. Allocation and broadcast share a per-booth lock; each booth and the floor
+advance independently. Deleted booths drop pending finals. Only aggregators
+without a room (the home-page demo) still number captions in memory. Migration
+051 starts every booth at 0 because the old in-memory value was never stored;
+as with the floor upgrade, a listener page left open across that deploy may
+need one reload before translated speech resumes.
+
 Every published floor final is also offered to the room's YouTube caption track
 (`youtube_captions.offer`, non-blocking), inside the same per-room lock so posts
 follow allocation order. YouTube numbers its own posts, so a track set to the
