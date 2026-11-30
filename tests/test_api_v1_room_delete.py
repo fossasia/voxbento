@@ -57,6 +57,11 @@ async def room_access():
         client = OAuthClient(developer_account_id=account.id, client_id="delete-client", name="Delete app")
         session.add(client)
         await session.flush()
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["rooms:write"]
+        )
         session.add_all(
             [
                 EventMembership(user_id=user.id, event_id=event.id, role=EVENT_OWNER),
@@ -73,16 +78,31 @@ async def room_access():
         room = Room(event_id=event.id, eventyay_room_id="main", display_name="Main")
         relaying_room = Room(event_id=event.id, eventyay_room_id="relay", display_name="Relaying room")
         other_room = Room(event_id=other_event.id, eventyay_room_id="main", display_name="Other room")
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["rooms:write"]
+        )
         session.add_all([room, relaying_room, other_room])
         await session.flush()
         booth = DBBooth(event_id=event.id, room_id=room.id, language_code="de", language_name="German")
         other_booth = DBBooth(
             event_id=other_event.id, room_id=other_room.id, language_code="fr", language_name="French"
         )
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["rooms:write"]
+        )
         session.add_all([booth, other_booth])
         await session.flush()
         relaying_room.relay_booth_id = booth.id
         other_room.relay_booth_id = other_booth.id
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["rooms:write"]
+        )
         session.add_all(
             [
                 RoomMembership(user_id=user.id, room_id=room.id, role=ROOM_COORDINATOR),
@@ -99,8 +119,18 @@ async def room_access():
         other_segment = TranscriptSegment(
             room_id=other_room.id, booth_id=other_booth.id, language_code="fr", text="Bonjour"
         )
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["rooms:write"]
+        )
         session.add_all([segment, other_segment])
         await session.flush()
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["rooms:write"]
+        )
         session.add_all(
             [
                 TranscriptTranslation(segment_id=segment.id, language_code="en", text="Hello"),

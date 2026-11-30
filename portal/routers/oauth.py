@@ -27,7 +27,9 @@ from portal.models import (
     OAuthClient,
     OAuthConsentGrant,
     OAuthToken,
+    utc_now,
 )
+from portal.oauth_consents import lock_or_verify_active_consent
 from portal.rate_limit import auth_rate_limiter, token_rate_limiter
 from portal.roles import EVENT_OWNER
 from portal.utils import safe_redirect
@@ -266,7 +268,7 @@ async def authorize_post(
             db.add(consent)
             await db.flush()
     except IntegrityError:
-        # Consent grant already exists. Update the scopes.
+        # Consent grant already exists. Restore active consent with updated scopes.
         await db.execute(
             update(OAuthConsentGrant)
             .where(
@@ -274,7 +276,7 @@ async def authorize_post(
                 OAuthConsentGrant.user_id == int(user["sub"]),
                 OAuthConsentGrant.event_id == event_id,
             )
-            .values(scopes=effective_scopes)
+            .values(scopes=effective_scopes, revoked_at=None, granted_at=utc_now())
         )
 
     # No membership changes here. Clicking Allow proves only that someone is signed in; anyone can
@@ -349,6 +351,12 @@ async def _handle_authorization_code_grant(
             status_code=400,
             content={"error": "invalid_grant", "error_description": "Code was issued for another event"},
         )
+
+    consent = await lock_or_verify_active_consent(
+        db, client_id=client.id, user_id=auth_code.user_id, event_id=auth_code.event_id
+    )
+    if consent is None:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
     # Atomically claim the authorization code
     update_result = await db.execute(
@@ -448,6 +456,12 @@ async def _handle_refresh_token_grant(
     if not token_record or token_record.client_id != client.id:
         return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
+    consent = await lock_or_verify_active_consent(
+        db, client_id=client.id, user_id=token_record.user_id, event_id=token_record.event_id
+    )
+    if consent is None:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
+
     if token_record.revoked:
         # Refresh token reuse detected — revoke only this token's rotation family.
         # Walk up to the root of the chain via parent_token_id, then collect and
@@ -492,8 +506,14 @@ async def _handle_refresh_token_grant(
             status_code=400, content={"error": "invalid_grant", "error_description": "Token reuse detected"}
         )
 
-    # Revoke the old token
-    token_record.revoked = True
+    # Atomically claim the old token
+    claim = await db.execute(
+        update(OAuthToken)
+        .where(OAuthToken.id == token_record.id, OAuthToken.revoked.is_(False))
+        .values(revoked=True)
+    )
+    if claim.rowcount == 0:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
     # Issue new token pair
     new_access_token_raw = generate_token()
@@ -503,7 +523,7 @@ async def _handle_refresh_token_grant(
         client_id=client.id,
         user_id=token_record.user_id,
         event_id=token_record.event_id,
-        scopes=token_record.scopes,  # Can be narrowed down, but keep same for now
+        scopes=[s for s in token_record.scopes if s in consent.scopes],
         access_token_hash=hash_token(new_access_token_raw),
         refresh_token_hash=hash_token(new_refresh_token_raw),
         parent_token_id=token_record.id,

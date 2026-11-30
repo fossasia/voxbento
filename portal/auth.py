@@ -1126,7 +1126,7 @@ def require_oauth_scope(required_scope: str):
         from sqlalchemy import select
         from sqlalchemy.orm import joinedload
 
-        from portal.models import OAuthToken
+        from portal.models import OAuthConsentGrant, OAuthToken
 
         token_hash = hashlib.sha256(token.credentials.encode()).hexdigest()
         result = await db.execute(
@@ -1146,7 +1146,17 @@ def require_oauth_scope(required_scope: str):
         if oauth_token.is_expired:
             raise HTTPException(status_code=401, detail="Token expired")
 
-        if required_scope not in oauth_token.scopes:
+        consent = await db.scalar(
+            select(OAuthConsentGrant).where(
+                OAuthConsentGrant.client_id == oauth_token.client_id,
+                OAuthConsentGrant.user_id == oauth_token.user_id,
+                OAuthConsentGrant.event_id == oauth_token.event_id,
+            )
+        )
+        if consent is None or consent.revoked_at is not None:
+            raise HTTPException(status_code=401, detail="Token revoked")
+
+        if required_scope not in oauth_token.scopes or required_scope not in consent.scopes:
             raise HTTPException(status_code=403, detail=f"Token missing required scope: {required_scope}")
 
         # Optional: Update last_used_at

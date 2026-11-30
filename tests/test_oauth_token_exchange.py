@@ -422,6 +422,9 @@ async def test_token_exchange_success_authorization_code():
         raw_code = secrets.token_urlsafe(32)
         verifier, challenge = _pkce_pair()
         code_scopes = ["events:write"]
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(s, client_id=client.id, user_id=user.id, event_id=event.id, scopes=code_scopes)
         s.add(
             OAuthAuthorizationCode(
                 client_id=client.id,
@@ -529,6 +532,10 @@ async def test_refresh_token_reuse_only_revokes_compromised_family():
         )
         s.add(client)
         await s.flush()
+
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(s, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["events:write"])
 
         def _make_token(parent_id=None, revoked=False):
             raw_access = secrets.token_urlsafe(32)

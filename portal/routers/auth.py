@@ -61,6 +61,7 @@ from portal.globals import _JS_CACHE_BUST, asset_version_context
 from portal.hosting_requests import format_event_dates, parse_hosting_request_form
 from portal.models import HOSTING_REQUEST_GRANTED, TOKEN_TYPE_HOSTING_INVITE, AuthToken, User, utc_now
 from portal.notifications import queue_notification
+from portal.oauth_consents import list_user_oauth_grants, revoke_user_oauth_grant
 from portal.rate_limit import check_rate_limit, login_email_rule, login_ip_rule, login_limiter
 from portal.registration_protection import limit_registration, verify_registration_challenge
 from portal.schemas.auth import TokenRequest, TokenResponse
@@ -754,6 +755,8 @@ ACCOUNT_NOTICES = {
     "password_changed": "Your password was changed.",
     "password_set": "Your password was set. You can now sign in with it or with an email link.",
     "password_removed": "Your password was removed. Sign in with a link sent to your email from now on.",  # nosec B105 # UI notice
+    "app_revoked": "App access was revoked.",
+    "app_already_revoked": "That app's access was already revoked.",
 }
 DISPLAY_NAME_MAX = 200
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
@@ -774,6 +777,9 @@ async def account_page(request: Request):
             return response
         open_hosting_request = await get_open_hosting_request(session, user.id)
         developer_account = await get_developer_account(session, user.id)
+        from portal.routers.oauth import VALID_SCOPES
+
+        connected_apps = await list_user_oauth_grants(session, user.id, VALID_SCOPES)
     await resolve_user_menu(request)
 
     success = request.query_params.get("success", "")
@@ -786,6 +792,7 @@ async def account_page(request: Request):
             "is_hosting_revoked": user.hosting_revoked_at is not None,
             "open_hosting_request": open_hosting_request,
             "developer_account": developer_account,
+            "connected_apps": connected_apps,
             "hosting_request_sent": success == "hosting_request_sent",
             "notice": ACCOUNT_NOTICES.get(success) if success != "hosting_request_sent" else None,
             "error": request.query_params.get("error", ""),
@@ -815,6 +822,28 @@ async def update_profile(request: Request):
             return safe_redirect(url="/login", status_code=status.HTTP_303_SEE_OTHER)
         user.display_name = display_name
     return safe_redirect(url="/account?success=profile_saved", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/account/connected-apps/{grant_id}/revoke", dependencies=[Depends(require_admin_csrf)])
+async def revoke_connected_app(request: Request, grant_id: int):
+    """Revoke an OAuth app's consent grant and all tokens issued under it."""
+    if not verify_same_origin(request):
+        raise HTTPException(status_code=400, detail="Invalid request origin.")
+    current_user = await get_current_user(request)
+    if current_user is None:
+        return safe_redirect(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+
+    async with get_session() as session:
+        outcome = await revoke_user_oauth_grant(
+            session,
+            grant_id=grant_id,
+            user_id=int(current_user["sub"]),
+            request_path=request.url.path,
+        )
+    if outcome == "not_found":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Connected app not found.")
+    notice = "app_revoked" if outcome == "revoked" else "app_already_revoked"
+    return safe_redirect(url=f"/account?success={notice}", status_code=status.HTTP_303_SEE_OTHER)
 
 
 HOSTING_REQUEST_PATH = "/account/hosting-request"
