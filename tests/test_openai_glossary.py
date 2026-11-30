@@ -262,6 +262,34 @@ def test_two_terms_for_the_same_words_swap_once():
     assert stt.with_glossary_terms("VoxBento VoxBento", "Vox Bento", TERMS) == "VoxBento"
 
 
+@pytest.mark.parametrize(
+    ("prompted", "plain", "terms", "caption"),
+    [
+        ("欢迎来到北京大学。", "欢迎来到北京大雪。", ["北京大学"], "欢迎来到北京大学。"),
+        ("東京で北京大学に行く", "東京で北京大雪に行く", ["北京大学"], "東京で北京大学に行く"),
+        ("北京大学和清华大学", "北京大雪和青华大学", ["北京大学", "清华大学"], "北京大学和清华大学"),
+        ("ยินดีต้อนรับสู่วอกซ์เบนโตะ", "ยินดีต้อนรับสู่ว็อกซ์เบนโต", ["วอกซ์เบนโตะ"], "ยินดีต้อนรับสู่วอกซ์เบนโตะ"),
+    ],
+    ids=["chinese", "japanese", "two terms", "thai"],
+)
+def test_a_term_is_found_inside_text_without_spaces(prompted, plain, terms, caption):
+    assert stt.with_glossary_terms(prompted, plain, terms) == caption
+
+
+@pytest.mark.parametrize(
+    ("prompted", "plain", "terms", "caption"),
+    [
+        ("Use C++.", "Use C.", ["C++"], "Use C++."),
+        ("Use C++.", "Use C++.", ["C++"], "Use C++."),
+        ("Use C#.", "Use C.", ["C++", "C#"], "Use C#."),
+        ("Try .NET now", "Try net now", [".NET"], "Try .NET now"),
+    ],
+    ids=["trailing", "already right", "same letters", "leading"],
+)
+def test_a_term_keeps_its_symbols(prompted, plain, terms, caption):
+    assert stt.with_glossary_terms(prompted, plain, terms) == caption
+
+
 def test_without_terms_the_plain_text_is_used():
     assert stt.with_glossary_terms("VoxBento", "Vox Bento", ()) == "Vox Bento"
 

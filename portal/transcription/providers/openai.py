@@ -54,8 +54,15 @@ MAX_EXTRA_WORDS = 2
 # Whisper host the worker started dropping audio. So the prompted answer gets this long after the
 # plain one, and the plain text is the caption without it.
 PROMPTED_GRACE_SECONDS = 1.0
-# Latin words, runs of other scripts and numbers, so a term inside non-Latin text is still its own word.
-_TOKEN = re.compile(r"[A-Za-z]+|[^\W\d_A-Za-z]+|\d+")
+# Chinese, Japanese and Thai don't put spaces between words, so each of their letters is a word here
+# (a Thai letter with its vowel and tone marks); otherwise a term inside a sentence could never be found.
+_UNSPACED = "\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff"
+# Those letters, Latin words, runs of other scripts and numbers.
+_TOKEN = re.compile(
+    r"[\u0e01-\u0e30\u0e32\u0e33\u0e40-\u0e46][\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]*"
+    r"|[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]"
+    rf"|[A-Za-z]+|[^\W\d_A-Za-z{_UNSPACED}]+|\d+"
+)
 
 
 def prompt_term_cost(term: str) -> int:
@@ -94,6 +101,17 @@ def _words(text: str) -> list[re.Match[str]]:
     return [m for m in _TOKEN.finditer(text) if _letters(m.group())]
 
 
+def _span(text: str, words: list[re.Match[str]], a: int, b: int, terms: Sequence[str]) -> tuple[int, int]:
+    """Where words ``a`` to ``b`` are in the text, widened to a term written there with its symbols, like C++."""
+    start, end = words[a].start(), words[b - 1].end()
+    for term in terms:
+        term_words = _words(term)
+        lead, trail = term_words[0].start(), len(term) - term_words[-1].end()
+        if (lead or trail) and start >= lead and text[start - lead : end + trail].casefold() == term.casefold():
+            return start - lead, end + trail
+    return start, end
+
+
 def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
     """The plain text, with each glossary term of the prompted text in place of the plain words that stand for it."""
     wanted = {_letters(term) for term in terms} - {""}
@@ -121,27 +139,31 @@ def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
         term_key = "".join(pk[j : j + size])
         most_words = size + MAX_EXTRA_WORDS
         lo, hi = lines_up[j][0], lines_up[j + size - 1][1]
+        if re.fullmatch(f"[{_UNSPACED}]+", term_key):
+            # Letter by letter the alignment is exact, and a shorter run would score higher by leaving
+            # out the misheard letter, so the term takes the plain letters it lines up with.
+            runs = [(lo, hi)] if lo < hi <= lo + most_words else []
+        else:
+            runs = [(a, b) for a in range(lo, hi) for b in range(a + 1, hi + 1) if b - a <= most_words]
         # The run of plain words that looks most like the term.
         best = max(
-            (
-                (difflib.SequenceMatcher(None, "".join(qk[a:b]), term_key).ratio(), a, b)
-                for a in range(lo, hi)
-                for b in range(a + 1, hi + 1)
-                if b - a <= most_words
-            ),
+            ((difflib.SequenceMatcher(None, "".join(qk[a:b]), term_key).ratio(), a, b) for a, b in runs),
             default=None,
         )
-        text = prompted[p[j].start() : p[j + size - 1].end()]
-        if best and best[0] >= MIN_TERM_LIKENESS and plain[q[best[1]].start() : q[best[2] - 1].end()] != text:
-            swaps.append((best[1], best[2], text))
+        same_key = [term for term in terms if _letters(term) == term_key]
+        start, end = _span(prompted, p, j, j + size, same_key)
+        if best and best[0] >= MIN_TERM_LIKENESS:
+            plain_start, plain_end = _span(plain, q, best[1], best[2], same_key)
+            if plain[plain_start:plain_end] != prompted[start:end]:
+                swaps.append((plain_start, plain_end, prompted[start:end]))
         j += size
     out, at = [], 0
-    for a, b, text in sorted(swaps):
-        if a < at:
+    for start, end, text in sorted(swaps):
+        if start < at:
             continue
-        out += [plain[q[at - 1].end() if at else 0 : q[a].start()], text]
-        at = b
-    out.append(plain[q[at - 1].end() if at else 0 :])
+        out += [plain[at:start], text]
+        at = end
+    out.append(plain[at:])
     return "".join(out).strip()
 
 
