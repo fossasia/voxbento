@@ -77,11 +77,13 @@ def glossary_prompt(terms: Sequence[str]) -> str | None:
 
 def has_speech(pcm: bytes, sample_rate: int) -> bool:
     """Whether any 100 ms of this 16-bit PCM is louder than silence."""
-    samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float64)
     if not samples.size:
         return False
-    frames = np.array_split(samples, max(1, samples.size // (sample_rate // 10)))
-    return max(float(np.sqrt(np.mean(frame * frame))) for frame in frames) >= SILENCE_RMS
+    # Every 100 ms stretch, wherever it starts, so a word at the end of a short chunk isn't averaged away.
+    window = min(sample_rate // 10, samples.size)
+    energy = np.concatenate(([0.0], np.cumsum(samples * samples)))
+    return float(np.sqrt(np.max(energy[window:] - energy[:-window]) / window)) >= SILENCE_RMS
 
 
 def _letters(text: str) -> str:

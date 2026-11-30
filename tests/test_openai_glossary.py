@@ -9,6 +9,7 @@ import httpx
 import numpy as np
 import pytest
 import websockets
+from sqlalchemy.exc import OperationalError
 
 import portal.globals as pg
 from portal.database import configure, dispose, get_session, init_db
@@ -139,6 +140,15 @@ async def test_a_short_word_in_a_quiet_chunk_is_still_sent(requests):
     config = ProviderConfig("key", prompt="Glossary: Eventyay.")
     chunk = bytes(72000) + SPEECH + bytes(72000 - len(SPEECH)) + b"\x01"  # odd length, as a cut read can be
     await stt.OpenAIProvider().process_chunk(chunk, "en", "whisper-1", config)
+    assert len(requests) == 2
+
+
+@pytest.mark.anyio
+async def test_quiet_speech_in_a_short_last_chunk_is_still_sent(requests):
+    # 100 ms of speech just above silence, then 50 ms of silence: the end of a stream.
+    word = np.tile(np.array([65, -65], dtype=np.int16), 1200).tobytes()
+    config = ProviderConfig("key", prompt="Glossary: Eventyay.")
+    await stt.OpenAIProvider().process_chunk(word + bytes(2400), "en", "whisper-1", config)
     assert len(requests) == 2
 
 
@@ -418,8 +428,6 @@ async def test_a_callers_prompt_over_the_limit_is_never_sent(monkeypatch, reques
 @pytest.mark.anyio
 @pytest.mark.usefixtures("db")
 async def test_a_failed_lookup_starts_captions_without_a_prompt(monkeypatch, requests, caplog):
-    from sqlalchemy.exc import OperationalError
-
     async def broken(*_):
         raise OperationalError("select", {}, Exception("database is locked"))
 
