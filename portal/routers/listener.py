@@ -10,6 +10,7 @@ from typing import Any, TypedDict
 import jwt
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.templating import Jinja2Templates
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import JSONResponse, Response
 
 from portal.auth import (
@@ -31,6 +32,7 @@ from portal.database import (
 )
 from portal.globals import _JS_CACHE_BUST, asset_version_context
 from portal.join_code_limit import JoinCodeThrottled, verify_join_code
+from portal.models import Event, Room
 from portal.overlay_channels import overlay_channels
 from portal.utils import _ensure_mediamtx_path
 
@@ -284,7 +286,7 @@ class EmbedChannel:
     tts_language_code: str = ""
 
 
-async def _resolve_embed_room(session: Any, ev: Any, room_id: int | None) -> tuple[Any, int]:
+async def _resolve_embed_room(session: AsyncSession, ev: Event, room_id: int | None) -> tuple[Room, int]:
     """Resolve the target room and its audio delay for an embed request."""
     rooms = await list_rooms_for_event(session, ev.id, limit=None)
     if room_id is None:
@@ -304,7 +306,7 @@ async def _resolve_embed_room(session: Any, ev: Any, room_id: int | None) -> tup
 
 
 async def _resolve_embed_channel(
-    session: Any, ev: Any, event_slug: str, room: Any, language_code: str
+    session: AsyncSession, ev: Event, event_slug: str, room: Room, language_code: str
 ) -> EmbedChannel:
     """Resolve the booth id, mediamtx channel id, and audio mode for the requested language."""
     from portal.booth_identity import make_booth_id, make_mediamtx_path

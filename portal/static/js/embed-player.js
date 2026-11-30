@@ -86,6 +86,7 @@ export function initEmbedPlayer(env = {}) {
       playBtn.textContent = '\u26a0 Session Expired \u2014 Reload Host Page';
       playBtn.disabled = true;
     }
+    if (audioController && audioController.stop) audioController.stop();
     if (captionRetryTimer) { cancel(captionRetryTimer); captionRetryTimer = null; }
     if (ttsRetryTimer) { cancel(ttsRetryTimer); ttsRetryTimer = null; }
     if (captionWs) { const ws = captionWs; captionWs = null; ws.close(); }
@@ -123,17 +124,31 @@ export function initEmbedPlayer(env = {}) {
       onLog() {},
     });
 
+    let whepPlayRequestId = 0;
+
     return {
       play() {
+        if (expired) return Promise.reject(new Error('Session expired'));
+        const reqId = ++whepPlayRequestId;
         return audioEl.play().then(() => {
+          if (reqId !== whepPlayRequestId || expired) {
+            audioEl.pause();
+            return;
+          }
           playing = true;
           playBtn.textContent = '\u23f8  Pause';
         });
       },
       pause() {
+        whepPlayRequestId++;
         audioEl.pause();
         playing = false;
         playBtn.textContent = '\u25b6  Play Audio';
+      },
+      stop() {
+        whepPlayRequestId++;
+        audioEl.pause();
+        playing = false;
       },
       setVolume(v) {
         audioEl.volume = v;
@@ -145,6 +160,7 @@ export function initEmbedPlayer(env = {}) {
     let audioCtx = null;
     let gainNode = null;
     let audioScheduler = null;
+    let playRequestId = 0;
     let currentVolume = 1;
     let ttsRetryDelayMs = 1000;
     let segmentStore = Object.create(null);
@@ -156,15 +172,18 @@ export function initEmbedPlayer(env = {}) {
 
     function ensureAudioGraph() {
       if (!audioCtx) {
-        audioCtx = new AudioContextCtor();
-        gainNode = audioCtx.createGain();
-        gainNode.gain.value = currentVolume;
-        gainNode.connect(audioCtx.destination);
-        audioScheduler = audioSchedulerFactory.create(audioCtx, {
+        const ctx = new AudioContextCtor();
+        const gain = ctx.createGain();
+        gain.gain.value = currentVolume;
+        gain.connect(ctx.destination);
+        const sched = audioSchedulerFactory.create(ctx, {
           jitterBufferSec: 0.25,
           comfortNoiseEnabled: false,
-          destination: gainNode,
+          destination: gain,
         });
+        audioCtx = ctx;
+        gainNode = gain;
+        audioScheduler = sched;
       }
       return audioCtx;
     }
@@ -177,7 +196,10 @@ export function initEmbedPlayer(env = {}) {
       segmentStore = Object.create(null);
       expectedSeq = null;
       isSegmentPlaying = false;
-      if (audioScheduler) audioScheduler.reset();
+      if (audioScheduler) {
+        if (audioScheduler.stopAll) audioScheduler.stopAll();
+        else audioScheduler.reset();
+      }
     }
 
     function advanceSeq(seqId) {
@@ -289,7 +311,6 @@ export function initEmbedPlayer(env = {}) {
 
       ws.onopen = function () {
         if (ttsWs !== ws) return;
-        ttsRetryDelayMs = 1000;
         setStatus('live', 'Live');
         playBtn.disabled = false;
         playBtn.textContent = playing ? '\u23f8  Pause' : '\u25b6  Play Audio';
@@ -297,7 +318,9 @@ export function initEmbedPlayer(env = {}) {
       };
 
       ws.onmessage = function (ev) {
-        if (ttsWs !== ws || !(ev.data instanceof ArrayBuffer) || !playing) return;
+        if (ttsWs !== ws) return;
+        ttsRetryDelayMs = 1000;
+        if (!(ev.data instanceof ArrayBuffer) || !playing) return;
         try {
           const frame = ttsParser.parseFrame(ev.data);
           if (AUDIO_DELAY_MS > 0) {
@@ -333,22 +356,36 @@ export function initEmbedPlayer(env = {}) {
 
     return {
       play() {
-        const ctx = ensureAudioGraph();
-        return ctx.resume().then(() => {
-          if (ctx.state !== 'running') {
-            throw new Error('AudioContext resume blocked');
-          }
-          playing = true;
-          playBtn.textContent = '\u23f8  Pause';
-        });
+        if (expired) return Promise.reject(new Error('Session expired'));
+        const reqId = ++playRequestId;
+        return Promise.resolve()
+          .then(() => ensureAudioGraph())
+          .then((ctx) => ctx.resume().then(() => ctx))
+          .then((ctx) => {
+            if (reqId !== playRequestId || expired) return;
+            if (ctx.state !== 'running') {
+              throw new Error('AudioContext resume blocked');
+            }
+            playing = true;
+            playBtn.textContent = '\u23f8  Pause';
+          });
       },
       pause() {
+        playRequestId++;
         playing = false;
         clearPendingPlayback();
         if (audioCtx && audioCtx.state === 'running') {
           audioCtx.suspend().catch((err) => console.error('AudioContext suspend failed:', err));
         }
         playBtn.textContent = '\u25b6  Play Audio';
+      },
+      stop() {
+        playRequestId++;
+        playing = false;
+        clearPendingPlayback();
+        if (audioCtx && audioCtx.state === 'running') {
+          audioCtx.suspend().catch((err) => console.error('AudioContext suspend failed:', err));
+        }
       },
       setVolume(v) {
         currentVolume = v;
@@ -488,16 +525,25 @@ export function initEmbedPlayer(env = {}) {
       captionWs = ws;
       ws.onopen = function () {
         if (captionWs !== ws) return;
-        captionRetryDelayMs = 1000;
         if (AUDIO_MODE === 'none') {
           setStatus('captions', 'Captions only');
           postToParent('booth_state', { state: 'connected' });
         }
       };
-      ws.onmessage = handleCaptionMessage;
+      ws.onmessage = function (ev) {
+        if (captionWs !== ws) return;
+        captionRetryDelayMs = 1000;
+        handleCaptionMessage(ev);
+      };
       ws.onclose = function (ev) {
+        if (captionWs !== ws) return;
         if (ev.code === 4001) { setExpired(); return; }
-        if (ev.code === 4003 || captionWs !== ws) return;
+        if (ev.code === 4003) {
+          captionWs = null;
+          if (AUDIO_MODE === 'none') setStatus('error', 'Access denied');
+          postToParent('error', { code: 'access_denied', message: 'Captions access denied' });
+          return;
+        }
         captionWs = null;
         if (AUDIO_MODE === 'none') {
           setStatus('connecting', 'Reconnecting\u2026');
@@ -515,6 +561,7 @@ export function initEmbedPlayer(env = {}) {
 
   if (config.headless) {
     win.addEventListener('message', function (event) {
+      if (event.source !== win.parent) return;
       if (config.allowed_origins.length > 0 && !config.allowed_origins.includes(event.origin)) return;
       if (!event.data || event.data.source !== 'voxbento-parent') return;
 

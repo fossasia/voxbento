@@ -90,11 +90,13 @@ async function runTests() {
     const sockets = [];
     const posted = [];
     const scheduledBuffers = [];
-    let schedulerResetCount = 0;
+    const timers = [];
+    let schedulerStopAllCount = 0;
     let resumeCalls = 0;
     let suspendCalls = 0;
     let masterGain = null;
     const messageListeners = [];
+    const embedToken = makeFakeJwt(Math.floor(Date.now() / 1000) + 600);
 
     class FakeWS {
       constructor(url) {
@@ -135,8 +137,8 @@ async function runTests() {
       tts_url: 'wss://example.com/ws/tts/5/es/ev-5-floor',
       caption_url: 'wss://example.com/ws/captions/ev-5-es',
       captions_enabled: false,
-      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
-      audio_delay_ms: 0,
+      token: embedToken,
+      audio_delay_ms: 150,
       source_lang_code: 'es',
       target_lang_code: 'es',
       headless: true,
@@ -170,13 +172,25 @@ async function runTests() {
           assert(opts.destination === masterGain, 'AudioScheduler receives master GainNode');
           return {
             scheduleBuffer(buf) { scheduledBuffers.push(buf); },
-            reset() { schedulerResetCount++; },
+            stopAll() { schedulerStopAllCount++; },
+            reset() {},
           };
         },
       },
+      setTimeout(fn, delay) {
+        const entry = { fn, delay, cancelled: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimeout(entry) {
+        if (entry) entry.cancelled = true;
+      },
     });
 
-    assert(sockets.length === 1 && sockets[0].url.includes('/ws/tts/5/es/ev-5-floor?token='), 'Opens /ws/tts with token');
+    assert(
+      sockets.length === 1 && new URL(sockets[0].url).searchParams.get('token') === embedToken,
+      'Opens /ws/tts with exact token query param'
+    );
     sockets[0].onopen();
     assert(posted.some((m) => m.type === 'booth_state' && m.payload.state === 'connected'), 'Emits connected booth_state');
 
@@ -184,24 +198,34 @@ async function runTests() {
     sockets[0].onmessage({ data: new ArrayBuffer(8) });
     assert(scheduledBuffers.length === 0, 'Does not schedule audio before play');
 
-    // Parent play + set_volume + frame
-    messageListeners[0]({ origin: 'https://parent', data: { source: 'voxbento-parent', type: 'set_volume', volume: 0.4 } });
-    await messageListeners[0]({ origin: 'https://parent', data: { source: 'voxbento-parent', type: 'play' } });
-    await Promise.resolve();
+    // Message from non-parent source is ignored
+    messageListeners[0]({ source: {}, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'set_volume', volume: 0.1 } });
+    assert(masterGain === null, 'Ignores postMessage when event.source !== window.parent');
+
+    // Parent play + set_volume + delayed frame
+    messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'set_volume', volume: 0.4 } });
+    messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'play' } });
+    for (let i = 0; i < 5; i++) await Promise.resolve();
     assert(resumeCalls === 1, 'Resumes AudioContext on play');
     assert(masterGain.gain.value === 0.4, 'Applies set_volume to master GainNode');
 
     sockets[0].onmessage({ data: new ArrayBuffer(8) });
-    assert(scheduledBuffers.length === 1, 'Schedules decoded PCM buffer when playing');
+    assert(scheduledBuffers.length === 0, 'Does not schedule buffer before nonzero audio_delay_ms expires');
+    const delayTimer = timers.find((t) => !t.cancelled && t.delay === 150);
+    assert(Boolean(delayTimer), 'Schedules 150ms delay timer for audio_delay_ms');
+    delayTimer.fn();
+    assert(scheduledBuffers.length === 1, 'Schedules decoded PCM buffer after audio_delay_ms timer fires');
 
-    // Pause suspends AudioContext and resets scheduler
-    messageListeners[0]({ origin: 'https://parent', data: { source: 'voxbento-parent', type: 'pause' } });
-    assert(suspendCalls === 1 && schedulerResetCount === 1, 'Pause suspends AudioContext and resets scheduler');
+    // Pause suspends AudioContext and stops scheduler
+    messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'pause' } });
+    assert(suspendCalls === 1 && schedulerStopAllCount === 1, 'Pause suspends AudioContext and calls scheduler.stopAll()');
 
-    // 4003 close stops reconnects and marks expired
+    // 4003 close stops reconnects and marks expired; subsequent play is rejected
     sockets[0].onclose({ code: 4003 });
     assert(doc.getElementById('status-text').textContent === 'Session expired', 'Marks expired on 4003');
     assert(posted.some((m) => m.type === 'error' && m.payload.code === 'session_expired'), 'Emits session_expired error');
+    await messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'play' } });
+    assert(resumeCalls === 1, 'Does not resume AudioContext on play after session expiry');
   }
 
   // Test 3: Captions-only ("none") mode + translated_caption without language_code
@@ -244,6 +268,9 @@ async function runTests() {
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Hallo Welt' }) });
     assert(doc.getElementById('embed-caption-history').children.length === 1, 'Renders translated_caption without language_code');
     assert(doc.getElementById('embed-caption-history').children[0].textContent === 'Hallo Welt', 'Rendered text matches');
+
+    sockets[0].onclose({ code: 4003 });
+    assert(doc.getElementById('status-text').textContent === 'Access denied', 'Shows Access denied on caption 4003 close');
   }
 
   // Test 4: Reconnect clears pending Stage-1 segmentStore so playback does not stall
@@ -306,8 +333,8 @@ async function runTests() {
     });
 
     sockets[0].onopen();
-    await doc.getElementById('play-btn').listeners.click();
-    await Promise.resolve();
+    doc.getElementById('play-btn').listeners.click();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
 
     // Stage 1 (audio_pending: true, no audioBytes) arrives for seq 1 right before disconnect
     currentFrame = {
@@ -394,8 +421,8 @@ async function runTests() {
     });
 
     sockets[0].onopen();
-    await doc.getElementById('play-btn').listeners.click();
-    await Promise.resolve();
+    doc.getElementById('play-btn').listeners.click();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
 
     // Stage 1 for seq 1 arrives without Stage 2; seqWaitTimer (65000ms) must be armed
     currentFrame = {
@@ -406,15 +433,35 @@ async function runTests() {
     const waitTimer = timers.find((t) => !t.cancelled && t.delay >= 60000);
     assert(Boolean(waitTimer), 'Arms 65s wait timer when Stage-1 segment has audioBuffer === null');
 
-    // Also send seq 2..7 with audio to exceed depth 5: seq 1 must be evicted and seq 2 scheduled
-    for (let s = 2; s <= 7; s++) {
+    // Send seq 2 with audio (queue < 5 items) and fire 65s wait timer -> seq 2 plays
+    currentFrame = {
+      header: { seq: 2, translation: 'Two', error: null, audio_pending: false },
+      audioBytes: new Uint8Array([0, 0, 100, 0]),
+    };
+    sockets[0].onmessage({ data: new ArrayBuffer(8) });
+    assert(scheduled.length === 0, 'Seq 2 waits while seq 1 is pending below eviction limit');
+    waitTimer.cancelled = true;
+    waitTimer.fn();
+    const advanceTimer = timers.find((t) => !t.cancelled && t.delay === 30);
+    assert(Boolean(advanceTimer), 'Schedules 30ms advance timer after 65s timeout marks seq 1 errored');
+    advanceTimer.cancelled = true;
+    advanceTimer.fn();
+    assert(scheduled.length === 1, 'Firing 65s wait timer skips stuck seq 1 and plays seq 2');
+
+    // Also send seq 3..8 with audio after another Stage-1 gap (seq 3 pending, 4..9 audio) to test >5 overflow eviction
+    currentFrame = {
+      header: { seq: 3, translation: 'Three', error: null, audio_pending: true },
+      audioBytes: new Uint8Array(0),
+    };
+    sockets[0].onmessage({ data: new ArrayBuffer(8) });
+    for (let s = 4; s <= 9; s++) {
       currentFrame = {
         header: { seq: s, translation: 'Seg ' + s, error: null, audio_pending: false },
         audioBytes: new Uint8Array([0, 0, 100, 0]),
       };
       sockets[0].onmessage({ data: new ArrayBuffer(8) });
     }
-    assert(scheduled.length >= 1, 'Evicts stuck seq 1 on overflow (>5) and schedules seq 2');
+    assert(scheduled.length >= 2, 'Evicts stuck seq 3 on overflow (>5) and schedules seq 4');
 
     // Pump remaining via fallbackQueueTimer (30ms)
     let safety = 0;
@@ -424,7 +471,56 @@ async function runTests() {
       pumpTimer.cancelled = true;
       pumpTimer.fn();
     }
-    assert(scheduled.length === 6, 'Drains all remaining buffered segments (seq 2..7)');
+    assert(scheduled.length === 7, 'Drains all remaining buffered segments (seq 2 + seq 4..9)');
+  }
+
+  // Test 6: WHEP mode (default when audio_mode is omitted)
+  console.log('\nTest 6: WHEP mode uses createWhepClient and forwards play/pause');
+  {
+    let whepOpts = null;
+    let clientPlayCalls = 0;
+    let clientPauseCalls = 0;
+
+    const doc = makeFakeDoc({
+      whep_url: 'https://example.com/whep/ev-5/1/en',
+      tts_url: '',
+      caption_url: '',
+      captions_enabled: false,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
+      audio_delay_ms: 200,
+      source_lang_code: 'en',
+      target_lang_code: 'en',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+
+    const audioEl = doc.getElementById('embed-audio');
+    audioEl.play = function () { clientPlayCalls++; return Promise.resolve(); };
+    audioEl.pause = function () { clientPauseCalls++; };
+
+    mod.initEmbedPlayer({
+      document: doc,
+      window: { location: { protocol: 'https:', host: 'example.com' }, setTimeout, clearTimeout },
+      createWhepClient() {
+        return {
+          start(opts) {
+            whepOpts = opts;
+            opts.onState({ peerConnection: 'connected' });
+          },
+        };
+      },
+    });
+
+    assert(
+      whepOpts && whepOpts.whepUrl === 'https://example.com/whep/ev-5/1/en' && whepOpts.audioDelayMs === 200,
+      'Passes whep_url and audio_delay_ms to createWhepClient().start()'
+    );
+    await doc.getElementById('play-btn').listeners.click();
+    await Promise.resolve();
+    assert(clientPlayCalls === 1, 'Play button triggers WHEP audioEl.play()');
+    await doc.getElementById('play-btn').listeners.click();
+    assert(clientPauseCalls === 1, 'Second click pauses WHEP audioEl.pause()');
   }
 
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
