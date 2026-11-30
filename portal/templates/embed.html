@@ -92,7 +92,7 @@
       "captions_enabled": {{ captions_enabled | tojson }},
       "token": {{ token | tojson }},
       "audio_delay_ms": {{ audio_delay_ms | tojson }},
-      "source_lang_code": "{{ language_code }}",
+      "source_lang_code": "{{ language_code | lower }}",
       "target_lang_code": "{{ target_lang_code }}",
       "headless": {{ headless | tojson }},
       "target_origin": {{ postmessage_target_origin | tojson }},
