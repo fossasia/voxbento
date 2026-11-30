@@ -457,3 +457,56 @@ async def test_a_room_translating_past_the_first_hundred_booths_still_gets_its_s
         page = (await c.get("/mission-control/metricscon/")).text
 
     assert '"translation": true' in page.split('"name": "Late Room"')[1].split("}")[0]
+
+
+class BatchEngine(TranslationEngine):
+    kind = EngineKind.CT2_SEQ2SEQ
+    max_concurrency = 1
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def translate_batch(self, source, targets, texts, context, *, model, api_key=None):
+        await asyncio.sleep(0.05)
+        return self.rows
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [([["Bonjour", "Hallo"]], [TRANSLATED, TRANSLATED]), ([["Bonjour", None]], [TRANSLATED, FAILED])],
+)
+async def test_each_language_of_a_batched_segment_is_recorded_once(monkeypatch, metrics, rows, expected):
+    monkeypatch.setitem(worker_module.ENGINES, "local", BatchEngine(rows))
+    monkeypatch.setattr(worker_module, "SCHEDULERS", {})
+    monkeypatch.setattr(worker_module, "_inference_timeout", lambda *args: 1)
+    monkeypatch.setattr("portal.websockets.manager.tts_manager.has_listeners", lambda *args: False)
+    monkeypatch.setattr("portal.websockets.manager.listener_manager.has_listeners", lambda *args: True)
+    worker = TranslationWorker(MagicMock())
+
+    async def deliver(*args):
+        args[-1]()
+
+    monkeypatch.setattr(worker, "_deliver_translation", deliver)
+    langs = [
+        SimpleNamespace(language_code=c, language_name=n)
+        for c, n in (("en", "English"), ("fr", "French"), ("de", "German"))
+    ]
+    job = worker_module._ResolvedTranslation(
+        SimpleNamespace(id=1, slug="event"),
+        fake_room(7),
+        "local",
+        "nllb-200-distilled-600M",
+        None,
+        langs,
+        "en",
+        "English",
+    )
+
+    await worker._process_completed_sentence(job, 10, "Hello", "source", "uuid", 1)
+
+    outcomes = metrics.recent()
+    assert [outcome.kind for outcome in outcomes] == expected
+    assert all(outcome.room_id == 7 and outcome.model == "nllb-200-distilled-600M" for outcome in outcomes)
+    assert all(outcome.latency is not None and outcome.latency >= 0.05 for outcome in outcomes)
+    assert all(outcome.start_lag is not None for outcome in outcomes)
