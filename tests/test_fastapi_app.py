@@ -14,6 +14,7 @@ os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi.websockets import WebSocketDisconnect
 
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
@@ -681,14 +682,12 @@ def test_ws_join_rejects_invalid_fields(field, value, error):
         "language": "French",
         "channel_id": "join-validation-audio",
     }
-    # A configured booth language, so a falsy language can't fail on the missing-language check instead.
     with patch("portal.websockets.handlers.get_booth_language_name", new=AsyncMock(return_value="French")):
         with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=_ws_auth()) as ws:
             ws.send_text(json.dumps({**join, field: value}))
             msg = json.loads(ws.receive_text())
             assert msg == {"type": "booth:error", "message": error}
 
-            # The socket stays usable after the rejected join.
             ws.send_text(json.dumps(join))
             types = {json.loads(ws.receive_text())["type"], json.loads(ws.receive_text())["type"]}
             assert types == {"booth:joined", "booth:state"}
@@ -705,6 +704,61 @@ def test_ws_join_without_language_uses_booth_language():
     joined = msg1 if msg1["type"] == "booth:joined" else msg2
     assert joined["type"] == "booth:joined"
     assert joined["state"]["language"] == "French"
+
+
+def _try_receive(ws, timeout: float) -> list:
+    """Collect text messages for up to *timeout* seconds, so a socket that gets nothing cannot hang."""
+    got: list = []
+    stop = threading.Event()
+
+    def _recv() -> None:
+        try:
+            while not stop.is_set():
+                got.append(ws.receive_text())
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_recv, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    stop.set()
+    return got
+
+
+def test_ws_role_less_connection_receives_no_broadcasts():
+    """An unauthorized (role-less) socket is refused a role and never receives private booth broadcasts (#809)."""
+    booth_id = _ws_booth("roleless", "en", "English")
+    channel = f"{booth_id}-audio"
+
+    # A role-less socket: no session cookie, so the server grants it no booth role.
+    with client.websocket_connect(f"/ws/booth/{booth_id}") as anon:
+        anon.send_text(
+            json.dumps(
+                {"type": "booth:join", "display_name": "Hacker", "role": "interpreter",
+                 "language": "English", "channel_id": channel}
+            )
+        )
+        reply = json.loads(anon.receive_text())
+        assert reply["type"] == "booth:error"
+        assert "No role" in reply["message"]
+
+        # An authorized interpreter joins the same booth and sends a chat, which broadcasts to members.
+        # The authorized socket always gets messages, so its receives are read directly (no hang risk).
+        with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=_ws_auth()) as auth:
+            auth.send_text(
+                json.dumps(
+                    {"type": "booth:join", "display_name": "Interpreter", "role": "interpreter",
+                     "language": "English", "channel_id": channel}
+                )
+            )
+            assert json.loads(auth.receive_text())["type"] == "booth:joined"
+            assert json.loads(auth.receive_text())["type"] == "booth:state"
+            auth.send_text(json.dumps({"type": "booth:chat", "body": "members only"}))
+            assert json.loads(auth.receive_text())["type"] == "booth:chat"
+
+        # The role-less socket received nothing beyond its own join error: no state, chat or handoff.
+        # Its receive is bounded, since a socket that is correctly getting nothing would block forever.
+        assert _try_receive(anon, 1.0) == []
 
 
 def test_ws_join_then_leave_broadcasts_state():
@@ -2985,10 +3039,27 @@ def test_ws_captions_releases_reservation_on_cancellation(monkeypatch):
 
 def test_ws_tts_rejects_anonymous():
     """Anonymous connection to TTS websocket without auth is rejected."""
-    from fastapi.websockets import WebSocketDisconnect
+    with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+    assert exc_info.value.code == 4003
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+            _expect_refusal(ws)
+
+
+def test_ws_tts_auth_failure_closes_with_4003_not_1006():
+    """Auth failure must accept the handshake before closing with code 4003.
+
+    Verifies that ws_tts calls accept() before close() so that the connection
+    is accepted and closed with application code 4003 rather than failing at
+    the HTTP handshake level. Entering the websocket_connect context before
+    asserting on _expect_refusal(ws) ensures that a pre-accept handshake
+    rejection fails the test on context entry.
+    """
+    with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
             _expect_refusal(ws)
     assert exc_info.value.code == 4003
 
