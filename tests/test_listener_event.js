@@ -733,7 +733,7 @@ async function run() {
   assert(order() === '[22,23]', 'speech starts with the first sentence the feed sends, got ' + order());
   assert(gapless(), 'and plays the next one straight after it');
 
-  // The feed's first two sentences arrive out of order: nothing has played yet, so the earlier one goes first.
+  // The feed's first two sentences arrive out of order: none is scheduled yet, so the earlier one goes first.
   timeline = [];
   choose(translationLangSelect, 'fr');
   sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'text');

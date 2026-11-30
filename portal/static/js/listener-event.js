@@ -423,7 +423,7 @@ function openTtsWs(roomId, langCode, boothId) {
         if (!seq) return;
 
         // The queue starts at the first segment this feed sends. Translations can
-        // finish out of order, so an earlier one still goes first until one plays.
+        // finish out of order, so an earlier one goes first until one is scheduled.
         if (
           expectedSeq === null ||
           expectedSeq === undefined ||
