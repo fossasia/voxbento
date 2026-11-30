@@ -242,28 +242,35 @@ async def _finish(
     error: Exception | None,
     now: float,
 ) -> None:
-    """Under the locks again: apply YouTube's answer unless the room or connection changed meanwhile."""
-    async with room_lock(planned.id):
+    """Under the locks again: apply YouTube's answer unless the room or connection changed meanwhile.
+
+    Both locks are taken before the session opens, so its reads come after any disconnect or reconnect
+    that held the event lock has committed.
+    """
+    async with room_lock(planned.id), yt.event_lock(planned.event_id):
         async with get_session() as session:
             room = await session.get(Room, planned.id)
             event = await session.get(Event, planned.event_id)
             if room is None or event is None or event.deleted_at is not None or _key(room) != _key(planned):
                 return  # the next reconcile works from the new choice
-            async with yt.event_lock(room.event_id):
-                connection = await yt.get_connection(session, room.event_id)
-                if connection is None or connection.refresh_token_enc != asked.refresh_token_enc:
-                    return  # disconnected or switched channel: this answer belongs to the old grant
-                if asked.last_error:
-                    # Google refused the grant: record it so the room page asks for a sign-in.
-                    connection.last_error = asked.last_error
-                if running is not None:
-                    if _running.get(room.id) is running:
-                        await _apply_verify(room, running, result, error, now)
-                    return
-                await _apply_start(session, room, connection, result, error, now)
+            connection = await yt.get_connection(session, room.event_id)
+            if connection is None or connection.refresh_token_enc != asked.refresh_token_enc:
+                return  # disconnected or switched channel: this answer belongs to the old grant
+            if asked.last_error:
+                # Google refused the grant: record it so the room page asks for a sign-in.
+                connection.last_error = asked.last_error
+            if running is not None:
+                if _running.get(room.id) is running:
+                    await _apply_verify(room, running, result, error, now)
+                return
+            await _apply_start(session, room, connection, result, error, now)
 
 
 async def _apply_start(session, room: Room, connection: YouTubeConnection, url, error, now: float) -> None:
+    current = _running.get(room.id)
+    if current is not None and current.key == _key(room) and room.id in youtube_captions.targets:
+        # The owner (or another reconcile) started it meanwhile; a failure of this attempt must not stop it.
+        return
     if isinstance(error, (ValueError, yt.YouTubeAuthError)):
         await stop(room.id, str(error))
         _retry_at[room.id] = now + RETRY_AFTER_REFUSAL_SECS
@@ -273,9 +280,6 @@ async def _apply_start(session, room: Room, connection: YouTubeConnection, url, 
         quota = error.reason in yt.QUOTA_REASONS
         _retry_at[room.id] = now + (yt.QUOTA_BACKOFF_SECS if quota else RECONCILE_INTERVAL_SECS)
         return
-    current = _running.get(room.id)
-    if current is not None and current.key == _key(room) and room.id in youtube_captions.targets:
-        return  # the owner (or another reconcile) started it meanwhile
     if problem(room, connection, await enabled_languages(session, room.id)):
         return  # the next reconcile reports it
     await _activate(room, room.youtube_captions_language, url)

@@ -562,6 +562,42 @@ async def test_an_unlink_while_reconcile_talks_to_youtube_wins(captions_env, mon
 
 
 @pytest.mark.anyio
+async def test_a_disconnect_while_reconcile_talks_to_youtube_wins(captions_env, monkeypatch):
+    room = captions_env["rooms"][0]
+    await set_room(room.id, youtube_captions_language="floor")
+    real_enable = sync.enable
+
+    async def disconnect_meanwhile(room_, connection):
+        await real_enable(room_, connection)
+        response = await asyncio.wait_for(captions_env["client"].delete(event_url(captions_env)), 5)
+        assert response.status_code == 200, response.text
+
+    monkeypatch.setattr(sync, "enable", disconnect_meanwhile)
+    await sync.reconcile_room(room.id)
+    assert room.id not in yc.targets
+    assert room.id not in sync._running
+
+
+@pytest.mark.anyio
+async def test_a_failed_background_start_leaves_the_owners_start_running(captions_env, monkeypatch):
+    room = captions_env["rooms"][0]
+    await set_room(room.id, youtube_captions_language="floor")
+    real_enable = sync.enable
+
+    async def owner_turns_on_meanwhile(room_, connection):
+        # The owner's request runs while this attempt waits on YouTube, which then fails it.
+        monkeypatch.setattr(sync, "enable", real_enable)
+        response = await asyncio.wait_for(turn_on(captions_env, room), 5)
+        assert response.status_code == 200, response.text
+        raise yt.YouTubeAPIError(503, "backendError")
+
+    monkeypatch.setattr(sync, "enable", owner_turns_on_meanwhile)
+    await sync.reconcile_room(room.id)
+    assert yc.targets[room.id].language == "floor"
+    assert room.id not in sync._retry_at
+
+
+@pytest.mark.anyio
 async def test_captions_reach_the_youtube_track_after_turning_on(captions_env, monkeypatch):
     room = captions_env["rooms"][0]
     posted = []
