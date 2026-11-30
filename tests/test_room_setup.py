@@ -1177,6 +1177,39 @@ def test_room_audio_tab_opens_on_the_source_in_use(fields, choice):
 
 
 @pytest.mark.parametrize(
+    ("fields", "feed"),
+    [
+        ({}, ""),
+        ({"meeting_agent_enabled": True, "youtube_broadcast_id": "B"}, room_setup.AUDIO_MEETING),
+        # Forwarding to YouTube or a linked broadcast: the booth still hears the encoder or the desk.
+        ({"floor_source": "program_ingest", "program_ingest_mode": "rtmps_relay", "program_key_hash": "k"}, "encoder"),
+        (
+            {
+                "floor_source": "program_ingest",
+                "program_ingest_mode": "rtmps",
+                "program_key_hash": "k",
+                "youtube_broadcast_id": "B",
+            },
+            "encoder",
+        ),
+        ({"floor_source": "program_ingest", "program_session_secret_hash": "s", "youtube_broadcast_id": "B"}, "desk"),
+        ({"youtube_broadcast_id": "B"}, ""),
+    ],
+)
+def test_floor_feed_names_the_source_not_the_youtube_guide(fields, feed):
+    room = Room(
+        event_id=1,
+        display_name="Hall",
+        floor_source="jitsi_bot",
+        program_ingest_mode="whip",
+        meeting_agent_enabled=False,
+    )
+    for key, value in fields.items():
+        setattr(room, key, value)
+    assert room_setup.floor_feed_choice(room) == feed
+
+
+@pytest.mark.parametrize(
     ("fields", "route"),
     [
         ({}, ""),

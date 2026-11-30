@@ -23,7 +23,7 @@ from portal.globals import _JS_CACHE_BUST, asset_version_context, booths
 from portal.models import DBBooth, Event
 from portal.program_relay import RTMPS_MODES
 from portal.roles import INTERPRETER, ROLE_RANK, can_go_live, can_set_active, highest_role, role_label
-from portal.room_setup import AUDIO_DESK, AUDIO_ENCODER, AUDIO_MEETING, room_audio_choice
+from portal.room_setup import AUDIO_DESK, AUDIO_ENCODER, AUDIO_MEETING, floor_feed_choice
 from portal.user_menu import resolve_user_menu, user_menu_context
 from portal.utils import _ensure_mediamtx_path, _make_jitsi_url, safe_redirect
 
@@ -234,8 +234,10 @@ async def interpreter_booth_by_identity(
         relay_language_name = None
         if db_booth and db_booth.room:
             room = db_booth.room
-            source = room_audio_choice(room)
-            source_label = {AUDIO_DESK: "audio desk", AUDIO_ENCODER: "encoder", AUDIO_MEETING: "meeting feed"}.get(source)
+            source = floor_feed_choice(room)
+            source_label = {AUDIO_DESK: "audio desk", AUDIO_ENCODER: "encoder", AUDIO_MEETING: "meeting feed"}.get(
+                source
+            )
             if source_label:
                 floor_label = f"Room floor audio ({source_label})"
             program_floor = room.floor_source == "program_ingest"

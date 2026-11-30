@@ -57,10 +57,26 @@ function showRoutePanels(route) {
   guide.querySelectorAll('[data-tab-blocked]').forEach(note => { note.hidden = !blocked; });
 }
 
+// Picks the card's mode for a route, the same as clicking it there; the tab route stands for no mode.
+function selectMode(route) {
+  const radio = modeRadio(routeModes[route]);
+  if (radio && !radio.disabled && !radio.checked) {
+    radio.checked = true;
+    radio.dispatchEvent(new Event('change'));
+  }
+}
+
+// Whether the guide was open at the last placement, so only a reopening reconciles the card's mode.
+let wasOpen = guideOpen();
+
 // Moves the shared blocks in or out. Inside the guide the route question replaces the card's own mode
 // picker; outside it the card is exactly as before.
 function place() {
   const open = guideOpen();
+  // The owner may have changed the mode in the card while the guide was closed: the hidden picker must
+  // follow the route the guide shows, or Enable would create a credential for another route.
+  if (open && !wasOpen) selectMode(selectedRoute());
+  wasOpen = open;
   if (connect && connectSlot && connectHome) {
     if (open && connect.parentNode !== connectSlot) connectSlot.appendChild(connect);
     if (!open && connect.parentNode === connectSlot) connectHome.parentNode.insertBefore(connect, connectHome.nextSibling);
@@ -77,11 +93,7 @@ function place() {
 function applyRoute(route) {
   routeChosen = true;
   showRoutePanels(route);
-  const radio = modeRadio(routeModes[route]);
-  if (radio && !radio.disabled && !radio.checked) {
-    radio.checked = true;
-    radio.dispatchEvent(new Event('change'));
-  }
+  selectMode(route);
 }
 
 // Follows each status check of the streaming-software card: until the owner picks a route here, the route

@@ -208,6 +208,31 @@ const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'c
   assert.equal(p.ingest.parentNode, p.ingestSlot);
 }
 
+// Reopening the guide after the card's own mode picker was used puts the card back on the guide's route,
+// so Enable creates the credential that route describes (an RTMPS key, never a WHIP token).
+{
+  const p = page({ initialRoute: 'multi' });
+  choose(p.routes[0]);
+  p.choices[0].checked = false;
+  choose(p.choices[2]);
+  choose(p.modes.whip);
+  let changes = 0;
+  p.modes.rtmps.addEventListener('change', () => { changes += 1; });
+  p.choices[2].checked = false;
+  choose(p.choices[0]);
+  assert.equal(p.routes[0].checked, true);
+  assert.equal(p.modes.rtmps.checked, true);
+  assert.equal(changes, 1);
+  // The tab route stands for no mode, so reopening on it leaves the card alone.
+  choose(p.routes[2]);
+  p.choices[0].checked = false;
+  choose(p.choices[2]);
+  choose(p.modes.whip);
+  p.choices[2].checked = false;
+  choose(p.choices[0]);
+  assert.equal(p.modes.whip.checked, true);
+}
+
 // Another choice on load leaves the controls where they are.
 {
   const p = page({ choice: 'encoder' });

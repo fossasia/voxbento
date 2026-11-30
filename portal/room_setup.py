@@ -225,6 +225,7 @@ SPEECH_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
+
 def booth_speech_models() -> dict[str, tuple[tuple[str, str], ...]]:
     """The caption models a booth can save: the room's list limited to what a booth accepts."""
     return {
@@ -716,14 +717,22 @@ def room_audio_choice(room: Room) -> str:
         route = youtube_route(room)
         if route == YOUTUBE_ROUTE_FORWARD or (route and room.youtube_broadcast_id):
             return AUDIO_YOUTUBE
+    return floor_feed_choice(room) or (AUDIO_YOUTUBE if room.youtube_broadcast_id else "")
+
+
+def floor_feed_choice(room: Room) -> str:
+    """What feeds the room floor today: the desk, an encoder or the meeting ('' if none yet).
+
+    Unlike ``room_audio_choice`` this never answers the YouTube guide, so the booth's floor label names
+    the real feed, an encoder, for a room forwarding to YouTube.
+    """
+    if room.floor_source == "program_ingest":
         if room.program_session_secret_hash:
             return AUDIO_DESK
         if room.program_key_hash:
             return AUDIO_ENCODER
     if room.meeting_agent_enabled:
         return AUDIO_MEETING
-    if room.youtube_broadcast_id:
-        return AUDIO_YOUTUBE
     return ""
 
 
