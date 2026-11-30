@@ -29,8 +29,8 @@ from portal.transcription.worker import TranscriptionWorkerSession, active_worke
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("auto_csrf")]
 
 ORIGIN = {"origin": "http://test"}
-API_TOKEN = "booth-delete-cleanup-token"
-API_HEADERS = {"Authorization": f"Bearer {API_TOKEN}"}
+ACCESS_TOKEN = "booth-delete-cleanup-token"
+API_HEADERS = {"Authorization": f"Bearer {ACCESS_TOKEN}"}
 
 
 @pytest.fixture(autouse=True)
@@ -85,7 +85,7 @@ async def site():
                 user_id=owner.id,
                 event_id=main.id,
                 scopes=["events:write", "rooms:write", "booths:write"],
-                access_token_hash=hash_token(API_TOKEN),
+                access_token_hash=hash_token(ACCESS_TOKEN),
                 expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
             )
         )
