@@ -69,103 +69,14 @@ async def _check_mediamtx() -> bool:
         return False
 
 
-# Track which channel paths have already been created this process lifetime
-# to avoid redundant API calls on every page load.
-_created_paths: set[str] = set()
+# MediaMTX keeps paths added through the Control API in memory only, so a
+# MediaMTX restart drops them while this cache still lists them (#729). Each
+# entry records when its path was last confirmed, and a cache hit older than
+# _PATH_RECHECK_SECS asks MediaMTX again before it is trusted.
+_created_paths: dict[str, float] = {}
+_PATH_RECHECK_SECS = 30.0
 
-# MediaMTX holds its path configuration in memory, so a restart drops every
-# path this process added while the cache above still claims they exist (#729).
-# The cache is therefore re-checked against the Control API on a short cycle.
-_paths_verified_at: float = 0.0
-_PATH_REVALIDATE_TTL = 30.0
-# A failed check retries sooner: the cache may be claiming paths that a
-# restarting MediaMTX has already lost, and waiting a full cycle keeps streams
-# without alwaysAvailable for longer than necessary.
-_PATH_REVALIDATE_RETRY_TTL = 5.0
-_PATH_LIST_PAGE_SIZE = 1000
-_MAX_PATH_LIST_PAGES = 20
-
-_path_list_outage = OutageLog(logger, "mediamtx path revalidation failed")
-
-
-async def _configured_mediamtx_paths(api_base: str) -> set[str] | None:
-    """Names MediaMTX currently has configured, or None if it could not be asked."""
-    names: set[str] = set()
-    try:
-        client = get_http_client()
-        for page in range(_MAX_PATH_LIST_PAGES):
-            r = await client.get(
-                f"{api_base}/v3/config/paths/list",
-                params={"page": page, "itemsPerPage": _PATH_LIST_PAGE_SIZE},
-                timeout=3.0,
-            )
-            if r.status_code != 200:
-                return None
-            payload = r.json()
-            if not isinstance(payload, dict):
-                return None
-            # MediaMTX's /v3/config/paths/list schema requires "items" as a
-            # list, so anything else — missing, null, a wrong type — is
-            # malformed rather than "no paths". Treating a broken response as
-            # empty would evict every cached path silently.
-            items = payload.get("items")
-            if not isinstance(items, list):
-                return None
-            # A malformed entry makes the whole answer untrustworthy: skipping it
-            # would under-report the configured set and evict a live path.
-            if any(not isinstance(i, dict) or not isinstance(i.get("name"), str) for i in items):
-                return None
-            names.update(i["name"] for i in items)
-            page_count = payload.get("pageCount", 1)
-            if not isinstance(page_count, int):
-                return None
-            if page + 1 >= page_count:
-                return names
-    except (
-        httpx.ConnectError, httpx.TimeoutException, httpx.RequestError,
-        RuntimeError, ValueError, KeyError, TypeError, AttributeError,
-    ):
-        return None
-    # The page cap was hit before the last page. Treating a truncated list as
-    # authoritative would evict live paths, so report it as unanswerable.
-    logger.warning("MediaMTX path list exceeded %d pages; skipping revalidation", _MAX_PATH_LIST_PAGES)
-    return None
-
-
-async def _revalidate_created_paths() -> None:
-    """Forget cached paths MediaMTX no longer has, so they are added again.
-
-    One list call reconciles every cached id, keeping this off the per-request
-    path. A Control API that cannot answer leaves the cache as it is: the paths
-    cannot be recreated while it is down either, and the next cycle retries.
-    """
-    global _paths_verified_at
-    now = time.monotonic()
-    if not _created_paths or now < _paths_verified_at + _PATH_REVALIDATE_TTL:
-        return
-
-    api_base = settings.mediamtx_api_base
-    if not api_base:
-        return
-
-    _paths_verified_at = now
-    # Snapshot before awaiting: a concurrent _ensure_mediamtx_path may add a
-    # path while the list request is in flight, and that path would be absent
-    # from the response through no fault of MediaMTX.
-    known_paths = set(_created_paths)
-
-    configured = await _configured_mediamtx_paths(api_base)
-    if configured is None:
-        _path_list_outage.failed()
-        _paths_verified_at = now - _PATH_REVALIDATE_TTL + _PATH_REVALIDATE_RETRY_TTL
-        return
-    _path_list_outage.recovered()
-
-    dropped = known_paths - configured
-    if dropped:
-        _created_paths.difference_update(dropped)
-        # Expected after a MediaMTX restart; the next request re-adds each path.
-        logger.info("MediaMTX dropped %d configured path(s); cache invalidated", len(dropped))
+_path_outage = OutageLog(logger, "mediamtx_path_ensure_failed")
 
 
 async def _ensure_mediamtx_path(channel_id: str) -> None:
@@ -176,14 +87,17 @@ async def _ensure_mediamtx_path(channel_id: str) -> None:
     all_others path, so we create named paths via the Control API.
 
     Uses ADD first; if the path already exists, PATCHes it to ensure
-    alwaysAvailable is set (handles MediaMTX restarts where the runtime
-    config was lost while the portal's in-memory cache was stale).
+    alwaysAvailable is set. A cached path is re-checked after
+    _PATH_RECHECK_SECS and re-added if a MediaMTX restart dropped it.
+    Control API failures are non-fatal (the path falls back to all_others
+    defaults) and are logged once per outage.
     """
-    await _revalidate_created_paths()
-    if channel_id in _created_paths:
-        return
     api_base = settings.mediamtx_api_base
     if not api_base:
+        return
+    now = time.monotonic()
+    confirmed_at = _created_paths.get(channel_id)
+    if confirmed_at is not None and now - confirmed_at < _PATH_RECHECK_SECS:
         return
     body = {
         "alwaysAvailable": True,
@@ -195,24 +109,35 @@ async def _ensure_mediamtx_path(channel_id: str) -> None:
         body = {"alwaysAvailable": False, "overridePublisher": False}
     try:
         client = get_http_client()
+        if confirmed_at is not None:
+            r = await client.get(f"{api_base}/v3/config/paths/get/{channel_id}", timeout=3.0)
+            if r.status_code == 200:
+                _created_paths[channel_id] = now
+                _path_outage.recovered()
+                return
+            if r.status_code != 404:
+                _path_outage.failed()
+                return
+            logger.warning("mediamtx_path_missing path=%s recreating", channel_id)
         r = await client.post(
             f"{api_base}/v3/config/paths/add/{channel_id}",
             json=body,
             timeout=3.0,
         )
-        if r.status_code == 200:
-            _created_paths.add(channel_id)
-        elif r.status_code == 400 and "already exists" in r.text.lower():
+        if r.status_code == 400 and "already exists" in r.text.lower():
             # Path exists but may lack alwaysAvailable — patch it
-            r2 = await client.patch(
+            r = await client.patch(
                 f"{api_base}/v3/config/paths/patch/{channel_id}",
                 json=body,
                 timeout=3.0,
             )
-            if r2.status_code == 200:
-                _created_paths.add(channel_id)
+        if r.status_code == 200:
+            _created_paths[channel_id] = now
+            _path_outage.recovered()
+        else:
+            _path_outage.failed()
     except (httpx.ConnectError, httpx.TimeoutException, httpx.RequestError, RuntimeError):
-        pass  # Non-fatal; path will use all_others defaults
+        _path_outage.failed()  # Non-fatal; path will use all_others defaults
 
 
 def _require_access(
