@@ -69,7 +69,7 @@ Never use Jitsi's audio as the broadcast source. Interpreter mic → WHIP → Me
 ## OpenAI (Transcription)
 
 - whisper-1: `POST https://api.openai.com/v1/audio/transcriptions` — WAV file upload per 3-second chunk.
-- gpt-4o-realtime: `wss://api.openai.com/v1/realtime?model={model}` — WebSocket streaming with PCM frames.
+- Realtime (`gpt-live-transcribe`, `gpt-realtime-whisper`): `wss://api.openai.com/v1/realtime?intent=transcription`, no `OpenAI-Beta` header; the model goes in `session.update` at `session.audio.input.transcription.model` with `turn_detection: null` (commits are client-side). WebSocket streaming with 24 kHz PCM frames.
 - Auth: `Authorization: Bearer {api_key}` header.
 - API key: stored encrypted as `events.openai_api_key`; requires `event.transcription_api_enabled = True`.
 - Retry: tenacity, exponential backoff 2–10s, max 3 attempts on 429/5xx.

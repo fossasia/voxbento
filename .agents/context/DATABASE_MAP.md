@@ -75,7 +75,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `floor_tts_provider` | String(20) | Default `'deepgram'`; TTS engine — `'deepgram'` (cloud) or `'supertonic'` (self-hosted ONNX) |
 | `floor_tts_voice` | String(50) | Default `'M1'`; Supertonic preset voice (M1–M5, F1–F5) |
 | `audio_delay_ms` | Integer | Default 0; optional listener-side WHEP playback delay for all sources in the room |
-| `auto_floor_enabled` | Boolean | Default on (migration 051); listeners on an interpreter channel hear the floor while that booth is off air (#1397) |
+| `auto_floor_enabled` | Boolean | Default on (migration 054); listeners on an interpreter channel hear the floor while that booth is off air (#1397) |
 | `created_at` | DateTime(tz) | UTC |
 
 ---
@@ -89,7 +89,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `room_id` | FK → rooms.id CASCADE | — |
 | `language_code` | String(2) | ISO 639-1; validated by `validate_language_code` |
 | `language_name` | String(100) | Human-readable (e.g. "French") |
-| `return_language_code` | String(2) nullable | Two-way booth (#1397, migration 052): the room's spoken language, which the booth can also interpret into. Validated by `portal.room_setup.return_language_error` |
+| `return_language_code` | String(2) nullable | Two-way booth (#1397, migration 055): the room's spoken language, which the booth can also interpret into. Validated by `portal.room_setup.return_language_error` |
 | `transcription_enabled` | Boolean | Default False |
 | `transcription_provider` | String(20) | Default `'local'`; validated against `ProviderEnum` |
 | `transcription_model` | String(20) | Default `'tiny'`; validated against `ALLOWED_MODELS` |
@@ -97,6 +97,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `translation_enabled` | Boolean | Default False |
 | `translation_provider` | String(50) nullable | — |
 | `translation_model` | String(100) nullable | — |
+| `caption_seq` | Integer | Default 0; last final-caption `seq` published for this booth, allocated atomically so it survives handovers, reconnects and restarts (#1365) |
 | `created_at` | DateTime(tz) | UTC |
 
 Unique index on `(event_id, language_code)` — one booth per language per event.
@@ -181,13 +182,15 @@ Unique on `(user_id, booth_id)`.
 | Column | Type | Notes |
 |---|---|---|
 | `id` | Integer PK | — |
-| `event_id` | FK → events.id CASCADE | — |
-| `channel_id` | String(100) | `floor-{room_id}` or `{booth_id}` |
+| `room_id` | FK → rooms.id CASCADE | — |
+| `booth_id` | FK → booths.id SET NULL, nullable | `NULL` for floor audio, once the booth is removed (its transcript is kept, #1364), and once the booth's language code changes (the transcript stays under its old language, #1366) |
+| `language_code` | String(10) | `floor` or the booth's language; readers select by `(room_id, language_code)` |
 | `text` | Text | The final canonical transcription text |
 | `source_language_code` | String(10) nullable | Migration 053; the language the worker transcribed the segment in, while `language_code` stays the channel (`floor` or a booth language). None on older rows (#1397) |
-| `start_time` | Float | Timestamp from audio stream |
-| `end_time` | Float | Timestamp from audio stream |
 | `created_at` | DateTime(tz) | UTC |
+
+Indexes: `(room_id, language_code, created_at, id)` and `(booth_id)` (050). Deleting an event
+deletes the segments its booths recorded (`delete_event`).
 
 ---
 
@@ -244,7 +247,7 @@ something live, written by `portal/booth_recovery.py` shortly after the in-memor
 | `active_session_key` | String(100) nullable | `booth_session_key` of the active interpreter; only that session may reclaim the slot |
 | `active_display_name`, `active_role`, `active_user_id`, `active_invite_public_id` | | Placeholder details (attendance) |
 | `active_mic_active`, `active_ingest_connected` | Boolean | So listeners keep seeing the booth live while the interpreter reconnects |
-| `output_language_code` | String(2) nullable | The return language a two-way booth interprets into; null while it outputs into its own (#1397, migration 052) |
+| `output_language_code` | String(2) nullable | The return language a two-way booth interprets into; null while it outputs into its own (#1397, migration 055) |
 | `updated_at` | DateTime(tz) | Refreshed every 60 s for live booths; rows older than `BOOTH_STATE_MAX_AGE_SECONDS` are not restored |
 
 A booth with Go Live off and no active interpreter has no row.
@@ -316,8 +319,11 @@ Tracks which languages the translation worker should generate for a given room o
 | 046 | `046_live_demo_room_ai.py` | Transitional room-linked demo settings and daily limit |
 | 047 | `047_live_demo_independent_ai.py` | Independent demo providers, models, encrypted keys, persona/style; removes room link |
 | 044 | `044_youtube_connections.py` | `youtube_connections` table (one per event), `rooms.youtube_broadcast_id`, `rooms.youtube_stream_id` (#1087) |
-| 051 | `051_room_auto_floor.py` | `rooms.auto_floor_enabled` (#1397) |
-| 052 | `052_two_way_booths.py` | `booths.return_language_code`, `booth_live_state.output_language_code` (#1397) |
+| 051 | `051_keep_transcripts_on_booth_delete.py` | `transcript_segments.booth_id` FK becomes `ON DELETE SET NULL`, so removing a booth keeps its transcript (#1364) |
+| 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
+| 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
+| 054 | `054_room_auto_floor.py` | `rooms.auto_floor_enabled` (#1397) |
+| 055 | `055_two_way_booths.py` | `booths.return_language_code`, `booth_live_state.output_language_code` (#1397) |
 | 053 | `053_floor_language.py` | `rooms.floor_language_override`, `transcript_segments.source_language_code` (#1397) |
 
 Run migrations: `uv run alembic upgrade head`
@@ -393,6 +399,14 @@ write-only, never serialize or log), `scope` (String(500)), nullable
 "sign in again" message), `connected_at` (sign-in time), `created_at`, `updated_at`. Room fields: nullable
 `youtube_broadcast_id` (String(32)) and `youtube_stream_id` (String(64)). Helpers live in
 `portal/youtube_account.py` (`get_connection`, `link_broadcast`, `unlink_event_rooms`).
+
+## Migration 052 — Captions on YouTube (#1087, plan 006)
+
+`rooms.youtube_captions_language` (nullable String(20)): `NULL` = off, `"floor"` = the
+spoken language, otherwise one of the room's `room_translation_languages.language_code`.
+Cleared by unlinking the broadcast, switching channel and disconnecting
+(`unlink_event_rooms`). The caption ingestion URL is a secret and is never stored;
+`portal/youtube_caption_sync.py` fetches it again after a restart.
 
 ## Migration 035 — per-language AI voice (#1005)
 

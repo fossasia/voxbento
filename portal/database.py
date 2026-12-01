@@ -258,6 +258,9 @@ async def delete_event(session: AsyncSession, event_id: int) -> bool:
     for room in relaying.scalars().all():
         room.relay_booth = None
     await session.flush()
+    # Removing a booth keeps its transcript (booth_id is SET NULL), but deleting the event
+    # still deletes everything its booths recorded, even in a room of another event.
+    await session.execute(sa.delete(TranscriptSegment).where(TranscriptSegment.booth_id.in_(booth_ids)))
 
     await session.delete(ev)
     await session.flush()
