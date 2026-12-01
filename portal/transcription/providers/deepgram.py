@@ -9,6 +9,7 @@ import websockets
 from sqlalchemy.exc import SQLAlchemyError
 from websockets.exceptions import InvalidStatus
 
+from portal.config import settings
 from portal.database import get_session
 from portal.transcription.aggregator import CaptionAggregator
 from portal.transcription.providers.base import BoothTranscriptionState, ProviderConfig, TranscriptionProvider
@@ -37,7 +38,13 @@ def supports_keyterms(model: str) -> bool:
     return model.startswith(KEYTERM_MODEL_PREFIXES)
 
 
-def build_listen_url(model: str, language_code: str, keyterms: list[str] | tuple[str, ...] = ()) -> str:
+def build_listen_url(
+    model: str,
+    language_code: str,
+    keyterms: list[str] | tuple[str, ...] = (),
+    *,
+    profanity_filter: bool = False,
+) -> str:
     """The streaming URL for one booth. No language lets Deepgram use its English default."""
     params = [
         ("model", model),
@@ -53,6 +60,8 @@ def build_listen_url(model: str, language_code: str, keyterms: list[str] | tuple
     ]
     if language_code and language_code != "floor":
         params.append(("language", language_code))
+    if profanity_filter:
+        params.append(("profanity_filter", "true"))
     if supports_keyterms(model):
         params.extend(("keyterm", term) for term in keyterms)
     else:
@@ -137,7 +146,8 @@ class DeepgramProvider(TranscriptionProvider):
         keyterms = list(config.keyterms) or await load_keyterms(room_id)
         if keyterms:
             logger.info("[%s] Deepgram %s listening for %d glossary terms", booth_id, model_variant, len(keyterms))
-        url = build_listen_url(model_variant, language_code, keyterms)
+        profanity_filter = settings.deepgram_profanity_filter
+        url = build_listen_url(model_variant, language_code, keyterms, profanity_filter=profanity_filter)
         headers = {"Authorization": f"Token {api_key}"}
 
         consecutive_errors = 0
@@ -210,7 +220,7 @@ class DeepgramProvider(TranscriptionProvider):
                         "[%s] Deepgram refused the glossary terms (HTTP 400); continuing without them", booth_id
                     )
                     keyterms = []
-                    url = build_listen_url(model_variant, language_code)
+                    url = build_listen_url(model_variant, language_code, profanity_filter=profanity_filter)
                     continue
                 consecutive_errors += 1
                 logger.error("[%s] Deepgram connection failed (%d): %s", booth_id, consecutive_errors, e)
