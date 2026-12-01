@@ -7,6 +7,7 @@
 // speaker's own words and stay on whenever a language uses AI.
 
 import { syncTranslationOptions } from './translation-fit.js';
+import { listNames, voiceProblem as voiceFit } from './voice-fit.js';
 
 const root = document.getElementById('room-setup');
 const form = document.getElementById('room-setup-form');
@@ -76,11 +77,6 @@ if (root && form) {
   const voiceLanguages = () => languages().filter((l) => l.delivery === 'ai_voice');
   const spokenName = () => selectedText(spokenSelect) || 'the room\'s language';
 
-  function listNames(names) {
-    if (names.length < 2) return names.join('');
-    return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  }
-
   // ── AI voice support ───────────────────────────────────────────────────
 
   const voiceEngines = () => [...(voiceSelect?.options || [])].map((opt) => ({
@@ -90,24 +86,14 @@ if (root && form) {
   const speaks = (provider, code) => (voiceSupport[provider] || []).includes(code);
 
   // Why an AI voice can't be offered for this language with the services chosen, or ''.
-  function voiceProblem(code) {
-    const engines = voiceEngines();
-    if (!engines.length) {
-      return `AI voice isn't available for this event yet: no voice service is set up. Choose AI captions, or add a Deepgram key on the event's API keys page.`;
-    }
-    const chosen = engines.find((e) => e.provider === voiceSelect.value) || engines[0];
-    if (speaks(chosen.provider, code)) return '';
-    const name = nameOf(code);
-    const others = engines.filter((e) => e !== chosen && speaks(e.provider, code));
-    if (others.length) {
-      return `${chosen.label} can't speak ${name}. Choose AI captions, or switch the voice to ${others[0].label} under AI services in the review step.`;
-    }
-    const addable = Object.keys(lockedVoiceSupport).filter((brand) => lockedVoiceSupport[brand].includes(code));
-    if (addable.length) {
-      return `AI voice for ${name} isn't supported by the voice services set up for this event. ${listNames(addable)} can speak ${name}: add ${addable.length > 1 ? 'a key' : 'its key'} on the event's API keys page. Until then, choose AI captions so listeners can read ${name}, or Interpreter.`;
-    }
-    return `AI voice isn't supported for ${name} yet. None of the voice services this server offers can speak it. Choose AI captions so listeners can read ${name}, or Interpreter.`;
-  }
+  const voiceProblem = (code) => voiceFit({
+    engines: voiceEngines(),
+    selected: voiceSelect?.value,
+    support: voiceSupport,
+    lockedSupport: lockedVoiceSupport,
+    code,
+    name: nameOf(code),
+  });
 
   // A language with no voice service that can speak it can't use AI voice at all.
   const voiceImpossible = (code) => !voiceEngines().some((e) => speaks(e.provider, code));
