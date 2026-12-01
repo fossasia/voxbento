@@ -71,6 +71,10 @@ async def refresh_live_paths() -> None:
         items = body.get("items") if isinstance(body, dict) else None
         if not isinstance(items, list):
             raise ValueError("Invalid MediaMTX path list")
+        # A path past the first page would read as off air and send its listeners to the floor.
+        page_count = body.get("pageCount")
+        if isinstance(page_count, int) and page_count > 1:
+            raise ValueError("MediaMTX path list has more than one page")
     except (httpx.HTTPError, ValueError):
         live_paths = None
         path_list_outage.failed()
