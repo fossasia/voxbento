@@ -55,6 +55,8 @@ Uses Deepgram's WebSocket streaming API. Requires a Deepgram API key stored in t
 
 Deepgram streams partial and final transcripts over a persistent WebSocket connection, making it one of the fastest options for near-real-time captions. Voxbento uses the `numerals=true` configuration parameter by default to convert spoken numbers into numerical format, making it easier for listeners to read numbers quickly.
 
+To mask profanity in live Deepgram transcripts, set `DEEPGRAM_PROFANITY_FILTER=true` in the portal's `.env` and restart the portal. The setting defaults to `false` and applies across the deployment to Deepgram floor and booth transcription. See [Deepgram's profanity filter documentation](https://developers.deepgram.com/docs/profanity-filter) for supported languages.
+
 :::tip
 For the lowest latency captions, Deepgram `nova-3` (WebSocket streaming) is an excellent choice alongside OpenAI real-time models.
 :::
