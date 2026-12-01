@@ -1054,7 +1054,10 @@ async def test_export_cursor_at_the_start_instant_keeps_the_stricter_tie_break(r
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("bad_id", ["", "abc", "\u00b2", "\u2460", "0", "99999999999999999999"])
+@pytest.mark.parametrize(
+    "bad_id",
+    ["", "abc", "\u00b2", "\u2460", "0", "99999999999999999999", pytest.param("9" * 4301, id="4301-digits")],
+)
 async def test_export_ignores_a_cursor_whose_id_is_not_a_row_id(real_db, bad_id):
     """A cursor without a usable row id is ignored instead of skipping rows or failing the request."""
     room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)

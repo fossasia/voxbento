@@ -1228,7 +1228,8 @@ class TranscriptExportResponse(BaseModel):
 
 def _cursor_id(value: str) -> int | None:
     """A cursor's row id, or None unless it is plain ASCII digits within a 32-bit SQL integer."""
-    if value.isascii() and value.isdigit():
+    # 2**31 - 1 has 10 digits; checking the length first also keeps int() away from very long strings.
+    if value.isascii() and value.isdigit() and len(value) <= 10:
         number = int(value)
         if 0 < number <= 2**31 - 1:
             return number
