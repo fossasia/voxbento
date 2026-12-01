@@ -288,6 +288,9 @@ def test_a_term_is_found_inside_text_without_spaces(prompted, plain, terms, capt
         ("Use C++!", "Use C+!", ["C++"], "Use C++!"),
         ("Use C++.", "Use C#.", ["C++", "C#"], "Use C#."),
         ("Use C.", "Use C++.", ["C", "C++"], "Use C++."),
+        ("Rated A++.", "Rated A.", ["A+", "A++"], "Rated A++."),
+        ("Use C++-based tools.", "Use C++-based tools.", ["C++"], "Use C++-based tools."),
+        ("Use C++/Java.", "Use C/Java.", ["C++"], "Use C++/Java."),
     ],
     ids=[
         "trailing",
@@ -299,6 +302,9 @@ def test_a_term_is_found_inside_text_without_spaces(prompted, plain, terms, capt
         "part of the symbols heard",
         "plain has another term",
         "plain has the longer term",
+        "longest term first",
+        "separator after the term",
+        "separator after a misheard term",
     ],
 )
 def test_a_term_keeps_its_symbols(prompted, plain, terms, caption):
