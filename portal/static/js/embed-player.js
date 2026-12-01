@@ -104,11 +104,13 @@ export function initEmbedPlayer(env = {}) {
 
   function createWhepController() {
     const whep = whepFactory();
+    let detached = false;
     whep.start({
       whepUrl: WHEP_URL,
       audioEl,
       audioDelayMs: config.audio_delay_ms,
       onState(s) {
+        if (detached) return;
         postToParent('booth_state', { state: s.peerConnection });
         if (s.peerConnection === 'connected') {
           setStatus('live', 'Live');
@@ -130,14 +132,21 @@ export function initEmbedPlayer(env = {}) {
       play() {
         if (expired) return Promise.reject(new Error('Session expired'));
         const reqId = ++whepPlayRequestId;
-        return audioEl.play().then(() => {
-          if (reqId !== whepPlayRequestId || expired) {
-            audioEl.pause();
-            return;
-          }
-          playing = true;
-          playBtn.textContent = '\u23f8  Pause';
-        });
+        return audioEl.play().then(
+          () => {
+            if (reqId !== whepPlayRequestId) return;
+            if (expired) {
+              audioEl.pause();
+              return;
+            }
+            playing = true;
+            playBtn.textContent = '\u23f8  Pause';
+          },
+          (err) => {
+            if (reqId !== whepPlayRequestId || expired) return;
+            throw err;
+          },
+        );
       },
       pause() {
         whepPlayRequestId++;
@@ -146,7 +155,9 @@ export function initEmbedPlayer(env = {}) {
         playBtn.textContent = '\u25b6  Play Audio';
       },
       stop() {
+        detached = true;
         whepPlayRequestId++;
+        if (whep && typeof whep.stop === 'function') whep.stop();
         audioEl.pause();
         playing = false;
       },
@@ -161,6 +172,7 @@ export function initEmbedPlayer(env = {}) {
     let gainNode = null;
     let audioScheduler = null;
     let playRequestId = 0;
+    let resumeInFlight = false;
     let currentVolume = 1;
     let ttsRetryDelayMs = 1000;
     let segmentStore = Object.create(null);
@@ -197,8 +209,7 @@ export function initEmbedPlayer(env = {}) {
       expectedSeq = null;
       isSegmentPlaying = false;
       if (audioScheduler) {
-        if (audioScheduler.stopAll) audioScheduler.stopAll();
-        else audioScheduler.reset();
+        audioScheduler.reset();
       }
     }
 
@@ -222,7 +233,7 @@ export function initEmbedPlayer(env = {}) {
               expectedSeq = nextAvailable;
               pumpSegmentQueue();
             }
-          }, 65000);
+          }, 1500);
         }
         return;
       }
@@ -359,10 +370,26 @@ export function initEmbedPlayer(env = {}) {
         if (expired) return Promise.reject(new Error('Session expired'));
         const reqId = ++playRequestId;
         return Promise.resolve()
-          .then(() => ensureAudioGraph())
-          .then((ctx) => ctx.resume().then(() => ctx))
+          .then(() => {
+            if (reqId !== playRequestId || expired) return null;
+            return ensureAudioGraph();
+          })
           .then((ctx) => {
-            if (reqId !== playRequestId || expired) return;
+            if (!ctx || reqId !== playRequestId || expired) return null;
+            resumeInFlight = true;
+            return ctx.resume().then(
+              () => {
+                resumeInFlight = false;
+                return ctx;
+              },
+              (err) => {
+                resumeInFlight = false;
+                throw err;
+              },
+            );
+          })
+          .then((ctx) => {
+            if (!ctx || reqId !== playRequestId || expired) return;
             if (ctx.state !== 'running') {
               throw new Error('AudioContext resume blocked');
             }
@@ -371,20 +398,34 @@ export function initEmbedPlayer(env = {}) {
           });
       },
       pause() {
-        playRequestId++;
+        const reqId = ++playRequestId;
         playing = false;
         clearPendingPlayback();
-        if (audioCtx && audioCtx.state === 'running') {
-          audioCtx.suspend().catch((err) => console.error('AudioContext suspend failed:', err));
+        if (audioCtx && (audioCtx.state === 'running' || resumeInFlight)) {
+          Promise.resolve(audioCtx.suspend()).catch((err) => {
+            if (reqId === playRequestId) console.error('AudioContext suspend failed:', err);
+          });
         }
         playBtn.textContent = '\u25b6  Play Audio';
       },
       stop() {
-        playRequestId++;
+        const reqId = ++playRequestId;
         playing = false;
         clearPendingPlayback();
-        if (audioCtx && audioCtx.state === 'running') {
-          audioCtx.suspend().catch((err) => console.error('AudioContext suspend failed:', err));
+        if (audioCtx) {
+          const ctx = audioCtx;
+          audioCtx = null;
+          gainNode = null;
+          audioScheduler = null;
+          if (typeof ctx.close === 'function' && ctx.state !== 'closed') {
+            Promise.resolve(ctx.close()).catch((err) => {
+              if (reqId === playRequestId) console.error('AudioContext close failed:', err);
+            });
+          } else if (ctx.state === 'running' || resumeInFlight) {
+            Promise.resolve(ctx.suspend()).catch((err) => {
+              if (reqId === playRequestId) console.error('AudioContext suspend failed:', err);
+            });
+          }
         }
       },
       setVolume(v) {
@@ -396,7 +437,11 @@ export function initEmbedPlayer(env = {}) {
 
   function createNoneController() {
     if (playBtn) playBtn.hidden = true;
-    setStatus('connecting', 'Connecting captions\u2026');
+    if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
+      setStatus('connecting', 'Connecting captions\u2026');
+    } else {
+      setStatus('error', 'Captions unavailable');
+    }
     return {
       play() { return Promise.resolve(); },
       pause() {},
@@ -426,7 +471,7 @@ export function initEmbedPlayer(env = {}) {
 
   // ── Captions WebSocket ─────────────────────────────────────────────────
 
-  if (CAPTIONS_ON && captionsEl && CAPTION_URL) {
+  if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
     const wsUrl = buildWsUrl(CAPTION_URL);
     let captionRetryDelayMs = 1000;
     const historyEl = doc.getElementById('embed-caption-history');

@@ -364,9 +364,9 @@ console.log('\n=== AudioScheduler Tests ===\n');
   assert(connectedTo.length === 1 && connectedTo[0] === customDest, 'BufferSource connects to custom destination');
 })();
 
-// Test 9: Comfort noise connects to custom destination and stopAll() stops active sources
+// Test 9: Comfort noise connects to custom destination and reset() stops active sources
 (function () {
-  console.log('\nTest 9: Comfort noise routing to custom destination and stopAll()');
+  console.log('\nTest 9: Comfort noise routing to custom destination and reset()');
   const ctx = new MockAudioContext();
   ctx._currentTime = 0.0;
   const customDest = { label: 'masterGain' };
@@ -414,11 +414,11 @@ console.log('\n=== AudioScheduler Tests ===\n');
     idleCb();
     assert(gainConnections.includes(customDest), 'Comfort noise GainNode connects to custom destination');
 
-    // Schedule another buffer and verify stopAll() stops it
+    // Schedule another buffer and verify reset() stops it
     scheduler.scheduleBuffer(buf);
     const beforeStop = stoppedCount;
-    scheduler.stopAll();
-    assert(stoppedCount > beforeStop, 'stopAll() stops active scheduled sources');
+    scheduler.reset();
+    assert(stoppedCount > beforeStop, 'reset() stops active scheduled sources');
   } finally {
     global.setTimeout = origSetTimeout;
     global.clearTimeout = origClearTimeout;

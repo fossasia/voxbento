@@ -691,10 +691,13 @@ class TTSConnectionManager:
                 if ws not in self._rooms.get(key, set()):
                     return
                 await ws.send_bytes(frame)
-            except WSAuthError:
+            except WSAuthError as exc:
+                import jwt
+
                 self.remove(ws, room_id, language_code, booth_id)
+                close_code = 4001 if isinstance(exc.__cause__, jwt.ExpiredSignatureError) else WS_CLOSE_REVOKED
                 try:
-                    await asyncio.wait_for(ws.close(code=WS_CLOSE_REVOKED), timeout=2.0)
+                    await asyncio.wait_for(ws.close(code=close_code), timeout=2.0)
                 except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
                     pass
             except SQLAlchemyError:
