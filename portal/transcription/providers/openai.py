@@ -192,6 +192,8 @@ class OpenAIProvider(TranscriptionProvider):
                                 await asyncio.wait_for(receiver_task, FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
                             except TimeoutError:
                                 logger.debug("[%s] Final transcript drain finished", booth_id)
+                            finally:
+                                await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
                             return
                         if receiver_task in done:
                             receiver_task.result()

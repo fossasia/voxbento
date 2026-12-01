@@ -154,6 +154,28 @@ async def test_long_turn_is_finalized_once_after_cumulative_deltas(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_pending_long_turn_is_finalized_when_eof_drain_times_out(monkeypatch):
+    words = [f"word{index}" for index in range(60)]
+    transcript = " ".join(words)
+    events = [
+        {"type": "conversation.item.input_audio_transcription.delta", "delta": " ".join(words[:49])},
+        {"type": "conversation.item.input_audio_transcription.delta", "delta": f" {words[49]}"},
+        {"type": "conversation.item.input_audio_transcription.delta", "delta": f" {words[50]}"},
+        {"type": "conversation.item.input_audio_transcription.delta", "delta": f" {' '.join(words[51:])}"},
+    ]
+
+    _, messages = await _run(monkeypatch, "gpt-live-transcribe", events)
+
+    finalized = [
+        message["text"]
+        for message in messages
+        if message.get("type") == "caption" and message.get("status") == "final"
+    ]
+    assert finalized == [transcript]
+    assert finalized[0].split() == words
+
+
+@pytest.mark.anyio
 async def test_a_rejected_session_is_logged(monkeypatch, caplog):
     error = {"type": "error", "error": {"type": "invalid_request_error", "message": "Unknown model."}}
     with caplog.at_level("WARNING", logger=openai.__name__):

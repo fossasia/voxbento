@@ -284,11 +284,11 @@ class CaptionAggregator:
 
             track_task(asyncio.create_task(_save_and_translate()))
 
-    async def handle_clear(self, booth_id: str):
+    async def handle_clear(self, booth_id: str, *, broadcast_if_empty: bool = True):
         """Called when silence is explicitly detected or a turn ends."""
         state = self._get_state(booth_id)
         if state.current_utterance:
             # If we have a pending partial, finalize it instead of losing it.
             await self.handle_final(booth_id, state.current_utterance)
-        else:
+        elif broadcast_if_empty:
             await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
