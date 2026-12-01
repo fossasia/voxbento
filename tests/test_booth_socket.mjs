@@ -254,3 +254,111 @@ console.log('Booth socket lifecycle checks passed')
   selector.onchange()
   assert.equal(hls.src, undefined)
 }
+
+// Copying the listener URL must work without navigator.clipboard and report failures.
+{
+  function createClipboardHarness({ clipboard, execCommandResult = true } = {}) {
+    const timers = new Map()
+    let timerId = 0
+    const createdTextareas = []
+    const handlers = {}
+    const copyBtn = {
+      textContent: 'Copy',
+      focused: 0,
+      focus() { this.focused += 1 },
+      addEventListener(type, fn) { handlers[type] = fn },
+    }
+    const elements = {
+      'interpreter-portal': { dataset: {} },
+      'listener-url-display': { textContent: 'https://example.test/listener/pycon' },
+      'copy-listener-url': copyBtn,
+    }
+    const execCalls = []
+    const context = vm.createContext({
+      URL, URLSearchParams, createBackoff, localStorage: { getItem: () => null },
+      console: { ...console, error: () => {} },
+      setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
+      clearTimeout: (id) => timers.delete(id),
+      navigator: clipboard === undefined ? {} : { clipboard },
+      document: {
+        getElementById: (id) => elements[id] || null,
+        createElement: (tag) => {
+          assert.equal(tag, 'textarea')
+          const ta = {
+            value: '',
+            style: {},
+            focused: false,
+            selected: false,
+            removed: false,
+            focus() { this.focused = true },
+            select() { this.selected = true },
+            remove() { this.removed = true },
+          }
+          createdTextareas.push(ta)
+          return ta
+        },
+        body: { appendChild: (el) => createdTextareas.includes(el) },
+        execCommand: (cmd) => {
+          execCalls.push(cmd)
+          if (execCommandResult instanceof Error) throw execCommandResult
+          return execCommandResult
+        },
+      },
+      window: { location: { protocol: 'https:', host: 'example.test' } },
+    })
+    vm.runInContext(source + '\nglobalThis.copyApi = { copyListenerUrl };', context)
+    return { copyApi: context.copyApi, copyBtn, timers, createdTextareas, execCalls, handlers }
+  }
+
+  // 1. navigator.clipboard succeeds
+  const copiedTexts = []
+  const h1 = createClipboardHarness({
+    clipboard: { writeText: async (text) => { copiedTexts.push(text) } },
+  })
+  await h1.copyApi.copyListenerUrl()
+  assert.deepEqual(copiedTexts, ['https://example.test/listener/pycon'])
+  assert.equal(h1.copyBtn.textContent, 'Copied!')
+  assert.equal(h1.timers.size, 1)
+  for (const { fn } of h1.timers.values()) fn()
+  assert.equal(h1.copyBtn.textContent, 'Copy')
+
+  // 2. navigator.clipboard missing (non-HTTPS LAN context) falls back to textarea + execCommand
+  const h2 = createClipboardHarness({ clipboard: undefined, execCommandResult: true })
+  await h2.copyApi.copyListenerUrl()
+  assert.deepEqual(h2.execCalls, ['copy'])
+  assert.equal(h2.createdTextareas.length, 1)
+  assert.equal(h2.createdTextareas[0].value, 'https://example.test/listener/pycon')
+  assert.equal(h2.createdTextareas[0].removed, true)
+  assert.equal(h2.copyBtn.focused, 1)
+  assert.equal(h2.copyBtn.textContent, 'Copied!')
+
+  // 3. navigator.clipboard rejects, fallback succeeds
+  const h3 = createClipboardHarness({
+    clipboard: { writeText: async () => { throw new Error('NotAllowedError') } },
+    execCommandResult: true,
+  })
+  await h3.copyApi.copyListenerUrl()
+  assert.deepEqual(h3.execCalls, ['copy'])
+  assert.equal(h3.copyBtn.textContent, 'Copied!')
+
+  // 4. Both clipboard and fallback fail -> user sees 'Copy failed' then resets to 'Copy'
+  const h4 = createClipboardHarness({
+    clipboard: { writeText: async () => { throw new Error('NotAllowedError') } },
+    execCommandResult: false,
+  })
+  await h4.copyApi.copyListenerUrl()
+  assert.equal(h4.copyBtn.textContent, 'Copy failed')
+  for (const { fn } of h4.timers.values()) fn()
+  assert.equal(h4.copyBtn.textContent, 'Copy')
+
+  // 5. Repeated clicks clear the earlier reset timer
+  const h5 = createClipboardHarness({
+    clipboard: { writeText: async () => {} },
+  })
+  await h5.copyApi.copyListenerUrl()
+  const firstTimerCount = h5.timers.size
+  assert.equal(firstTimerCount, 1)
+  await h5.copyApi.copyListenerUrl()
+  assert.equal(h5.timers.size, 1, 'earlier timer is cleared before scheduling a new reset')
+}
+

@@ -308,6 +308,54 @@ function authHeaders() {
 
 // ── Event binding ─────────────────────────────────────────────────────────────
 
+let copyListenerUrlTimer = null
+let copyListenerUrlAttempt = 0
+
+async function copyTextToClipboard(text, returnFocusEl = null) {
+  if (navigator?.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch (error) {
+      console.error('navigator.clipboard.writeText rejected, trying execCommand fallback', error)
+    }
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.focus()
+  textarea.select()
+  let copied = false
+  try {
+    copied = Boolean(document.execCommand('copy'))
+  } catch (error) {
+    console.error('execCommand("copy") failed', error)
+  } finally {
+    textarea.remove()
+    returnFocusEl?.focus?.()
+  }
+  return copied
+}
+
+async function copyListenerUrl() {
+  const url = elements.listenerUrlDisplay?.textContent?.trim()
+  if (!url || !elements.copyListenerUrl) return
+  if (copyListenerUrlTimer) {
+    clearTimeout(copyListenerUrlTimer)
+    copyListenerUrlTimer = null
+  }
+  const attempt = ++copyListenerUrlAttempt
+  const copied = await copyTextToClipboard(url, elements.copyListenerUrl)
+  if (attempt !== copyListenerUrlAttempt) return
+  elements.copyListenerUrl.textContent = copied ? 'Copied!' : 'Copy failed'
+  copyListenerUrlTimer = setTimeout(() => {
+    elements.copyListenerUrl.textContent = 'Copy'
+    copyListenerUrlTimer = null
+  }, 2000)
+}
+
 function bindEventHandlers() {
   // Handover button click
   elements.handoverBtn.addEventListener('click', () => {
@@ -411,14 +459,7 @@ function bindEventHandlers() {
 
   if (elements.copyListenerUrl) {
     elements.copyListenerUrl.addEventListener('click', () => {
-      const url = elements.listenerUrlDisplay.textContent
-      if (!url) return
-      navigator.clipboard.writeText(url).then(() => {
-        elements.copyListenerUrl.textContent = 'Copied!'
-        setTimeout(() => {
-          elements.copyListenerUrl.textContent = 'Copy'
-        }, 2000)
-      }).catch(() => {})
+      copyListenerUrl().catch(() => {})
     })
   }
 
