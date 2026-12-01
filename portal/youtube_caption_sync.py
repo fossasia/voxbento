@@ -172,7 +172,7 @@ def _set_failing(room_id: int, reason: str) -> None:
     youtube_captions.health[room_id] = youtube_captions.CaptionHealth(state="failing", reason=reason)
 
 
-async def reconcile_room(room_id: int, now: float | None = None) -> None:
+async def reconcile_room(room_id: int, now: float | None = None, *, wait_existing: bool = True) -> None:
     """Bring one room's delivery in line with its saved choice.
 
     Decides under the same room and event locks as the owner routes, then talks to YouTube without
@@ -186,7 +186,8 @@ async def reconcile_room(room_id: int, now: float | None = None) -> None:
         return
     existing = _checks.get(room_id)
     if existing is not None:
-        await asyncio.shield(existing)
+        if wait_existing:
+            await asyncio.shield(existing)
         return
     _checks[room_id] = asyncio.current_task()
     room, connection, running = planned
@@ -324,7 +325,7 @@ async def _apply_verify(room: Room, running: _Running, broadcast, error, now: fl
         running.verified_at = now
 
 
-async def reconcile_once(now: float | None = None) -> None:
+async def reconcile_once(now: float | None = None, *, wait_existing: bool = True) -> None:
     async with get_session() as session:
         result = await session.execute(
             select(Room.id).join(Event).where(Room.youtube_captions_language.is_not(None), Event.deleted_at.is_(None))
@@ -332,7 +333,10 @@ async def reconcile_once(now: float | None = None) -> None:
         wanted = set(result.scalars())
     # Rooms whose choice was cleared, or whose room or event was deleted, stop here.
     rooms = wanted | set(_running) | set(youtube_captions.targets)
-    results = await asyncio.gather(*(reconcile_room(room_id, now) for room_id in sorted(rooms)), return_exceptions=True)
+    results = await asyncio.gather(
+        *(reconcile_room(room_id, now, wait_existing=wait_existing) for room_id in sorted(rooms)),
+        return_exceptions=True,
+    )
     for result in results:
         if isinstance(result, Exception):
             logger.error("youtube_captions reconcile_error type=%s", type(result).__name__)
@@ -340,7 +344,7 @@ async def reconcile_once(now: float | None = None) -> None:
 
 async def reconcile_loop() -> None:
     while True:
-        task = asyncio.create_task(reconcile_once())
+        task = asyncio.create_task(reconcile_once(wait_existing=False))
         _kicks.add(task)
         task.add_done_callback(_kicks.discard)
         task.add_done_callback(_log_reconcile_result)
