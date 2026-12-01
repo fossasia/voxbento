@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, sta
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -162,6 +162,7 @@ from portal.room_setup import (
     server_unavailable_reason,
     summarize,
     voice_languages_for,
+    youtube_route,
 )
 from portal.room_setup import ALL_LANGUAGES as ROOM_ALL_LANGUAGES
 from portal.room_setup import COMMON_LANGUAGES as ROOM_COMMON_LANGUAGES
@@ -180,6 +181,7 @@ from portal.team import parse_place as parse_team_place
 from portal.team import remove_assignment as remove_team_assignment
 from portal.team import revoke_invite_link as revoke_team_invite_link
 from portal.transcription import ALLOWED_MODELS, ProviderConfig, ProviderEnum, get_api_key
+from portal.transcription.constants import RETIRED_OPENAI_REALTIME_MODELS
 from portal.transcription.worker import (
     State,
     WorkerCapacityError,
@@ -1748,6 +1750,7 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             # Services that cannot translate this room's languages are not offered.
             "translation_unfit": catalog.translation_hidden((room.floor_language_code, *snapshot.plan.ai_languages)),
             "audio_choice": room_audio_choice(room),
+            "youtube_route": youtube_route(room),
             # Sign in with YouTube (#1087): only once the operator configures a Google client, and only
             # for those its routes admit (event owners and Admins).
             "youtube_connect_enabled": settings.youtube_connect_enabled and admin_flags["is_event_owner"],
@@ -1803,11 +1806,26 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
         if room is None or room.event_id != event_id:
             raise HTTPException(status_code=404, detail="Room not found.")
         booths = await list_booths_for_room(session, room_id)
+        # A removed booth's transcript is kept (#1364); list its language so it can still be read.
+        stored_codes = await session.scalars(
+            select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+        )
+        booth_codes = {b.language_code for b in booths}
+        removed_booth_languages = sorted(
+            ((code, room_language_name(code)) for code in stored_codes if code not in booth_codes and code != "floor"),
+            key=lambda item: item[1],
+        )
     admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
     return templates.TemplateResponse(
         request=request,
         name="admin/room_transcripts.html",
-        context={"event": event, "room": room, "booths": booths, **admin_flags},
+        context={
+            "event": event,
+            "room": room,
+            "booths": booths,
+            "removed_booth_languages": removed_booth_languages,
+            **admin_flags,
+        },
     )
 
 
@@ -2615,7 +2633,12 @@ async def admin_booth_detail(request: Request, event_id: int, room_id: int, boot
         if saved_speech_model == "scribe_v2":
             saved_speech_model = "scribe_v2_realtime"
         for models, saved_provider, saved_model, retired in (
-            (speech_models, db_booth.transcription_provider, saved_speech_model, frozenset()),
+            (
+                speech_models,
+                db_booth.transcription_provider,
+                saved_speech_model,
+                frozenset(RETIRED_OPENAI_REALTIME_MODELS),
+            ),
             (translation_models, db_booth.translation_provider, db_booth.translation_model, RETIRED_TRANSLATION_MODELS),
         ):
             if not saved_provider:  # a new booth has no translation service saved yet
@@ -3026,6 +3049,14 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         booth.translation_provider,
                         booth.translation_model,
                         (language_code, *_enabled_codes(booth.translation_languages)),
+                    )
+                if language_code != booth.language_code:
+                    # The transcript so far stays under the language it was spoken in, no longer
+                    # tied to this booth, so deleting the relabelled booth can't remove it (#1366).
+                    await session.execute(
+                        update(TranscriptSegment)
+                        .where(TranscriptSegment.booth_id == booth.id, TranscriptSegment.language_code != language_code)
+                        .values(booth_id=None)
                     )
                 booth.language_code = language_code
             await session.flush()
