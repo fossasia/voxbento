@@ -16,7 +16,15 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from portal.booth_identity import parse_booth_id
 from portal.database import get_session
-from portal.models import DeveloperAccount, Event, OAuthAuditLog, OAuthClient, WebhookDelivery, WebhookSubscription
+from portal.models import (
+    DeveloperAccount,
+    Event,
+    OAuthAuditLog,
+    OAuthClient,
+    User,
+    WebhookDelivery,
+    WebhookSubscription,
+)
 from portal.routers.webhooks import validate_ssrf
 from portal.webhooks.events import (
     SUPPORTED_EVENT_TYPES,
@@ -46,11 +54,12 @@ async def _resolve_active_event_id(db, payload: dict) -> int | None:
 
 
 async def _subscription_eligible(db, subscription_id: int) -> tuple[WebhookSubscription | None, str | None]:
-    """Verify at dispatch time that the subscription, event, developer account, and OAuth client remain authorized."""
+    """Verify at dispatch time that the subscription, event, developer account, owner user, and OAuth client remain authorized."""
     row = (
         await db.execute(
-            select(WebhookSubscription, DeveloperAccount, Event, OAuthClient)
+            select(WebhookSubscription, DeveloperAccount, User, Event, OAuthClient)
             .outerjoin(DeveloperAccount, WebhookSubscription.developer_account_id == DeveloperAccount.id)
+            .outerjoin(User, DeveloperAccount.user_id == User.id)
             .outerjoin(Event, WebhookSubscription.event_id == Event.id)
             .outerjoin(OAuthClient, WebhookSubscription.oauth_client_id == OAuthClient.id)
             .where(WebhookSubscription.id == subscription_id)
@@ -58,13 +67,15 @@ async def _subscription_eligible(db, subscription_id: int) -> tuple[WebhookSubsc
     ).first()
     if row is None:
         return None, "Subscription is inactive or deleted."
-    sub, dev_account, event, oauth_client = row
+    sub, dev_account, user, event, oauth_client = row
     if not sub.is_active or sub.event_id is None:
         return None, "Subscription is inactive or unscoped."
     if event is None or event.deleted_at is not None:
         return None, "Event is deleted or unavailable."
     if dev_account is None or dev_account.status != "approved":
         return None, "Developer account is not approved."
+    if user is None or not user.is_active:
+        return None, "Developer account owner is inactive."
     if oauth_client is not None and oauth_client.status != "active":
         return None, "OAuth client is not active."
     return sub, None
@@ -87,11 +98,13 @@ async def enqueue_webhook(event_type: str, payload: dict) -> None:
             result = await db.execute(
                 select(WebhookSubscription)
                 .join(DeveloperAccount, WebhookSubscription.developer_account_id == DeveloperAccount.id)
+                .join(User, DeveloperAccount.user_id == User.id)
                 .outerjoin(OAuthClient, WebhookSubscription.oauth_client_id == OAuthClient.id)
                 .where(
                     WebhookSubscription.is_active.is_(True),
                     WebhookSubscription.event_id == event_id,
                     DeveloperAccount.status == "approved",
+                    User.is_active.is_(True),
                     or_(WebhookSubscription.oauth_client_id.is_(None), OAuthClient.status == "active"),
                 )
             )

@@ -1439,41 +1439,74 @@ async def test_multi_event_shared_url_and_cross_event_crud_isolation(db, monkeyp
 
 @pytest.mark.anyio
 async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(db, monkeypatch):
-    """Unscoped rows, soft-deleted events, and rejected developer accounts cannot queue or dispatch."""
+    """Unscoped rows, soft-deleted events, rejected developers, and inactive owners fail closed independently."""
     from contextlib import asynccontextmanager
 
     import portal.webhooks.worker as wh_worker
     from portal.models import DeveloperAccount, Event, User
 
-    user = User(email="rejected@example.com", display_name="Rejected", is_active=True)
+    active_user = User(email="active-owner@example.com", display_name="Active Owner", is_active=True)
+    rejected_user = User(email="rejected-owner@example.com", display_name="Rejected Owner", is_active=True)
+    inactive_user = User(email="inactive-owner@example.com", display_name="Inactive Owner", is_active=False)
     event_deleted = Event(
         slug="deleted-ev", display_name="Deleted", deleted_at=datetime.now(timezone.utc)
     )
     event_live = Event(slug="live-ev", display_name="Live")
-    db.add_all([user, event_deleted, event_live])
+    db.add_all([active_user, rejected_user, inactive_user, event_deleted, event_live])
     await db.flush()
 
-    dev_rejected = DeveloperAccount(user_id=user.id, status="rejected")
-    db.add(dev_rejected)
+    dev_approved = DeveloperAccount(user_id=active_user.id, status="approved")
+    dev_rejected = DeveloperAccount(user_id=rejected_user.id, status="rejected")
+    dev_inactive_owner = DeveloperAccount(user_id=inactive_user.id, status="approved")
+    db.add_all([dev_approved, dev_rejected, dev_inactive_owner])
     await db.flush()
 
+    # 1. Unscoped subscription on an otherwise eligible account/user
     sub_unscoped = WebhookSubscription(
-        developer_account_id=dev_rejected.id,
+        developer_account_id=dev_approved.id,
         event_id=None,
         target_url="https://example.com/unscoped",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="s1",
         is_active=True,
     )
-    sub_deleted_event = WebhookSubscription(
+    # 2. Rejected developer with a live, scoped subscription
+    sub_rejected_dev = WebhookSubscription(
         developer_account_id=dev_rejected.id,
-        event_id=event_deleted.id,
-        target_url="https://example.com/del",
+        event_id=event_live.id,
+        target_url="https://example.com/rejected",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="s2",
         is_active=True,
     )
-    db.add_all([sub_unscoped, sub_deleted_event])
+    # 3. Approved developer (active user) with a soft-deleted event subscription
+    sub_deleted_event = WebhookSubscription(
+        developer_account_id=dev_approved.id,
+        event_id=event_deleted.id,
+        target_url="https://example.com/del",
+        event_types=[SESSION_STATUS_CHANGED],
+        secret_key="s3",
+        is_active=True,
+    )
+    # 4. Inactive owner user with an approved developer and live, scoped subscription
+    sub_inactive_owner = WebhookSubscription(
+        developer_account_id=dev_inactive_owner.id,
+        event_id=event_live.id,
+        target_url="https://example.com/inactive-owner",
+        event_types=[SESSION_STATUS_CHANGED],
+        secret_key="s4",
+        is_active=True,
+    )
+    # 5. Eligible control: active user, approved developer, live, scoped subscription
+    sub_eligible = WebhookSubscription(
+        developer_account_id=dev_approved.id,
+        event_id=event_live.id,
+        target_url="https://example.com/eligible",
+        event_types=[SESSION_STATUS_CHANGED],
+        secret_key="s5",
+        is_active=True,
+    )
+    db.add_all([sub_unscoped, sub_rejected_dev, sub_deleted_event, sub_inactive_owner, sub_eligible])
     await db.flush()
 
     @asynccontextmanager
@@ -1482,22 +1515,38 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
 
     monkeypatch.setattr("portal.webhooks.worker.get_session", _mock_get_session)
     monkeypatch.setattr(wh_worker, "enqueue_webhook", wh_worker._real_enqueue_webhook)
+    monkeypatch.setattr(wh_worker, "validate_ssrf", AsyncMock(return_value=None))
 
     await wh_worker.enqueue_webhook(SESSION_STATUS_CHANGED, {"booth_id": "live-ev-1-en", "is_active": True})
     await wh_worker.enqueue_webhook(SESSION_STATUS_CHANGED, {"booth_id": "deleted-ev-1-en", "is_active": True})
-    assert (await db.execute(select(WebhookDelivery))).scalars().all() == []
 
-    # Even if a delivery already existed before rejection/soft-delete, process_delivery marks it dead
-    queued = WebhookDelivery(
-        subscription_id=sub_deleted_event.id,
-        event_type=SESSION_STATUS_CHANGED,
-        payload={"is_active": True},
-        status="delivering",
-    )
-    db.add(queued)
+    enqueued = (await db.execute(select(WebhookDelivery))).scalars().all()
+    assert [d.subscription_id for d in enqueued] == [sub_eligible.id]
+
+    # Even if deliveries already existed before deactivation/rejection/soft-delete, process_delivery marks them dead
+    prequeued_ineligible = [
+        WebhookDelivery(
+            subscription_id=sub.id,
+            event_type=SESSION_STATUS_CHANGED,
+            payload={"is_active": True},
+            status="delivering",
+        )
+        for sub in (sub_unscoped, sub_rejected_dev, sub_deleted_event, sub_inactive_owner)
+    ]
+    db.add_all(prequeued_ineligible)
     await db.flush()
 
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-    await process_delivery(mock_client, db, queued)
-    assert queued.status == "dead"
+    mock_response = MagicMock()
+    mock_response.raise_for_status = MagicMock()
+    mock_client.post.return_value = mock_response
+
+    for delivery in prequeued_ineligible:
+        await process_delivery(mock_client, db, delivery)
+        assert delivery.status == "dead"
     mock_client.post.assert_not_called()
+
+    # Eligible control dispatches normally
+    await process_delivery(mock_client, db, enqueued[0])
+    assert enqueued[0].status == "succeeded"
+    mock_client.post.assert_called_once()
