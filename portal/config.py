@@ -213,6 +213,7 @@ class Settings(BaseSettings):
             )
 
     # Transcription Settings
+    deepgram_profanity_filter: bool = False
     nvidia_function_id: str = ""
 
     # Self-hosted translation: an OpenAI-compatible server (Ollama, llama.cpp, vLLM) run by
