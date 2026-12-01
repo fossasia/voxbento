@@ -163,7 +163,9 @@ class OpenAIProvider(TranscriptionProvider):
                                     delta = data.get("delta", "")
                                     if delta:
                                         current_transcription += delta
-                                        await aggregator.handle_partial(booth_id, current_transcription)
+                                        await aggregator.handle_partial(
+                                            booth_id, current_transcription, finalize_on_limit=False
+                                        )
                                 elif event_type == "input_audio_buffer.speech_stopped":
                                     if current_transcription:
                                         await aggregator.handle_clear(booth_id)
