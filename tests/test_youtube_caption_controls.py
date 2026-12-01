@@ -133,6 +133,76 @@ async def test_a_broadcast_already_set_up_is_not_updated_again(captions_env):
 
 
 @pytest.mark.anyio
+async def test_two_rooms_cannot_send_to_the_same_caption_track(captions_env):
+    first, second = captions_env["rooms"]
+    response = await captions_env["client"].put(broadcast_url(captions_env, second), json={"broadcast": UPCOMING_ID})
+    assert response.status_code == 200
+    assert (await turn_on(captions_env, first)).status_code == 200
+    response = await turn_on(captions_env, second)
+    assert response.status_code == 409
+    assert "Another room" in response.json()["detail"]
+    assert first.id in yc.targets and second.id not in yc.targets
+    assert (await turn_on(captions_env, first, None)).status_code == 200
+    assert (await turn_on(captions_env, second)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_slow_youtube_check_does_not_delay_another_room_stopping(captions_env, monkeypatch):
+    first, second = captions_env["rooms"]
+    await set_room(first.id, youtube_captions_language="floor")
+    await yc.activate(second.id, "floor", "https://example.com/captions")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_url(room, connection):
+        entered.set()
+        await release.wait()
+        return CAPTIONS_URL
+
+    monkeypatch.setattr(sync, "caption_url", slow_url)
+    task = asyncio.create_task(sync.reconcile_once())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        for _ in range(100):
+            if second.id not in yc.targets:
+                break
+            await asyncio.sleep(0.01)
+        assert second.id not in yc.targets
+    finally:
+        release.set()
+        await task
+
+
+@pytest.mark.anyio
+async def test_loop_checks_again_while_a_previous_tick_is_slow(captions_env, monkeypatch):
+    first, second = captions_env["rooms"]
+    await set_room(first.id, youtube_captions_language="floor")
+    await yc.activate(second.id, "floor", "https://example.com/captions")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_url(room, connection):
+        entered.set()
+        await release.wait()
+        return CAPTIONS_URL
+
+    monkeypatch.setattr(sync, "caption_url", slow_url)
+    monkeypatch.setattr(sync, "RECONCILE_INTERVAL_SECS", 0.02)
+    loop = asyncio.create_task(sync.reconcile_loop())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await yc.activate(second.id, "floor", "https://example.com/captions")
+        for _ in range(100):
+            if second.id not in yc.targets:
+                break
+            await asyncio.sleep(0.01)
+        assert second.id not in yc.targets
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+        release.set()
+        await sync.shutdown()
+
+
+@pytest.mark.anyio
 async def test_setting_captions_up_keeps_the_broadcast_category(captions_env):
     room = captions_env["rooms"][0]
     item = next(b for b in captions_env["google"]["broadcasts"]["upcoming"] if b["id"] == UPCOMING_ID)

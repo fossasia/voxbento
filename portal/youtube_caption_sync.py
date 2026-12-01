@@ -21,7 +21,6 @@ import time
 from dataclasses import dataclass
 
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 
 from portal import youtube_account as yt
 from portal import youtube_captions
@@ -38,6 +37,7 @@ VERIFY_INTERVAL_SECS = 300.0
 RETRY_AFTER_REFUSAL_SECS = 300.0
 NO_CAPTION_ADDRESS = "YouTube did not provide a caption address for this stream. Try again in a moment."
 FLOOR = "floor"
+MAX_CONCURRENT_YOUTUBE_CHECKS = 4
 
 
 @dataclass
@@ -58,6 +58,8 @@ _running: dict[int, _Running] = {}
 _retry_at: dict[int, float] = {}
 # Reconciles started by ``kick``; shutdown cancels them so none can start a sender after its sweep.
 _kicks: set[asyncio.Task] = set()
+_checks: dict[int, asyncio.Task] = {}
+_check_slots = asyncio.Semaphore(MAX_CONCURRENT_YOUTUBE_CHECKS)
 
 
 def _now() -> float:
@@ -182,17 +184,30 @@ async def reconcile_room(room_id: int, now: float | None = None) -> None:
     planned = await _plan(room_id, now)
     if planned is None:
         return
+    existing = _checks.get(room_id)
+    if existing is not None:
+        await asyncio.shield(existing)
+        return
+    _checks[room_id] = asyncio.current_task()
     room, connection, running = planned
     result = None
     error: Exception | None = None
     try:
-        if running is None:
-            result = await caption_url(room, connection)
-        else:
-            result = await yt.get_broadcast(connection, running.broadcast_id)
-    except (ValueError, yt.YouTubeAuthError, yt.YouTubeAPIError) as exc:
-        error = exc
-    await _finish(room, connection, running, result, error, now)
+        async with _check_slots:
+            planned = await _plan(room_id, now)
+            if planned is None:
+                return
+            room, connection, running = planned
+            try:
+                if running is None:
+                    result = await caption_url(room, connection)
+                else:
+                    result = await yt.get_broadcast(connection, running.broadcast_id)
+            except (ValueError, yt.YouTubeAuthError, yt.YouTubeAPIError) as exc:
+                error = exc
+        await _finish(room, connection, running, result, error, now)
+    finally:
+        _checks.pop(room_id, None)
 
 
 async def _plan(room_id: int, now: float) -> tuple[Room, YouTubeConnection, _Running | None] | None:
@@ -282,7 +297,11 @@ async def _apply_start(session, room: Room, connection: YouTubeConnection, url, 
         return
     if problem(room, connection, await enabled_languages(session, room.id)):
         return  # the next reconcile reports it
-    await _activate(room, room.youtube_captions_language, url)
+    try:
+        await _activate(room, room.youtube_captions_language, url)
+    except ValueError as exc:
+        await stop(room.id, str(exc))
+        _retry_at[room.id] = now + RECONCILE_INTERVAL_SECS
 
 
 async def _apply_verify(room: Room, running: _Running, broadcast, error, now: float) -> None:
@@ -312,23 +331,28 @@ async def reconcile_once(now: float | None = None) -> None:
         )
         wanted = set(result.scalars())
     # Rooms whose choice was cleared, or whose room or event was deleted, stop here.
-    for room_id in set(_running) | set(youtube_captions.targets):
-        if room_id not in wanted:
-            await reconcile_room(room_id, now)
-    for room_id in sorted(wanted):
-        await reconcile_room(room_id, now)
+    rooms = wanted | set(_running) | set(youtube_captions.targets)
+    results = await asyncio.gather(*(reconcile_room(room_id, now) for room_id in sorted(rooms)), return_exceptions=True)
+    for result in results:
+        if isinstance(result, Exception):
+            logger.error("youtube_captions reconcile_error type=%s", type(result).__name__)
 
 
 async def reconcile_loop() -> None:
     while True:
-        try:
-            await reconcile_once()
-        except SQLAlchemyError:
-            logger.warning("youtube_captions reconcile_failed reason=database")
-        except Exception as exc:  # noqa: BLE001 - the loop must outlive any single bad tick
-            # The type only: exception text from YouTube calls must never reach the log.
-            logger.error("youtube_captions reconcile_error type=%s", type(exc).__name__)
+        task = asyncio.create_task(reconcile_once())
+        _kicks.add(task)
+        task.add_done_callback(_kicks.discard)
+        task.add_done_callback(_log_reconcile_result)
         await asyncio.sleep(RECONCILE_INTERVAL_SECS)
+
+
+def _log_reconcile_result(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("youtube_captions reconcile_error type=%s", type(error).__name__)
 
 
 def kick(room_id: int) -> None:
