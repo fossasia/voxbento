@@ -33,6 +33,15 @@ def test_nova3_url_carries_keyterms_and_language():
     assert query["utterance_end_ms"] == [str(stt.UTTERANCE_END_MS)]
 
 
+@pytest.mark.parametrize("model", ["nova-3", "nova-2"])
+def test_profanity_filter_is_opt_in(model):
+    default_query = _query(stt.build_listen_url(model, "en"))
+    enabled_query = _query(stt.build_listen_url(model, "en", profanity_filter=True))
+
+    assert "profanity_filter" not in default_query
+    assert enabled_query == {**default_query, "profanity_filter": ["true"]}
+
+
 def test_nova2_url_boosts_keywords_instead_of_keyterms():
     # Nova-2 rejects the keyterm parameter, so a glossary must not break its connection.
     query = _query(stt.build_listen_url("nova-2", "en", ["VoxBento", "Mission Control"]))
@@ -189,11 +198,13 @@ async def _run(process, broadcast) -> None:
 
 
 @pytest.mark.anyio
-async def test_refused_glossary_terms_fall_back_to_captions_without_them(monkeypatch):
+@pytest.mark.parametrize("profanity_filter", [False, True])
+async def test_refused_glossary_terms_fall_back_to_captions_without_them(monkeypatch, profanity_filter):
     async def terms(room_id):
         return ["VoxBento"]
 
     monkeypatch.setattr(stt, "load_keyterms", terms)
+    monkeypatch.setattr(stt.settings, "deepgram_profanity_filter", profanity_filter)
     urls: list[str] = []
 
     def connect(url, **kwargs):
@@ -208,10 +219,12 @@ async def test_refused_glossary_terms_fall_back_to_captions_without_them(monkeyp
         pass
 
     await _run(_FakeProcess(), broadcast)
-    assert "keyterm" in _query(urls[0])
-    assert len(urls) == 2 and "keyterm" not in _query(urls[1])
+    assert len(urls) == 2
+    initial_query, retry_query = map(_query, urls)
+    assert initial_query.pop("keyterm") == ["VoxBento"]
+    assert initial_query.get("profanity_filter") == (["true"] if profanity_filter else None)
     # Everything else about the stream is unchanged.
-    assert {k: v for k, v in _query(urls[0]).items() if k != "keyterm"} == _query(urls[1])
+    assert initial_query == retry_query
 
 
 @pytest.mark.anyio
