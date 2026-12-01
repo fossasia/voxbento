@@ -205,6 +205,14 @@ var captionsRetryTimer = null;
 var captionsRetryDelayMs = 1000;
 
 var ttsWs = null;
+var ttsRetryTimer = null;
+var ttsRetryDelayMs = 1000;
+// The badge the AI voice shows while it is what the listener hears, so it can
+// come back after a reconnect. Null when the badge belongs to WebRTC.
+var ttsLiveStatus = null;
+// Set while the badge says the AI voice is reconnecting or was refused, so
+// WebRTC updates don't replace it with a Live the listener can't hear.
+var ttsStatusHeld = false;
 var audioCtx = null;
 var nextStartTime = 0;
 var currentAudioDelayMs = 0;
@@ -262,6 +270,9 @@ function onState(s) {
   whepPlaybackBlocked = Boolean(s.playbackBlocked) && s.peerConnection === "connected";
   updateTapToListen();
   whepAudioLive = s.peerConnection === "connected" && s.audioActive && !whepPlaybackBlocked;
+  if (ttsStatusHeld) {
+    return;
+  }
   if (whepPlaybackBlocked) {
     setStatus("Ready — tap to listen", "waiting");
   } else if (whepAudioLive) {
@@ -290,6 +301,7 @@ var pendingRoomId = null;
 var lastBroadcastUnlocked = null; // last broadcast_unlocked seen for the selected booth
 var segmentStore = Object.create(null);
 var expectedSeq = null;
+var firstQueuedSeq = null;
 var isSegmentPlaying = false;
 var fallbackQueueTimer = null;
 var seqWaitTimer = null;
@@ -372,6 +384,13 @@ function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
     comfortNoiseLevelDb: -40,
   });
 
+  ttsRetryDelayMs = 1000;
+  openTtsWs(roomId, langCode, boothId);
+}
+
+// Kept apart from startTtsWs so a reconnect leaves the audio context and the
+// speech already scheduled on it alone.
+function openTtsWs(roomId, langCode, boothId) {
   var wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
   var wsUrl =
     wsProto +
@@ -383,11 +402,14 @@ function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
     langCode +
     "/" +
     boothId;
-  ttsWs = new WebSocket(wsUrl);
-  ttsWs.binaryType = "arraybuffer";
+  var ws = new WebSocket(wsUrl);
+  ttsWs = ws;
+  ws.binaryType = "arraybuffer";
   updateTapToListen();
 
-  ttsWs.onmessage = function (event) {
+  ws.onmessage = function (event) {
+    // Reset on data rather than on open: a refused socket opens before it closes.
+    ttsRetryDelayMs = 1000;
     if (event.data instanceof ArrayBuffer) {
       try {
         var frame = window.TTSParser.parseFrame(event.data);
@@ -400,9 +422,14 @@ function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
         var seq = frame.header.seq;
         if (!seq) return;
 
-        // Align sequence counter to the stream if it was reset (e.g. after language switch)
-        if (expectedSeq === null || expectedSeq === undefined) {
-          expectedSeq = seq;
+        // The queue starts at the first segment this feed sends. Translations can
+        // finish out of order, so an earlier one goes first until one is scheduled.
+        if (
+          expectedSeq === null ||
+          expectedSeq === undefined ||
+          (seq < expectedSeq && expectedSeq === firstQueuedSeq && !isSegmentPlaying)
+        ) {
+          expectedSeq = firstQueuedSeq = seq;
         }
         if (seq < expectedSeq) return; // Late stage-2 audio must not replay an expired segment.
 
@@ -411,8 +438,11 @@ function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
           caption: frame.header.caption || "",
           translation: frame.header.translation || "",
           error: frame.header.error || (frame.header.audio_pending === false && !frame.audioBytes.byteLength ? 'no_audio' : null),
-          // The translator ran and had nothing to say: the segment is finished, with nothing to show.
-          empty: !frame.header.translation && !frame.header.error && frame.header.audio_pending === false,
+          // The translator ran and had nothing to say, or the segment was skipped so the language could
+          // catch up with the speaker ("stale"): the segment is finished, with nothing to show.
+          empty:
+            !frame.header.translation &&
+            (frame.header.error === 'stale' || (!frame.header.error && frame.header.audio_pending === false)),
           audioBuffer: null,
           receivedAt: segmentStore[seq]?.receivedAt || Date.now(),
         };
@@ -463,12 +493,64 @@ function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
     }
   };
 
-  ttsWs.onclose = function () {
-    // closed
+  ws.onopen = function () {
+    // A refused socket opens and closes at once, so wait before calling it live.
+    setTimeout(function () {
+      if (ttsWs !== ws || !ttsLiveStatus) return;
+      ttsStatusHeld = false;
+      setStatus(ttsLiveStatus, "live");
+    }, 500);
+  };
+  ws.onclose = function (event) {
+    // stopTtsWs() clears ttsWs before the close event fires, so this only
+    // reconnects sockets that dropped on their own. 4001/4003 are auth rejections,
+    // which retrying won't fix, so the listener is told instead of left in silence.
+    if (ttsWs !== ws) return;
+    ttsWs = null;
+    updateTapToListen();
+    if (event.code === 4001 || event.code === 4003) {
+      ttsStatusHeld = true;
+      setStatus("Access ended. Reload the page to join again.", "error");
+      return;
+    }
+    if (ttsLiveStatus) {
+      ttsStatusHeld = true;
+      setStatus("Reconnecting...", "recovering");
+    }
+    ttsRetryTimer = setTimeout(function () {
+      ttsRetryTimer = null;
+      // Segments sent while the socket was down never arrive, and a restarted
+      // server numbers a booth's segments again from the start, so the queue
+      // starts over from the first segment the new socket gets.
+      speechDelivery.reset();
+      resetSegmentQueue();
+      openTtsWs(roomId, langCode, boothId);
+    }, ttsRetryDelayMs);
+    ttsRetryDelayMs = Math.min(ttsRetryDelayMs * 2, 15000);
   };
 }
 
+function resetSegmentQueue() {
+  if (seqWaitTimer) {
+    clearTimeout(seqWaitTimer);
+    seqWaitTimer = null;
+  }
+  if (fallbackQueueTimer) {
+    clearTimeout(fallbackQueueTimer);
+    fallbackQueueTimer = null;
+  }
+  segmentStore = Object.create(null);
+  expectedSeq = null;
+  isSegmentPlaying = false;
+}
+
 function stopTtsWs() {
+  ttsLiveStatus = null;
+  ttsStatusHeld = false;
+  if (ttsRetryTimer) {
+    clearTimeout(ttsRetryTimer);
+    ttsRetryTimer = null;
+  }
   if (ttsWs) {
     ttsWs.close();
     ttsWs = null;
@@ -865,7 +947,8 @@ function handleCaptionsMessage(event) {
           });
         }
       } else if (data.status === "final") {
-        if (expectedSeq === null && data.seq) expectedSeq = data.seq;
+        // Only the TTS feed moves the speech queue: a caption's segment may have
+        // been translated before that feed subscribed, and then never arrives on it.
         var mode = captionModeSelect ? captionModeSelect.value : "original";
         var isTranslationActive =
           Boolean(translationLangSelect.value) && mode !== "original";
@@ -873,10 +956,6 @@ function handleCaptionsMessage(event) {
         var sid = data.seq
           ? "seq-" + data.seq
           : data.segment_id || "legacy-" + Date.now();
-        if (!segmentStore[sid]) {
-          segmentStore[sid] = { id: sid };
-        }
-        segmentStore[sid].caption = data.text;
 
         // Seamlessly rename the partial block to the seq ID so pumpSegmentQueue can target it
         if (data.segment_id && data.seq) {
@@ -1211,7 +1290,8 @@ function applyTtsOverlay() {
       var selOpt =
         translationLangSelect.options[translationLangSelect.selectedIndex];
       var langName = selOpt ? selOpt.text : "Translation";
-      setStatus("Live (" + langName + " TTS)", "live");
+      ttsLiveStatus = "Live (" + langName + " TTS)";
+      setStatus(ttsLiveStatus, "live");
     } else {
       audioEl.muted = false;
       if (whepAudioLive) {
