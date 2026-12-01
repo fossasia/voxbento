@@ -179,7 +179,7 @@ Unique on `(user_id, booth_id)`.
 |---|---|---|
 | `id` | Integer PK | — |
 | `room_id` | FK → rooms.id CASCADE | — |
-| `booth_id` | FK → booths.id SET NULL, nullable | `NULL` for floor audio, and once the booth is removed: its transcript is kept (#1364) |
+| `booth_id` | FK → booths.id SET NULL, nullable | `NULL` for floor audio, once the booth is removed (its transcript is kept, #1364), and once the booth's language code changes (the transcript stays under its old language, #1366) |
 | `language_code` | String(10) | `floor` or the booth's language; readers select by `(room_id, language_code)` |
 | `text` | Text | The final canonical transcription text |
 | `created_at` | DateTime(tz) | UTC |
