@@ -1226,6 +1226,15 @@ class TranscriptExportResponse(BaseModel):
     next_cursor: str | None = Field(default=None, description="Continuation cursor for fetching subsequent segments")
 
 
+def _cursor_id(value: str) -> int | None:
+    """A cursor's row id, or None unless it is plain ASCII digits within a 32-bit SQL integer."""
+    if value.isascii() and value.isdigit():
+        number = int(value)
+        if 0 < number <= 2**31 - 1:
+            return number
+    return None
+
+
 def _to_utc(dt: datetime | None) -> datetime | None:
     """Normalize a datetime to timezone-aware UTC.
 
@@ -1447,14 +1456,17 @@ async def export_transcript(
                 cursor_after = datetime.fromisoformat(ts_part)
             except (ValueError, TypeError):
                 cursor_after = None
+            cursor_id = _cursor_id(id_part)
             # The cursor marks where the previous page ended, so paging continues from it even when
-            # the client repeats after/start_time (#1451). A cursor from before the window is ignored.
-            if cursor_after is not None and (raw_after is None or _to_utc(cursor_after) >= _to_utc(raw_after)):
-                raw_after = cursor_after
-                if id_part.isdigit():
-                    parsed_after_id = int(id_part)
-        elif cursor_clean.isdigit() and parsed_after_id is None:
-            parsed_after_id = int(cursor_clean)
+            # the client repeats after/start_time (#1451). A malformed cursor, or one from before the
+            # window, is ignored; at the window's own start instant the stricter id tie-break wins.
+            if cursor_after is not None and cursor_id is not None:
+                if raw_after is None or _to_utc(cursor_after) > _to_utc(raw_after):
+                    raw_after, parsed_after_id = cursor_after, cursor_id
+                elif _to_utc(cursor_after) == _to_utc(raw_after):
+                    parsed_after_id = max(cursor_id, parsed_after_id or 0)
+        elif (cursor_id := _cursor_id(cursor_clean)) is not None and parsed_after_id is None:
+            parsed_after_id = cursor_id
 
     after_dt = _to_utc(raw_after)
     before_dt = _to_utc(raw_before)

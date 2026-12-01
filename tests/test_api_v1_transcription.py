@@ -993,6 +993,89 @@ async def test_export_stale_cursor_keeps_after_and_after_id_in_effect(real_db):
     assert _texts(page) == ["Segment 3", "Segment 4"]
 
 
+async def _seed_tied_segments(db):
+    """s1 at t1; s2, s3 and s4 tied at t2; s5 at t3. Returns the room, the times and the segment ids."""
+    event = await create_event(db, slug=EVENT_SLUG, display_name="Tied export")
+    room = await create_room(db, event_id=event.id, display_name="Hall")
+    await create_booth(db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    t1, t2, t3 = (datetime(2026, 10, 24, 9, minute, tzinfo=timezone.utc) for minute in (1, 2, 3))
+    rows = [
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}", created_at=at)
+        for n, at in enumerate((t1, t2, t2, t2, t3), start=1)
+    ]
+    db.add_all(rows)
+    await db.flush()
+    return room, (t1, t2, t3), [row.id for row in rows]
+
+
+@pytest.mark.anyio
+async def test_export_cursor_id_breaks_the_tie_when_after_is_repeated(real_db):
+    """A page that ends inside a group of tied rows continues inside that group (cursor id applied)."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+    query = {"after": t1 - timedelta(minutes=1), "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["S1", "S2"]
+    assert _texts(p2) == ["S3", "S4"]
+
+
+@pytest.mark.anyio
+async def test_export_after_id_breaks_the_tie_at_the_start_of_the_window(real_db):
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", after=t2, after_id=ids[1], db=real_db, token=object()
+    )
+
+    assert _texts(page) == ["S3", "S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("after_row", "cursor_row"), [(2, 1), (1, 2)], ids=["cursor-behind", "cursor-ahead"])
+async def test_export_cursor_at_the_start_instant_keeps_the_stricter_tie_break(real_db, after_row, cursor_row):
+    """At the same instant as after, the later of after_id and the cursor id decides where the page starts."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=t2,
+        after_id=ids[after_row],
+        cursor=f"{t2.isoformat()}_{ids[cursor_row]}",
+        db=real_db,
+        token=object(),
+    )
+
+    # Rows 1 and 2 (S2 and S3) are both at t2, so the stricter tie-break is S3 in both cases.
+    assert _texts(page) == ["S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_id", ["", "abc", "\u00b2", "\u2460", "0", "99999999999999999999"])
+async def test_export_ignores_a_cursor_whose_id_is_not_a_row_id(real_db, bad_id):
+    """A cursor without a usable row id is ignored instead of skipping rows or failing the request."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", after=t1, cursor=f"{t2.isoformat()}_{bad_id}", db=real_db, token=object()
+    )
+
+    assert _texts(page) == ["S2", "S3", "S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_cursor", ["\u00b2", "99999999999999999999"])
+async def test_export_ignores_an_id_only_cursor_that_is_not_a_row_id(real_db, bad_cursor):
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=bad_cursor, db=real_db, token=object())
+
+    assert _texts(page) == ["S1", "S2", "S3", "S4", "S5"]
+
+
 @pytest.mark.anyio
 async def test_export_vtt_and_srt_headers_when_truncated(event):
     """Verify WebVTT and SRT responses expose X-Has-More and X-Next-Cursor headers when limited."""
