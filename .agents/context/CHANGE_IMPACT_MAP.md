@@ -93,6 +93,9 @@
 2. `portal/static/js/interpreter-booth.js` — client `sendMessage`, `onMessage` handling
 3. `portal/booth_state.py` — if new state fields added to `Booth.as_public_dict()`
 4. `tests/test_booth_state.py` — if new state operations added
+5. `tests/listener_channel_switch_browser.py` — if caption, TTS or WHEP behaviour on the
+   listener page changes. It switches channels in real Chromium and checks that only the
+   chosen channel's peer and sockets remain (CI: `.github/workflows/listener-browser.yml`).
 
 ---
 
@@ -174,7 +177,7 @@ Session secrets from the browser sender never authorize RTMPS. Tests: `tests/tes
 1. `portal/models.py` — `Room` (persona, style, vocab enabled) & `AIVocabularyEntry` models (migration 031)
 2. `portal/translations/prompts.py` — system prompt templates and contextual prompt building
 3. `portal/translations/vocabulary.py` — glossary lookup, overlap resolution, priority ordering, CSV import/export, and NLLB term protection (`protect_terms` / `restore_terms`, used by `providers/local.py`)
-4. `portal/translations/worker.py` — translation dispatch and glossary resolution before taking worker slots; it reaches every backend through `TranslationEngine` (`portal/translations/engine.py`), so a new backend implements that interface and registers in `ENGINES`; a new self-hosted model is one `TranslationModel` entry in `portal/translations/registry.py` (pinned revision, ISO 639-1 language map, licence); fallback configuration spans room columns (migration 050), protected room forms, `room-detail.js`, and per-room recovery in `portal/translations/circuit.py`
+4. `portal/translations/worker.py` — translation dispatch and glossary resolution before taking worker slots; it reaches every backend through `TranslationEngine` (`portal/translations/engine.py`), so a new backend implements that interface and registers in `ENGINES`; a new self-hosted model is one `TranslationModel` entry in `portal/translations/registry.py` (pinned revision, ISO 639-1 language map, licence); fallback configuration spans room columns (migration 051), protected room forms, `room-detail.js`, and per-room recovery in `portal/translations/circuit.py`
 5. `portal/routers/admin.py` — room AI interpretation settings & vocabulary CSV routes (`.../ai-vocabulary/upload`, `.../export`, `.../delete`)
 6. `portal/templates/admin/room_detail.html` — AI interpretation persona, style, and glossary management UI
 7. `tests/test_ai_interpretation.py` & `tests/test_translation_pipeline.py` — regression tests

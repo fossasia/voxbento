@@ -123,6 +123,16 @@ async def test_invalid_fallback_does_not_persist_partial_primary_change(room_for
     assert room.translation_fallback_provider is None and room.floor_ai_interpreter_persona is None
 
 
+@pytest.mark.parametrize(("model", "status", "saved"), [("", 303, "libretranslate"), ("other", 400, None)])
+async def test_libretranslate_fallback_takes_only_its_own_model(room_form, monkeypatch, model, status, saved):
+    monkeypatch.setattr(admin_routes.settings, "libretranslate_base_url", "http://localhost:5000")
+    response = await post(
+        {"translation_fallback_provider": "libretranslate", "translation_fallback_model": model}, room_form
+    )
+    assert response.status_code == status
+    assert (await read_room(room_form[2])).translation_fallback_model == saved
+
+
 async def test_unsupported_room_language_is_rejected_on_fallback_save(room_form):
     async with get_session() as session:
         session.add(
