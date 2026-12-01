@@ -252,7 +252,8 @@ this restart path; none changes language in place. Just before the clear the rec
 calls `supersede_captions(booth_id)`: a provider can keep transcribing after its session
 stops (the shared `run_stream` leaves its helper tasks running), and from then on that
 session broadcasts nothing. Its late finals are still stored with their own language but
-are not translated or sent to YouTube.
+take no floor sequence and are not translated or sent to YouTube, so listeners' AI voice
+queue never waits for a sequence that nothing is sent for.
 
 The worker session sets `caption_source` (a ContextVar in `aggregator.py`, one
 `CaptionSource` per session) for its task, so captions from every provider carry `source_language` and segments store

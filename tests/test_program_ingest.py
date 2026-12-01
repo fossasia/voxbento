@@ -963,4 +963,7 @@ async def test_program_floor_language_switch_keeps_the_old_worker_off_screen(env
         "en",
     )
     translate.assert_not_awaited()
+    # No caption sequence is used up: nothing is ever sent for it, so the AI voice would wait for it.
+    async with get_session() as session:
+        assert (await session.get(Room, room.id)).floor_caption_seq == 0
     assert offered == []

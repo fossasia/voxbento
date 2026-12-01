@@ -250,7 +250,12 @@ class CaptionAggregator:
             return
 
         segment_id = state.segment_id
-        if stream is None:
+        source = caption_source.get()
+        if source is not None and source.superseded:
+            # Listeners never get this caption, so it takes no sequence: a number with nothing sent
+            # for it would hold every listener's AI voice queue until it gave up waiting.
+            allocation = (None, None)
+        elif stream is None:
             # Room-less streams (the home-page demo) have no stored counter.
             self._seq_counter += 1
             allocation = (self._seq_counter, None)
@@ -331,8 +336,9 @@ class CaptionAggregator:
     async def publish_final(self, booth_id: str, final_text: str, segment_id: str, seq: int | None):
         """Broadcast UUID-identified text; only sequenced captions enter persistence/translation.
 
-        A superseded session's final is only stored, in its own language, so the transcript keeps
-        the speech. Its session drops the broadcast, and it is not translated or sent to YouTube.
+        A superseded session's final has no sequence and is only stored, in its own language, so the
+        transcript keeps the speech. Its session drops the broadcast, and it is not translated or sent
+        to YouTube.
         """
         source = caption_source.get()
         superseded = source is not None and source.superseded
@@ -354,7 +360,7 @@ class CaptionAggregator:
             timing = segment_timing.get()
             youtube_captions.offer(self.room_id, "floor", final_text, timing.source_received_at_ms if timing else None)
 
-        if self.room_id is not None and seq is not None:
+        if self.room_id is not None and (seq is not None or superseded):
             from portal.database import save_transcript_segment
 
             async def _save_and_translate():
