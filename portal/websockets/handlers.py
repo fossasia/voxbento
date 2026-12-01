@@ -125,12 +125,9 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         issued_at=issued_at or (datetime.min.replace(tzinfo=timezone.utc) if user_id is not None else utc_now()),
     )
     if user_id is not None and manager.revocation_epoch(user_id, booth_id) != revocation_epoch:
-        # Authorization changed after the check above; the revocation sweep ran
-        # before this socket was registered, so it must not register now.
         try:
             await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_AUTH_REVOKED)
         except (WebSocketDisconnect, RuntimeError, OSError):
-            # The socket was already closing; not registering it is what matters.
             _log.debug("Revoked booth socket was already closing", exc_info=True)
         return
 
@@ -141,7 +138,8 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
             _log.debug("Revoked invite booth socket was already closing", exc_info=True)
         return
 
-    manager.add(websocket, session)
+    if ws_granted_role is not None:
+        manager.add(websocket, session)
     last_role_check = _monotonic()
     # Set when the server ends the session over access, so the participant does not wait to reconnect.
     access_ended = False
@@ -387,7 +385,7 @@ async def _authorize_tts(
         token_lang = payload.get("language_code", "")
         token_room = payload.get("room_id")
         if token_event and token_lang:
-            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0):
+            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0, raise_on_error=True):
                 raise WSAuthError("Invitation revoked.")
             if (
                 token_event != event_slug
@@ -440,7 +438,7 @@ async def _authorize_tts(
         token_lang = payload.get("language_code", "")
         token_room = payload.get("room_id")
         if token_event and token_lang:
-            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0):
+            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0, raise_on_error=True):
                 raise WSAuthError("Invitation revoked.")
             if (
                 token_event != event_slug
@@ -490,6 +488,11 @@ async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_i
         # A throttled join code clears on its own, so it gets 1008 (retry) as on /ws/captions.
         await websocket.accept()
         await websocket.close(code=1008 if isinstance(exc.__cause__, JoinCodeThrottled) else 4003)
+        return
+    except SQLAlchemyError:
+        _log.exception("TTS authorization database lookup failed")
+        await websocket.accept()
+        await websocket.close(code=1011)
         return
 
     async def authorize() -> None:

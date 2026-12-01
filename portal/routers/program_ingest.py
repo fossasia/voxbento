@@ -129,8 +129,9 @@ async def ingest_status(event_id: int, room_id: int) -> JSONResponse:
         if not room.floor_language_code or room.floor_transcription_provider == "none":
             warnings.append("Choose a floor source language and transcription provider.")
         youtube = await _youtube_status(session, room)
-        if youtube is not None and "error" not in youtube:
-            # A copy: the YouTube status dict is cached across polls. An error block stays just the error.
+        if youtube is not None:
+            # A copy: the YouTube status dict is cached across polls. Captions are added to an error block
+            # too, so a quota or outage never hides the Off control while delivery keeps posting.
             languages = await youtube_caption_sync.enabled_languages(session, room_id)
             youtube = {**youtube, "captions": youtube_caption_sync.status(room, languages)}
         return JSONResponse(

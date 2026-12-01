@@ -145,7 +145,8 @@ function renderCaptions(captions) {
 function renderRoomStatus(youtube) {
   linkedId = youtube && !youtube.error ? youtube.broadcast_id : null;
   unlink.hidden = !youtube;
-  renderCaptions(youtube && !youtube.error ? youtube.captions : null);
+  // Shown with a status error too: captions may still be posting and must stay switchable off.
+  renderCaptions(youtube?.captions || null);
   if (!youtube) {
     statusLine.textContent = 'No broadcast chosen for this room yet.';
     return;

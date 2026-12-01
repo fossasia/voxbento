@@ -81,7 +81,8 @@ Turning captions on:
    allows this **before the broadcast goes live**. A live broadcast that was already set to
    *POST captions to URL* in Studio is accepted as it is; one that was not cannot be changed
    until its next broadcast.
-3. VoxBento reads the stream's private caption address and starts posting. The address
+3. VoxBento reads the stream's private caption address and starts posting. Only one room
+   can post to a caption address at a time; turn captions off in the other room first. The address
    carries the stream key, so it stays in the portal's memory: it is never stored, logged
    or sent to the browser, and VoxBento posts over `https` although YouTube returns `http`.
 
@@ -98,7 +99,11 @@ the broadcast at most every five minutes, so revoked access, an ended broadcast 
 rebound in Studio stops delivery within that time (a rebound broadcast stays stopped until it is
 chosen again) (sooner when the room page's status poll
 finds the error). After YouTube refuses to set a broadcast up, it is asked again after five
-minutes. Unlinking the broadcast, switching channel or **Disconnect** turns captions off.
+minutes; a temporary YouTube error is retried at the next check (after a quota error, in five
+minutes). The background check never holds the room's lock while it waits for YouTube, and drops
+YouTube's answer when the room's broadcast, choice or connection changed meanwhile. If the room's
+YouTube status cannot be read (quota, outage), the caption control stays on the page so captions can
+still be turned off. Unlinking the broadcast, switching channel or **Disconnect** turns captions off.
 
 Captions appear in the player after YouTube's own viewer delay. The end-to-end delay on a
 real broadcast has not been measured yet; the plan 006 rehearsal records it here.
@@ -179,7 +184,7 @@ which the room page script reads from the page's `csrf-token` meta tag.
   (`connected_at`), the last sign-in-again error and timestamps.
 - `rooms.youtube_broadcast_id`, `rooms.youtube_stream_id`: the room's broadcast and
   the stream bound to it.
-- `rooms.youtube_captions_language` (migration 050): `NULL` (off), `floor` or a
+- `rooms.youtube_captions_language` (migration 051): `NULL` (off), `floor` or a
   translation language code. The caption address itself is never stored.
 
 Access tokens live only in the portal's memory (one portal replica), are refreshed

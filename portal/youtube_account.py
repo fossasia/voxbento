@@ -534,7 +534,7 @@ async def enable_http_captions(connection: YouTubeConnection, broadcast_id: str,
     one that changes nothing, so a broadcast already set up that way is accepted as it is. Raises
     ValueError with an organiser-facing message when the broadcast cannot carry posted captions, or when it
     is now bound to a stream other than ``stream_id`` (the room's saved stream), whose caption URL would go
-    nowhere.
+    nowhere. Quota and server errors raise ``YouTubeAPIError``, so callers retry them as temporary.
     """
     body = await _connection_get(connection, "liveBroadcasts", {"part": BROADCAST_PARTS, "id": broadcast_id})
     items = body.get("items") or []
@@ -575,7 +575,10 @@ async def enable_http_captions(connection: YouTubeConnection, broadcast_id: str,
             exc.status,
             exc.reason,
         )
-        raise ValueError(CAPTIONS_REFUSED_MESSAGE) from None
+        # Only a refusal of the change needs the Studio instructions; quota and server errors are retried.
+        if exc.status in (400, 403) and exc.reason not in QUOTA_REASONS:
+            raise ValueError(CAPTIONS_REFUSED_MESSAGE) from None
+        raise
     logger.info("youtube event_id=%s action=captions_enabled", connection.event_id)
 
 

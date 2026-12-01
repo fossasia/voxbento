@@ -40,6 +40,8 @@ def clean_caption_state(monkeypatch):
         store.clear()
     sync._running.clear()
     sync._retry_at.clear()
+    # A fixed clock: verified_at + VERIFY_INTERVAL_SECS - verified_at is exact, unlike with some monotonic() values.
+    monkeypatch.setattr(sync, "_now", lambda: 1000.0)
     monkeypatch.setattr(yc, "_transport", httpx.MockTransport(lambda request: httpx.Response(200)))
     yield
     for task in list(yc._tasks.values()):
@@ -128,6 +130,76 @@ async def test_a_broadcast_already_set_up_is_not_updated_again(captions_env):
     assert (await turn_on(captions_env, room, "fr")).status_code == 200
     assert len(puts(captions_env)) == 1
     assert yc.targets[room.id].language == "fr"
+
+
+@pytest.mark.anyio
+async def test_two_rooms_cannot_send_to_the_same_caption_track(captions_env):
+    first, second = captions_env["rooms"]
+    response = await captions_env["client"].put(broadcast_url(captions_env, second), json={"broadcast": UPCOMING_ID})
+    assert response.status_code == 200
+    assert (await turn_on(captions_env, first)).status_code == 200
+    response = await turn_on(captions_env, second)
+    assert response.status_code == 409
+    assert "Another room" in response.json()["detail"]
+    assert first.id in yc.targets and second.id not in yc.targets
+    assert (await turn_on(captions_env, first, None)).status_code == 200
+    assert (await turn_on(captions_env, second)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_slow_youtube_check_does_not_delay_another_room_stopping(captions_env, monkeypatch):
+    first, second = captions_env["rooms"]
+    await set_room(first.id, youtube_captions_language="floor")
+    await yc.activate(second.id, "floor", "https://example.com/captions")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_url(room, connection):
+        entered.set()
+        await release.wait()
+        return CAPTIONS_URL
+
+    monkeypatch.setattr(sync, "caption_url", slow_url)
+    task = asyncio.create_task(sync.reconcile_once())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        for _ in range(100):
+            if second.id not in yc.targets:
+                break
+            await asyncio.sleep(0.01)
+        assert second.id not in yc.targets
+    finally:
+        release.set()
+        await task
+
+
+@pytest.mark.anyio
+async def test_loop_checks_again_while_a_previous_tick_is_slow(captions_env, monkeypatch):
+    first, second = captions_env["rooms"]
+    await set_room(first.id, youtube_captions_language="floor")
+    await yc.activate(second.id, "floor", "https://example.com/captions")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_url(room, connection):
+        entered.set()
+        await release.wait()
+        return CAPTIONS_URL
+
+    monkeypatch.setattr(sync, "caption_url", slow_url)
+    monkeypatch.setattr(sync, "RECONCILE_INTERVAL_SECS", 0.02)
+    loop = asyncio.create_task(sync.reconcile_loop())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await yc.activate(second.id, "floor", "https://example.com/captions")
+        for _ in range(100):
+            if second.id not in yc.targets:
+                break
+            await asyncio.sleep(0.01)
+        assert second.id not in yc.targets
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+        release.set()
+        await sync.shutdown()
 
 
 @pytest.mark.anyio
@@ -239,6 +311,23 @@ async def test_youtube_refusing_the_update_gives_the_studio_instructions(caption
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("status", "reason"), [(503, "backendError"), (403, "quotaExceeded")])
+async def test_a_transient_failure_of_the_update_is_not_a_refusal(captions_env, status, reason):
+    room = captions_env["rooms"][0]
+    captions_env["google"]["put_error"] = reason
+    captions_env["google"]["put_status"] = status
+    response = await turn_on(captions_env, room)
+    assert response.status_code == 502
+    assert "POST captions to URL" not in response.json()["detail"]
+    # In the background a temporary error takes the normal retry, not the 300 s refusal wait.
+    await set_room(room.id, youtube_captions_language="floor")
+    await sync.reconcile_room(room.id, now=1000.0)
+    backoff = yt.QUOTA_BACKOFF_SECS if reason == "quotaExceeded" else sync.RECONCILE_INTERVAL_SECS
+    assert sync._retry_at[room.id] == 1000.0 + backoff
+    assert "POST captions to URL" not in yc.health[room.id].reason
+
+
+@pytest.mark.anyio
 async def test_a_broadcast_bound_to_another_stream_is_refused_until_linked_again(captions_env):
     room = captions_env["rooms"][0]
     item = next(b for b in captions_env["google"]["broadcasts"]["upcoming"] if b["id"] == UPCOMING_ID)
@@ -274,6 +363,19 @@ async def test_status_shows_the_choice_and_its_languages_without_the_url(caption
     response = await client.get(status_url(captions_env, room))
     assert response.json()["youtube"]["captions"]["state"] == "waiting"
     assert "closedcaption" not in response.text and "SECRET" not in response.text
+
+
+@pytest.mark.anyio
+async def test_a_failed_youtube_status_keeps_the_caption_control(captions_env):
+    # Captions keep posting while YouTube's status is out of quota, so the Off control must stay.
+    client, room = captions_env["client"], captions_env["rooms"][0]
+    await turn_on(captions_env, room)
+    yt._status.clear()
+    captions_env["google"]["broadcast_error"] = "quotaExceeded"
+    youtube = (await client.get(status_url(captions_env, room))).json()["youtube"]
+    assert youtube["error"] == yt.API_ERROR_MESSAGES["quotaExceeded"]
+    assert youtube["captions"]["language"] == "floor"
+    assert room.id in yc.targets
 
 
 # ── Lifecycle ───────────────────────────────────────────────────────────
@@ -479,6 +581,90 @@ async def test_shutdown_cancels_a_kick_still_talking_to_youtube(captions_env, mo
     await sync.shutdown()
     assert sync._kicks == set()
     assert yc.targets == {}
+
+
+@pytest.mark.anyio
+async def test_reconcile_calls_youtube_without_holding_the_room_lock(captions_env, monkeypatch):
+    # The floor's MediaMTX auth hook waits on the room lock; it must never wait on YouTube.
+    from portal.program_ingest import room_lock
+
+    room = captions_env["rooms"][0]
+    await set_room(room.id, youtube_captions_language="floor")
+    held = []
+    real_enable, real_get_broadcast = sync.enable, yt.get_broadcast
+
+    def record(event_id):
+        held.append((room_lock(room.id).locked(), yt.event_lock(event_id).locked()))
+
+    async def checking_enable(room_, connection):
+        record(room_.event_id)
+        await real_enable(room_, connection)
+
+    async def checking_get_broadcast(connection, broadcast_id):
+        record(connection.event_id)
+        return await real_get_broadcast(connection, broadcast_id)
+
+    monkeypatch.setattr(sync, "enable", checking_enable)
+    monkeypatch.setattr(yt, "get_broadcast", checking_get_broadcast)
+    await sync.reconcile_room(room.id)
+    assert yc.targets[room.id].language == "floor"
+    await sync.reconcile_room(room.id, now=sync._running[room.id].verified_at + sync.VERIFY_INTERVAL_SECS)
+    assert held == [(False, False), (False, False)]
+    assert room.id in yc.targets
+
+
+@pytest.mark.anyio
+async def test_an_unlink_while_reconcile_talks_to_youtube_wins(captions_env, monkeypatch):
+    room = captions_env["rooms"][0]
+    await set_room(room.id, youtube_captions_language="floor")
+    real_enable = sync.enable
+
+    async def unlink_meanwhile(room_, connection):
+        await real_enable(room_, connection)
+        response = await asyncio.wait_for(captions_env["client"].delete(broadcast_url(captions_env, room)), 5)
+        assert response.status_code == 200, response.text
+
+    monkeypatch.setattr(sync, "enable", unlink_meanwhile)
+    await sync.reconcile_room(room.id)
+    assert room.id not in yc.targets
+    assert room.id not in sync._running
+    assert (await stored_room(room.id)).youtube_broadcast_id is None
+
+
+@pytest.mark.anyio
+async def test_a_disconnect_while_reconcile_talks_to_youtube_wins(captions_env, monkeypatch):
+    room = captions_env["rooms"][0]
+    await set_room(room.id, youtube_captions_language="floor")
+    real_enable = sync.enable
+
+    async def disconnect_meanwhile(room_, connection):
+        await real_enable(room_, connection)
+        response = await asyncio.wait_for(captions_env["client"].delete(event_url(captions_env)), 5)
+        assert response.status_code == 200, response.text
+
+    monkeypatch.setattr(sync, "enable", disconnect_meanwhile)
+    await sync.reconcile_room(room.id)
+    assert room.id not in yc.targets
+    assert room.id not in sync._running
+
+
+@pytest.mark.anyio
+async def test_a_failed_background_start_leaves_the_owners_start_running(captions_env, monkeypatch):
+    room = captions_env["rooms"][0]
+    await set_room(room.id, youtube_captions_language="floor")
+    real_enable = sync.enable
+
+    async def owner_turns_on_meanwhile(room_, connection):
+        # The owner's request runs while this attempt waits on YouTube, which then fails it.
+        monkeypatch.setattr(sync, "enable", real_enable)
+        response = await asyncio.wait_for(turn_on(captions_env, room), 5)
+        assert response.status_code == 200, response.text
+        raise yt.YouTubeAPIError(503, "backendError")
+
+    monkeypatch.setattr(sync, "enable", owner_turns_on_meanwhile)
+    await sync.reconcile_room(room.id)
+    assert yc.targets[room.id].language == "floor"
+    assert room.id not in sync._retry_at
 
 
 @pytest.mark.anyio
