@@ -30,6 +30,22 @@ def _values_on(class_name, prop, css_file: str = "admin.css"):
     ]
 
 
+def _rule(selector: str, css_file: str = "admin.css"):
+    """The declarations of the last rule written for exactly this selector."""
+    found = [_declarations(body) for rule_selector, body in _rules(css_file) if rule_selector == selector]
+    assert found, f"{selector} not found in {css_file}"
+    return found[-1]
+
+
+def test_ai_settings_panel_is_not_held_to_the_narrow_room_panel_width():
+    # The room page panels are capped, and the AI settings panel opts out with the wide modifier (#1444).
+    assert _rule(".room-panel")["max-width"] == "920px"
+    assert _rule(".room-panel--wide")["max-width"] == "none"
+    # Its model fields follow the service fields beside them; every other page keeps the 420px cap.
+    assert _rule("#room-panel-ai .room-model")["max-width"] == "none"
+    assert _rule(".room-model")["max-width"] == "420px"
+
+
 def test_scrolling_data_table_contains_its_visually_hidden_headers():
     # A visually hidden header label is position: absolute. Unless the table that scrolls is
     # positioned, the label is placed against the page and makes the whole page scroll sideways.
