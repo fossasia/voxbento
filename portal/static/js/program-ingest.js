@@ -225,10 +225,17 @@ async function refresh() {
     if (!modeChosen && data.enabled) {
       card.querySelector(`input[name="program-mode"][value="${data.mode}"]`).checked = true;
     }
-    relayRadio.disabled = !data.relay_available;
-    document.getElementById('program-relay-unavailable').hidden = data.relay_available;
-    rtmpsRadio.disabled = !data.rtmps_available;
-    document.getElementById('program-rtmps-unavailable').hidden = data.rtmps_available;
+    // An option this server can't run is left out of the picker. A room already saved to it keeps the
+    // option, disabled and with its note, so the owner can see why it no longer works.
+    const savedMode = data.enabled ? data.mode : '';
+    [
+      [relayRadio, 'program-relay-unavailable', data.relay_available, 'rtmps_relay'],
+      [rtmpsRadio, 'program-rtmps-unavailable', data.rtmps_available, 'rtmps'],
+    ].forEach(([radio, noteId, available, mode]) => {
+      radio.disabled = !available;
+      document.getElementById(noteId).hidden = available;
+      radio.closest('.program-mode-option').hidden = !available && savedMode !== mode;
+    });
     applyMode(selectedMode());
     document.getElementById('program-endpoint').value = data.endpoint;
     document.getElementById('program-rtmps-server').value = data.rtmps_server;

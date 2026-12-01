@@ -88,7 +88,13 @@ function page({ choice = 'youtube', initialRoute = '', relayDisabled = false } =
   const guide = root.appendChild(new FakeNode('youtube-source'));
   guide.dataset.initialRoute = initialRoute;
   const connectSlot = guide.appendChild(new FakeNode('connect-slot', { matches: ['[data-youtube-account-slot]'] }));
-  const routes = exclusive(['multi', 'forward', 'tab'].map((value) => guide.appendChild(radio('youtube-route', value))));
+  const routes = exclusive(['multi', 'forward', 'tab'].map((value) => {
+    const input = guide.appendChild(radio('youtube-route', value));
+    // The option the route sits in, which the guide leaves out when the server cannot offer the route.
+    input.option = { hidden: false };
+    input.closest = () => input.option;
+    return input;
+  }));
   const notes = Object.fromEntries(['multi', 'forward'].map((value) => [value,
     guide.appendChild(new FakeNode(`note-${value}`, { matches: [`[data-route-unavailable="${value}"]`], hidden: true }))]));
   const panels = Object.fromEntries(['', 'multi forward', 'tab'].map((value) => {
@@ -250,3 +256,21 @@ const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'c
 }
 
 console.log('youtube-source.js: ok');
+
+// A route the server cannot offer is left out of the guide, unless the owner already has it chosen.
+{
+  const p = page({ initialRoute: 'multi', relayDisabled: true });
+  assert.equal(p.routes[1].disabled, true);
+  assert.equal(p.routes[1].option.hidden, true);
+  assert.equal(p.notes.forward.hidden, false);
+  assert.equal(p.routes[0].option.hidden, false);
+  assert.equal(p.routes[2].option.hidden, false);
+  // Picking the route that is on offer never hides it.
+  choose(p.routes[0]);
+  assert.equal(p.routes[0].option.hidden, false);
+}
+{
+  const p = page({ initialRoute: 'forward', relayDisabled: true });
+  assert.equal(p.routes[1].checked, true);
+  assert.equal(p.routes[1].option.hidden, false);
+}

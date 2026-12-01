@@ -108,14 +108,17 @@ function followStatus(event) {
   showRoutePanels(selectedRoute());
 }
 
-// A route the server cannot offer (operator has not enabled RTMPS ingest or forwarding) is shown but
-// cannot be picked, mirroring the card's own radios, which its status poll keeps up to date.
+// A route the server cannot offer (operator has not enabled RTMPS ingest or forwarding) is left out,
+// mirroring the card's own radios, which its status poll keeps up to date. A route already chosen stays,
+// disabled and with its note, so the owner can see why it no longer works.
 function syncAvailability() {
   routes.forEach(route => {
     const mode = routeModes[route.value];
     if (!mode) return;
     const unavailable = Boolean(modeRadio(mode)?.disabled);
     route.disabled = unavailable;
+    const option = route.closest('.program-mode-option');
+    if (option) option.hidden = unavailable && !route.checked;
     const note = guide.querySelector(`[data-route-unavailable="${route.value}"]`);
     if (note) note.hidden = !unavailable;
   });
