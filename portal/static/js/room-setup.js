@@ -26,6 +26,8 @@ if (root && form) {
   const liveCodes = new Set(readJson(root.dataset.liveCodes || '[]', []));
   const deliveryLabels = readJson(root.dataset.deliveryLabels || '{}', {});
   const voiceSupport = readJson(root.dataset.voiceSupport || '{}', {});
+  // Voice services the event has no key for yet, by name, with the languages each can speak.
+  const lockedVoiceSupport = readJson(root.dataset.lockedVoiceSupport || '{}', {});
   const translationSupport = readJson(root.dataset.translationSupport || '{}', {});
 
   const steps = [...form.querySelectorAll('[data-rs-step]')];
@@ -100,7 +102,11 @@ if (root && form) {
     if (others.length) {
       return `${chosen.label} can't speak ${name}. Choose AI captions, or switch the voice to ${others[0].label} under AI services in the review step.`;
     }
-    return `AI voice isn't supported for ${name} yet. None of this event's voice services can speak it. Choose AI captions so listeners can read ${name}, or Interpreter.`;
+    const addable = Object.keys(lockedVoiceSupport).filter((brand) => lockedVoiceSupport[brand].includes(code));
+    if (addable.length) {
+      return `AI voice for ${name} isn't supported by the voice services set up for this event. ${listNames(addable)} can speak ${name}: add ${addable.length > 1 ? 'a key' : 'its key'} on the event's API keys page. Until then, choose AI captions so listeners can read ${name}, or Interpreter.`;
+    }
+    return `AI voice isn't supported for ${name} yet. None of the voice services this server offers can speak it. Choose AI captions so listeners can read ${name}, or Interpreter.`;
   }
 
   // A language with no voice service that can speak it can't use AI voice at all.

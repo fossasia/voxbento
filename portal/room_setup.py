@@ -132,6 +132,13 @@ class EngineCatalog:
     locked_translation: tuple[str, ...] = ()
     # Why a provider the server can't run is missing, by provider, so a saved booth can say so.
     unavailable_reasons: dict[str, str] = field(default_factory=dict)
+    # The voice services the event has no key for, by provider, so the setup can name one that speaks a language.
+    locked_voice: tuple[str, ...] = ()
+
+    @property
+    def locked_voice_support(self) -> dict[str, list[str]]:
+        """The languages each voice service the event has no key for can speak, by brand name, for the setup form."""
+        return {brand_name(provider): sorted(voice_languages_for(provider)) for provider in self.locked_voice}
 
     @property
     def voice_support(self) -> dict[str, list[str]]:
@@ -270,6 +277,7 @@ def engine_catalog(event: Event) -> EngineCatalog:
     locked: list[str] = []
     locked_speech: list[str] = []
     locked_translation: list[str] = []
+    locked_voice: list[str] = []
     unavailable: list[str] = []
     unavailable_reasons: dict[str, str] = {}
 
@@ -321,11 +329,13 @@ def engine_catalog(event: Event) -> EngineCatalog:
         voice.append(Engine("deepgram", "aura", "Deepgram Aura", _KEY_ADDED))
     else:
         locked.append(_BRANDS["deepgram"])
+        locked_voice.append("deepgram")
     if event.encrypted_elevenlabs_api_key:
         # Deepgram Aura has no Thai voice; Eleven v4 speaks Thai and 90+ other languages.
         voice.append(Engine("elevenlabs", "eleven_v4", "ElevenLabs v4", _KEY_ADDED))
     else:
         locked.append(_BRANDS["elevenlabs"])
+        locked_voice.append("elevenlabs")
     if find_spec("supertonic") is not None:
         voice.append(Engine("supertonic", "supertonic", "Supertonic (built in)", _SELF_HOSTED))
     else:
@@ -340,6 +350,7 @@ def engine_catalog(event: Event) -> EngineCatalog:
         tuple(locked_speech),
         tuple(locked_translation),
         unavailable_reasons,
+        tuple(locked_voice),
     )
 
 

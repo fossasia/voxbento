@@ -1281,3 +1281,15 @@ class _PageTree(HTMLParser):
 
 
 _VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+
+def test_locked_voice_support_names_services_still_to_set_up():
+    """The setup can tell a Thai talk that ElevenLabs speaks it once its key is added."""
+    catalog = engine_catalog(_event(encrypted_deepgram_api_key=encrypt_val("k")))
+    assert "th" in catalog.locked_voice_support["ElevenLabs"]
+    assert "Deepgram" not in catalog.locked_voice_support
+
+    catalog = engine_catalog(
+        _event(encrypted_deepgram_api_key=encrypt_val("k"), encrypted_elevenlabs_api_key=encrypt_val("k"))
+    )
+    assert catalog.locked_voice_support == {}
