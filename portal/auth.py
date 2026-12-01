@@ -197,6 +197,12 @@ class WSAuthError(Exception):
     pass
 
 
+class EmbedTokenExpiredError(WSAuthError):
+    """Raised when a short-lived embed WebSocket token has expired."""
+
+    pass
+
+
 def token_issued_at(payload: dict) -> datetime | None:
     issued_at = payload.get("iat")
     if isinstance(issued_at, bool) or not isinstance(issued_at, (int, float)):
