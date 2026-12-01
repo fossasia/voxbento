@@ -346,7 +346,7 @@ async def _authorize_tts(
 
     import jwt
 
-    from portal.auth import WSAuthError, decode_token, get_booth_sessions, resolve_booth_role
+    from portal.auth import EmbedTokenExpiredError, WSAuthError, decode_token, get_booth_sessions, resolve_booth_role
     from portal.booth_identity import parse_booth_id, validate_language_code
     from portal.config import settings
     from portal.database import get_event_by_slug, get_session
@@ -371,6 +371,17 @@ async def _authorize_tts(
         try:
             payload = decode_token(token)
         except jwt.ExpiredSignatureError as exc:
+            try:
+                unverified = jwt.decode(
+                    token,
+                    settings.effective_jwt_secret,
+                    algorithms=["HS256"],
+                    options={"verify_exp": False},
+                )
+            except jwt.InvalidTokenError:
+                unverified = {}
+            if unverified.get("purpose") == "embed":
+                raise EmbedTokenExpiredError("Embed token has expired.") from exc
             raise WSAuthError("Token has expired.") from exc
         except jwt.InvalidTokenError as exc:
             raise WSAuthError("Invalid token.") from exc
@@ -497,14 +508,14 @@ async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_i
         # Accept before closing: a close before accept() becomes an HTTP 403 and
         # browsers only report 1006, so the listener could not tell a refusal
         # (stop) from a dropped connection (reconnect). Nothing is registered or sent.
-        # Throttled join codes get 1008 (retry), expired tokens get 4001, and
+        # Throttled join codes get 1008 (retry), expired embed tokens get 4001, and
         # other refusals get 4003.
-        import jwt
+        from portal.auth import EmbedTokenExpiredError
 
         await websocket.accept()
         if isinstance(exc.__cause__, JoinCodeThrottled):
             close_code = 1008
-        elif isinstance(exc.__cause__, jwt.ExpiredSignatureError):
+        elif isinstance(exc, EmbedTokenExpiredError):
             close_code = 4001
         else:
             close_code = 4003
