@@ -283,8 +283,23 @@ def test_a_term_is_found_inside_text_without_spaces(prompted, plain, terms, capt
         ("Use C++.", "Use C++.", ["C++"], "Use C++."),
         ("Use C#.", "Use C.", ["C++", "C#"], "Use C#."),
         ("Try .NET now", "Try net now", [".NET"], "Try .NET now"),
+        ("Use C++.", "Use C.", ["C", "C++"], "Use C++."),
+        ("Use C++.", "Use C#.", ["C++"], "Use C++."),
+        ("Use C++!", "Use C+!", ["C++"], "Use C++!"),
+        ("Use C++.", "Use C#.", ["C++", "C#"], "Use C#."),
+        ("Use C.", "Use C++.", ["C", "C++"], "Use C++."),
     ],
-    ids=["trailing", "already right", "same letters", "leading"],
+    ids=[
+        "trailing",
+        "already right",
+        "same letters",
+        "leading",
+        "listed after a plain term",
+        "other symbols replaced",
+        "part of the symbols heard",
+        "plain has another term",
+        "plain has the longer term",
+    ],
 )
 def test_a_term_keeps_its_symbols(prompted, plain, terms, caption):
     assert stt.with_glossary_terms(prompted, plain, terms) == caption

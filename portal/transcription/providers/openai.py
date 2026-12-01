@@ -71,6 +71,9 @@ _TOKEN = re.compile(
     rf"|[A-Za-z]+|[^\W\d_A-Za-z{_UNSPACED}]+|\d+"
 )
 
+# A symbol that can be part of a term, like + or #, unlike punctuation, brackets and quotes.
+_SYMBOL = r"[^\w\s.,!?;:'\"()\[\]{}«»“”‘’¿¡…]"
+
 
 def prompt_term_cost(term: str) -> int:
     # The term's bytes and the ", " before it; the first term has none, so this never undercounts.
@@ -108,16 +111,21 @@ def _words(text: str) -> list[re.Match[str]]:
     return [m for m in _TOKEN.finditer(text) if _letters(m.group())]
 
 
+def _ends(term: str) -> tuple[int, int]:
+    """How many symbols the term has before its first word and after its last, like the ++ of C++."""
+    term_words = _words(term)
+    return term_words[0].start(), len(term) - term_words[-1].end()
+
+
 def _span(text: str, words: list[re.Match[str]], a: int, b: int, terms: Sequence[str]) -> tuple[int, int, str | None]:
     """Where words ``a`` to ``b`` are in the text and the first of ``terms`` written there.
 
     A term with symbols at its ends, like C++, only counts when the symbols are there too, and the
-    span then takes them in.
+    span then takes them in. Such terms are tried first, so a glossary with C and C++ finds C++.
     """
     start, end = words[a].start(), words[b - 1].end()
-    for term in terms:
-        term_words = _words(term)
-        lead, trail = term_words[0].start(), len(term) - term_words[-1].end()
+    for term in sorted(terms, key=lambda term: not any(_ends(term))):
+        lead, trail = _ends(term)
         if not (lead or trail):
             return start, end, term
         if start >= lead and text[start - lead : end + trail].casefold() == term.casefold():
@@ -167,7 +175,18 @@ def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
         # The glossary's own spelling: Whisper can write the term in another case.
         spelling = _span(prompted, p, j, j + size, same_key)[2]
         if spelling and best and best[0] >= MIN_TERM_LIKENESS:
-            plain_start, plain_end, _ = _span(plain, q, best[1], best[2], same_key)
+            plain_start, plain_end, found = _span(plain, q, best[1], best[2], same_key)
+            if found and found != spelling and any(_ends(found)):
+                # The plain text already has another glossary term here, like C# for C++, heard without the prompt.
+                j += size
+                continue
+            # Symbols the plain text put where the term has its own, like the # of C#, are replaced with
+            # the term, or C# would become C++#. Punctuation around it stays.
+            lead, trail = _ends(spelling)
+            if lead:
+                plain_start -= len(re.search(f"{_SYMBOL}*$", plain[:plain_start]).group())
+            if trail:
+                plain_end += re.match(f"{_SYMBOL}*", plain[plain_end:]).end()
             if plain[plain_start:plain_end] != spelling:
                 swaps.append((plain_start, plain_end, spelling))
         j += size
