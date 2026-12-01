@@ -296,6 +296,7 @@ jobs:
           node --check portal/static/js/program-sender-source.js
           node --check portal/static/js/youtube-connect.js
           node --check portal/static/js/youtube-source.js
+          node --check portal/static/js/program-ingest.js
           node --check portal/static/js/translation-fit.js
           node --check portal/static/js/modal-dialog.js
           node --check portal/static/js/developer.js

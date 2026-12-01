@@ -14,6 +14,9 @@ const relayKey = document.getElementById('program-relay-key');
 const relayServer = document.getElementById('program-relay-server');
 const fullUrlRow = document.getElementById('program-full-url-row');
 const fullUrl = document.getElementById('program-full-url');
+const whipRadio = card.querySelector('input[name="program-mode"][value="whip"]');
+const modePicker = card.querySelector('.program-mode-picker');
+const modeNote = document.getElementById('program-mode-note');
 let busy = false;
 let modeChosen = false;
 let latest = null;
@@ -226,30 +229,36 @@ async function refresh() {
     const data = await response.json();
     if (request !== statusRequest) return;
     latest = data;
-    if (!modeChosen && data.enabled) {
-      card.querySelector(`input[name="program-mode"][value="${data.mode}"]`).checked = true;
-    }
-    // An option this server can't run is left out of the picker. A room already saved to it keeps the
-    // option, disabled and with its note, so the owner can see why it no longer works.
-    const savedMode = data.enabled ? data.mode : '';
-    [
-      [relayRadio, 'program-relay-unavailable', data.relay_available, 'rtmps_relay'],
-      [rtmpsRadio, 'program-rtmps-unavailable', data.rtmps_available, 'rtmps'],
-    ].forEach(([radio, noteId, available, mode]) => {
-      radio.disabled = !available;
-      document.getElementById(noteId).hidden = available;
-      radio.closest('.program-mode-option').hidden = !available && savedMode !== mode;
+    // An option this server can't run is not shown at all. The status below says why a room that was set
+    // up for it is not working.
+    const offered = {whip: data.available, rtmps: data.rtmps_available, rtmps_relay: data.relay_available};
+    const modeRadios = {whip: whipRadio, rtmps: rtmpsRadio, rtmps_relay: relayRadio};
+    Object.entries(modeRadios).forEach(([mode, radio]) => {
+      radio.disabled = !offered[mode];
+      radio.closest('.program-mode-option').hidden = !offered[mode];
     });
-    // A mode left out of the picker cannot stay chosen: go back to the one every server offers.
-    if ([relayRadio, rtmpsRadio].some(radio => radio.checked && radio.closest('.program-mode-option').hidden)) {
-      card.querySelector('input[name="program-mode"][value="whip"]').checked = true;
+    // With nothing on offer the picker would be an empty frame; the warning below says what is missing.
+    modePicker.classList.toggle('is-empty', !Object.values(offered).some(Boolean));
+    if (!modeChosen && data.enabled && offered[data.mode]) {
+      modeRadios[data.mode].checked = true;
+    }
+    // A mode the server stopped offering cannot stay chosen: say so and move to one it does offer.
+    const chosen = selectedMode();
+    if (!offered[chosen]) {
+      const fallback = Object.keys(modeRadios).find(mode => offered[mode]);
+      modeRadios[chosen].checked = false;
+      if (fallback) {
+        modeRadios[fallback].checked = true;
+        modeNote.textContent = `${modeLabels[chosen]} isn't available on this server, so ${modeLabels[fallback]} is selected.`;
+        modeNote.hidden = false;
+      }
     }
     applyMode(selectedMode());
     document.getElementById('program-endpoint').value = data.endpoint;
     document.getElementById('program-rtmps-server').value = data.rtmps_server;
     renderStatus(data);
     // The "From a YouTube stream" guide follows the room's saved source from here (#1087).
-    card.dispatchEvent(new CustomEvent('program-ingest:status', {detail: {enabled: data.enabled, mode: data.mode}}));
+    card.dispatchEvent(new CustomEvent('program-ingest:status', {detail: {enabled: data.enabled, mode: data.mode, available: data.available}}));
     card.querySelectorAll('[data-ingest-action]').forEach(button => {
       const action = button.dataset.ingestAction;
       const relayBlocked = action === 'enable' && selectedMode() === 'rtmps_relay' && !data.relay_available;
@@ -283,6 +292,7 @@ function showSecret(data) {
 card.querySelectorAll('input[name="program-mode"]').forEach(radio => {
   radio.addEventListener('change', () => {
     modeChosen = true;
+    modeNote.hidden = true;
     applyMode(selectedMode());
     if (latest) renderStatus(latest);
   });

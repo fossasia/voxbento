@@ -16,7 +16,13 @@ class El {
     this.textContent = '';
     this.dataset = {};
     this.handlers = {};
-    this.classList = { add() {}, remove() {}, toggle() {} };
+    const classes = new Set();
+    this.classes = classes;
+    this.classList = {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      toggle: (name, force) => { if (force) classes.add(name); else classes.delete(name); },
+    };
   }
 
   addEventListener(type, handler) { (this.handlers[type] ||= []).push(handler); }
@@ -51,7 +57,7 @@ function page() {
     // The label the radio sits in, which the card leaves out when the server cannot run the mode.
     const option = new El(`option-${radio.value}`);
     radio.option = option;
-    radio.closest = () => option;
+    radio.closest = (selector) => (selector === '.program-mode-option' ? option : null);
     Object.defineProperty(radio, 'checked', {
       get: () => checked,
       set: (value) => {
@@ -64,12 +70,16 @@ function page() {
   elements.set('program-mode-relay', radios.rtmps_relay);
   elements.set('program-mode-rtmps', radios.rtmps);
 
+  const picker = new El('picker');
+  // The note starts hidden, as in the template.
+  get('program-mode-note').hidden = true;
   const card = get('program-ingest');
   card.dataset.url = '/status';
   const modeInputs = 'input[name="program-mode"]';
   card.querySelectorAll = (selector) => (selector === modeInputs ? group : []);
   card.querySelector = (selector) => {
     if (selector === `${modeInputs}:checked`) return group.find((radio) => radio.checked) || null;
+    if (selector === '.program-mode-picker') return picker;
     const byValue = selector.match(/^input\[name="program-mode"\]\[value="(.+)"\]$/);
     return byValue ? radios[byValue[1]] : new El(selector);
   };
@@ -94,34 +104,51 @@ function page() {
   });
   vm.runInContext(source, context);
   const answer = (index, data) => requests[index]({ ok: true, json: async () => data });
-  return { radios, relayNote: get('program-relay-unavailable'), answer, tick: () => tick() };
+  return { radios, picker, note: get('program-mode-note'), answer, tick: () => tick() };
 }
 
-// A mode the server cannot run is left out of the picker, and its note is ready.
+const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode].option.hidden);
+
+// Every mode is shown when the server offers every mode.
+{
+  const p = page();
+  p.answer(0, status());
+  await flush();
+  assert.deepEqual(hiddenModes(p), []);
+  assert.equal(p.picker.classes.has('is-empty'), false);
+  assert.equal(p.note.hidden, true);
+}
+
+// A mode the server cannot run is not shown, and nothing else is affected.
 {
   const p = page();
   p.answer(0, status({ relay_available: false }));
   await flush();
-  assert.equal(p.radios.rtmps_relay.option.hidden, true);
+  assert.deepEqual(hiddenModes(p), ['rtmps_relay']);
   assert.equal(p.radios.rtmps_relay.disabled, true);
-  assert.equal(p.relayNote.hidden, false);
-  assert.equal(p.radios.rtmps.option.hidden, false);
   assert.equal(p.radios.rtmps.disabled, false);
-  assert.equal(p.radios.whip.option.hidden, false);
+  assert.equal(p.radios.whip.checked, true);
 }
 
-// A room already saved to a mode the server no longer runs keeps it, chosen and disabled, with its note.
+// A room saved to a mode the server no longer runs does not get that mode shown or chosen.
 {
   const p = page();
   p.answer(0, status({ enabled: true, mode: 'rtmps_relay', relay_available: false }));
   await flush();
-  assert.equal(p.radios.rtmps_relay.option.hidden, false);
-  assert.equal(p.radios.rtmps_relay.disabled, true);
-  assert.equal(p.radios.rtmps_relay.checked, true);
-  assert.equal(p.relayNote.hidden, false);
+  assert.deepEqual(hiddenModes(p), ['rtmps_relay']);
+  assert.equal(p.radios.rtmps_relay.checked, false);
+  assert.equal(p.radios.whip.checked, true);
 }
 
-// A mode the owner picked but did not save goes back to the default when the server stops offering it.
+// A room saved to a mode the server runs gets it chosen.
+{
+  const p = page();
+  p.answer(0, status({ enabled: true, mode: 'rtmps' }));
+  await flush();
+  assert.equal(p.radios.rtmps.checked, true);
+}
+
+// A mode the owner picked goes back to the default, with a note, when the server stops offering it.
 {
   const p = page();
   p.answer(0, status());
@@ -131,9 +158,32 @@ function page() {
   p.tick();
   p.answer(1, status({ relay_available: false }));
   await flush();
-  assert.equal(p.radios.rtmps_relay.option.hidden, true);
   assert.equal(p.radios.rtmps_relay.checked, false);
   assert.equal(p.radios.whip.checked, true);
+  assert.equal(p.note.hidden, false);
+  assert.match(p.note.textContent, /VoxBento forwarding to YouTube isn't available on this server/);
+  assert.match(p.note.textContent, /OBS streaming to YouTube itself is selected/);
+  // Choosing again clears the note.
+  p.radios.rtmps.checked = true;
+  p.radios.rtmps.dispatchEvent({ type: 'change' });
+  assert.equal(p.note.hidden, true);
+}
+
+// With program ingest off, no mode is offered: all are hidden, nothing is chosen, and the empty picker goes.
+{
+  const p = page();
+  p.answer(0, status({ available: false, relay_available: false, rtmps_available: false }));
+  await flush();
+  assert.deepEqual(hiddenModes(p), ['whip', 'rtmps', 'rtmps_relay']);
+  assert.equal(p.radios.whip.checked, false);
+  assert.equal(p.picker.classes.has('is-empty'), true);
+  assert.equal(p.note.hidden, true);
+  // It comes back when the server turns ingest on.
+  p.tick();
+  p.answer(1, status());
+  await flush();
+  assert.deepEqual(hiddenModes(p), []);
+  assert.equal(p.picker.classes.has('is-empty'), false);
 }
 
 // A status check that finishes after a newer one does not undo it.
@@ -142,10 +192,10 @@ function page() {
   p.tick();
   p.answer(1, status({ relay_available: false }));
   await flush();
-  assert.equal(p.radios.rtmps_relay.option.hidden, true);
+  assert.deepEqual(hiddenModes(p), ['rtmps_relay']);
   p.answer(0, status());
   await flush();
-  assert.equal(p.radios.rtmps_relay.option.hidden, true);
+  assert.deepEqual(hiddenModes(p), ['rtmps_relay']);
   assert.equal(p.radios.rtmps_relay.disabled, true);
 }
 

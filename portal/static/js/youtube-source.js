@@ -21,6 +21,8 @@ const modeRoutes = {rtmps: 'multi', rtmps_relay: 'forward'};
 let routeChosen = false;
 // The room takes an RTMPS stream (either mode), as of the card's last status check.
 let rtmpsActive = false;
+// Program ingest is on for this server, as of the card's last status check (the browser-tab route needs it).
+let ingestAvailable = true;
 
 // Comment markers remember where each moved block lives when this guide is closed.
 function placeholder(node, name) {
@@ -99,31 +101,29 @@ function applyRoute(route) {
 // Follows each status check of the streaming-software card: until the owner picks a route here, the route
 // is the one the room's saved source uses, the same rule the card applies to its own mode.
 function followStatus(event) {
-  const {enabled, mode} = event.detail || {};
+  const {enabled, mode, available} = event.detail || {};
+  ingestAvailable = available !== false;
   rtmpsActive = Boolean(enabled && modeRoutes[mode]);
   if (!routeChosen && enabled && modeRoutes[mode]) {
     const match = routes.find(route => route.value === modeRoutes[mode]);
     if (match) match.checked = true;
   }
-  showRoutePanels(selectedRoute());
-  // The saved route may have changed, and a route is only kept in the guide while it is chosen.
   syncAvailability();
 }
 
-// A route the server cannot offer (operator has not enabled RTMPS ingest or forwarding) is left out,
-// mirroring the card's own radios, which its status poll keeps up to date. A route already chosen stays,
-// disabled and with its note, so the owner can see why it no longer works.
+// A route the server cannot offer is not shown: the two RTMPS routes mirror the card's own radios, which its
+// status poll keeps up to date, and the browser-tab route needs program ingest. A route that was chosen
+// and then goes is unchosen, so the guide never shows setup steps for something it does not offer.
 function syncAvailability() {
   routes.forEach(route => {
     const mode = routeModes[route.value];
-    if (!mode) return;
-    const unavailable = Boolean(modeRadio(mode)?.disabled);
+    const unavailable = mode ? Boolean(modeRadio(mode)?.disabled) : !ingestAvailable;
     route.disabled = unavailable;
     const option = route.closest('.program-mode-option');
-    if (option) option.hidden = unavailable && !route.checked;
-    const note = guide.querySelector(`[data-route-unavailable="${route.value}"]`);
-    if (note) note.hidden = !unavailable;
+    if (option) option.hidden = unavailable;
+    if (unavailable && route.checked) route.checked = false;
   });
+  showRoutePanels(selectedRoute());
 }
 
 if (guide) {

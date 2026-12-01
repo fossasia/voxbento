@@ -1271,6 +1271,8 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .program-step[data-status='done'] { background: var(--color-success); font-size: 0; }
 .program-step[data-status='done']::after { content: '✓'; font-size: 0.8rem; }
 .program-mode-note { color: #92400e !important; }
+.program-mode-picker.is-empty { display: none; }
+.program-ingest-card .program-mode-fallback { margin: 8px 26px 0; font-size: 0.8rem; }
 .program-warning-list { margin: 2px 0 0; padding-left: 18px; color: #92400e; }
 .program-advanced { margin: 4px 0 12px; color: var(--color-text-secondary); font-size: 0.78rem; }
 .program-advanced summary { cursor: pointer; font-weight: 650; }
