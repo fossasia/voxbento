@@ -297,6 +297,11 @@ class DBBooth(Base):
 
 class TranscriptSegment(Base):
     __tablename__ = "transcript_segments"
+    # The export filters on room + language and orders by (created_at, id); booth_id backs the cascade.
+    __table_args__ = (
+        Index("ix_transcript_segments_room_language_created", "room_id", "language_code", "created_at", "id"),
+        Index("ix_transcript_segments_booth_id", "booth_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
