@@ -178,12 +178,14 @@ Unique on `(user_id, booth_id)`.
 | Column | Type | Notes |
 |---|---|---|
 | `id` | Integer PK | — |
-| `event_id` | FK → events.id CASCADE | — |
-| `channel_id` | String(100) | `floor-{room_id}` or `{booth_id}` |
+| `room_id` | FK → rooms.id CASCADE | — |
+| `booth_id` | FK → booths.id SET NULL, nullable | `NULL` for floor audio, and once the booth is removed: its transcript is kept (#1364) |
+| `language_code` | String(10) | `floor` or the booth's language; readers select by `(room_id, language_code)` |
 | `text` | Text | The final canonical transcription text |
-| `start_time` | Float | Timestamp from audio stream |
-| `end_time` | Float | Timestamp from audio stream |
 | `created_at` | DateTime(tz) | UTC |
+
+Indexes: `(room_id, language_code, created_at, id)` and `(booth_id)` (050). Deleting an event
+deletes the segments its booths recorded (`delete_event`).
 
 ---
 
@@ -311,7 +313,8 @@ Tracks which languages the translation worker should generate for a given room o
 | 046 | `046_live_demo_room_ai.py` | Transitional room-linked demo settings and daily limit |
 | 047 | `047_live_demo_independent_ai.py` | Independent demo providers, models, encrypted keys, persona/style; removes room link |
 | 044 | `044_youtube_connections.py` | `youtube_connections` table (one per event), `rooms.youtube_broadcast_id`, `rooms.youtube_stream_id` (#1087) |
-| 051 | `051_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
+| 051 | `051_keep_transcripts_on_booth_delete.py` | `transcript_segments.booth_id` FK becomes `ON DELETE SET NULL`, so removing a booth keeps its transcript (#1364) |
+| 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
 
 Run migrations: `uv run alembic upgrade head`
 
@@ -387,7 +390,7 @@ write-only, never serialize or log), `scope` (String(500)), nullable
 `youtube_broadcast_id` (String(32)) and `youtube_stream_id` (String(64)). Helpers live in
 `portal/youtube_account.py` (`get_connection`, `link_broadcast`, `unlink_event_rooms`).
 
-## Migration 051 — Captions on YouTube (#1087, plan 006)
+## Migration 052 — Captions on YouTube (#1087, plan 006)
 
 `rooms.youtube_captions_language` (nullable String(20)): `NULL` = off, `"floor"` = the
 spoken language, otherwise one of the room's `room_translation_languages.language_code`.

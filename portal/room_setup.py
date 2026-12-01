@@ -211,6 +211,7 @@ SPEECH_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
         ("gpt-4o-mini-transcribe", "GPT-4o mini transcribe"),
         ("gpt-4o-transcribe", "GPT-4o transcribe, more accurate"),
         ("gpt-realtime-whisper", "Realtime Whisper, lowest delay"),
+        ("gpt-live-transcribe", "GPT live transcribe, streaming"),
     ),
     "atlascloud": (("bytedance/seed-asr-2.0", "Seed ASR 2.0"),),
     "nvidia": (("parakeet-rnnt", "Parakeet RNNT"), ("parakeet-ctc", "Parakeet CTC")),
