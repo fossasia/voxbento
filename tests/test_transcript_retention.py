@@ -125,7 +125,7 @@ async def _assert_still_readable(ids: dict[str, int], cookie: dict[str, str]) ->
             headers={"Authorization": f"Bearer {API_TOKEN}"},
         )
     assert [row["text"] for row in source.json()] == ["Bonjour, jour 1."]
-    assert page.status_code == 200 and '<option value="fr">French (fr) — booth removed</option>' in page.text
+    assert page.status_code == 200 and '<option value="fr">French (fr) — no current booth</option>' in page.text
     assert export.status_code == 200, export.text
     assert [row["text"] for row in export.json()["segments"]] == ["Hello, day 1."]
 
