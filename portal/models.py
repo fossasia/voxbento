@@ -161,6 +161,9 @@ class Room(Base):
     # The YouTube broadcast this room streams to, and the stream bound to it in YouTube Studio.
     youtube_broadcast_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     youtube_stream_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Which captions go to the broadcast's CC track (plan 006): None = off, "floor" = the spoken language,
+    # otherwise one of the room's translation language codes.
+    youtube_captions_language: Mapped[str | None] = mapped_column(String(20), nullable=True)
     floor_caption_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # Translation Settings
@@ -296,7 +299,8 @@ class DBBooth(Base):
 
 class TranscriptSegment(Base):
     __tablename__ = "transcript_segments"
-    # The export filters on room + language and orders by (created_at, id); booth_id backs the cascade.
+    # The export filters on room + language and orders by (created_at, id). booth_id is cleared,
+    # not cascaded, when the booth is removed, so its transcript stays readable (#1364).
     __table_args__ = (
         Index("ix_transcript_segments_room_language_created", "room_id", "language_code", "created_at", "id"),
         Index("ix_transcript_segments_booth_id", "booth_id"),
@@ -305,7 +309,7 @@ class TranscriptSegment(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
     booth_id: Mapped[int | None] = mapped_column(
-        ForeignKey("booths.id", ondelete="CASCADE"), nullable=True, default=None
+        ForeignKey("booths.id", ondelete="SET NULL"), nullable=True, default=None
     )
     language_code: Mapped[str] = mapped_column(String(10))
     text: Mapped[str] = mapped_column(Text)

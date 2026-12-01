@@ -62,7 +62,7 @@ class CaptionAggregator:
             self.states[booth_id] = CaptionState(booth_id=booth_id)
         return self.states[booth_id]
 
-    async def handle_partial(self, booth_id: str, text: str):
+    async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True):
         """Broadcast live partial text, finalizing utterances that exceed the size/time limits."""
         if not text.strip():
             return
@@ -76,7 +76,9 @@ class CaptionAggregator:
         state.current_word_count = len(text.split())
 
         # Check forced finalization rules (15s or 50 words)
-        if state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0:
+        if finalize_on_limit and (
+            state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0
+        ):
             logger.info(f"[{booth_id}] Forced utterance finalization triggered (words: {state.current_word_count})")
             await self.handle_final(booth_id, text)
             return
@@ -325,11 +327,11 @@ class CaptionAggregator:
 
             track_task(asyncio.create_task(_save_and_translate()))
 
-    async def handle_clear(self, booth_id: str):
+    async def handle_clear(self, booth_id: str, *, broadcast_if_empty: bool = True):
         """Called when silence is explicitly detected or a turn ends."""
         state = self._get_state(booth_id)
         if state.current_utterance:
             # If we have a pending partial, finalize it instead of losing it.
             await self.handle_final(booth_id, state.current_utterance)
-        else:
+        elif broadcast_if_empty:
             await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
