@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from urllib.parse import urlparse
 
@@ -12,6 +13,9 @@ from fastapi.security import HTTPAuthorizationCredentials
 from portal.auth import decode_token, is_listener_token
 from portal.config import settings
 from portal.globals import booths, get_http_client
+from portal.outage_log import OutageLog
+
+logger = logging.getLogger(__name__)
 
 
 def safe_redirect(url: str, status_code: int = status.HTTP_303_SEE_OTHER) -> RedirectResponse:
@@ -65,9 +69,28 @@ async def _check_mediamtx() -> bool:
         return False
 
 
-# Track which channel paths have already been created this process lifetime
-# to avoid redundant API calls on every page load.
-_created_paths: set[str] = set()
+# MediaMTX keeps paths added through the Control API in memory only, so a
+# MediaMTX restart drops them while this cache still lists them (#729). Each
+# entry records when its path was last confirmed, and a cache hit older than
+# _PATH_RECHECK_SECS asks MediaMTX again before it is trusted.
+_created_paths: dict[str, float] = {}
+_PATH_RECHECK_SECS = 30.0
+
+# Keyed by path so one path's success never closes another path's outage.
+_path_outages: dict[str, OutageLog] = {}
+
+
+def _path_failed(channel_id: str) -> None:
+    if channel_id not in _path_outages:
+        _path_outages[channel_id] = OutageLog(logger, f"mediamtx_path_ensure_failed path={channel_id}")
+    _path_outages[channel_id].failed()
+
+
+def _path_confirmed(channel_id: str, now: float) -> None:
+    _created_paths[channel_id] = now
+    outage = _path_outages.pop(channel_id, None)
+    if outage is not None:
+        outage.recovered()
 
 
 async def _ensure_mediamtx_path(channel_id: str) -> None:
@@ -78,13 +101,17 @@ async def _ensure_mediamtx_path(channel_id: str) -> None:
     all_others path, so we create named paths via the Control API.
 
     Uses ADD first; if the path already exists, PATCHes it to ensure
-    alwaysAvailable is set (handles MediaMTX restarts where the runtime
-    config was lost while the portal's in-memory cache was stale).
+    alwaysAvailable is set. A cached path is re-checked after
+    _PATH_RECHECK_SECS and re-added if a MediaMTX restart dropped it.
+    Control API failures are non-fatal (the path falls back to all_others
+    defaults) and are logged once per outage.
     """
-    if channel_id in _created_paths:
-        return
     api_base = settings.mediamtx_api_base
     if not api_base:
+        return
+    now = time.monotonic()
+    confirmed_at = _created_paths.get(channel_id)
+    if confirmed_at is not None and now - confirmed_at < _PATH_RECHECK_SECS:
         return
     body = {
         "alwaysAvailable": True,
@@ -96,24 +123,33 @@ async def _ensure_mediamtx_path(channel_id: str) -> None:
         body = {"alwaysAvailable": False, "overridePublisher": False}
     try:
         client = get_http_client()
+        if confirmed_at is not None:
+            r = await client.get(f"{api_base}/v3/config/paths/get/{channel_id}", timeout=3.0)
+            if r.status_code == 200:
+                _path_confirmed(channel_id, now)
+                return
+            if r.status_code != 404:
+                _path_failed(channel_id)
+                return
+            logger.warning("mediamtx_path_missing path=%s recreating", channel_id)
         r = await client.post(
             f"{api_base}/v3/config/paths/add/{channel_id}",
             json=body,
             timeout=3.0,
         )
-        if r.status_code == 200:
-            _created_paths.add(channel_id)
-        elif r.status_code == 400 and "already exists" in r.text.lower():
+        if r.status_code == 400 and "already exists" in r.text.lower():
             # Path exists but may lack alwaysAvailable — patch it
-            r2 = await client.patch(
+            r = await client.patch(
                 f"{api_base}/v3/config/paths/patch/{channel_id}",
                 json=body,
                 timeout=3.0,
             )
-            if r2.status_code == 200:
-                _created_paths.add(channel_id)
+        if r.status_code == 200:
+            _path_confirmed(channel_id, now)
+        else:
+            _path_failed(channel_id)
     except (httpx.ConnectError, httpx.TimeoutException, httpx.RequestError, RuntimeError):
-        pass  # Non-fatal; path will use all_others defaults
+        _path_failed(channel_id)  # Non-fatal; path will use all_others defaults
 
 
 def _require_access(

@@ -253,7 +253,9 @@ async def activate(room_id: int, language: str, url: str, server_time_ms: int | 
     that set the broadcast up); with it even the first caption is stamped correctly.
     """
     await deactivate(room_id)
-    url = _https(url)
+    url = str(httpx.URL(_https(url)))
+    if any(target.url == url for target in targets.values()):
+        raise ValueError("Another room is already posting captions to this YouTube stream.")
     # YouTube wants the counter to keep rising for a stream, so a re-activated stream continues where it stopped.
     targets[room_id] = CaptionTarget(language=language, url=url, seq=_last_seq.get(url, 0))
     health[room_id] = CaptionHealth(state="waiting")
