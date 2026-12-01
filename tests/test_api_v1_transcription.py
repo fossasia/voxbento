@@ -862,6 +862,101 @@ async def test_export_continuation_with_equal_timestamps(real_db):
     assert [s["text"] for s in p2_explicit["segments"]] == ["Segment 3 tied", "Segment 4"]
 
 
+async def _seed_minute_segments(db, count=4, *, translate_to=None):
+    """One booth with `count` segments a minute apart, optionally translated."""
+    event = await create_event(db, slug=EVENT_SLUG, display_name="Paged export")
+    room = await create_room(db, event_id=event.id, display_name="Hall")
+    await create_booth(db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 9, 0, tzinfo=timezone.utc)
+    segments = [
+        TranscriptSegment(
+            room_id=room.id, language_code="en", text=f"Segment {i}", created_at=start + timedelta(minutes=i)
+        )
+        for i in range(1, count + 1)
+    ]
+    db.add_all(segments)
+    await db.flush()
+    if translate_to:
+        db.add_all(
+            [
+                TranscriptTranslation(
+                    segment_id=segment.id,
+                    language_code=translate_to,
+                    text=f"Segmento {i}",
+                    created_at=segment.created_at,
+                )
+                for i, segment in enumerate(segments, start=1)
+            ]
+        )
+        await db.flush()
+    return room, start
+
+
+def _texts(page):
+    return [segment["text"] for segment in page["segments"]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("window", ["after", "start_time"])
+async def test_export_cursor_continues_when_the_time_filter_is_repeated(real_db, window):
+    """A client that keeps after/start_time while following next_cursor gets the next page (#1451)."""
+    room, start = await _seed_minute_segments(real_db)
+    query = {window: start, "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3", "Segment 4"]
+    assert p2["has_more"] is False
+    assert p2["next_cursor"] is None
+
+
+@pytest.mark.anyio
+async def test_export_translation_cursor_continues_when_the_time_filter_is_repeated(real_db):
+    room, start = await _seed_minute_segments(real_db, translate_to="es")
+    query = {"after": start, "target_lang": "es", "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segmento 1", "Segmento 2"]
+    assert _texts(p2) == ["Segmento 3", "Segmento 4"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_cursor_stays_inside_the_before_bound(real_db):
+    room, start = await _seed_minute_segments(real_db, count=5)
+    query = {"after": start, "before": start + timedelta(minutes=4), "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_ignores_a_cursor_from_before_the_window(real_db):
+    """A stale cursor cannot move the start of the window back before after/start_time."""
+    room, start = await _seed_minute_segments(real_db)
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=start + timedelta(minutes=2),
+        cursor=first["next_cursor"],
+        db=real_db,
+        token=object(),
+    )
+
+    assert _texts(page) == ["Segment 3", "Segment 4"]
+
+
 @pytest.mark.anyio
 async def test_export_vtt_and_srt_headers_when_truncated(event):
     """Verify WebVTT and SRT responses expose X-Has-More and X-Next-Cursor headers when limited."""

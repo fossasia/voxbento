@@ -1444,12 +1444,15 @@ async def export_transcript(
         if "_" in cursor_clean:
             ts_part, _, id_part = cursor_clean.rpartition("_")
             try:
-                if not raw_after:
-                    raw_after = datetime.fromisoformat(ts_part)
-                if parsed_after_id is None and id_part.isdigit():
-                    parsed_after_id = int(id_part)
+                cursor_after = datetime.fromisoformat(ts_part)
             except (ValueError, TypeError):
-                pass
+                cursor_after = None
+            # The cursor marks where the previous page ended, so paging continues from it even when
+            # the client repeats after/start_time (#1451). A cursor from before the window is ignored.
+            if cursor_after is not None and (raw_after is None or _to_utc(cursor_after) >= _to_utc(raw_after)):
+                raw_after = cursor_after
+                if id_part.isdigit():
+                    parsed_after_id = int(id_part)
         elif cursor_clean.isdigit() and parsed_after_id is None:
             parsed_after_id = int(cursor_clean)
 
