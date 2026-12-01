@@ -1925,6 +1925,8 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .room-save-bar { display: flex; justify-content: flex-end; margin-top: 4px; }
 .room-ai-form > .room-save-bar { margin: 0 0 24px; }
 .room-model { margin: 0; max-width: 420px; }
+/* The AI panel is full width, so its model fields follow the service fields above them (#1444). */
+#room-panel-ai .room-model { max-width: none; }
 .room-upload { padding: 16px 18px; border: 1px dashed var(--color-border-strong); border-radius: var(--radius-md); margin-bottom: 16px; }
 
 @media (max-width: 720px) {
