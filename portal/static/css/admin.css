@@ -1926,8 +1926,21 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .room-ai-form > .room-save-bar { margin: 0 0 24px; }
 .room-model { margin: 0; max-width: 420px; }
 .room-upload { padding: 16px 18px; border: 1px dashed var(--color-border-strong); border-radius: var(--radius-md); margin-bottom: 16px; }
+.ai-vocabulary-card .room-card-head { margin-bottom: 16px; }
+.ai-vocabulary-card .room-card-sub { margin-bottom: 0; }
+.room-upload { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 12px 16px; }
+.room-upload .field { min-width: 0; margin: 0; }
+.room-upload input[type='file'] { width: 100%; min-width: 0; }
+.room-upload-help, .room-upload-filename, .room-upload-error { grid-column: 1 / -1; margin: 0; }
+.room-upload-help, .room-upload-filename { font-size: 0.8rem; color: var(--color-text-secondary); overflow-wrap: anywhere; }
+.room-upload-filename:empty { display: none; }
+.room-upload [hidden] { display: none; }
+.room-upload.is-dragging { border-color: var(--color-primary); background: var(--color-primary-subtle); }
+.room-upload:focus-within { outline: 2px solid var(--color-primary); outline-offset: 2px; }
 
 @media (max-width: 720px) {
+  .room-upload { grid-template-columns: minmax(0, 1fr); }
+  .room-upload > .btn { justify-self: start; }
   .rs-delivery-row, .room-lang { grid-template-columns: 1fr; }
   .audio-choices { grid-template-columns: 1fr; }
   .rs-explanations { grid-template-columns: 1fr; }
