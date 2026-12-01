@@ -958,6 +958,42 @@ async def test_export_ignores_a_cursor_from_before_the_window(real_db):
 
 
 @pytest.mark.anyio
+async def test_export_cursor_continues_when_after_and_after_id_are_repeated(real_db):
+    """after, after_id and the cursor can all be sent together, and paging still moves forward."""
+    room, start = await _seed_minute_segments(real_db)
+    query = {"after": start, "after_id": 1, "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3", "Segment 4"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_stale_cursor_keeps_after_and_after_id_in_effect(real_db):
+    """With a cursor from before the window, after and its after_id tie-break still decide the first row."""
+    room, start = await _seed_minute_segments(real_db)
+    every = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    second = every["segments"][1]
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=start + timedelta(minutes=2),
+        after_id=second["id"],
+        cursor=first["next_cursor"],
+        db=real_db,
+        token=object(),
+    )
+
+    assert _texts(page) == ["Segment 3", "Segment 4"]
+
+
+@pytest.mark.anyio
 async def test_export_vtt_and_srt_headers_when_truncated(event):
     """Verify WebVTT and SRT responses expose X-Has-More and X-Next-Cursor headers when limited."""
     booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
