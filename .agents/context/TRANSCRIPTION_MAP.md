@@ -109,7 +109,7 @@ Jitsi Meet Floor Conference
 | `local` | `LocalProvider` | `tiny`, `base`, `small`, `medium`, `large-v2`, `large-v3` | None | CPU inference via `faster-whisper` (in thread pool) |
 | `openai` | `OpenAIProvider` | `whisper-1`, `gpt-live-transcribe` (rooms also offer `gpt-4o-mini-transcribe`, `gpt-4o-transcribe`, `gpt-realtime-whisper`; retired `gpt-4o-*-realtime-preview` stream as `gpt-live-transcribe`) | `openai_api_key` | REST (whisper-1, gpt-4o-*-transcribe) or WebSocket realtime (`?intent=transcription`) |
 | `atlascloud` | `AtlasCloudProvider` | `bytedance/seed-asr-2.0` | `atlascloud_api_key` | Async JSON submit + prediction polling |
-| `deepgram` | `DeepgramProvider` | `nova-3`, `nova-2` | `deepgram_api_key` | WebSocket streaming (with `numerals=true` for interpretation) |
+| `deepgram` | `DeepgramProvider` | `nova-3`, `nova-2` | `deepgram_api_key` | WebSocket streaming with `numerals=true` and optional `DEEPGRAM_PROFANITY_FILTER` |
 | `nvidia` | `NVIDIAProvider` | `parakeet-rnnt`, `parakeet-ctc` | `nvidia_api_key` | Riva gRPC |
 | `elevenlabs` | `ElevenLabsProvider` | `scribe_v2` | `elevenlabs_api_key` | — |
 
