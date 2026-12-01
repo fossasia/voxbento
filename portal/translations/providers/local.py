@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -97,6 +100,58 @@ def _engine_code(model_size: str, language_code: str, language_name: str) -> str
     return entry.engine_code(iso_code) if iso_code else None
 
 
+_SHA256_NAME = re.compile(r"[0-9a-f]{64}")
+
+
+class ChecksumMismatchError(Exception):
+    pass
+
+
+def _verify_checksums(snapshot: str) -> None:
+    for path in sorted(Path(snapshot).rglob("*")):
+        if not path.is_symlink() or not path.is_file():
+            continue
+        blob = path.parent / os.readlink(path)
+        if not _SHA256_NAME.fullmatch(blob.name):
+            continue
+        content = path.resolve()
+        with content.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        if digest != blob.name:
+            content.unlink(missing_ok=True)
+            blob.unlink(missing_ok=True)
+            raise ChecksumMismatchError(str(path.relative_to(snapshot)))
+
+
+def _earlier_snapshot(model_size: str) -> str | None:
+    entry = get_translation_model(model_size)
+    if entry is None:
+        return None
+    from huggingface_hub import constants, snapshot_download
+    from huggingface_hub.file_download import repo_folder_name
+
+    snapshots = Path(constants.HF_HUB_CACHE, repo_folder_name(repo_id=entry.hf_repo, repo_type="model"), "snapshots")
+    try:
+        candidates = sorted(
+            (p for p in snapshots.iterdir() if p.is_dir() and p.name != entry.hf_revision),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    for candidate in candidates:
+        try:
+            return snapshot_download(repo_id=entry.hf_repo, revision=candidate.name, local_files_only=True)
+        except LocalEntryNotFoundError:
+            continue
+    return None
+
+
+def _failed(model_size: str, message: str) -> None:
+    with _progress_lock:
+        _download_progress[model_size].update(status="error", error=message)
+
+
 def trigger_download(model_size: str):
     """Trigger manual download of a translation model repository in the background."""
     logger.info(f"Triggering manual download for {model_size}")
@@ -117,13 +172,16 @@ def trigger_download(model_size: str):
 
         hf_repo_id, rev = _hf_source(model_size)
 
-        snapshot_download(repo_id=hf_repo_id, revision=rev, tqdm_class=ScopedTqdm)
+        snapshot = snapshot_download(repo_id=hf_repo_id, revision=rev, tqdm_class=ScopedTqdm)
+        _verify_checksums(snapshot)
         with _progress_lock:
             _download_progress[model_size]["status"] = "completed"
+    except ChecksumMismatchError as e:
+        logger.error("Model %s: %s did not match its checksum and was removed", model_size, e)
+        _failed(model_size, "A downloaded file did not match its checksum.")
     except Exception as e:
         logger.error(f"Failed manual download: {e}")
-        with _progress_lock:
-            _download_progress[model_size]["status"] = "error"
+        _failed(model_size, "The download did not finish.")
 
 
 def get_download_progress(model_size: str):
@@ -146,7 +204,7 @@ def get_download_progress(model_size: str):
         snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
         return {"status": "completed", "n": 1, "total": 1, "rate": 0}
     except LocalEntryNotFoundError:
-        return {}
+        return {"status": "outdated"} if _earlier_snapshot(model_size) else {}
     except Exception as exc:
         logger.warning("Local model cache lookup failed (%s); download status unavailable", type(exc).__name__)
         return {}
@@ -212,7 +270,18 @@ def get_model_and_tokenizer(model_size: str):
         else:
             # Only an Admin downloads a model (#1191), so a room translating never fetches one.
             hf_repo_id, rev = _hf_source(model_size)
-            local_model_path = snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
+            try:
+                local_model_path = snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
+            except LocalEntryNotFoundError:
+                local_model_path = _earlier_snapshot(model_size)
+                if local_model_path is None:
+                    raise
+                logger.warning(
+                    "Model %s: revision %s is not downloaded yet, so the earlier download is used until an Admin "
+                    "updates it on the Translation models page.",
+                    model_size,
+                    rev[:12],
+                )
 
         entry = get_translation_model(model_size)
         if entry and entry.tokenizer_type:

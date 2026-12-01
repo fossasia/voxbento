@@ -109,7 +109,9 @@ The built-in translator runs on the VoxBento server. The registry offers two mod
 Its models are large, so the operator decides which ones events may use, and only Admins can download them. An event owner's request never puts a model on the server.
 
 1. List the models in `LOCAL_TRANSLATION_MODELS` and restart the portal. The default is `nllb-200-distilled-600M`. The first listed model is the default for new rooms. A name that isn't in the registry is loaded as your own build, from a Hugging Face repository or a folder on the server. Leave the variable empty to turn built-in translation off.
-2. Open **Translation models** in the Admin header (`/admin/translation-models/`). It lists the registry models and your own listed ones, with their size in memory, languages, licence and download status. Press **Download** next to an offered model to fetch it ahead of the event.
+2. Open **Translation models** in the Admin header (`/admin/translation-models/`). It lists the registry models and your own listed ones, with their version, size in memory, languages, licence and download status. Press **Download** next to a model to fetch it ahead of the event. The page shows the progress while it downloads, and **Try again** if it fails. You can download a registry model before you list it, but rooms can only use it once it is in `LOCAL_TRANSLATION_MODELS`.
+
+Each registry model is pinned to one Hugging Face revision, which the **Version** column shows. After a download, every large file is checked against its SHA-256 checksum, and a file that doesn't match is removed and the download marked as failed. When an update moves a model to a newer revision, the page shows **Update available** until you press **Update**. Until then, rooms keep translating with the earlier download.
 
 Rooms never download a model themselves. A room can use a model that is already on the server: downloaded on this page, already in the Hugging Face cache, or a folder on the server. Otherwise it translates nothing and the server log says the model is not downloaded. This includes the default model on a new server.
 

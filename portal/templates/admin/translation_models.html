@@ -2,6 +2,10 @@
 
 {% block title %}Translation models{% endblock %}
 
+{% block head %}
+<script type="module" src="{{ url_for('static', path='js/translation-models.js') }}?v={{ asset_version }}"></script>
+{% endblock %}
+
 {% block breadcrumb %}
 <nav class="breadcrumb" aria-label="Breadcrumb">
   <a href="/admin/">Overview</a> <span>/</span>
@@ -20,35 +24,46 @@
 <section class="card email-card">
   <div class="card-header">
     <h2>Models</h2>
-    <p>Set <code>LOCAL_TRANSLATION_MODELS</code> to choose which models are offered. The first one is the default for new rooms. Rooms never download a model themselves, so download each offered model here before an event uses it.</p>
+    <p>Set <code>LOCAL_TRANSLATION_MODELS</code> to choose which models are offered. The first one is the default for new rooms. Rooms never download a model themselves, so download each offered model here before an event uses it. You can also download a model before offering it.</p>
   </div>
   <div class="tm-table-wrap">
     <table class="tm-table">
       <thead>
-        <tr><th scope="col">Model</th><th scope="col">Offered</th><th scope="col">Size in memory</th><th scope="col">Languages</th><th scope="col">Licence</th><th scope="col">Download</th></tr>
+        <tr><th scope="col">Model</th><th scope="col">Version</th><th scope="col">Offered</th><th scope="col">Size in memory</th><th scope="col">Languages</th><th scope="col">Licence</th><th scope="col">Download</th></tr>
       </thead>
       <tbody>
         {% for model in models %}
         <tr>
           <td><code>{{ model.id }}</code></td>
+          <td>{% if model.revision %}<code title="{{ model.revision }}">{{ model.revision[:7] }}</code>{% else %}Unknown{% endif %}</td>
           <td>{{ 'Yes' if model.offered else 'No' }}</td>
           <td>{{ '~%d MB' % model.approx_ram_mb if model.approx_ram_mb else 'Unknown' }}</td>
           <td>{{ model.languages or 'Unknown' }}</td>
           <td>{{ model.licence or 'Unknown' }}</td>
-          <td>
+          <td class="tm-download" data-model="{{ model.id }}" data-status="{{ model.status }}">
             {% if model.status == 'completed' %}
-            <span class="tm-tag">Downloaded</span>
+            <span class="tm-tag tm-tag--done">Downloaded</span>
+            {% if not model.offered %}<span class="tm-note">Add it to <code>LOCAL_TRANSLATION_MODELS</code> to offer it to rooms.</span>{% endif %}
             {% elif model.status == 'downloading' %}
-            <span class="tm-tag tm-tag--pending">Downloading</span> <a href="/admin/translation-models/">Refresh</a>
-            {% elif model.offered %}
-            {% if model.status == 'error' %}<span class="tm-tag tm-tag--pending">Failed</span>{% endif %}
-            <form method="post" action="/admin/translation-models/download">
+            <span class="tm-tag tm-tag--pending">Downloading</span>
+            <span class="tm-progress">
+              <progress max="100" value="{{ model.percent }}" aria-label="{{ model.id }} download progress">{{ model.percent }}%</progress>
+              <span data-progress-text>{{ model.percent }}%{% if model.rate_mb %} · {{ model.rate_mb }} MB/s{% endif %}</span>
+            </span>
+            <a href="/admin/translation-models/" data-refresh>Refresh</a>
+            {% else %}
+            {% if model.status == 'error' %}
+            <span class="tm-tag tm-tag--failed">Failed</span>
+            {% if model.error %}<span class="tm-note">{{ model.error }}</span>{% endif %}
+            {% elif model.status == 'outdated' %}
+            <span class="tm-tag tm-tag--pending">Update available</span>
+            <span class="tm-note">Rooms keep using the earlier download until this version is downloaded.</span>
+            {% endif %}
+            <form method="post" action="/admin/translation-models/download" class="tm-download-form">
               <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
               <input type="hidden" name="model" value="{{ model.id }}" />
-              <button class="btn btn-secondary btn-sm" type="submit">{{ 'Try again' if model.status == 'error' else 'Download' }}</button>
+              <button class="btn btn-secondary btn-sm" type="submit">{{ {'error': 'Try again', 'outdated': 'Update'}.get(model.status, 'Download') }}</button>
             </form>
-            {% else %}
-            Not downloaded
             {% endif %}
           </td>
         </tr>

@@ -1670,6 +1670,13 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .tm-tag { display: inline-block; width: fit-content; margin-top: 4px; padding: 1px 8px; border-radius: 999px; background: #eef1f6; color: #475467; font-size: 0.75rem; font-weight: 600; }
 .tm-name .tm-tag { margin: 0 0 0 4px; vertical-align: 1px; }
 .tm-tag--pending { background: #fef3c7; color: #92400e; }
+.tm-tag--done { background: #dcfce7; color: var(--vb-color-success-text); }
+.tm-tag--failed { background: #fee4e2; color: var(--vb-color-danger-text); }
+.tm-download { min-width: 220px; }
+.tm-note { display: block; margin-top: 4px; max-width: 280px; font-size: 0.8125rem; color: var(--color-text-secondary); }
+.tm-progress { display: flex; align-items: center; gap: 8px; margin: 6px 0 2px; font-size: 0.8125rem; color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+.tm-progress progress { width: 120px; height: 8px; accent-color: var(--vb-color-primary); }
+.tm-tag ~ .tm-download-form { margin-top: 6px; }
 .tm-roles { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
 .tm-role { display: inline-flex; align-items: center; gap: 2px; padding: 3px 4px 3px 10px; border-radius: 999px; background: #eef1f6; color: #344054; font-size: 0.8125rem; font-weight: 600; }
 .tm-role--event_owner { background: #e0e9ff; color: #1e40af; }
