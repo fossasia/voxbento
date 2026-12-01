@@ -17,6 +17,7 @@ const fullUrl = document.getElementById('program-full-url');
 let busy = false;
 let modeChosen = false;
 let latest = null;
+let statusRequest = 0;
 
 const stateLabels = {
   disabled: 'Disabled',
@@ -217,10 +218,13 @@ async function readError(response) {
 
 async function refresh() {
   if (busy || document.hidden) return;
+  // A check that finishes after a newer one was started must not overwrite what the newer one showed.
+  const request = ++statusRequest;
   try {
     const response = await fetch(card.dataset.url, {cache: 'no-store'});
     if (!response.ok) throw new Error('Cannot load program ingest status');
     const data = await response.json();
+    if (request !== statusRequest) return;
     latest = data;
     if (!modeChosen && data.enabled) {
       card.querySelector(`input[name="program-mode"][value="${data.mode}"]`).checked = true;
@@ -236,6 +240,10 @@ async function refresh() {
       document.getElementById(noteId).hidden = available;
       radio.closest('.program-mode-option').hidden = !available && savedMode !== mode;
     });
+    // A mode left out of the picker cannot stay chosen: go back to the one every server offers.
+    if ([relayRadio, rtmpsRadio].some(radio => radio.checked && radio.closest('.program-mode-option').hidden)) {
+      card.querySelector('input[name="program-mode"][value="whip"]').checked = true;
+    }
     applyMode(selectedMode());
     document.getElementById('program-endpoint').value = data.endpoint;
     document.getElementById('program-rtmps-server').value = data.rtmps_server;
@@ -254,6 +262,7 @@ async function refresh() {
     });
     updateFullUrl();
   } catch (error) {
+    if (request !== statusRequest) return;
     console.error('Program ingest status unavailable', error);
     status.textContent = 'Status unavailable. Check your connection and try again.';
   }

@@ -255,7 +255,6 @@ const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'c
   assert.equal(p.notes.multi.hidden, true);
 }
 
-console.log('youtube-source.js: ok');
 
 // A route the server cannot offer is left out of the guide, unless the owner already has it chosen.
 {
@@ -273,4 +272,21 @@ console.log('youtube-source.js: ok');
   const p = page({ initialRoute: 'forward', relayDisabled: true });
   assert.equal(p.routes[1].checked, true);
   assert.equal(p.routes[1].option.hidden, false);
+  // Choosing another route lets the unavailable one go.
+  choose(p.routes[0]);
+  assert.equal(p.routes[1].option.hidden, true);
 }
+// A status check that moves the room to an unavailable route keeps that route in the guide.
+{
+  const p = page({ relayDisabled: true });
+  assert.equal(p.routes[1].option.hidden, true);
+  p.status({ enabled: true, mode: 'rtmps_relay' });
+  assert.equal(p.routes[1].checked, true);
+  assert.equal(p.routes[1].option.hidden, false);
+  // And lets it go again when the room moves to a route on offer.
+  p.status({ enabled: true, mode: 'rtmps' });
+  assert.equal(p.routes[0].checked, true);
+  assert.equal(p.routes[1].option.hidden, true);
+}
+
+console.log('youtube-source.js: ok');

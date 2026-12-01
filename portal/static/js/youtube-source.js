@@ -106,6 +106,8 @@ function followStatus(event) {
     if (match) match.checked = true;
   }
   showRoutePanels(selectedRoute());
+  // The saved route may have changed, and a route is only kept in the guide while it is chosen.
+  syncAvailability();
 }
 
 // A route the server cannot offer (operator has not enabled RTMPS ingest or forwarding) is left out,
@@ -137,7 +139,10 @@ if (guide) {
   showRoutePanels(selectedRoute());
   ingest?.addEventListener('program-ingest:status', followStatus);
 
-  routes.forEach(route => route.addEventListener('change', () => applyRoute(route.value)));
+  routes.forEach(route => route.addEventListener('change', () => {
+    applyRoute(route.value);
+    syncAvailability();
+  }));
   audioChoices.forEach(choice => choice.addEventListener('change', place));
   place();
   syncAvailability();
