@@ -512,7 +512,7 @@ async def _rotate(
     cookies: dict[str, str],
     client_id: str,
     csrf_token: str | None = None,
-    expected_secret_hash: str | None = None,
+    expected_secret_fingerprint: str | None = None,
     follow_redirects: bool = True,
 ):
     token = csrf_token if csrf_token is not None else cookies.get("dashboard_csrf", CSRF)
@@ -520,8 +520,8 @@ async def _rotate(
         for k, v in cookies.items():
             c.cookies.set(k, v)
         data = {"csrf_token": token}
-        if expected_secret_hash is not None:
-            data["expected_secret_hash"] = expected_secret_hash
+        if expected_secret_fingerprint is not None:
+            data["expected_secret_fingerprint"] = expected_secret_fingerprint
         return await c.post(
             f"/api/developer/clients/{client_id}/rotate-secret",
             data=data,
@@ -750,6 +750,8 @@ async def test_dashboard_ui_shows_rotate_secret_button_for_confidential_client(s
 
     assert resp.status_code == 200
     assert f'action="/api/developer/clients/{client.client_id}/rotate-secret"' in resp.text
+    assert 'name="expected_secret_fingerprint"' in resp.text
+    assert client.client_secret_hash not in resp.text
     assert "Rotate Secret" in resp.text
     assert "onclick=" not in resp.text
     assert "onsubmit=" not in resp.text
@@ -764,7 +766,12 @@ async def test_rotate_client_secret_concurrent_conflict(setup_db):
     cookies = await _developer_cookies()
     await _register(cookies, "Conflict App", "https://app.example/cb")
     (client,) = await _stored_clients()
-    old_hash = client.client_secret_hash
+
+    async with _client() as c:
+        dash = await c.get("/developer", cookies=cookies)
+    fp_match = re.search(r'name="expected_secret_fingerprint"\s+value="([^"]+)"', dash.text)
+    assert fp_match is not None
+    old_fingerprint = fp_match.group(1)
 
     # Simulate concurrent modification to client_secret_hash in DB before CAS update executes
     async with get_session() as s:
@@ -775,13 +782,13 @@ async def test_rotate_client_secret_concurrent_conflict(setup_db):
         )
         await s.commit()
 
-    # The CAS update expects the old hash, which no longer matches, raising HTTP 409 Conflict
+    # The CAS update expects the old fingerprint, which no longer matches, raising HTTP 409 Conflict
     async with _client() as c:
         for k, v in cookies.items():
             c.cookies.set(k, v)
         resp = await c.post(
             f"/api/developer/clients/{client.client_id}/rotate-secret",
-            data={"csrf_token": cookies["dashboard_csrf"], "expected_secret_hash": old_hash},
+            data={"csrf_token": cookies["dashboard_csrf"], "expected_secret_fingerprint": old_fingerprint},
             follow_redirects=False,
         )
     assert resp.status_code == 409
@@ -869,3 +876,97 @@ async def test_rotate_client_secret_overlapping_rotations_preserve_both_secrets(
         get3 = await c.get("/developer")
         assert get3.status_code == 200
         assert "Client Secret Rotated" not in get3.text
+
+
+@pytest.mark.anyio
+async def test_rotate_client_secret_drops_stale_pending_secret_and_shows_other(setup_db):
+    cookies = await _developer_cookies()
+    reg1 = await _register(cookies, "App Stale", "https://app1.example/cb")
+    reg2 = await _register(cookies, "App Valid", "https://app2.example/cb")
+    assert reg1.status_code == 200 and reg2.status_code == 200
+
+    clients = await _stored_clients()
+    client1 = next(c for c in clients if c.name == "App Stale")
+    client2 = next(c for c in clients if c.name == "App Valid")
+
+    async with _client() as c:
+        for k, v in cookies.items():
+            c.cookies.set(k, v)
+
+        # Rotate App Valid first, then App Stale (so App Stale becomes latest_client_id)
+        r_valid = await c.post(
+            f"/api/developer/clients/{client2.client_id}/rotate-secret",
+            data={"csrf_token": cookies["dashboard_csrf"]},
+            follow_redirects=False,
+        )
+        assert r_valid.status_code == 303
+
+        r_stale = await c.post(
+            f"/api/developer/clients/{client1.client_id}/rotate-secret",
+            data={"csrf_token": cookies["dashboard_csrf"]},
+            follow_redirects=False,
+        )
+        assert r_stale.status_code == 303
+
+        # Simulate App Stale being rotated again from another browser (making the pending cookie entry stale)
+        r_other_browser = await _rotate(cookies, client1.client_id, follow_redirects=False)
+        assert r_other_browser.status_code == 303
+
+        # GET /developer in the original session must drop the stale App Stale entry and show App Valid immediately
+        get1 = await c.get("/developer")
+        assert get1.status_code == 200
+        assert f"The secret for OAuth Client <strong>{client2.name}</strong> has been rotated." in get1.text
+
+        # Cookie must be deleted now (not kept alive with the stale entry)
+        get2 = await c.get("/developer")
+        assert get2.status_code == 200
+        assert "Client Secret Rotated" not in get2.text
+
+
+@pytest.mark.anyio
+async def test_rotate_client_secret_preserves_original_issue_time_across_reloads(setup_db, monkeypatch):
+    import time as time_mod
+
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(time_mod, "time", lambda: now[0])
+
+    cookies = await _developer_cookies()
+    reg1 = await _register(cookies, "App First", "https://app1.example/cb")
+    reg2 = await _register(cookies, "App Second", "https://app2.example/cb")
+    assert reg1.status_code == 200 and reg2.status_code == 200
+
+    clients = await _stored_clients()
+    client1 = next(c for c in clients if c.name == "App First")
+    client2 = next(c for c in clients if c.name == "App Second")
+
+    async with _client() as c:
+        for k, v in cookies.items():
+            c.cookies.set(k, v)
+
+        # Rotate App First at t=0, then App Second at t=10
+        r1 = await c.post(
+            f"/api/developer/clients/{client1.client_id}/rotate-secret",
+            data={"csrf_token": cookies["dashboard_csrf"]},
+            follow_redirects=False,
+        )
+        assert r1.status_code == 303
+
+        now[0] += 10.0
+        r2 = await c.post(
+            f"/api/developer/clients/{client2.client_id}/rotate-secret",
+            data={"csrf_token": cookies["dashboard_csrf"]},
+            follow_redirects=False,
+        )
+        assert r2.status_code == 303
+
+        # Load at t=20: App Second is shown; App First remains with original issued_at (t=0)
+        now[0] += 10.0
+        get1 = await c.get("/developer")
+        assert get1.status_code == 200
+        assert f"The secret for OAuth Client <strong>{client2.name}</strong> has been rotated." in get1.text
+
+        # Advance past 60s from App First's original issue time (t=65, even though only 45s after get1 re-encryption)
+        now[0] += 45.0
+        get2 = await c.get("/developer")
+        assert get2.status_code == 200
+        assert "Client Secret Rotated" not in get2.text
