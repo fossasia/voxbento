@@ -609,12 +609,44 @@ async def test_attendance_excludes_coordinators_from_interpreter_summary(seeded_
 
     assert res.status_code == 200
     data = res.json()
-    # Total visits includes all attendees matching filters
-    assert data["summary"]["total_visits"] == 2
-    # But unique_interpreters and interpreter work duration only count interpreters
+    # Non-interpreter visits are excluded from counts, pagination, visits, and CSV
+    assert data["summary"]["total_visits"] == 1
+    assert data["pagination"]["total"] == 1
+    assert len(data["visits"]) == 1
+    assert data["visits"][0]["id"] == "interpreter_visit"
     assert data["summary"]["unique_interpreters"] == 1
     assert data["summary"]["total_present_seconds"] == 3600
     assert data["summary"]["total_interpreting_seconds"] == 1800
+
+
+@pytest.mark.anyio
+async def test_attendance_boundary_dates_return_422(seeded_attendance_environment, monkeypatch):
+    from zoneinfo import ZoneInfoNotFoundError
+
+    def _safe_zone_info(key: str):
+        if key == "America/New_York":
+            return timezone(timedelta(hours=-5))
+        if key == "Asia/Tokyo":
+            return timezone(timedelta(hours=9))
+        if key == "UTC":
+            return timezone.utc
+        raise ZoneInfoNotFoundError(f"No time zone found with key {key}")
+
+    monkeypatch.setattr("portal.routers.api_v1.ZoneInfo", _safe_zone_info)
+
+    env = seeded_attendance_environment
+    headers = {"Authorization": f"Bearer {env['token']}"}
+    async with _client() as client:
+        for query in (
+            "day=9999-12-31",
+            "day=9999-12-31&tz=America/New_York",
+            "day=0001-01-01&tz=Asia/Tokyo",
+        ):
+            res = await client.get(
+                f"/api/v1/events/{env['event_slug']}/attendance?{query}",
+                headers=headers,
+            )
+            assert res.status_code == 422, f"Expected 422 for {query}, got {res.status_code}"
 
 
 @pytest.mark.anyio

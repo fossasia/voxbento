@@ -154,9 +154,6 @@ class AttendanceTracker:
     def open_visits(self, event_slug: str) -> list[Visit]:
         return [visit for visit in self._open.values() if visit.event_slug == event_slug]
 
-    def pending_closed_visits(self, event_slug: str) -> list[Visit]:
-        return [visit for visit in self._closed if visit.event_slug == event_slug]
-
     def live_visits(self, event_slug: str) -> list[Visit]:
         """Open visits and visits closed since the last flush, for *event_slug*."""
         return [visit for visit in self._closed if visit.event_slug == event_slug] + [

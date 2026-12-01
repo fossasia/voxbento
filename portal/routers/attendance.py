@@ -60,7 +60,7 @@ async def _load(event_id: int) -> _EventAttendance:
         )
         db_rows = list(result.scalars())
         now = datetime.now(tz=timezone.utc)
-        rows = rows_for_event(db_rows, booths.attendance.open_visits(event.slug), now)
+        rows = rows_for_event(db_rows, booths.attendance.live_visits(event.slug), now)
 
         user_ids = {row.user_id for row in rows if row.user_id is not None}
         users: dict[int, tuple[str, str]] = {}

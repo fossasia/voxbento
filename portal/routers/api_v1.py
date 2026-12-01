@@ -1511,7 +1511,7 @@ async def export_transcript(
             if media_type == "text/vtt":
                 resolved_format = "vtt"
                 break
-            if media_type in ("application/x-subrip", "text/srt", "text/plain"):
+            if media_type in ("application/x-subrip", "text/srt"):
                 resolved_format = "srt"
                 break
             if media_type == "application/json":
@@ -1719,17 +1719,28 @@ async def get_event_attendance(
     now = booths.attendance.clock()
     live_visits = booths.attendance.live_visits(event.slug)
 
-    query = select(InterpreterAttendance).where(InterpreterAttendance.event_id == event.id)
+    query = select(InterpreterAttendance).where(
+        InterpreterAttendance.event_id == event.id,
+        InterpreterAttendance.role == INTERPRETER,
+    )
     if room_id is not None:
         query = query.where(InterpreterAttendance.room_id == room_id)
     if language_code:
         query = query.where(InterpreterAttendance.language_code == language_code)
     if day is not None:
-        start_local = datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=target_tz)
-        end_local = start_local + timedelta(days=1)
+        try:
+            start_local = datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=target_tz)
+            end_local = start_local + timedelta(days=1)
+            start_utc = start_local.astimezone(timezone.utc)
+            end_utc = end_local.astimezone(timezone.utc)
+        except OverflowError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Date '{day.isoformat()}' is out of range for timezone '{tz or 'UTC'}'",
+            )
         query = query.where(
-            InterpreterAttendance.joined_at >= start_local.astimezone(timezone.utc),
-            InterpreterAttendance.joined_at < end_local.astimezone(timezone.utc),
+            InterpreterAttendance.joined_at >= start_utc,
+            InterpreterAttendance.joined_at < end_utc,
         )
     query = query.order_by(InterpreterAttendance.joined_at.asc(), InterpreterAttendance.id.asc())
 
@@ -1740,7 +1751,8 @@ async def get_event_attendance(
     filtered_rows = [
         row
         for row in rows
-        if (day is None or local_day(row.joined_at, target_tz) == day)
+        if row.role == INTERPRETER
+        and (day is None or local_day(row.joined_at, target_tz) == day)
         and (room_id is None or row.room_id == room_id)
         and (language_code is None or row.language_code == language_code)
     ]
@@ -1762,9 +1774,7 @@ async def get_event_attendance(
         )
         invite_labels = {pid: label for pid, label in found.all() if label}
 
-    # Only interpreters contribute to unique_interpreters and interpreter work duration metrics.
-    interpreter_rows = [r for r in filtered_rows if r.role == INTERPRETER]
-    people = summarize(interpreter_rows, now, users=users, invite_labels=invite_labels)
+    people = summarize(filtered_rows, now, users=users, invite_labels=invite_labels)
 
     if format == "csv":
         output = io.StringIO()
