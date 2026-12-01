@@ -32,7 +32,6 @@ from portal.models import (
     TranscriptTranslation,
     User,
 )
-from portal.routers.oauth import hash_token
 from portal.roles import EVENT_OWNER
 from portal.room_setup import AI_TEXT, INTERPRETER
 
@@ -40,6 +39,7 @@ pytestmark = pytest.mark.usefixtures("auto_csrf")
 
 ORIGIN = {"origin": "http://test"}
 API_TOKEN = "test-transcript-retention-token"
+API_TOKEN_HASH = "a3e95599178f5b103c54b575e3c140bdae46475c6a25e7f3b4b959e701006b40"
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +84,7 @@ async def french_booth():
                 user_id=admin.id,
                 event_id=event.id,
                 scopes=["rooms:write", "transcripts:read"],
-                access_token_hash=hash_token(API_TOKEN),
+                access_token_hash=API_TOKEN_HASH,
                 expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
             )
         )
