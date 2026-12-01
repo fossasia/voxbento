@@ -254,3 +254,44 @@ console.log('Booth socket lifecycle checks passed')
   selector.onchange()
   assert.equal(hls.src, undefined)
 }
+
+// Mic toggle button must expose aria-pressed matching active/muted state.
+{
+  const boothHtml = readFileSync(new URL('../portal/templates/interpreter_booth.html', import.meta.url), 'utf8')
+  const micBtnTag = boothHtml.match(/<button\b[^>]*\bid=['"]toggle-mic['"][^>]*>/i)?.[0] || ''
+  assert.match(micBtnTag, /\baria-pressed=['"]false['"]/i, 'interpreter_booth.html #toggle-mic starts with aria-pressed="false"')
+
+  const attrs = {}
+  const toggleMic = {
+    disabled: false,
+    classList: { toggle() {} },
+    querySelector: () => null,
+    setAttribute(name, value) { attrs[name] = String(value) },
+    getAttribute(name) { return attrs[name] },
+  }
+  const elements = {
+    'interpreter-portal': { dataset: {} },
+    'ingest-status': { className: '', textContent: '' },
+    'mic-state': { textContent: '' },
+    'toggle-mic': toggleMic,
+    'mute-label': { textContent: '' },
+    'mic-device-select': { disabled: false },
+  }
+  const context = vm.createContext({
+    URL, URLSearchParams, createBackoff, localStorage: { getItem: () => null },
+    document: { getElementById: (id) => elements[id] || null },
+    window: { location: { protocol: 'https:', host: 'example.test' } },
+  })
+  vm.runInContext(source + '\nsetBadge = () => {}; globalThis.testApi = { state, renderMicControls };', context)
+
+  context.testApi.state.micMuted = true
+  context.testApi.renderMicControls()
+  assert.equal(toggleMic.getAttribute('aria-pressed'), 'false', 'aria-pressed is "false" when mic is muted')
+  assert.equal(toggleMic.getAttribute('aria-label'), 'Unmute microphone')
+
+  context.testApi.state.micMuted = false
+  context.testApi.renderMicControls()
+  assert.equal(toggleMic.getAttribute('aria-pressed'), 'true', 'aria-pressed is "true" when mic is unmuted')
+  assert.equal(toggleMic.getAttribute('aria-label'), 'Mute microphone')
+}
+
