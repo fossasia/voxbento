@@ -65,7 +65,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `floor_transcription_provider` | String(20) | Default `'local'` |
 | `floor_transcription_model` | String(40) | Default `'tiny'` |
 | `floor_language_code` | String(10) nullable | — |
-| `floor_language_override` | String(10) nullable | Migration 053; Mission Control's choice of the language spoken on the floor right now, None for `floor_language_code`; cleared when `floor_language_code` changes (#1397, `portal/floor_language.py`) |
+| `floor_language_override` | String(10) nullable | Migration 056; Mission Control's choice of the language spoken on the floor right now, None for `floor_language_code`; cleared when `floor_language_code` changes (#1397, `portal/floor_language.py`) |
 | `floor_translation_enabled` | Boolean | Default False |
 | `floor_translation_provider` | String(50) nullable | — |
 | `floor_translation_model` | String(100) nullable | — |
@@ -186,7 +186,7 @@ Unique on `(user_id, booth_id)`.
 | `booth_id` | FK → booths.id SET NULL, nullable | `NULL` for floor audio, once the booth is removed (its transcript is kept, #1364), and once the booth's language code changes (the transcript stays under its old language, #1366) |
 | `language_code` | String(10) | `floor` or the booth's language; readers select by `(room_id, language_code)` |
 | `text` | Text | The final canonical transcription text |
-| `source_language_code` | String(10) nullable | Migration 053; the language the worker transcribed the segment in, while `language_code` stays the channel (`floor` or a booth language). None on older rows (#1397) |
+| `source_language_code` | String(10) nullable | Migration 056; the language the worker transcribed the segment in, while `language_code` stays the channel (`floor` or a booth language). None on older rows (#1397) |
 | `created_at` | DateTime(tz) | UTC |
 
 Indexes: `(room_id, language_code, created_at, id)` and `(booth_id)` (050). Deleting an event
@@ -324,7 +324,7 @@ Tracks which languages the translation worker should generate for a given room o
 | 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
 | 054 | `054_room_auto_floor.py` | `rooms.auto_floor_enabled` (#1397) |
 | 055 | `055_two_way_booths.py` | `booths.return_language_code`, `booth_live_state.output_language_code` (#1397) |
-| 053 | `053_floor_language.py` | `rooms.floor_language_override`, `transcript_segments.source_language_code` (#1397) |
+| 056 | `056_floor_language.py` | `rooms.floor_language_override`, `transcript_segments.source_language_code` (#1397) |
 
 Run migrations: `uv run alembic upgrade head`
 
