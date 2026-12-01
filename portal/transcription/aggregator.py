@@ -11,13 +11,15 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from portal import youtube_captions
+from portal.booth_identity import parse_booth_id
 from portal.database import get_session
-from portal.models import Room
+from portal.models import DBBooth, Event, Room
 from portal.tasks import track_task
 from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
 
 logger = logging.getLogger(__name__)
 _floor_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_booth_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def floor_caption_lock(room_id: int) -> asyncio.Lock:
@@ -26,6 +28,15 @@ def floor_caption_lock(room_id: int) -> asyncio.Lock:
     if lock is None:
         lock = asyncio.Lock()
         _floor_locks[room_id] = lock
+    return lock
+
+
+def booth_caption_lock(booth_id: str) -> asyncio.Lock:
+    """Serialize a booth's allocation and publication across aggregators that overlap during a handover."""
+    lock = _booth_locks.get(booth_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _booth_locks[booth_id] = lock
     return lock
 
 
@@ -181,31 +192,38 @@ class CaptionAggregator:
             await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
 
     async def handle_final(self, booth_id: str, text: str):
-        """Publish final floor captions in allocation order across concurrent aggregators."""
-        if self.room_id is not None and booth_id.endswith("-floor"):
+        """Publish final room captions in allocation order across concurrent aggregators."""
+        if self.room_id is None:
+            await self._finalize(booth_id, text, stream=None)
+        elif booth_id.endswith("-floor"):
             async with floor_caption_lock(self.room_id):
-                await self._finalize(booth_id, text, floor=True)
+                await self._finalize(booth_id, text, stream="floor")
         else:
-            await self._finalize(booth_id, text, floor=False)
+            async with booth_caption_lock(booth_id):
+                await self._finalize(booth_id, text, stream="booth")
 
-    async def _finalize(self, booth_id: str, text: str, *, floor: bool):
-        """Finalize one utterance, dropping deleted floors and degrading DB outages to text."""
+    async def _finalize(self, booth_id: str, text: str, *, stream: str | None):
+        """Finalize one utterance, dropping deleted floors/booths and degrading DB outages to text."""
         state = self._get_state(booth_id)
         final_text = text.strip() or state.current_utterance
 
         if not final_text:
             return
 
-        self._seq_counter += 1
-        seq = self._seq_counter
         segment_id = state.segment_id
-        timing = None
-        if floor:
+        if stream is None:
+            # Room-less streams (the home-page demo) have no stored counter.
+            self._seq_counter += 1
+            allocation = (self._seq_counter, None)
+        else:
             try:
-                allocation = await self._allocate_floor_sequence(state)
+                if stream == "floor":
+                    allocation = await self._allocate_floor_sequence(state)
+                else:
+                    allocation = await self._allocate_booth_sequence(booth_id)
             except SQLAlchemyError:
                 logger.warning(
-                    "[%s] Floor sequence allocation failed; delivering original captions without translation or audio.",
+                    "[%s] Caption sequence allocation failed; delivering original captions without translation or audio.",
                     booth_id,
                     exc_info=True,
                 )
@@ -213,7 +231,7 @@ class CaptionAggregator:
             if allocation is None:
                 self.states[booth_id] = CaptionState(booth_id=booth_id)
                 return
-            seq, timing = allocation
+        seq, timing = allocation
         context_token = segment_timing.set(timing)
 
         try:
@@ -245,6 +263,31 @@ class CaptionAggregator:
                     int((state.utterance_start_time or time.time()) * 1000), room.program_sync_offset_ms
                 )
         return seq, timing
+
+    async def _allocate_booth_sequence(self, booth_id: str) -> tuple[int, None] | None:
+        """Commit the interpreter booth's next sequence, returning no allocation if the booth was deleted."""
+        try:
+            event_slug, room_id, language_code = parse_booth_id(booth_id)
+        except ValueError:
+            logger.warning("[%s] Final caption for an unrecognised booth ID was discarded.", booth_id)
+            return None
+        async with get_session() as session:
+            db_booth_id = await session.scalar(
+                select(DBBooth.id)
+                .join(Event)
+                .where(Event.slug == event_slug, DBBooth.room_id == room_id, DBBooth.language_code == language_code)
+            )
+            if db_booth_id is None:
+                return None
+            seq = await session.scalar(
+                update(DBBooth)
+                .where(DBBooth.id == db_booth_id)
+                .values(caption_seq=DBBooth.caption_seq + 1)
+                .returning(DBBooth.caption_seq)
+            )
+            if seq is None:
+                return None
+        return seq, None
 
     async def publish_final(self, booth_id: str, final_text: str, segment_id: str, seq: int | None):
         """Broadcast UUID-identified text; only sequenced captions enter persistence/translation."""
