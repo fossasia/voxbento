@@ -114,6 +114,7 @@ async def test_refresh_reads_sources_from_one_path_list(monkeypatch):
         httpx.Response(200, content=b"not json"),
         httpx.Response(200, json={"items": "nope"}),
         httpx.Response(200, json=["not", "an", "object"]),
+        httpx.Response(200, json={"pageCount": 2, "items": [{"name": "floorcon/1/th", "source": None}]}),
     ],
 )
 async def test_unreadable_path_list_means_unknown(monkeypatch, response):
