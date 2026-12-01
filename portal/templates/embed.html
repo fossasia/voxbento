@@ -22,6 +22,7 @@
   >
 
   <!-- External Stylesheet -->
+  <link rel="stylesheet" href="{{ url_for('static', path='css/tokens.css') }}?v={{ js_version }}" />
   <link rel="stylesheet" href="{{ url_for('static', path='css/embed.css') }}?v={{ js_version }}" />
 
   {% if custom_css_url %}

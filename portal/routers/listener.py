@@ -253,7 +253,7 @@ async def subtitle_overlay(
     return response
 
 
-def _verify_embed_token(token: str, event_slug: str) -> None:
+def _verify_embed_token(token: str, event_slug: str) -> dict[str, Any]:
     """Validate the embed token and its listener/embed claims for ``event_slug``.
 
     Raises ``HTTPException(403)`` for a missing, expired, invalid, or mismatched token.
@@ -275,6 +275,7 @@ def _verify_embed_token(token: str, event_slug: str) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token must be an embed token.")
     if payload.get("event_slug") != event_slug:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token is not valid for this event.")
+    return payload
 
 
 @dataclass(frozen=True)
@@ -439,7 +440,7 @@ async def _embed_listener_impl(
     target_lang: str | None,
 ):
     # Authentication
-    _verify_embed_token(token, event_slug)
+    token_payload = _verify_embed_token(token, event_slug)
 
     # Resolve booth
     async with get_session() as session:
@@ -448,6 +449,9 @@ async def _embed_listener_impl(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
 
         room, audio_delay_ms = await _resolve_embed_room(session, ev, room_id)
+        token_room = token_payload.get("room_id")
+        if token_room is not None and str(token_room) != str(room.id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token is not valid for this room.")
         channel = await _resolve_embed_channel(session, ev, event_slug, room, language_code)
 
     whep_url = f"{settings.mediamtx_whip_base}/{channel.channel_id}/whep" if channel.audio_mode == "whep" else ""
@@ -458,7 +462,7 @@ async def _embed_listener_impl(
         if channel.audio_mode == "tts"
         else ""
     )
-    captions_effective = captions or (channel.audio_mode == "none" and not headless)
+    captions_effective = captions or channel.audio_mode == "none"
 
     # Sanitize theming params
     safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(

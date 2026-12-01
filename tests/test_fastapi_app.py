@@ -3864,6 +3864,123 @@ def test_ws_tts_accepts_embed_token_and_rejects_cross_event_embed_token():
     assert exc_info.value.code == 4003
 
 
+def test_embed_room_scoped_token_enforces_room_on_page_and_ws():
+    from portal.auth import create_embed_token
+
+    async def setup() -> tuple[int, int]:
+        async with get_session() as session:
+            ev = await create_event(session, slug="scoped-ev", display_name="Scoped Event")
+            r1 = await create_room(session, event_id=ev.id, display_name="Room 1")
+            r2 = await create_room(session, event_id=ev.id, display_name="Room 2")
+            r1.floor_translation_enabled = True
+            r2.floor_translation_enabled = True
+            session.add(
+                RoomTranslationLanguage(room_id=r1.id, language_code="de", language_name="German", enabled=True)
+            )
+            session.add(
+                RoomTranslationLanguage(room_id=r2.id, language_code="de", language_name="German", enabled=True)
+            )
+            await session.flush()
+            return r1.id, r2.id
+
+    r1_id, r2_id = anyio.run(setup)
+    scoped_r1 = create_embed_token(event_slug="scoped-ev", room_id=r1_id)
+    unscoped = create_embed_token(event_slug="scoped-ev")
+
+    # Same-room /embed succeeds; cross-room /embed returns 403; unscoped works for both
+    assert client.get(f"/embed/scoped-ev/{r1_id}/de?token={scoped_r1}", headers={"accept": "text/html"}).status_code == 200
+    assert client.get(f"/embed/scoped-ev/{r2_id}/de?token={scoped_r1}", headers={"accept": "text/html"}).status_code == 403
+    assert client.get(f"/embed/scoped-ev/{r1_id}/de?token={unscoped}", headers={"accept": "text/html"}).status_code == 200
+    assert client.get(f"/embed/scoped-ev/{r2_id}/de?token={unscoped}", headers={"accept": "text/html"}).status_code == 200
+
+    # Same-room /ws/captions connects; cross-room /ws/captions closes with 4003; unscoped works for both
+    def _assert_caption_connects(booth_id: str, tok: str) -> None:
+        payload = {"type": "caption", "status": "final", "text": "ok"}
+        with client.websocket_connect(f"/ws/captions/{booth_id}?token={tok}") as ws:
+            ws.portal.call(listener_manager.broadcast, booth_id, payload)
+            got: list[dict] = []
+
+            def read() -> None:
+                for _ in range(5):
+                    msg = ws.receive_json()
+                    got.append(msg)
+                    if msg.get("type") == "caption":
+                        return
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            reader.join(5.0)
+            assert not reader.is_alive() and payload in got
+
+    _assert_caption_connects(f"scoped-ev-{r1_id}-de", scoped_r1)
+
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/captions/scoped-ev-{r2_id}-de?token={scoped_r1}") as ws:
+            _expect_refusal(ws)
+    assert exc_info.value.code == 4003
+
+    _assert_caption_connects(f"scoped-ev-{r2_id}-de", unscoped)
+
+
+def test_ws_tts_expired_embed_token_closes_with_4001_on_connect_and_midstream(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    import jwt
+
+    from portal.auth import LISTENER_TOKEN_KIND
+    from portal.config import settings
+
+    room_id = _seed_ai_embed_room("tts-exp-ev", lang_code="es")
+    booth_id = f"tts-exp-ev-{room_id}-floor"
+
+    expired_tok = jwt.encode(
+        {
+            "sub": "exp-sub",
+            "kind": LISTENER_TOKEN_KIND,
+            "purpose": "embed",
+            "event_slug": "tts-exp-ev",
+            "iat": datetime.now(timezone.utc) - timedelta(hours=1),
+            "exp": datetime.now(timezone.utc) - timedelta(seconds=10),
+        },
+        settings.effective_jwt_secret,
+        algorithm="HS256",
+    )
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/tts/{room_id}/es/{booth_id}?token={expired_tok}") as ws:
+            _expect_refusal(ws)
+    assert exc_info.value.code == 4001
+
+    # Mid-stream expiry during 5s recheck closes with 4001
+    valid_tok = _embed_listener_token("tts-exp-ev")
+    orig_reauth = tts_manager.reauthorize_seconds
+    tts_manager.reauthorize_seconds = 0.0
+    try:
+        with client.websocket_connect(f"/ws/tts/{room_id}/es/{booth_id}?token={valid_tok}") as ws:
+            # Force subsequent decode_token calls to raise ExpiredSignatureError
+            import portal.auth as portal_auth
+
+            def _expired_decode(_token: str):
+                raise jwt.ExpiredSignatureError("Token expired mid-stream")
+
+            monkeypatch.setattr(portal_auth, "decode_token", _expired_decode)
+            ws.portal.call(
+                lambda: tts_manager.broadcast_bundle(
+                    room_id,
+                    "es",
+                    booth_id,
+                    b"\x01\x02",
+                    "seg-exp",
+                    1,
+                    translation="Adios",
+                )
+            )
+            with pytest.raises(WebSocketDisconnect) as mid_exc:
+                _expect_refusal(ws)
+            assert mid_exc.value.code == 4001
+    finally:
+        tts_manager.reauthorize_seconds = orig_reauth
+
+
 def test_unhandled_exception_response_has_security_headers():
     @app.get("/__boom", include_in_schema=False)
     async def boom():

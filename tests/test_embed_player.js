@@ -172,8 +172,7 @@ async function runTests() {
           assert(opts.destination === masterGain, 'AudioScheduler receives master GainNode');
           return {
             scheduleBuffer(buf) { scheduledBuffers.push(buf); },
-            stopAll() { schedulerStopAllCount++; },
-            reset() {},
+            reset() { schedulerStopAllCount++; },
           };
         },
       },
@@ -198,15 +197,18 @@ async function runTests() {
     sockets[0].onmessage({ data: new ArrayBuffer(8) });
     assert(scheduledBuffers.length === 0, 'Does not schedule audio before play');
 
-    // Message from non-parent source is ignored
-    messageListeners[0]({ source: {}, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'set_volume', volume: 0.1 } });
-    assert(masterGain === null, 'Ignores postMessage when event.source !== window.parent');
-
-    // Parent play + set_volume + delayed frame
-    messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'set_volume', volume: 0.4 } });
+    // Start playback so masterGain is initialized (gain === 1)
     messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'play' } });
     for (let i = 0; i < 5; i++) await Promise.resolve();
     assert(resumeCalls === 1, 'Resumes AudioContext on play');
+    assert(masterGain && masterGain.gain.value === 1, 'Initializes masterGain to 1');
+
+    // Message from non-parent source is ignored
+    messageListeners[0]({ source: {}, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'set_volume', volume: 0.1 } });
+    assert(masterGain.gain.value === 1, 'Ignores postMessage when event.source !== window.parent');
+
+    // Parent set_volume + delayed frame
+    messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'set_volume', volume: 0.4 } });
     assert(masterGain.gain.value === 0.4, 'Applies set_volume to master GainNode');
 
     sockets[0].onmessage({ data: new ArrayBuffer(8) });
@@ -216,15 +218,16 @@ async function runTests() {
     delayTimer.fn();
     assert(scheduledBuffers.length === 1, 'Schedules decoded PCM buffer after audio_delay_ms timer fires');
 
-    // Pause suspends AudioContext and stops scheduler
+    // Pause suspends AudioContext and resets scheduler
     messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'pause' } });
-    assert(suspendCalls === 1 && schedulerStopAllCount === 1, 'Pause suspends AudioContext and calls scheduler.stopAll()');
+    assert(suspendCalls === 1 && schedulerStopAllCount === 1, 'Pause suspends AudioContext and calls scheduler.reset()');
 
     // 4003 close stops reconnects and marks expired; subsequent play is rejected
     sockets[0].onclose({ code: 4003 });
     assert(doc.getElementById('status-text').textContent === 'Session expired', 'Marks expired on 4003');
     assert(posted.some((m) => m.type === 'error' && m.payload.code === 'session_expired'), 'Emits session_expired error');
-    await messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'play' } });
+    messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'play' } });
+    for (let i = 0; i < 5; i++) await Promise.resolve();
     assert(resumeCalls === 1, 'Does not resume AudioContext on play after session expiry');
   }
 
@@ -440,8 +443,10 @@ async function runTests() {
     };
     sockets[0].onmessage({ data: new ArrayBuffer(8) });
     assert(scheduled.length === 0, 'Seq 2 waits while seq 1 is pending below eviction limit');
-    waitTimer.cancelled = true;
-    waitTimer.fn();
+    const activeWaitTimer = timers.find((t) => !t.cancelled && t.delay >= 60000);
+    assert(Boolean(activeWaitTimer), 'Wait timer remains uncancelled after seq 2 arrives');
+    activeWaitTimer.cancelled = true;
+    activeWaitTimer.fn();
     const advanceTimer = timers.find((t) => !t.cancelled && t.delay === 30);
     assert(Boolean(advanceTimer), 'Schedules 30ms advance timer after 65s timeout marks seq 1 errored');
     advanceTimer.cancelled = true;
@@ -521,6 +526,52 @@ async function runTests() {
     assert(clientPlayCalls === 1, 'Play button triggers WHEP audioEl.play()');
     await doc.getElementById('play-btn').listeners.click();
     assert(clientPauseCalls === 1, 'Second click pauses WHEP audioEl.pause()');
+  }
+
+  // Test 7: Headless captions-only ("none") mode connects captionWs and emits subtitle postMessage
+  console.log('\nTest 7: Headless captions-only mode');
+  {
+    const sockets = [];
+    class FakeWS {
+      constructor(url) { this.url = url; sockets.push(this); }
+      close() {}
+    }
+    const posted = [];
+    const doc = makeFakeDoc({
+      audio_mode: 'none',
+      whep_url: '',
+      tts_url: '',
+      caption_url: 'wss://example.com/ws/captions/ev-5-de',
+      captions_enabled: true,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
+      audio_delay_ms: 0,
+      source_lang_code: 'de',
+      target_lang_code: 'de',
+      headless: true,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    mod.initEmbedPlayer({
+      document: doc,
+      window: {
+        location: { protocol: 'https:', host: 'example.com' },
+        parent: { postMessage(msg) { posted.push(msg); } },
+        addEventListener() {},
+        setTimeout,
+        clearTimeout,
+      },
+      WebSocket: FakeWS,
+    });
+    assert(sockets.length === 1, 'Headless captions-only connects captionWs');
+    sockets[0].onopen();
+    assert(doc.getElementById('status-text').textContent === 'Captions only', 'Updates status from Connecting captions to Captions only');
+    sockets[0].onmessage({
+      data: JSON.stringify({ type: 'translated_caption', language_code: 'de', text: 'Hallo Welt' }),
+    });
+    assert(
+      posted.some((m) => m.type === 'subtitle' && m.payload.text === 'Hallo Welt'),
+      'Posts subtitle message to parent in headless captions-only mode'
+    );
   }
 
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
