@@ -546,15 +546,15 @@ async def _session_transcription(monkeypatch, config: ProviderConfig) -> dict:
         pass
 
     await asyncio.wait_for(
-        stt.OpenAIProvider().run_stream(_pipe(1), "en", "gpt-4o-realtime-preview", config, broadcast, "booth", 7), 5
+        stt.OpenAIProvider().run_stream(_pipe(1), "en", "gpt-live-transcribe", config, broadcast, "booth", 7), 5
     )
     return socket.sent[0]["session"]["audio"]["input"]["transcription"]
 
 
 @pytest.mark.anyio
 async def test_the_realtime_session_is_unchanged_with_a_glossary(monkeypatch):
-    # The realtime connection gets the glossary in #1416, once it uses OpenAI's current API.
+    # The realtime connection gets the glossary in #1416.
     looked_up = _room_terms(monkeypatch, ["Eventyay", "VoxBento"])
     transcription = await _session_transcription(monkeypatch, ProviderConfig("key"))
-    assert transcription == {"model": "gpt-4o-realtime-preview", "language": "en"}
+    assert transcription == {"model": "gpt-live-transcribe", "languages": ["en"]}
     assert looked_up == []

@@ -107,7 +107,7 @@ Jitsi Meet Floor Conference
 | `ProviderEnum` value | Class | Models | Auth | Protocol |
 |---|---|---|---|---|
 | `local` | `LocalProvider` | `tiny`, `base`, `small`, `medium`, `large-v2`, `large-v3` | None | CPU inference via `faster-whisper` (in thread pool) |
-| `openai` | `OpenAIProvider` | `whisper-1`, `gpt-4o-realtime-preview`, `gpt-4o-mini-realtime-preview` | `openai_api_key` | REST (whisper-1) or WebSocket realtime |
+| `openai` | `OpenAIProvider` | `whisper-1`, `gpt-live-transcribe` (rooms also offer `gpt-4o-mini-transcribe`, `gpt-4o-transcribe`, `gpt-realtime-whisper`; retired `gpt-4o-*-realtime-preview` stream as `gpt-live-transcribe`) | `openai_api_key` | REST (whisper-1, gpt-4o-*-transcribe) or WebSocket realtime (`?intent=transcription`) |
 | `atlascloud` | `AtlasCloudProvider` | `bytedance/seed-asr-2.0` | `atlascloud_api_key` | Async JSON submit + prediction polling |
 | `deepgram` | `DeepgramProvider` | `nova-3`, `nova-2` | `deepgram_api_key` | WebSocket streaming (with `numerals=true` for interpretation) |
 | `nvidia` | `NVIDIAProvider` | `parakeet-rnnt`, `parakeet-ctc` | `nvidia_api_key` | Riva gRPC |
@@ -179,6 +179,16 @@ original captions still arrive with their UUID and no sequence, and skip storage
 translation and TTS until allocation recovers. This avoids inventing a fallback
 counter that could conflict with the durable stream. Missing/deleted rooms drop
 pending finals rather than publishing an invalid sequence.
+
+Interpreter booth finals follow the same rules with their own counter,
+`DBBooth.caption_seq` (#1365), so a handover, WHIP reconnect or portal restart
+that builds a new aggregator continues the booth's sequence instead of restarting
+at 1. Allocation and broadcast share a per-booth lock; each booth and the floor
+advance independently. Deleted booths drop pending finals. Only aggregators
+without a room (the home-page demo) still number captions in memory. Migration
+051 starts every booth at 0 because the old in-memory value was never stored;
+as with the floor upgrade, a listener page left open across that deploy may
+need one reload before translated speech resumes.
 
 Every published floor final is also offered to the room's YouTube caption track
 (`youtube_captions.offer`, non-blocking), inside the same per-room lock so posts
