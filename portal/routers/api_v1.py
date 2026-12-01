@@ -1431,7 +1431,7 @@ async def export_transcript(
             .where(TranscriptSegment.room_id == target_room_id, TranscriptSegment.language_code == language_code)
             .limit(1)
         )
-        if kept.scalars().first() is None:
+        if language_code == "floor" or kept.scalars().first() is None:
             raise HTTPException(status_code=404, detail="Booth not found")
 
     raw_after = after if isinstance(after, datetime) else (start_time if isinstance(start_time, datetime) else None)

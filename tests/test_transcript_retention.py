@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -33,6 +32,7 @@ from portal.models import (
     TranscriptTranslation,
     User,
 )
+from portal.routers.oauth import hash_token
 from portal.roles import EVENT_OWNER
 from portal.room_setup import AI_TEXT, INTERPRETER
 
@@ -84,7 +84,7 @@ async def french_booth():
                 user_id=admin.id,
                 event_id=event.id,
                 scopes=["rooms:write", "transcripts:read"],
-                access_token_hash=hashlib.sha256(API_TOKEN.encode()).hexdigest(),
+                access_token_hash=hash_token(API_TOKEN),
                 expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
             )
         )
@@ -218,5 +218,21 @@ async def test_export_still_404s_for_a_language_with_no_booth_and_no_transcript(
             "/api/v1/events/keepcon/rooms/main-hall/booths/de/transcripts/export",
             headers={"Authorization": f"Bearer {API_TOKEN}"},
         )
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Booth not found"
+
+
+@pytest.mark.anyio
+async def test_export_still_404s_for_floor_without_a_booth(french_booth):
+    ids, _ = french_booth
+    async with get_session() as s:
+        s.add(TranscriptSegment(room_id=ids["room"], language_code="floor", text="Floor caption"))
+
+    async with _client() as c:
+        resp = await c.get(
+            "/api/v1/events/keepcon/rooms/main-hall/booths/floor/transcripts/export",
+            headers={"Authorization": f"Bearer {API_TOKEN}"},
+        )
+
     assert resp.status_code == 404
     assert resp.json()["detail"] == "Booth not found"
