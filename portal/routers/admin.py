@@ -180,6 +180,7 @@ from portal.team import parse_place as parse_team_place
 from portal.team import remove_assignment as remove_team_assignment
 from portal.team import revoke_invite_link as revoke_team_invite_link
 from portal.transcription import ALLOWED_MODELS, ProviderConfig, ProviderEnum, get_api_key
+from portal.transcription.constants import RETIRED_OPENAI_REALTIME_MODELS
 from portal.transcription.worker import (
     State,
     WorkerCapacityError,
@@ -2622,7 +2623,12 @@ async def admin_booth_detail(request: Request, event_id: int, room_id: int, boot
         if saved_speech_model == "scribe_v2":
             saved_speech_model = "scribe_v2_realtime"
         for models, saved_provider, saved_model, retired in (
-            (speech_models, db_booth.transcription_provider, saved_speech_model, frozenset()),
+            (
+                speech_models,
+                db_booth.transcription_provider,
+                saved_speech_model,
+                frozenset(RETIRED_OPENAI_REALTIME_MODELS),
+            ),
             (translation_models, db_booth.translation_provider, db_booth.translation_model, RETIRED_TRANSLATION_MODELS),
         ):
             if not saved_provider:  # a new booth has no translation service saved yet
