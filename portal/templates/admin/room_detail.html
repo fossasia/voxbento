@@ -250,7 +250,7 @@
       <input type="hidden" name="floor_ai_vocabulary_toggle" value="1">
       <label class="rs-toggle">
         <span class="rs-toggle-text"><span class="rs-toggle-title">Use the glossary</span>
-          <span class="hint">The built-in captions use the terms in the glossary below to spell these words correctly.</span>
+          <span class="hint">Built-in Whisper and Deepgram captions use the terms in the glossary below to spell these words correctly. A change applies the next time captions start.</span>
         </span>
         <input type="checkbox" class="rs-switch" role="switch" name="floor_ai_vocabulary_enabled" id="floor_ai_vocabulary_enabled" {% if room.floor_ai_vocabulary_enabled %}checked{% endif %}>
       </label>
@@ -300,7 +300,7 @@
         </div>
         <label class="rs-toggle">
           <span class="rs-toggle-text"><span class="rs-toggle-title">Use the glossary</span>
-            <span class="hint">Translate the terms below the way your glossary says. The built-in captions also use them to spell these words correctly.</span>
+            <span class="hint">Translate the terms below the way your glossary says. Built-in Whisper and Deepgram captions also use them to spell these words correctly. A caption change applies the next time captions start.</span>
           </span>
           <input type="checkbox" class="rs-switch" role="switch" name="floor_ai_vocabulary_enabled" id="floor_ai_vocabulary_enabled" {% if room.floor_ai_vocabulary_enabled %}checked{% endif %}>
         </label>

@@ -13,6 +13,7 @@ from sqlalchemy.exc import OperationalError
 from portal.database import get_session
 from portal.models import AIVocabularyEntry, DBBooth, Event, Room
 from portal.transcription import vocabulary
+from portal.transcription.providers import local
 from portal.transcription.providers.base import ProviderConfig
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.vocabulary import MAX_TERMS_CHARS, clean_term, load_vocabulary_terms, select_terms
@@ -97,6 +98,20 @@ def test_select_terms_stays_within_the_length_cap_once_joined():
     assert len(", ".join(terms)) <= MAX_TERMS_CHARS
     # The most important terms are the ones that survive.
     assert terms[0].endswith("0") and terms[0].startswith("x")
+
+
+def test_select_terms_skips_a_term_that_does_not_fit_and_keeps_shorter_ones():
+    # Four long high-priority terms: three fit in 400 characters, the fourth does not.
+    long_terms = [entry(chr(ord("a") + i) * 120, id=i, priority=100 - i) for i in range(4)]
+    short_terms = [entry(f"T{i}", id=10 + i, priority=50 - i) for i in range(30)]
+
+    terms = select_terms(long_terms + short_terms, room_id=None, booth_id=None)
+
+    assert terms[:3] == ("a" * 120, "b" * 120, "c" * 120)
+    assert "d" * 120 not in terms
+    # The short terms after the one that did not fit still use the 36 characters left: 9 x len("Tn, ").
+    assert terms[3:] == tuple(f"T{i}" for i in range(9))
+    assert len(", ".join(terms)) == MAX_TERMS_CHARS
 
 
 def test_select_terms_with_nothing_gives_no_terms():
@@ -293,17 +308,32 @@ async def test_cancellation_is_not_swallowed(monkeypatch):
 # ── local Whisper ────────────────────────────────────────────────────────
 
 
+class OneTokenPerCharacter:
+    """Stands in for Whisper's tokenizer: every character is one token."""
+
+    def encode(self, text, add_special_tokens=True):
+        return SimpleNamespace(ids=list(range(len(text))))
+
+
 class FakeModel:
-    def __init__(self):
+    def __init__(self, max_length: int = 448):
         self.calls: list[dict] = []
+        self.max_length = max_length
+        self.hf_tokenizer = OneTokenPerCharacter()
 
     def transcribe(self, audio, **kwargs):
         self.calls.append(kwargs)
         return [], None
 
 
-def run_inference(monkeypatch, *args):
-    model = FakeModel()
+@pytest.fixture(autouse=True)
+def fresh_hotwords_cache():
+    # The fitted hotwords are cached per model size and terms; each test brings its own fake model.
+    local._hotwords.cache_clear()
+
+
+def run_inference(monkeypatch, *args, model=None):
+    model = model or FakeModel()
     monkeypatch.setattr("portal.transcription.providers.local.get_model", lambda _size: model)
     LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, *args)
     return model.calls[0]
@@ -314,6 +344,32 @@ def test_whisper_gets_the_terms_as_hotwords(monkeypatch):
 
     assert call["hotwords"] == "MediaMTX, Eventyay"
     assert call["condition_on_previous_text"] is False
+
+
+def test_hotwords_drop_whole_terms_from_the_end_to_fit_whispers_token_limit(monkeypatch, caplog):
+    # max_length 30 keeps 30 // 2 - 1 = 14 hotword tokens, like faster-whisper's get_prompt.
+    model = FakeModel(max_length=30)
+
+    with caplog.at_level("WARNING", logger="portal.transcription.providers.local"):
+        call = run_inference(monkeypatch, ("Eventyay", "MediaMTX", "VoxBento"), model=model)
+
+    # " Eventyay, MediaMTX" is 19 tokens, so only the first (most important) term is kept, whole.
+    assert call["hotwords"] == "Eventyay"
+    assert "using the first 1 of 3 terms" in caplog.text
+
+
+def test_hotwords_that_fit_are_passed_unchanged_without_a_warning(monkeypatch, caplog):
+    with caplog.at_level("WARNING", logger="portal.transcription.providers.local"):
+        call = run_inference(monkeypatch, ("Eventyay", "MediaMTX"))
+
+    assert call["hotwords"] == "Eventyay, MediaMTX"
+    assert caplog.text == ""
+
+
+def test_hotwords_are_left_out_when_not_even_one_term_fits(monkeypatch):
+    call = run_inference(monkeypatch, ("Eventyay",), model=FakeModel(max_length=8))
+
+    assert "hotwords" not in call
 
 
 def test_without_terms_whisper_is_called_exactly_as_before(monkeypatch):

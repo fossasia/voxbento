@@ -201,10 +201,11 @@ deleted rooms are not offered.
 
 ## Glossary biasing (#1164)
 
-- `TranscriptionWorkerSession._run_loop` calls `load_vocabulary_terms(event_slug, room_id, language_code)` **once**, before the ffmpeg retry loop, and stores the result in `config.terms` (a copy via `dataclasses.replace`; the caller's `ProviderConfig` is untouched, and the config is left alone when there are no terms).
-- Scope: event-wide + room + the booth's own entries (the floor has no booth row, so it gets event + room). Independent of target language and of what is said; ordering matches the translation resolver (priority >= 90 first, then booth > room > event, then priority). Terms are de-duplicated case-insensitively, cleaned to one plain line and capped at `MAX_TERMS_CHARS` (400) when joined.
+- For the `local` provider only, `TranscriptionWorkerSession._run_loop` calls `load_vocabulary_terms(event_slug, room_id, language_code)` **once**, before the ffmpeg retry loop, and stores the result in `config.terms` (a copy via `dataclasses.replace`; the caller's `ProviderConfig` is untouched, and the config is left alone when there are no terms).
+- Scope: event-wide + room + the booth's own entries (the floor has no booth row, so it gets event + room). Independent of target language and of what is said; ordering matches the translation resolver (priority >= 90 first, then booth > room > event, then priority). Terms are de-duplicated case-insensitively, cleaned to one plain line and capped at `MAX_TERMS_CHARS` (400) when joined; a term too long for what is left is skipped, not the end of the list.
 - Skipped when `room.floor_ai_vocabulary_enabled` is off. A database error or a lookup slower than `VOCABULARY_LOOKUP_TIMEOUT` (2 s) gives no terms; the worker never fails because of the glossary.
-- `LocalProvider._run_inference` adds `hotwords=", ".join(terms)` to `WhisperModel.transcribe` only when there are terms. Other providers ignore `config.terms` for now (#1167 Deepgram, #1168 OpenAI, #1169 ElevenLabs).
+- `LocalProvider._run_inference` adds `hotwords` to `WhisperModel.transcribe` only when there are terms. `_hotwords(model_size, terms)` joins them and drops whole terms from the end until the string fits the `max_length // 2 - 1` (223) tokens faster-whisper keeps (`WhisperModel.get_prompt`), counted with `model.hf_tokenizer`; it logs a warning when it drops any, and is cached per model and term list.
+- Only `local` reads `config.terms`. Deepgram has its own lookup, `speech_keyterms` in `portal/translations/vocabulary.py` (source terms of the room and all its booths, sent as keyterms). OpenAI and ElevenLabs do not use the glossary yet (#1168, #1169).
 - Changes to the glossary apply the next time a worker starts; there is no mid-session refresh.
 
 ---

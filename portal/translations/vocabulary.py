@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 import pycountry
-from sqlalchemy import case, or_, select
+from sqlalchemy import ColumnElement, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.models import AIVocabularyEntry, DBBooth, Room
@@ -380,7 +380,7 @@ def restore_terms(translated: str, segment: ProtectedSegment) -> str | None:
     return _SPACED_PLACEHOLDER.sub(target_term, translated)
 
 
-def vocabulary_scope_filter(room_id: int | None, booth_id: int | None):
+def vocabulary_scope_filter(room_id: int | None, booth_id: int | None) -> ColumnElement[bool]:
     """The event-wide, room and booth scopes that apply to one booth (or to the floor when booth_id is None)."""
     # Each scope is matched exactly: an entry pinned to one booth must not be
     # selected for its siblings just because they share a room.

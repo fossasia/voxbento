@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import logging
 import threading
@@ -104,6 +105,27 @@ def start_eviction_loop():
             pass
 
 
+@functools.lru_cache(maxsize=64)
+def _hotwords(model_size: str, terms: tuple[str, ...]) -> str:
+    """The terms joined for ``hotwords``, keeping whole terms from the front that fit in the
+    ``max_length // 2 - 1`` tokens faster-whisper keeps (``WhisperModel.get_prompt`` cuts the rest
+    mid-term). Non-Latin scripts take many more tokens per character (#1164). Cached per model and terms.
+    """
+    model = get_model(model_size)
+    limit = model.max_length // 2 - 1
+    kept = list(terms)
+    while kept and len(model.hf_tokenizer.encode(" " + ", ".join(kept), add_special_tokens=False).ids) > limit:
+        kept.pop()
+    if len(kept) < len(terms):
+        logger.warning(
+            "Glossary too long for Whisper's prompt (%d tokens): using the first %d of %d terms",
+            limit,
+            len(kept),
+            len(terms),
+        )
+    return ", ".join(kept)
+
+
 class LocalProvider(TranscriptionProvider):
     async def process_chunk(
         self,
@@ -155,9 +177,10 @@ class LocalProvider(TranscriptionProvider):
     ) -> str:
         model = get_model(model_size)
         options = {}
-        if terms:
+        hotwords = _hotwords(model_size, tuple(terms)) if terms else ""
+        if hotwords:
             # Biases decoding towards the event glossary's spellings (#1164); without terms the call is unchanged.
-            options["hotwords"] = ", ".join(terms)
+            options["hotwords"] = hotwords
         segments, _ = model.transcribe(
             audio_data,
             beam_size=5,

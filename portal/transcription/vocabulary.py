@@ -35,7 +35,7 @@ from portal.translations.vocabulary import (
 
 logger = logging.getLogger(__name__)
 
-# Whisper reads at most ~224 tokens of prompt; 400 characters is about 100 tokens, leaving room to spare.
+# A first bound on the joined terms; local Whisper then fits them to its token limit (``local._hotwords``).
 MAX_TERMS_CHARS = 400
 # Terms are optional context: a slow lookup must not delay the caption worker for long.
 VOCABULARY_LOOKUP_TIMEOUT = 2.0
@@ -66,7 +66,8 @@ def select_terms(
     target language, or at several scopes) is kept once, whatever its case, and the entry that wins
     is the one the translation resolver would pick: booth over room over event-wide, then priority.
     The survivors are then ordered with high-priority entries first (they are documented as always
-    included), then by scope and priority.
+    included), then by scope and priority. A term too long for what is left of ``max_chars`` is
+    skipped, not the end of the list, so shorter terms after it still fit.
     """
     by_scope = sorted(
         entries,
@@ -96,7 +97,7 @@ def select_terms(
     for term, _entry in winners:
         cost = len(term) + (len(_SEPARATOR) if terms else 0)
         if used + cost > max_chars:
-            break
+            continue
         terms.append(term)
         used += cost
     return tuple(terms)
