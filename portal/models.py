@@ -161,6 +161,9 @@ class Room(Base):
     # The YouTube broadcast this room streams to, and the stream bound to it in YouTube Studio.
     youtube_broadcast_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     youtube_stream_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Which captions go to the broadcast's CC track (plan 006): None = off, "floor" = the spoken language,
+    # otherwise one of the room's translation language codes.
+    youtube_captions_language: Mapped[str | None] = mapped_column(String(20), nullable=True)
     floor_caption_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # Translation Settings
@@ -237,6 +240,8 @@ class DBBooth(Base):
     translation_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     translation_provider: Mapped[str | None] = mapped_column(String(50), nullable=True, default=None)
     translation_model: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    # Last caption sequence published for this booth; survives handovers, reconnects and restarts (#1365).
+    caption_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -294,11 +299,17 @@ class DBBooth(Base):
 
 class TranscriptSegment(Base):
     __tablename__ = "transcript_segments"
+    # The export filters on room + language and orders by (created_at, id). booth_id is cleared,
+    # not cascaded, when the booth is removed, so its transcript stays readable (#1364).
+    __table_args__ = (
+        Index("ix_transcript_segments_room_language_created", "room_id", "language_code", "created_at", "id"),
+        Index("ix_transcript_segments_booth_id", "booth_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
     booth_id: Mapped[int | None] = mapped_column(
-        ForeignKey("booths.id", ondelete="CASCADE"), nullable=True, default=None
+        ForeignKey("booths.id", ondelete="SET NULL"), nullable=True, default=None
     )
     language_code: Mapped[str] = mapped_column(String(10))
     text: Mapped[str] = mapped_column(Text)
