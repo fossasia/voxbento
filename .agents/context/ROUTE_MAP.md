@@ -160,6 +160,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `…/booths/{booth_id}/transcription-settings` | — | Updates provider/model; starts/stops worker |
 | POST | `…/booths/{booth_id}/tokens/` | — | Creates InviteToken with optional expiry |
 | POST | `…/booths/{booth_id}/tokens/{token_id}/revoke` | — | Marks token as used (revokes) |
+| POST | `…/booths/{booth_id}/edit` | — | Updates language name/code; a code change returns 409 while the booth has participants, Go Live on or a worker |
 | GET | `/admin/events/{event_id}/members/` | `admin/event_members.html` | EventMembership list |
 | POST | `/admin/events/{event_id}/members/` | — | Upserts EventMembership by email + role |
 | POST | `/admin/events/{event_id}/members/{membership_id}/delete` | — | Removes EventMembership |
@@ -274,11 +275,19 @@ the admin CSRF token (`require_admin_csrf`, `X-CSRF-Token`).
   `{broadcast}` (link or id) links the room and, in relay mode, stores the bound stream's
   ingest address and key as the relay destination; 422 bad link / not on the channel / no
   bound stream, 409 sign in again, 502 YouTube unavailable. The key is never returned.
-  DELETE unlinks and keeps the relay destination.
+  DELETE unlinks, turns YouTube captions off and keeps the relay destination.
+- `PUT /workspace/events/{event_id}/rooms/{room_id}/youtube/captions` (plan 006): `{language}`
+  (`null`, `"floor"` or an enabled translation code). Sets the broadcast up for posted captions
+  (`liveBroadcasts.update`, only before it is live), fetches the caption address and starts
+  `portal/youtube_captions.py`; saves `rooms.youtube_captions_language` only on success.
+  409 no connection / no broadcast / ultra-low latency / ended / already live / sign in again,
+  422 language that would never post, 502 YouTube unavailable. The caption URL is never returned.
+  `portal/youtube_caption_sync.py` restores and stops delivery in the background (every 30 s).
 - `GET .../program-ingest` adds `youtube` (`broadcast_id`, `title`, `life_cycle_status`,
-  `stream_status`, `health`, `latency_preference`, `checked_at`, or `{error}`) when the room
-  has a linked broadcast on a connected channel; cached 60 s per room, five minutes after a
-  quota or rate-limit error.
+  `stream_status`, `health`, `latency_preference`, `checked_at`, `captions` = `{language,
+  state, reason, last_ok_at, choices}`, or `{error}`) when the room has a linked broadcast on
+  a connected channel; cached 60 s per room (captions are live), five minutes after a quota or
+  rate-limit error.
 
 ## Meeting report routes (#1080)
 

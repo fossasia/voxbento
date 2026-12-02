@@ -7,6 +7,7 @@ import logging
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 from portal.globals import get_http_client
+from portal.transcription.constants import RETIRED_OPENAI_REALTIME_MODELS
 from portal.transcription.providers.base import (
     BoothTranscriptionState,
     ProviderConfig,
@@ -19,6 +20,12 @@ logger = logging.getLogger(__name__)
 
 # Allow delayed finals after audio EOF without retaining a session indefinitely.
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 3.0
+
+# A transcription session is opened by intent; the model goes in the session update, not the URL.
+REALTIME_TRANSCRIPTION_URL = "wss://api.openai.com/v1/realtime?intent=transcription"
+
+# These take the expected languages as a list and reject the singular `language` alongside it.
+LANGUAGES_LIST_MODELS = frozenset({"gpt-live-transcribe"})
 
 
 class OpenAIProvider(TranscriptionProvider):
@@ -78,12 +85,17 @@ class OpenAIProvider(TranscriptionProvider):
         from portal.transcription.aggregator import CaptionAggregator
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        model_variant = RETIRED_OPENAI_REALTIME_MODELS.get(model_variant, model_variant)
+        if model_variant in LANGUAGES_LIST_MODELS:
+            language = {"languages": [language_code]}
+        else:
+            language = {"language": language_code}
         api_key = config.get_key()
         if not api_key:
             logger.error("OpenAI API key missing")
             return
-        url = f"wss://api.openai.com/v1/realtime?model={model_variant}"
-        headers = {"Authorization": f"Bearer {api_key}", "OpenAI-Beta": "realtime=v1"}
+        url = REALTIME_TRANSCRIPTION_URL
+        headers = {"Authorization": f"Bearer {api_key}"}
         consecutive_errors = 0
         while process.returncode is None:
             try:
@@ -101,7 +113,10 @@ class OpenAIProvider(TranscriptionProvider):
                             "audio": {
                                 "input": {
                                     "format": {"type": "audio/pcm", "rate": 24000},
-                                    "transcription": {"model": model_variant, "language": language_code},
+                                    "transcription": {"model": model_variant, **language},
+                                    # Commits come from the silence check below; the streaming
+                                    # transcription models reject server or semantic VAD.
+                                    "turn_detection": None,
                                 }
                             },
                         },
@@ -148,11 +163,19 @@ class OpenAIProvider(TranscriptionProvider):
                                     delta = data.get("delta", "")
                                     if delta:
                                         current_transcription += delta
-                                        await aggregator.handle_partial(booth_id, current_transcription)
+                                        await aggregator.handle_partial(
+                                            booth_id, current_transcription, finalize_on_limit=False
+                                        )
                                 elif event_type == "input_audio_buffer.speech_stopped":
                                     if current_transcription:
                                         await aggregator.handle_clear(booth_id)
                                     current_transcription = ""
+                                elif event_type in ("error", "conversation.item.input_audio_transcription.failed"):
+                                    # A rejected session update otherwise looks like silence.
+                                    error = data.get("error") or {}
+                                    logger.warning(
+                                        "[%s] OpenAI realtime %s: %s", booth_id, event_type, error.get("message")
+                                    )
                         except Exception as e:
                             logger.error(f"[{booth_id}] OpenAI WS receiver error: {e}")
                             return "ERROR"
@@ -169,6 +192,8 @@ class OpenAIProvider(TranscriptionProvider):
                                 await asyncio.wait_for(receiver_task, FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
                             except TimeoutError:
                                 logger.debug("[%s] Final transcript drain finished", booth_id)
+                            finally:
+                                await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
                             return
                         if receiver_task in done:
                             receiver_task.result()
