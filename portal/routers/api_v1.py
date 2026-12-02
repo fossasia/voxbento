@@ -1460,13 +1460,14 @@ async def export_transcript(
             cursor_id = _cursor_id(id_part)
             # The cursor marks where the previous page ended, so paging continues from it even when
             # the client repeats after/start_time (#1451). A malformed cursor, or one from before the
-            # window, is ignored; at the window's own start instant the stricter id tie-break wins.
+            # window, is ignored; at the window's own start instant an explicit after_id remains
+            # the tie-break, while a time-only filter stays exclusive.
             if cursor_after is not None and cursor_id is not None:
                 if raw_after is None or _to_utc(cursor_after) > _to_utc(raw_after):
                     raw_after, parsed_after_id = cursor_after, cursor_id
-                elif _to_utc(cursor_after) == _to_utc(raw_after):
-                    parsed_after_id = max(cursor_id, parsed_after_id or 0)
-        elif (cursor_id := _cursor_id(cursor_clean)) is not None and parsed_after_id is None:
+                elif _to_utc(cursor_after) == _to_utc(raw_after) and parsed_after_id is not None:
+                    parsed_after_id = max(cursor_id, parsed_after_id)
+        elif (cursor_id := _cursor_id(cursor_clean)) is not None and raw_after is None and parsed_after_id is None:
             parsed_after_id = cursor_id
 
     after_dt = _to_utc(raw_after)

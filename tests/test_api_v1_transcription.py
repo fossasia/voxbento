@@ -1033,6 +1033,26 @@ async def test_export_after_id_breaks_the_tie_at_the_start_of_the_window(real_db
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("window", ["after", "start_time"])
+@pytest.mark.parametrize("cursor_format", ["timestamp", "id-only"])
+async def test_export_cursor_at_exclusive_start_does_not_include_tied_rows(real_db, window, cursor_format):
+    room, (_, t2, _), ids = await _seed_tied_segments(real_db)
+    cursor = f"{t2.isoformat()}_{ids[1]}" if cursor_format == "timestamp" else str(ids[1])
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        cursor=cursor,
+        db=real_db,
+        token=object(),
+        **{window: t2},
+    )
+
+    assert _texts(page) == ["S5"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(("after_row", "cursor_row"), [(2, 1), (1, 2)], ids=["cursor-behind", "cursor-ahead"])
 async def test_export_cursor_at_the_start_instant_keeps_the_stricter_tie_break(real_db, after_row, cursor_row):
     """At the same instant as after, the later of after_id and the cursor id decides where the page starts."""
