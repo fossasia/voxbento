@@ -255,13 +255,16 @@ console.log('Booth socket lifecycle checks passed')
   assert.equal(hls.src, undefined)
 }
 
-// Mic toggle button must expose aria-pressed matching active/muted state.
+// Mic toggle button must keep a fixed accessible name and expose aria-pressed accurately.
 {
   const boothHtml = readFileSync(new URL('../portal/templates/interpreter_booth.html', import.meta.url), 'utf8')
-  const micBtnTag = boothHtml.match(/<button\b[^>]*\bid=['"]toggle-mic['"][^>]*>/i)?.[0] || ''
+  const micBtnMatch = boothHtml.match(/<button\b[^>]*\bid=['"]toggle-mic['"][^>]*>([\s\S]*?)<\/button>/i)
+  const micBtnTag = micBtnMatch?.[0] || ''
+  assert.match(micBtnTag, /\baria-label=['"]Microphone['"]/i, 'interpreter_booth.html #toggle-mic starts with aria-label="Microphone"')
   assert.match(micBtnTag, /\baria-pressed=['"]false['"]/i, 'interpreter_booth.html #toggle-mic starts with aria-pressed="false"')
+  assert.match(micBtnTag, /<span[^>]*\bid=['"]mute-label['"][^>]*>MIC<\/span>/i, 'interpreter_booth.html #mute-label starts with fixed "MIC" text')
 
-  const attrs = {}
+  const attrs = { 'aria-label': 'Microphone', 'aria-pressed': 'false' }
   const toggleMic = {
     disabled: false,
     classList: { toggle() {} },
@@ -269,12 +272,13 @@ console.log('Booth socket lifecycle checks passed')
     setAttribute(name, value) { attrs[name] = String(value) },
     getAttribute(name) { return attrs[name] },
   }
+  const muteLabel = { textContent: 'MIC' }
   const elements = {
     'interpreter-portal': { dataset: {} },
     'ingest-status': { className: '', textContent: '' },
     'mic-state': { textContent: '' },
     'toggle-mic': toggleMic,
-    'mute-label': { textContent: '' },
+    'mute-label': muteLabel,
     'mic-device-select': { disabled: false },
   }
   const context = vm.createContext({
@@ -287,11 +291,66 @@ console.log('Booth socket lifecycle checks passed')
   context.testApi.state.micMuted = true
   context.testApi.renderMicControls()
   assert.equal(toggleMic.getAttribute('aria-pressed'), 'false', 'aria-pressed is "false" when mic is muted')
-  assert.equal(toggleMic.getAttribute('aria-label'), 'Unmute microphone')
+  assert.equal(toggleMic.getAttribute('aria-label'), 'Microphone', 'aria-label stays fixed when muted')
+  assert.equal(muteLabel.textContent, 'MIC', 'visible button label stays fixed when muted')
 
   context.testApi.state.micMuted = false
   context.testApi.renderMicControls()
   assert.equal(toggleMic.getAttribute('aria-pressed'), 'true', 'aria-pressed is "true" when mic is unmuted')
-  assert.equal(toggleMic.getAttribute('aria-label'), 'Mute microphone')
+  assert.equal(toggleMic.getAttribute('aria-label'), 'Microphone', 'aria-label stays fixed when unmuted')
+  assert.equal(muteLabel.textContent, 'MIC', 'visible button label stays fixed when unmuted')
+
+  // Final WebSocket close must re-render mic controls after resetting state.micMuted = true.
+  const closeAttrs = { 'aria-label': 'Microphone', 'aria-pressed': 'true' }
+  const closeToggleMic = {
+    disabled: false,
+    classList: { toggle() {} },
+    querySelector: () => null,
+    setAttribute(name, value) { closeAttrs[name] = String(value) },
+    getAttribute(name) { return closeAttrs[name] },
+  }
+  const closeElements = {
+    'interpreter-portal': { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } },
+    'connection-status': { className: '', textContent: '' },
+    'ingest-status': { className: '', textContent: '' },
+    'mic-state': { textContent: '' },
+    'toggle-mic': closeToggleMic,
+    'mute-label': { textContent: 'MIC' },
+    'mic-device-select': { disabled: false },
+  }
+  class CloseTestSocket {
+    static OPEN = 1
+    constructor() { this.handlers = {} }
+    addEventListener(type, fn) { this.handlers[type] = fn }
+    send() {}
+    open() { this.readyState = 1; this.handlers.open() }
+    close(code) { this.readyState = 3; this.handlers.close({ code }) }
+  }
+  const closeSockets = []
+  class TrackingSocket extends CloseTestSocket {
+    constructor() { super(); closeSockets.push(this) }
+  }
+  const closeCtx = vm.createContext({
+    console, URL, Promise, WebSocket: TrackingSocket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
+    document: { getElementById: (id) => closeElements[id] || null },
+    localStorage: { getItem: () => null },
+    window: { location: { protocol: 'https:', host: 'example.test' } },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  })
+  vm.runInContext(source + `
+    render = () => renderMicControls();
+    setBadge = () => {};
+    showError = () => {};
+    stopLiveIngest = async () => {};
+    globalThis.closeApi = { state, connectWebSocket };
+  `, closeCtx)
+  const opening = closeCtx.closeApi.connectWebSocket()
+  closeSockets[0].open()
+  await opening
+  closeCtx.closeApi.state.micMuted = false
+  closeSockets[0].close(4003)
+  assert.equal(closeCtx.closeApi.state.micMuted, true)
+  assert.equal(closeToggleMic.getAttribute('aria-pressed'), 'false', 'final close resets aria-pressed to "false"')
 }
 
