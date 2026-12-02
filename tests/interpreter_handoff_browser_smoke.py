@@ -6,7 +6,9 @@ Optional HANDOFF_ARTIFACT_DIR saves screenshots and a browser recording.
 
 Four booth tabs join one booth: interpreters A (active), B (backup) and C
 (passive), and a room coordinator. The coordinator sends ``booth:set-active``
-for B and every tab is checked against the one-active-publisher invariant.
+for B, then B hands the mic back with the booth's own buttons (PASS MIC in B,
+TAKE OVER in A). After each switch every tab is checked against the
+one-active-publisher invariant.
 
 Stubbed: MediaMTX (WHIP and WHEP), the ingest status endpoint and the
 transcription start/stop calls. Everything else is the real app: the booth page,
@@ -478,7 +480,7 @@ async def main() -> None:
                         "secret": secret,
                         "url": request.url,
                         "content_type": request.headers.get("content-type"),
-                        "status": 201,
+                        "status": None,  # set once the stub has answered
                     }
                     tab.whip.append(entry)
                     if not entry["entitled"]:
@@ -511,6 +513,7 @@ async def main() -> None:
                         "ended": None,
                         "delete_sent": False,
                     }
+                    entry["status"] = 201
                     await route.fulfill(
                         status=201,
                         headers={
@@ -631,19 +634,19 @@ async def main() -> None:
             marks = {t.name: await t.mark() for t in everyone}
             await k.send({"type": "booth:set-active", "target_id": b.participant_id})
 
-            async def switched():
+            async def everyone_sees_active(tab: Tab) -> bool:
                 for t in everyone:
-                    if ((await t.state()) or {}).get("active_interpreter_id") != b.participant_id:
+                    if ((await t.state()) or {}).get("active_interpreter_id") != tab.participant_id:
                         return False
                 return True
 
-            await wait_for("every tab sees B as active", switched)
-
-            async def a_released():
-                updates = await a.frames("out", "booth:update-state", marks["A"])
+            async def released(tab: Tab) -> bool:
+                """The tab reported its mic and ingest off since the switch began."""
+                updates = await tab.frames("out", "booth:update-state", marks[tab.name])
                 return any(u.get("mic_active") is False and u.get("ingest_connected") is False for u in updates)
 
-            await wait_for("A reports mic and ingest off", a_released)
+            await wait_for("every tab sees B as active", lambda: everyone_sees_active(b))
+            await wait_for("A reports mic and ingest off", lambda: released(a))
             await wait_for("A closes its publish connection", lambda: _is_zero(a.live_publishers()))
 
             async def b_publishes():
@@ -679,43 +682,94 @@ async def main() -> None:
             assert redeem_ticket(fresh, "another-event/1/en") is None, "a ticket must not work for another path"
             assert redeem_ticket(fresh, media_path) is None, "a ticket shown for the wrong path is spent"
 
-            async def b_is_live_everywhere():
+            async def live_everywhere(tab: Tab) -> bool:
                 for t in everyone:
                     state = await t.state()
-                    me = next((p for p in state["participants"] if p["participant_id"] == b.participant_id), None)
+                    me = next((p for p in state["participants"] if p["participant_id"] == tab.participant_id), None)
                     if not (me and me["ingest_connected"] and me["mic_active"]):
                         return False
                 return True
 
-            await wait_for("every tab sees B live", b_is_live_everywhere)
+            async def check_settled(new: Tab, old: Tab, sessions_so_far: list[str]) -> None:
+                """After a switch from ``old`` to ``new``: one active tab, one publisher, the old one let go."""
+                # Exactly one tab shows itself as active, and every tab holds the same booth state.
+                tiles = {
+                    t.name: await t.page.locator(".participant-tile.active strong").all_inner_texts() for t in everyone
+                }
+                assert any("(You)" in x for x in tiles[new.name]), f"{new.name} does not show itself active: {tiles}"
+                for t in everyone:
+                    if t is not new:
+                        assert not any("(You)" in x for x in tiles[t.name]), (
+                            f"{t.name} still shows itself active: {tiles}"
+                        )
+                    assert len(tiles[t.name]) == 1, f"{t.name} shows {len(tiles[t.name])} active tiles"
+                    # Not only now: no render on this tab, during a switch or before it, marked two tiles active.
+                    most = await t.max_active_tiles()
+                    assert most == 1, f"{t.name} once showed {most} active tiles"
+                assert sum([await t.live_publishers() for t in everyone]) == 1
+                # MediaMTX's side: the old session ended and the new one is the only one open.
+                ordered = list(sessions.values())
+                assert [s["tab"] for s in ordered] == sessions_so_far, f"WHIP sessions: {sessions}"
+                assert [s["ended"] is None for s in ordered] == [False] * (len(ordered) - 1) + [True], sessions
+                # The override would end the old session anyway, so check that the old tab let go of it. Its
+                # DELETE is fire-and-forget and may arrive after the new publish, which is why it is waited for.
+                old_session = next(s for s in reversed(ordered[:-1]) if s["tab"] == old.name)
+                await wait_for(
+                    f"{old.name} sends DELETE for its WHIP session", lambda: _is_true(old_session["delete_sent"])
+                )
+                # The old tab let go of the microphone (its tracks are muted or ended); the new one is capturing.
+                old_mic = await old.mic_capture_state()
+                assert old_mic["total"] > 0 and old_mic["delivering"] == 0, (
+                    f"{old.name} still captures audio: {old_mic}"
+                )
+                assert (await new.mic_capture_state())["delivering"] > 0, f"{new.name} should be capturing audio"
+                states = [comparable(await t.state()) for t in everyone]
+                assert all(s == states[0] for s in states), f"tabs disagree: {states}"
+                assert booths.get_booth_sync(booth_id).active_interpreter_id == new.participant_id
 
-            # Exactly one tab shows itself as active, and every tab holds the same booth state.
-            tiles = {}
+            await wait_for("every tab sees B live", lambda: live_everywhere(b))
+            await check_settled(b, a, ["A", "B"])
+
+            # The same switch the way interpreters make it in the booth: B, now active, presses PASS MIC; the
+            # offer reaches the passive interpreters A and C, and A presses TAKE OVER, which flashes while it stands.
+            marks = {t.name: await t.mark() for t in everyone}
+            await b.page.locator("#handover-btn").click()
+
+            async def offer_shown(tab: Tab) -> bool:
+                button = tab.page.locator("#handover-btn")
+                return "state-flash-yellow" in (await button.get_attribute("class") or "") and await button.is_enabled()
+
+            for passive in (a, c):
+                await wait_for(
+                    f"{passive.name} sees the offer (TAKE OVER flashes)", lambda tab=passive: offer_shown(tab)
+                )
+                assert await passive.page.locator("#handover-label").inner_text() == "TAKE OVER"
+            await a.page.locator("#handover-btn").click()
+
+            await wait_for("every tab sees A as active after TAKE OVER", lambda: everyone_sees_active(a))
+            # It was the booth's handover that moved the mic, and the server refused nothing on the way.
+            assert await b.frames("out", "booth:initiate-handoff", marks["B"]), "PASS MIC did not offer the mic"
+            assert await a.frames("out", "booth:accept-handoff", marks["A"]), "TAKE OVER did not accept the offer"
             for t in everyone:
-                tiles[t.name] = await t.page.locator(".participant-tile.active strong").all_inner_texts()
-            assert any("(You)" in x for x in tiles["B"]), f"B does not show itself active: {tiles}"
-            for name in ("A", "C", "K"):
-                assert not any("(You)" in x for x in tiles[name]), f"{name} still shows itself active: {tiles}"
-            for t in everyone:
-                assert len(tiles[t.name]) == 1, f"{t.name} shows {len(tiles[t.name])} active tiles"
-                # Not only now: no render on this tab, during the switch or before it, marked two tiles active.
-                most = await t.max_active_tiles()
-                assert most == 1, f"{t.name} once showed {most} active tiles"
-            assert sum([await t.live_publishers() for t in everyone]) == 1
-            # MediaMTX's side: A's session ended and B's is the only one open.
-            assert [(s["tab"], s["ended"]) for s in sessions.values()][-1] == ("B", None), sessions
-            assert [s["tab"] for s in sessions.values()] == ["A", "B"], f"WHIP sessions: {sessions}"
-            # The override would end A's session anyway, so check that A itself let go of it. Its DELETE is
-            # fire-and-forget and may arrive after B's publish, which is why it is waited for here.
-            a_session = next(s for s in sessions.values() if s["tab"] == "A")
-            await wait_for("A sends DELETE for its WHIP session", lambda: _is_true(a_session["delete_sent"]))
-            # A let go of the microphone (its tracks are muted or ended); B is capturing.
-            a_mic = await a.mic_capture_state()
-            assert a_mic["total"] > 0 and a_mic["delivering"] == 0, f"A still captures audio: {a_mic}"
-            assert (await b.mic_capture_state())["delivering"] > 0, "B should be capturing audio"
-            states = [comparable(await t.state()) for t in everyone]
-            assert all(s == states[0] for s in states), f"tabs disagree: {states}"
-            assert booths.get_booth_sync(booth_id).active_interpreter_id == b.participant_id
+                refused = await t.frames("in", "booth:error", marks[t.name])
+                assert not refused, f"{t.name} got an error during the handover: {refused}"
+
+            await wait_for("B reports mic and ingest off", lambda: released(b))
+            await wait_for("B closes its publish connection", lambda: _is_zero(b.live_publishers()))
+
+            async def a_whip_accepted_again():
+                return len(a.accepted_whip()) == 2 and await _is_one(a.live_publishers())
+
+            await wait_for("the stub accepts A's new WHIP publish", a_whip_accepted_again)
+            assert [entry["status"] for entry in a.whip] == [201, 201], f"A needed more than one publish: {a.whip}"
+            a_ticket = a.accepted_whip()[-1]
+            assert a_ticket["participant_id"] == a.participant_id, "the ticket must belong to the new active tab"
+            assert a_ticket["path"] == media_path, f"A posted to the wrong WHIP path: {a_ticket['url']}"
+            assert redeem_ticket(a_ticket["secret"], media_path) is None
+            assert len(b.whip) == 1, f"B must not publish again after passing the mic: {b.whip}"
+            assert not c.whip, f"the passive tab C saw the offer but must not publish: {c.whip}"
+            await wait_for("every tab sees A live", lambda: live_everywhere(a))
+            await check_settled(a, b, ["A", "B", "A"])
 
             # No state any tab ever received had two live publishers, and no mic reached the speakers.
             # The speaker check only means something if the tabs that held the mic built a mic audio graph.
@@ -733,7 +787,7 @@ async def main() -> None:
                 )
                 assert not t.errors, f"{t.name}: {t.errors}"
         print(
-            "PASS: set-active handoff, one live publisher, old tab released the mic, "
+            "PASS: set-active handoff and PASS MIC / TAKE OVER back, one live publisher, old tab released the mic, "
             "single-use ticket for the new active tab, passive tabs refused, tabs converged, mic never routed to speakers"
         )
     finally:
