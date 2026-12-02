@@ -2756,6 +2756,7 @@ class TestSarvamProvider:
 
     async def test_sarvam_detected_language_propagates_and_resets_between_utterances(self):
         """Auto-detected language reaches translation and resets between utterances."""
+        from portal.transcription.aggregator import CaptionAggregator
         from portal.transcription.providers.sarvam import SarvamProvider
         from portal.translations.worker import TranslationWorker
 
@@ -2779,6 +2780,7 @@ class TestSarvamProvider:
 
         with (
             patch("websockets.connect", return_value=ws),
+            patch.object(CaptionAggregator, "_allocate_booth_sequence", AsyncMock(side_effect=[(1, None), (2, None)])),
             patch("portal.database.save_transcript_segment", AsyncMock(side_effect=[101, 102])),
             patch.object(TranslationWorker, "handle_translation", handle_mock),
         ):
