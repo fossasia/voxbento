@@ -257,11 +257,18 @@ console.log('Booth socket lifecycle checks passed')
 
 // Copying the listener URL must work without navigator.clipboard and report failures.
 {
-  function createClipboardHarness({ clipboard, execCommandResult = true } = {}) {
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+  }
+
+  function createClipboardHarness({ clipboard, execCommandResult = true, createElementError = null } = {}) {
     const timers = new Map()
     let timerId = 0
     const createdTextareas = []
+    const attached = new Set()
+    const loggedErrors = []
     const handlers = {}
+    const noopTarget = { addEventListener() {} }
     const copyBtn = {
       textContent: 'Copy',
       focused: 0,
@@ -270,20 +277,29 @@ console.log('Booth socket lifecycle checks passed')
     }
     const elements = {
       'interpreter-portal': { dataset: {} },
+      'handover-btn': noopTarget,
+      'chat-form': noopTarget,
+      'toggle-mic': noopTarget,
+      'mic-device-select': noopTarget,
+      'show-virtual-devices': noopTarget,
+      'mic-test-btn': noopTarget,
+      'preflight-retry': noopTarget,
       'listener-url-display': { textContent: 'https://example.test/listener/pycon' },
       'copy-listener-url': copyBtn,
     }
     const execCalls = []
     const context = vm.createContext({
       URL, URLSearchParams, createBackoff, localStorage: { getItem: () => null },
-      console: { ...console, error: () => {} },
+      console: { ...console, error: (...args) => loggedErrors.push(args) },
       setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
       clearTimeout: (id) => timers.delete(id),
       navigator: clipboard === undefined ? {} : { clipboard },
       document: {
         getElementById: (id) => elements[id] || null,
+        addEventListener() {},
         createElement: (tag) => {
           assert.equal(tag, 'textarea')
+          if (createElementError) throw createElementError
           const ta = {
             value: '',
             style: {},
@@ -292,42 +308,65 @@ console.log('Booth socket lifecycle checks passed')
             removed: false,
             focus() { this.focused = true },
             select() { this.selected = true },
-            remove() { this.removed = true },
+            remove() {
+              this.removed = true
+              attached.delete(this)
+            },
           }
           createdTextareas.push(ta)
           return ta
         },
-        body: { appendChild: (el) => createdTextareas.includes(el) },
+        body: {
+          appendChild: (el) => {
+            attached.add(el)
+            return el
+          },
+        },
         execCommand: (cmd) => {
           execCalls.push(cmd)
           if (execCommandResult instanceof Error) throw execCommandResult
+          const activeTa = [...attached].find((el) => el.selected && el.value)
+          if (!activeTa) return false
           return execCommandResult
         },
       },
-      window: { location: { protocol: 'https:', host: 'example.test' } },
+      window: {
+        location: { protocol: 'https:', host: 'example.test' },
+        addEventListener() {},
+      },
     })
-    vm.runInContext(source + '\nglobalThis.copyApi = { copyListenerUrl };', context)
-    return { copyApi: context.copyApi, copyBtn, timers, createdTextareas, execCalls, handlers }
+    vm.runInContext(source + '\nbindEventHandlers();', context)
+    assert.equal(typeof handlers.click, 'function', 'bindEventHandlers must register click handler on #copy-listener-url')
+    async function clickCopy() {
+      handlers.click()
+      await flushMicrotasks()
+    }
+    return { clickCopy, copyBtn, timers, createdTextareas, execCalls, loggedErrors }
   }
 
-  // 1. navigator.clipboard succeeds
+  // 1. navigator.clipboard succeeds via click handler
   const copiedTexts = []
   const h1 = createClipboardHarness({
     clipboard: { writeText: async (text) => { copiedTexts.push(text) } },
   })
-  await h1.copyApi.copyListenerUrl()
+  await h1.clickCopy()
   assert.deepEqual(copiedTexts, ['https://example.test/listener/pycon'])
   assert.equal(h1.copyBtn.textContent, 'Copied!')
   assert.equal(h1.timers.size, 1)
-  for (const { fn } of h1.timers.values()) fn()
+  for (const { fn, delay } of h1.timers.values()) {
+    assert.equal(delay, 2000, 'Copied! feedback resets after 2000ms')
+    fn()
+  }
   assert.equal(h1.copyBtn.textContent, 'Copy')
 
-  // 2. navigator.clipboard missing (non-HTTPS LAN context) falls back to textarea + execCommand
+  // 2. navigator.clipboard missing (non-HTTPS LAN context) falls back to attached/selected textarea + execCommand
   const h2 = createClipboardHarness({ clipboard: undefined, execCommandResult: true })
-  await h2.copyApi.copyListenerUrl()
+  await h2.clickCopy()
   assert.deepEqual(h2.execCalls, ['copy'])
   assert.equal(h2.createdTextareas.length, 1)
   assert.equal(h2.createdTextareas[0].value, 'https://example.test/listener/pycon')
+  assert.equal(h2.createdTextareas[0].focused, true)
+  assert.equal(h2.createdTextareas[0].selected, true)
   assert.equal(h2.createdTextareas[0].removed, true)
   assert.equal(h2.copyBtn.focused, 1)
   assert.equal(h2.copyBtn.textContent, 'Copied!')
@@ -337,28 +376,47 @@ console.log('Booth socket lifecycle checks passed')
     clipboard: { writeText: async () => { throw new Error('NotAllowedError') } },
     execCommandResult: true,
   })
-  await h3.copyApi.copyListenerUrl()
+  await h3.clickCopy()
   assert.deepEqual(h3.execCalls, ['copy'])
   assert.equal(h3.copyBtn.textContent, 'Copied!')
+  assert.equal(h3.loggedErrors.length, 1)
 
-  // 4. Both clipboard and fallback fail -> user sees 'Copy failed' then resets to 'Copy'
+  // 4. Both clipboard and fallback fail -> user sees 'Copy failed' then resets to 'Copy' after 2000ms
   const h4 = createClipboardHarness({
     clipboard: { writeText: async () => { throw new Error('NotAllowedError') } },
     execCommandResult: false,
   })
-  await h4.copyApi.copyListenerUrl()
+  await h4.clickCopy()
   assert.equal(h4.copyBtn.textContent, 'Copy failed')
-  for (const { fn } of h4.timers.values()) fn()
+  assert.equal(h4.timers.size, 1)
+  for (const { fn, delay } of h4.timers.values()) {
+    assert.equal(delay, 2000, 'Copy failed feedback resets after 2000ms')
+    fn()
+  }
   assert.equal(h4.copyBtn.textContent, 'Copy')
 
-  // 5. Repeated clicks clear the earlier reset timer
+  // 5. Fallback DOM setup failure logs contextual error and shows 'Copy failed'
   const h5 = createClipboardHarness({
+    clipboard: undefined,
+    createElementError: new Error('DOM unavailable'),
+  })
+  await h5.clickCopy()
+  assert.equal(h5.copyBtn.textContent, 'Copy failed')
+  assert.equal(h5.loggedErrors.length, 1)
+  assert.match(String(h5.loggedErrors[0][0]), /execCommand fallback/)
+  for (const { fn, delay } of h5.timers.values()) {
+    assert.equal(delay, 2000)
+    fn()
+  }
+  assert.equal(h5.copyBtn.textContent, 'Copy')
+
+  // 6. Repeated clicks clear the earlier reset timer
+  const h6 = createClipboardHarness({
     clipboard: { writeText: async () => {} },
   })
-  await h5.copyApi.copyListenerUrl()
-  const firstTimerCount = h5.timers.size
-  assert.equal(firstTimerCount, 1)
-  await h5.copyApi.copyListenerUrl()
-  assert.equal(h5.timers.size, 1, 'earlier timer is cleared before scheduling a new reset')
+  await h6.clickCopy()
+  assert.equal(h6.timers.size, 1)
+  await h6.clickCopy()
+  assert.equal(h6.timers.size, 1, 'earlier timer is cleared before scheduling a new reset')
 }
 
