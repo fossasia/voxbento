@@ -14,28 +14,36 @@ the booth WebSocket, roles and publish tickets.
 
 The WHIP stub answers the tab's real SDP offer and redeems the Bearer ticket
 for the path in the request URL with the portal's own ``redeem_ticket`` and
-``still_entitled``, so single-use and path binding are checked for real. It also
-keeps each WHIP session open until the tab sends DELETE, and the test fails if a
-second session is ever opened while another is still open.
+``still_entitled``, so single-use and path binding are checked for real. Like
+MediaMTX on a booth path (``overridePublisher: yes`` in ``mediamtx.yml``), it
+accepts a new publisher and kicks the one that was there, and keeps each session
+open until its tab sends DELETE or it is kicked. Because the kick would hide an
+old tab that never lets go, the test also checks that A sends its DELETE.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import re
 import socket
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import unquote, urlparse
 
 os.environ.setdefault("API_KEY_ENCRYPTION_KEY", "handoff-smoke-test-encryption-key-32-chars")
 os.environ.setdefault("SECRET_KEY", "handoff-smoke-test-jwt-key-for-isolated-tests")
 
 import uvicorn
+import yaml
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
+import portal.utils as portal_utils
 from fastapi_app import app
 from portal.auth import create_participant_token
 from portal.booth_identity import booth_id_to_mediamtx_path, make_booth_id
@@ -91,6 +99,13 @@ INIT_SCRIPT = """
       return stream;
     };
   }
+  // The most active participant tiles this page ever showed at once. The booth redraws the
+  // whole list in one task and observers run after it, so every finished render is seen.
+  window.__maxActiveTiles = 0;
+  new MutationObserver(() => {
+    const shown = document.querySelectorAll('.participant-tile.active').length;
+    if (shown > window.__maxActiveTiles) window.__maxActiveTiles = shown;
+  }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
 })();
 """
 
@@ -119,6 +134,46 @@ def whip_target(url: str) -> tuple[str, str]:
     path = unquote(urlparse(url).path.strip("/"))
     head, _, tail = path.partition("/whip")
     return head, tail.lstrip("/")
+
+
+class FakeMediaMTXApi:
+    """Stands in for MediaMTX's Control API and records how the portal configures each path.
+
+    The booth page asks the portal to create its path with ``_ensure_mediamtx_path``. A path made that
+    way takes precedence over ``mediamtx.yml``, so its settings are the ones production really uses.
+    """
+
+    def __init__(self) -> None:
+        self.paths: dict[str, dict] = {}
+
+    async def get(self, url: str, **_kwargs):  # the reachability check
+        return SimpleNamespace(status_code=200, text="{}")
+
+    async def post(self, url: str, json: dict | None = None, **_kwargs):
+        self.paths[url.rsplit("/v3/config/paths/add/", 1)[-1]] = json or {}
+        return SimpleNamespace(status_code=200, text="")
+
+    async def patch(self, url: str, json: dict | None = None, **_kwargs):
+        self.paths[url.rsplit("/v3/config/paths/patch/", 1)[-1]] = json or {}
+        return SimpleNamespace(status_code=200, text="")
+
+
+def override_publisher(path: str, control_api: FakeMediaMTXApi) -> bool:
+    """Whether MediaMTX lets a new publisher on ``path`` kick the current one.
+
+    A path the portal configured through the Control API wins; otherwise ``mediamtx.yml`` decides:
+    an exact path entry, then the first matching ``~regex`` entry, then ``pathDefaults``.
+    """
+    if "overridePublisher" in control_api.paths.get(path, {}):
+        return bool(control_api.paths[path]["overridePublisher"])
+    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "mediamtx.yml").read_text())
+    entries = config.get("paths") or {}
+    matches = [entries[path]] if path in entries else []
+    matches += [conf for name, conf in entries.items() if name.startswith("~") and re.search(name[1:], path)]
+    for conf in matches:
+        if conf and "overridePublisher" in conf:
+            return bool(conf["overridePublisher"])
+    return bool((config.get("pathDefaults") or {}).get("overridePublisher", True))
 
 
 class Tab:
@@ -178,6 +233,14 @@ class Tab:
         return await self.page.evaluate(
             "window.__pcs.filter((pc) => !pc.__closed && pc.getSenders().some((s) => s.track)).length"
         )
+
+    async def max_active_tiles(self) -> int:
+        """The most tiles this tab ever marked active at the same time, transitions included."""
+        return await self.page.evaluate("window.__maxActiveTiles")
+
+    def accepted_whip(self) -> list[dict]:
+        """WHIP posts the stub answered with a session, leaving out refused ones."""
+        return [entry for entry in self.whip if entry["status"] == 201]
 
     async def mic_capture_state(self) -> dict:
         """Microphone tracks this tab captured: how many, and how many still deliver audio."""
@@ -276,15 +339,27 @@ async def main() -> None:
     previous_access_token = settings.booth_access_token
     access_token = "handoff-smoke-booth-access-token-0123456789abcdef"
     settings.booth_access_token = access_token
+    # The portal configures each booth path through MediaMTX's Control API; record what it asks for.
+    control_api = FakeMediaMTXApi()
+    previous_api_base = settings.mediamtx_api_base
+    previous_http_client = portal_utils.get_http_client
+    settings.mediamtx_api_base = "http://mediamtx-control.invalid:9997"
+    portal_utils.get_http_client = lambda: control_api
+    portal_utils._created_paths.clear()
     try:
-        while not server.started:
+
+        async def server_started() -> bool:
             if task.done():
-                await task
-            await asyncio.sleep(0.01)
-        async with async_playwright() as p:
+                await task  # raises the start-up error, if there was one
+                raise RuntimeError("the test server stopped before it started")
+            return server.started
+
+        await wait_for("the test server starts", server_started, timeout=30)
+        async with async_playwright() as p, contextlib.AsyncExitStack() as cleanup:
             browser = await p.chromium.launch(
                 args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
             )
+            cleanup.push_async_callback(browser.close)
             options = {"viewport": {"width": 1440, "height": 900}, "permissions": ["microphone"]}
             if artifacts:
                 options["record_video_dir"] = str(artifacts)
@@ -294,13 +369,38 @@ async def main() -> None:
             answerer = await answerer_context.new_page()
             await answerer.goto("about:blank")
 
-            tabs: dict[str, Tab] = {}
+            opened: list[Tab] = []
             contexts = []
-            # Every WHIP session the stub has opened, by resource id. A session stays open until its tab
-            # sends DELETE, like a MediaMTX publisher would. ``overlaps`` records every session that was
-            # opened while another one was still open.
+
+            async def save_and_close() -> None:
+                # Runs whether the checks passed or not, so a failed run still leaves screenshots, and
+                # closing the contexts is what finishes writing the recordings. Each step only logs its own
+                # error, so a crashed browser never hides the real failure. The answerer closes last,
+                # because a tab's request still in flight may need it.
+                if artifacts:
+                    for t in opened:
+                        try:
+                            await t.page.screenshot(path=str(artifacts / f"handoff-{t.name}.png"), full_page=True)
+                        except PlaywrightError as error:
+                            print(f"could not screenshot {t.name}: {error}")
+                for context in [*contexts, answerer_context]:
+                    try:
+                        await context.close()
+                    except PlaywrightError as error:
+                        print(f"could not close a browser context: {error}")
+                for t in opened:
+                    try:
+                        if t.page.video:  # only set when recording, i.e. with an artifact folder
+                            recording = Path(await t.page.video.path())
+                            if recording.exists():
+                                recording.rename(artifacts / f"handoff-{t.name}.webm")
+                    except (PlaywrightError, OSError) as error:
+                        print(f"could not save the recording of {t.name}: {error}")
+
+            cleanup.push_async_callback(save_and_close)
+            # Every WHIP session the stub has opened, by resource id, with how it ended: "deleted" when its
+            # tab sent DELETE, "kicked" when a newer publisher took the path, as MediaMTX does.
             sessions: dict[str, dict] = {}
-            overlaps: list[dict] = []
 
             async def open_tab(name: str, role: str) -> Tab:
                 context = await browser.new_context(**options)
@@ -323,6 +423,7 @@ async def main() -> None:
                 await context.add_init_script(INIT_SCRIPT)
                 page = await context.new_page()
                 tab = Tab(name, page)
+                opened.append(tab)
 
                 async def handle_other(route):
                     if urlparse(route.request.url).netloc == urlparse(origin).netloc:
@@ -354,10 +455,16 @@ async def main() -> None:
                     requested_path, resource_id = whip_target(request.url)
                     if request.method == "DELETE":  # the tab ends its publish: close MediaMTX's side too
                         session = sessions.get(resource_id)
-                        if session is not None and session["open"]:
-                            session["open"] = False
+                        if session is None or session["tab"] != tab.name:
+                            await route.fulfill(status=404, headers=cors)
+                            return
+                        session["delete_sent"] = True
+                        if session["ended"] is None:
+                            session["ended"] = "deleted"
                             await answerer.evaluate(CLOSE_ANSWERER_SCRIPT, session["index"])
-                        await route.fulfill(status=200, headers=cors)
+                            await route.fulfill(status=200, headers=cors)
+                        else:  # already kicked by the next publisher: MediaMTX no longer knows it
+                            await route.fulfill(status=404, headers=cors)
                         return
                     secret = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
                     # Redeemed for the path the tab actually posted to, not for the one we expect.
@@ -371,17 +478,39 @@ async def main() -> None:
                         "secret": secret,
                         "url": request.url,
                         "content_type": request.headers.get("content-type"),
+                        "status": 201,
                     }
                     tab.whip.append(entry)
                     if not entry["entitled"]:
+                        entry["status"] = 401
                         await route.fulfill(status=401, headers=cors, body="ticket refused")
                         return
-                    still_open = [s["tab"] for s in sessions.values() if s["open"]]
-                    if still_open:
-                        overlaps.append({"opened_by": tab.name, "still_open": still_open})
+
+                    # The old tab's DELETE is fire-and-forget, so the new tab's publish can get here first.
+                    # With overridePublisher (what the portal sets for booth paths) the new publisher wins and
+                    # the old one on the same path is kicked; without it MediaMTX answers 409.
+                    def live_on_path() -> list[dict]:
+                        return [s for s in sessions.values() if s["path"] == requested_path and s["ended"] is None]
+
+                    if live_on_path() and not override_publisher(requested_path, control_api):
+                        entry["status"] = 409
+                        await route.fulfill(status=409, headers=cors, body="path is busy")
+                        return
+                    # Answer first: a failed answer must not have kicked anyone.
                     answer = await answerer.evaluate(ANSWERER_SCRIPT, request.post_data)
+                    kicked = live_on_path()  # taken after the await, and marked before the next one
+                    for session in kicked:
+                        session["ended"] = "kicked"
+                    for session in kicked:
+                        await answerer.evaluate(CLOSE_ANSWERER_SCRIPT, session["index"])
                     resource_id = str(uuid.uuid4())
-                    sessions[resource_id] = {"tab": tab.name, "index": answer["index"], "open": True}
+                    sessions[resource_id] = {
+                        "tab": tab.name,
+                        "path": requested_path,
+                        "index": answer["index"],
+                        "ended": None,
+                        "delete_sent": False,
+                    }
                     await route.fulfill(
                         status=201,
                         headers={
@@ -415,7 +544,6 @@ async def main() -> None:
                         f"frames={await tab.raw()}"
                     ) from None
                 tab.participant_id = joined_frame["participant_id"]
-                tabs[name] = tab
                 return tab
 
             # Join order decides the active slot: the first interpreter in is active.
@@ -444,10 +572,16 @@ async def main() -> None:
 
             await wait_for("A publishes after the booth is unlocked", a_is_live)
             assert await a.live_publishers() == 1
+            assert [entry["status"] for entry in a.whip] == [201], a.whip
             first_ticket = a.whip[0]
             assert first_ticket["redeemed"] and first_ticket["entitled"], first_ticket
             assert first_ticket["participant_id"] == a.participant_id
             assert first_ticket["path"] == media_path, f"A posted to the wrong WHIP path: {first_ticket['url']}"
+            # The handoff relies on MediaMTX letting the new active tab take over the path from the old one.
+            assert override_publisher(media_path, control_api), (
+                f"the booth path does not let a new publisher take over: {control_api.paths}"
+            )
+            assert control_api.paths.get(media_path, {}).get("overridePublisher") is True, control_api.paths
             assert redeem_ticket(first_ticket["secret"], media_path) is None, "a publish ticket must be single-use"
 
             # The role comes from the server-side session, not from what the client claims.
@@ -519,13 +653,14 @@ async def main() -> None:
             await wait_for("B receives a publish ticket", b_publishes)
             assert await b.frames("out", "booth:request-publish-ticket", marks["B"])
 
-            async def b_whip_received():
+            async def b_whip_accepted():
                 # The tab adds its audio track before it asks for a ticket and posts the offer, so a
-                # live publisher alone does not mean the stub has seen the request yet.
-                return bool(b.whip) and await _is_one(b.live_publishers())
+                # live publisher alone does not mean the stub has accepted a request yet.
+                return bool(b.accepted_whip()) and await _is_one(b.live_publishers())
 
-            await wait_for("B's WHIP request reaches the stub", b_whip_received)
-            b_ticket = b.whip[-1]
+            await wait_for("the stub accepts B's WHIP publish", b_whip_accepted)
+            assert [entry["status"] for entry in b.whip] == [201], f"B needed more than one publish: {b.whip}"
+            b_ticket = b.accepted_whip()[0]
             assert b_ticket["redeemed"] and b_ticket["entitled"], b_ticket
             assert b_ticket["participant_id"] == b.participant_id, "the ticket must belong to the new active tab"
             assert b_ticket["path"] == media_path, f"B posted to the wrong WHIP path: {b_ticket['url']}"
@@ -558,16 +693,22 @@ async def main() -> None:
             tiles = {}
             for t in everyone:
                 tiles[t.name] = await t.page.locator(".participant-tile.active strong").all_inner_texts()
-            assert tiles["B"] == ["Interpreter (You)"] or any("(You)" in x for x in tiles["B"]), tiles
+            assert any("(You)" in x for x in tiles["B"]), f"B does not show itself active: {tiles}"
             for name in ("A", "C", "K"):
                 assert not any("(You)" in x for x in tiles[name]), f"{name} still shows itself active: {tiles}"
             for t in everyone:
                 assert len(tiles[t.name]) == 1, f"{t.name} shows {len(tiles[t.name])} active tiles"
+                # Not only now: no render on this tab, during the switch or before it, marked two tiles active.
+                most = await t.max_active_tiles()
+                assert most == 1, f"{t.name} once showed {most} active tiles"
             assert sum([await t.live_publishers() for t in everyone]) == 1
-            # MediaMTX's side: A's session ended, B's is the only one open, and the two never overlapped.
-            assert not overlaps, f"a WHIP session was opened while another was still open: {overlaps}"
-            open_sessions = [s["tab"] for s in sessions.values() if s["open"]]
-            assert open_sessions == ["B"], f"open WHIP sessions: {open_sessions}"
+            # MediaMTX's side: A's session ended and B's is the only one open.
+            assert [(s["tab"], s["ended"]) for s in sessions.values()][-1] == ("B", None), sessions
+            assert [s["tab"] for s in sessions.values()] == ["A", "B"], f"WHIP sessions: {sessions}"
+            # The override would end A's session anyway, so check that A itself let go of it. Its DELETE is
+            # fire-and-forget and may arrive after B's publish, which is why it is waited for here.
+            a_session = next(s for s in sessions.values() if s["tab"] == "A")
+            await wait_for("A sends DELETE for its WHIP session", lambda: _is_true(a_session["delete_sent"]))
             # A let go of the microphone (its tracks are muted or ended); B is capturing.
             a_mic = await a.mic_capture_state()
             assert a_mic["total"] > 0 and a_mic["delivering"] == 0, f"A still captures audio: {a_mic}"
@@ -591,13 +732,6 @@ async def main() -> None:
                     f"{t.name}: microphone audio reached AudioContext.destination"
                 )
                 assert not t.errors, f"{t.name}: {t.errors}"
-            if artifacts:
-                for t in everyone:
-                    await t.page.screenshot(path=str(artifacts / f"handoff-{t.name}.png"), full_page=True)
-            for context in contexts:
-                await context.close()
-            await answerer_context.close()
-            await browser.close()
         print(
             "PASS: set-active handoff, one live publisher, old tab released the mic, "
             "single-use ticket for the new active tab, passive tabs refused, tabs converged, mic never routed to speakers"
@@ -605,14 +739,22 @@ async def main() -> None:
     finally:
         settings.mediamtx_whip_base = previous_whip_base
         settings.booth_access_token = previous_access_token
+        settings.mediamtx_api_base = previous_api_base
+        portal_utils.get_http_client = previous_http_client
         server.should_exit = True
-        await task
+        # A server stuck before it started does not see should_exit; wait_for cancels it rather than hang the job.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(task, timeout=10)
         sock.close()
         await dispose()
 
 
 async def _is_zero(awaitable) -> bool:
     return await awaitable == 0
+
+
+async def _is_true(value: bool) -> bool:
+    return value
 
 
 async def _is_one(awaitable) -> bool:
