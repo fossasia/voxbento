@@ -49,7 +49,8 @@ import portal.utils as portal_utils
 from fastapi_app import app
 from portal.auth import create_participant_token
 from portal.booth_identity import booth_id_to_mediamtx_path, make_booth_id
-from portal.booth_publish import redeem_ticket, still_entitled
+from portal.booth_publish import _key as _ticket_key
+from portal.booth_publish import _tickets, redeem_ticket, still_entitled
 from portal.config import settings
 from portal.database import configure, create_booth, create_event, create_room, dispose, get_session, init_db
 from portal.globals import booths
@@ -288,19 +289,6 @@ async def wait_for(description: str, check, timeout: float = TIMEOUT):
         await asyncio.sleep(0.05)
 
 
-def comparable(state: dict) -> dict:
-    """The part of a booth state that every tab must agree on."""
-    return {
-        "active": state.get("active_interpreter_id"),
-        "unlocked": state.get("broadcast_unlocked"),
-        "handoff": state.get("handoff_state"),
-        "participants": sorted(
-            (p["participant_id"], p["role"], bool(p["mic_active"]), bool(p["ingest_connected"]))
-            for p in state.get("participants", [])
-        ),
-    }
-
-
 def assert_one_active_publisher(state: dict, who: str) -> None:
     """Invariant 1: one active publisher per language channel, and only the active one may be live."""
     active = state.get("active_interpreter_id")
@@ -457,7 +445,8 @@ async def main() -> None:
                     requested_path, resource_id = whip_target(request.url)
                     if request.method == "DELETE":  # the tab ends its publish: close MediaMTX's side too
                         session = sessions.get(resource_id)
-                        if session is None or session["tab"] != tab.name:
+                        # Only the tab's own session, at the booth path it was opened on, counts as released.
+                        if session is None or session["tab"] != tab.name or session["path"] != requested_path:
                             await route.fulfill(status=404, headers=cors)
                             return
                         session["delete_sent"] = True
@@ -500,11 +489,11 @@ async def main() -> None:
                         return
                     # Answer first: a failed answer must not have kicked anyone.
                     answer = await answerer.evaluate(ANSWERER_SCRIPT, request.post_data)
-                    kicked = live_on_path()  # taken after the await, and marked before the next one
+                    # Kick and register with no await in between, so a concurrent publish on the same path
+                    # always finds and kicks this one: at most one session per path is ever open.
+                    kicked = live_on_path()
                     for session in kicked:
                         session["ended"] = "kicked"
-                    for session in kicked:
-                        await answerer.evaluate(CLOSE_ANSWERER_SCRIPT, session["index"])
                     resource_id = str(uuid.uuid4())
                     sessions[resource_id] = {
                         "tab": tab.name,
@@ -513,7 +502,8 @@ async def main() -> None:
                         "ended": None,
                         "delete_sent": False,
                     }
-                    entry["status"] = 201
+                    for session in kicked:
+                        await answerer.evaluate(CLOSE_ANSWERER_SCRIPT, session["index"])
                     await route.fulfill(
                         status=201,
                         headers={
@@ -523,6 +513,7 @@ async def main() -> None:
                         },
                         body=answer["sdp"],
                     )
+                    entry["status"] = 201  # only once the answer was sent
 
                 await context.route("**/*", handle_other)
                 await context.route("**/api/interpreter/status/**", handle_status)
@@ -679,6 +670,13 @@ async def main() -> None:
                 return got[-1].get("ticket") if got else None
 
             fresh = await wait_for("B gets a fresh ticket", fresh_ticket)
+            # Looked at without redeeming it, so the refusals below come from the path, not from a ticket that
+            # was never stored.
+            stored = _tickets.get(_ticket_key(fresh))
+            assert stored is not None and stored.path == media_path, (
+                f"the fresh ticket is not live for the booth: {stored}"
+            )
+            assert stored.participant_id == b.participant_id, "the fresh ticket must belong to B"
             assert redeem_ticket(fresh, "another-event/1/en") is None, "a ticket must not work for another path"
             assert redeem_ticket(fresh, media_path) is None, "a ticket shown for the wrong path is spent"
 
@@ -723,8 +721,12 @@ async def main() -> None:
                     f"{old.name} still captures audio: {old_mic}"
                 )
                 assert (await new.mic_capture_state())["delivering"] > 0, f"{new.name} should be capturing audio"
-                states = [comparable(await t.state()) for t in everyone]
-                assert all(s == states[0] for s in states), f"tabs disagree: {states}"
+                # The whole booth state, not a chosen part: every tab gets the same broadcast.
+                states = {t.name: await t.state() for t in everyone}
+                first = states[a.name]
+                for name, state in states.items():
+                    differs = sorted(k for k in set(first) | set(state) if first.get(k) != state.get(k))
+                    assert not differs, f"{name} disagrees with A on {differs}: {state}"
                 assert booths.get_booth_sync(booth_id).active_interpreter_id == new.participant_id
 
             await wait_for("every tab sees B live", lambda: live_everywhere(b))
@@ -796,11 +798,14 @@ async def main() -> None:
         settings.mediamtx_api_base = previous_api_base
         portal_utils.get_http_client = previous_http_client
         server.should_exit = True
-        # A server stuck before it started does not see should_exit; wait_for cancels it rather than hang the job.
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(task, timeout=10)
-        sock.close()
-        await dispose()
+        try:
+            # A server stuck before it started does not see should_exit; wait_for cancels it rather than hang the job.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(task, timeout=10)
+        finally:
+            # Also when the server task failed: its error still surfaces, after the socket and database are released.
+            sock.close()
+            await dispose()
 
 
 async def _is_zero(awaitable) -> bool:
