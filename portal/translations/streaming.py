@@ -32,13 +32,17 @@ async def deliver_stream(
     completed: Callable[[str], Awaitable[None]],
     speech_required: Callable[[], bool] | None = None,
 ) -> None:
-    """Run translation and synthesis concurrently with bounded token backpressure.
+    """Run inference independently of delivery, bounded by the segment character cap.
 
     Old tabs receive one atomic audio bundle; clients that advertised streaming
     receive numbered PCM chunks and an explicit terminal marker instead.
     """
-    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
     parts: list[str] = []
+    pending_text = ""
+    text_length = 0
+    text_finished = False
+    text_changed = asyncio.Event()
+    announce_changed = asyncio.Event()
     legacy_audio = bytearray()
     leftover = b""
     audio_index = 0
@@ -80,55 +84,72 @@ async def deliver_stream(
         audio_index += 1
 
     async def produce() -> None:
-        nonlocal production_completed
-        length = 0
-        published_length = 0
+        nonlocal production_completed, pending_text, text_length, text_finished
         try:
             async with aclosing(chunks):
                 async for delta in chunks:
                     if not isinstance(delta, str):
                         raise TranslationEngineError("Translation delta must be text")
-                    length += len(delta)
-                    if length > MAX_TRANSLATION_CHARS:
+                    if not delta:
+                        continue
+                    if text_length + len(delta) > MAX_TRANSLATION_CHARS:
                         raise TranslationEngineError("Translation exceeds the segment limit")
+                    text_length += len(delta)
                     parts.append(delta)
-                    await queue.put(delta)
+                    # Coalesce unread text rather than await speech's queue capacity.
+                    # Both this mailbox and the full transcript share the hard cap.
+                    pending_text += delta
                     text_ready.set()
-                    if error is None and (published_length == 0 or length - published_length >= 32):
-                        await send()
-                        published_length = length
-            queue.shutdown()
-            text_ready.set()
-            await completed("".join(parts).strip())
-            production_completed = True
-            await tts_manager.broadcast_bundle(
-                room_id,
-                language_code,
-                booth_id,
-                b"",
-                segment_id,
-                seq,
-                caption,
-                "".join(parts).strip(),
-                None,
-                audio_pending=True,
-                streaming_only=False,
-            )
+                    text_changed.set()
+                    announce_changed.set()
         finally:
-            # Unlike a single sentinel, shutdown wakes every current/future reader
-            # after the queued text drains, including recovery after cancellation.
-            queue.shutdown()
+            text_finished = True
             text_ready.set()
+            text_changed.set()
+            announce_changed.set()
+        await completed("".join(parts).strip())
+        production_completed = True
+        await tts_manager.broadcast_bundle(
+            room_id,
+            language_code,
+            booth_id,
+            b"",
+            segment_id,
+            seq,
+            caption,
+            "".join(parts).strip(),
+            None,
+            audio_pending=True,
+            streaming_only=False,
+        )
+
+    async def announce() -> None:
+        published_length = 0
+        while True:
+            await announce_changed.wait()
+            announce_changed.clear()
+            if (
+                error is None
+                and text_length > published_length
+                and (published_length == 0 or text_length - published_length >= 32 or text_finished)
+            ):
+                published_length = text_length
+                await send()
+            if text_finished:
+                return
 
     async def text() -> AsyncIterator[str]:
-        nonlocal drained
+        nonlocal drained, pending_text
         while True:
-            try:
-                delta = await queue.get()
-            except asyncio.QueueShutDown:
+            if pending_text:
+                delta, pending_text = pending_text, ""
+                yield delta
+            elif text_finished:
                 drained = True
                 return
-            yield delta
+            else:
+                text_changed.clear()
+                await text_changed.wait()
 
     async def consume() -> None:
         nonlocal error
@@ -152,8 +173,8 @@ async def deliver_stream(
             # Let the voice queue recover now. Translation can still finish and
             # publish its full text; a later terminal update never replays audio.
             await send(final=True)
-        # A provider can return before consuming all text (missing voice, refused
-        # model, closed socket). Drain it so inference cannot deadlock on a full queue.
+        # A provider can stop consuming early. Join the remaining text without
+        # opening another speech request or affecting inference's engine slot.
         async for _ in text():
             pass
 
@@ -164,6 +185,7 @@ async def deliver_stream(
         async with asyncio.TaskGroup() as group:
             group.create_task(produce())
             group.create_task(consume())
+            group.create_task(announce())
         if not production_completed:
             error = "pipeline_failed"
             raise TranslationEngineError("Translation producer stopped before completion")

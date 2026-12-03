@@ -68,6 +68,193 @@ async def run_delivery(chunks, completed=None):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("blocked", ["speech", "socket"])
+@pytest.mark.parametrize("competitor", ["room", "language"])
+async def test_streaming_delivery_does_not_retain_an_engine_slot(monkeypatch, audience, blocked, competitor):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+    monkeypatch.setattr(settings, "translation_max_lag_seconds", 2.0)
+    first_started, first_finished, second_started = (asyncio.Event() for _ in range(3))
+    release_tokens, release_delivery, delivery_blocked = (asyncio.Event() for _ in range(3))
+    active = 0
+
+    class Engine(TranslationEngine):
+        kind = EngineKind.LLM_API
+        max_concurrency = 1
+
+        async def translate_batch(self, *args, **kwargs):
+            raise AssertionError("streaming inference must be used")
+
+        async def translate_stream(self, source, target, text, context, **kwargs):
+            nonlocal active
+            active += 1
+            assert active == 1, "another stream cannot take the slot while inference is active"
+            try:
+                if text == "slow":
+                    first_started.set()
+                    yield "premier "
+                    await release_tokens.wait()
+                    for _ in range(64):
+                        yield "mot "
+                else:
+                    second_started.set()
+                    yield "autre."
+            finally:
+                active -= 1
+                if text == "slow":
+                    first_finished.set()
+
+    async def speak(room, chunks, language, on_audio):
+        if blocked == "speech" and room == 1 and language == "fr":
+            delivery_blocked.set()
+            await release_delivery.wait()
+        async for _ in chunks:
+            await on_audio(b"\0\0")
+        return True
+
+    manager = audience[0]
+    broadcast = manager.broadcast_bundle
+
+    async def send(*args, **kwargs):
+        if (
+            blocked == "socket"
+            and args[:2] == (1, "fr")
+            and args[7]
+            and kwargs.get("streaming_only") is True
+            and kwargs.get("audio_pending")
+        ):
+            delivery_blocked.set()
+            await release_delivery.wait()
+        await broadcast(*args, **kwargs)
+
+    saved = AsyncMock()
+    monkeypatch.setattr(manager, "broadcast_bundle", send)
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    monkeypatch.setattr(wm, "save_streamed_translation", saved)
+    monkeypatch.setitem(wm.ENGINES, "groq", Engine())
+    wm.reset_worker_state()
+    worker = wm.TranslationWorker(AsyncMock())
+
+    async def translate(room_id, language, text):
+        await worker._translate_and_broadcast(
+            SimpleNamespace(id=1),
+            SimpleNamespace(
+                id=room_id,
+                floor_ai_vocabulary_enabled=False,
+                floor_ai_interpreter_persona=None,
+                floor_ai_interpretation_style=None,
+            ),
+            "groq",
+            "test",
+            "unused",
+            language,
+            language,
+            "en",
+            "English",
+            1,
+            text,
+            "floor",
+            text,
+            1,
+        )
+
+    first = asyncio.create_task(translate(1, "fr", "slow"))
+    second = None
+    try:
+        await asyncio.wait_for(first_started.wait(), 1)
+        await asyncio.wait_for(delivery_blocked.wait(), 1)
+        second = asyncio.create_task(
+            translate(2 if competitor == "room" else 1, "fr" if competitor == "room" else "de", "other")
+        )
+        await asyncio.sleep(0)
+        assert wm.scheduler_for("groq", "test", 1).running == 1
+        assert not second_started.is_set()
+        release_tokens.set()
+        await asyncio.wait_for(first_finished.wait(), 1)
+        await asyncio.wait_for(second_started.wait(), 1)
+        assert not release_delivery.is_set()
+        assert not first.done(), "delivery is still waiting after the engine slot is released"
+        release_delivery.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 2)
+        assert sorted(call.args[0] for call in saved.await_args_list) == ["autre.", ("premier " + "mot " * 64).strip()]
+        assert wm.scheduler_for("groq", "test", 1).idle()
+    finally:
+        release_tokens.set()
+        release_delivery.set()
+        first.cancel()
+        if second is not None:
+            second.cancel()
+        await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
+        wm.reset_worker_state()
+
+
+@pytest.mark.anyio
+async def test_stalled_speech_cannot_prevent_the_translation_limit_from_terminating_inference(monkeypatch, audience):
+    stopped = asyncio.Event()
+
+    async def tokens():
+        try:
+            for _ in range(streaming.MAX_TRANSLATION_CHARS + 1):
+                yield "x"
+        finally:
+            stopped.set()
+
+    async def speak(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    completed = AsyncMock()
+    with pytest.raises(ExceptionGroup) as failure:
+        await asyncio.wait_for(run_delivery(tokens(), completed), 1)
+    assert any(isinstance(exc, TranslationEngineError) for exc in failure.value.exceptions)
+    assert stopped.is_set()
+    completed.assert_not_awaited()
+    assert audience[1].frames[-1][0]["error"] == "pipeline_failed"
+
+
+@pytest.mark.anyio
+async def test_exact_limit_text_is_preserved_while_speech_is_stalled(monkeypatch, audience):
+    reading, release, generated, saved = (asyncio.Event() for _ in range(4))
+    heard = []
+    expected = "A" + "x" * (streaming.MAX_TRANSLATION_CHARS - 1)
+
+    async def tokens():
+        yield "A"
+        await reading.wait()
+        for char in expected[1:]:
+            yield ""
+            yield char
+        generated.set()
+
+    async def speak(room, chunks, language, on_audio):
+        reading.set()
+        await release.wait()
+        async for chunk in chunks:
+            heard.append(chunk)
+        await on_audio(b"\0\0")
+        return True
+
+    async def completed(text):
+        assert text == expected
+        saved.set()
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    task = asyncio.create_task(run_delivery(tokens(), completed))
+    try:
+        await asyncio.wait_for(generated.wait(), 1)
+        await asyncio.wait_for(saved.wait(), 1)
+        assert not task.done() and not release.is_set()
+        release.set()
+        await asyncio.wait_for(task, 1)
+        assert "".join(heard) == expected
+        assert audience[2].frames[-1][0]["translation"] == expected
+        assert audience[1].frames[-1][0]["error"] is None
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_completed_oversized_translation_keeps_its_database_row_and_caption(monkeypatch, audience):
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     monkeypatch.setattr(manager_module, "tts_manager", audience[0])
@@ -665,8 +852,12 @@ async def test_deepgram_socket_failure_does_not_cancel_caption_completion(monkey
     try:
         await asyncio.wait_for(ready.wait(), 1)
         await socket.responses.put(ConnectionClosedError(None, None))
-        while not any(header.get("audio_final") for header, _ in audience[1].frames):
-            await asyncio.sleep(0)
+
+        async def terminal_received():
+            while not any(header.get("audio_final") for header, _ in audience[1].frames):
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(terminal_received(), 1)
         assert not task.done()
         release.set()
         await asyncio.wait_for(task, 1)

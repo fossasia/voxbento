@@ -19,11 +19,16 @@ This setting affects AI interpretation, not interpreter WHIP/WHEP audio.
    lookahead. Persona, style and glossary still apply. Context is isolated by
    source stream and never depends on translation-completion order.
 3. Hosted OpenAI-compatible, Anthropic and Gemini translators emit append-only
-   deltas over HTTP server-sent events. An eight-entry queue bounds outstanding
-   translation deltas. A provider's terminal event is required for success.
+   deltas over HTTP server-sent events. Unread deltas coalesce in a text buffer;
+   it and the full transcript are each capped by the 16,384-character segment
+   limit. Slow speech or socket delivery does not suspend token production or
+   retain the engine slot after inference ends. A provider's terminal event is
+   required for success.
 4. Speech providers receive bounded phrases as translated text becomes available.
    A phrase prefers punctuation, otherwise complete words, with a 0.5-second
-   deadline that does not reset with every incoming token. Deepgram receives up
+   deadline that does not reset with every incoming token. Fullwidth and
+   ideographic clause marks also release phrases without trailing whitespace;
+   ASCII punctuation still requires whitespace, preserving decimals. Deepgram receives up
    to two phrases concurrently while PCM reception continues.
 5. PCM audio is forwarded as it arrives. The listener appends chunks to the
    existing Web Audio scheduler. It keeps a sentence's sequence open until the
@@ -51,6 +56,9 @@ Deepgram and ElevenLabs reconnects flush settled text and discard the unconfirme
 interim tail. Shutdown joins active caption handlers as well as deadlines, so a
 stopped stream cannot later publish or clear a caption. Room-less home-page demos
 retain their existing behaviour.
+
+Failed OpenAI realtime transcription items discard their unconfirmed tail too;
+already committed captions remain available and the next item can proceed.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -110,7 +118,9 @@ Incremental translation output is capped at 16,384 characters. An already
 completed result above that limit uses atomic delivery so its stored translation
 and caption remain available. Hosted SSE events are bounded, including field
 overhead and incomplete lines. Inference deadlines cover token reads rather than
-time spent waiting for downstream speech to accept a token.
+time spent waiting for downstream speech to accept a token. Text announcements
+and speech run in separate tasks; engine admission still covers the complete
+inference call and is released before persistence and terminal delivery.
 
 The listener requests chunks only while reading translations aloud. Text-only
 listeners receive the full translated text once inference finishes, independently

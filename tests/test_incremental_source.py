@@ -9,6 +9,7 @@ import pytest
 from portal.config import settings
 from portal.transcription import aggregator as aggregator_module
 from portal.transcription.aggregator import CaptionAggregator, booth_caption_lock, floor_caption_lock
+from portal.transcription.providers import nvidia
 from portal.transcription.realtime_turns import RealtimeTurns
 from portal.transcription.stable_prefix import MAX_HYPOTHESIS_CHARS, StablePrefixBuffer
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngineError
@@ -88,6 +89,43 @@ async def test_realtime_turns_ignore_non_string_event_types(aggregate):
     for kind in ([], {}, None, 7):
         await turns.feed({"type": kind})
     assert not turns.turns
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("commit_prefix", [False, True])
+async def test_failed_realtime_item_discards_unconfirmed_tail_and_releases_successor(aggregate, commit_prefix):
+    turns = RealtimeTurns(aggregate, "room-1-floor")
+    try:
+        await turns.feed({"type": "input_audio_buffer.committed", "item_id": "failed", "previous_item_id": None})
+        await turns.feed(
+            {
+                "type": "conversation.item.input_audio_transcription.delta",
+                "item_id": "failed",
+                "delta": "We are testing live translation today",
+            }
+        )
+        if commit_prefix:
+            await turns.feed(
+                {"type": "conversation.item.input_audio_transcription.delta", "item_id": "failed", "delta": " together"}
+            )
+        spoken = [call.args[1] for call in aggregate.publish_final.await_args_list]
+        assert spoken == (["We are testing live translation"] if commit_prefix else [])
+        await turns.feed({"type": "conversation.item.input_audio_transcription.failed", "item_id": "failed"})
+        assert [call.args[1] for call in aggregate.publish_final.await_args_list] == spoken
+        assert aggregate.broadcast_callback.await_args.args[1]["status"] == "clear"
+        await turns.feed({"type": "input_audio_buffer.committed", "item_id": "next", "previous_item_id": "failed"})
+        await turns.feed(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "next",
+                "transcript": "Next confirmed sentence.",
+            }
+        )
+        assert [call.args[1] for call in aggregate.publish_final.await_args_list] == spoken + [
+            "Next confirmed sentence."
+        ]
+    finally:
+        await aggregate.close()
 
 
 @pytest.mark.parametrize(
@@ -582,7 +620,6 @@ async def test_riva_callbacks_complete_in_order_before_stream_closes(monkeypatch
     import sys
     from types import ModuleType, SimpleNamespace
 
-    from portal.transcription.providers import nvidia
     from portal.transcription.providers.base import ProviderConfig
 
     client = ModuleType("riva.client")

@@ -6,7 +6,7 @@ import asyncio
 import re
 from collections.abc import AsyncGenerator, AsyncIterator
 
-BOUNDARY = re.compile(r"[。！？]|[.!?,，;；:：]\s")
+BOUNDARY = re.compile(r"[。！？、，；：]|[.!?,;:]\s")
 
 
 def phrase_end(text: str, *, max_words: int = 8, max_chars: int = 96) -> int | None:

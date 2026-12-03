@@ -79,7 +79,7 @@ class RealtimeTurns:
                 raise ValueError("Ambiguous realtime transcription item order")
             item, turn = ready[0]
             if turn.failed:
-                await self.aggregator.handle_clear(self.booth_id, broadcast_if_empty=False)
+                await self.aggregator.handle_clear(self.booth_id, broadcast_if_empty=False, confirmed_only=True)
             elif turn.final is not None:
                 await self.aggregator.handle_final(self.booth_id, turn.final)
             else:

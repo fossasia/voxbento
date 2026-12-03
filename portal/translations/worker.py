@@ -640,7 +640,8 @@ class TranslationWorker:
                     )
                     vocabulary_entries = []
 
-            # The slot covers the engine call only; saving and broadcasting happen after it is free.
+            # The slot covers inference only. Streaming delivery runs independently
+            # of token production; persistence follows the engine's completion.
             engine = ENGINES.get(provider)
             if (
                 settings.streaming_interpretation_enabled
