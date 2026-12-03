@@ -259,6 +259,43 @@ for (let attempt = 0; attempt < 3; attempt++) {
     )
   }
 
+  // Superseded in-flight start for the SAME still-eligible interpreter (e.g. a second reconnect):
+  // aborts the older attempt, starts the newer one, and the late response must NOT stop the worker.
+  {
+    const resolvers = []
+    const superseded = await rejoinAfterRestart({
+      fetchImpl: (url) => {
+        if (url.includes('/transcription/start')) {
+          return new Promise((resolve) => { resolvers.push(resolve) })
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'stopped' }) })
+      },
+    })
+    assert.equal(superseded.fetches.length, 1)
+
+    // Second reconnect while the first /transcription/start is still pending.
+    superseded.sockets[1].close(1012)
+    const wsRetry2 = [...superseded.timers.values()][0]
+    superseded.timers.clear()
+    await wsRetry2.fn()
+    superseded.sockets[2].open()
+    superseded.sockets[2].message({ type: 'booth:joined', participant_id: 'ana', state: {
+      active_interpreter_id: 'ana', broadcast_unlocked: true,
+    } })
+    assert.equal(superseded.fetches.length, 2)
+    assert.equal(superseded.fetches[0].aborted, true, 'newer rejoin aborts earlier start attempt')
+
+    // Newer start succeeds, then the superseded first start also resolves ok: true.
+    resolvers[1]({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
+    resolvers[0]({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(
+      superseded.fetches.some((f) => f.url.includes('/transcription/stop')),
+      false,
+      'superseded start response does not stop the newer worker while interpreter remains eligible',
+    )
+  }
+
   // Retries on 429 (respecting Retry-After), 503, and network errors; stops on permanent 401/403/409 and cap.
   {
     const responses = [

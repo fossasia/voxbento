@@ -1407,7 +1407,7 @@ async function runTranscriptionStartAttempt(epoch, attempt) {
       transcriptionAbortController = null
     }
     if (epoch !== transcriptionEpoch || !canStartTranscription()) {
-      if (response.ok) {
+      if (response.ok && !canStartTranscription()) {
         await stopOrphanedTranscription()
       }
       return
