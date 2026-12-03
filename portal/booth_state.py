@@ -873,6 +873,16 @@ class BoothRegistry:
             active = booth.participants.get(booth.active_interpreter_id) if booth else None
             return active is None or active.joined_by in session_keys
 
+    async def can_start_transcription(self, booth_id: str, participant_id: str) -> bool:
+        """True while *booth_id* is unlocked and *participant_id* is its active interpreter."""
+        async with self._lock:
+            booth = self._booths.get(booth_id)
+            return (
+                booth is not None
+                and booth.broadcast_unlocked
+                and booth.active_interpreter_id == participant_id
+            )
+
     async def list_booths_for_event(self, event_slug: str) -> list[dict]:
         """Return public snapshots of all booths belonging to *event_slug*."""
         async with self._lock:

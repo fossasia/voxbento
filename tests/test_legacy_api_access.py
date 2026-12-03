@@ -727,3 +727,80 @@ def test_transcription_start_uses_logger_not_stdout(booth_team, caplog, capsys, 
     assert "API START:" not in captured.err
     assert "team-event" not in captured.out
     assert "team-event" not in captured.err
+
+
+def test_transcription_start_rejects_stale_or_locked_participant(booth_team, monkeypatch):
+    user_ids, room_id, _, calls = booth_team
+    booth_key = make_booth_id("team-event", room_id, "es")
+    channel_id = f"team-event/{room_id}/es"
+    cookies = _user_cookies(user_ids, "interpreter")
+
+    with ExitStack() as stack:
+        live_id = _join_booth(stack, room_id, cookies, "Live")
+        standby_id = _join_booth(stack, room_id, _user_cookies(user_ids, "standby"), "Standby")
+
+        # Booth is still locked (broadcast_unlocked=False): participant-bound start must be refused.
+        locked_resp = client.post(
+            f"/api/events/team-event/rooms/{room_id}/booths/es/transcription/start?participant_id={live_id}",
+            cookies=cookies,
+            headers=SAME_ORIGIN,
+        )
+        assert locked_resp.status_code == 409, locked_resp.text
+        assert calls == []
+
+        # Unlock booth, but pass a non-active participant_id: must be refused.
+        anyio.run(booths.set_broadcast_unlocked, booth_key, True, "Spanish", channel_id)
+        wrong_resp = client.post(
+            f"/api/events/team-event/rooms/{room_id}/booths/es/transcription/start?participant_id={standby_id}",
+            cookies=cookies,
+            headers=SAME_ORIGIN,
+        )
+        assert wrong_resp.status_code == 409, wrong_resp.text
+        assert calls == []
+
+        # Active participant succeeds.
+        ok_resp = client.post(
+            f"/api/events/team-event/rooms/{room_id}/booths/es/transcription/start?participant_id={live_id}",
+            cookies=cookies,
+            headers=SAME_ORIGIN,
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+        assert calls == ["start"]
+
+        # If the booth is locked while start_transcription_worker awaits, the orphaned worker is stopped.
+        calls.clear()
+
+        async def lock_during_start(*args, **kwargs):
+            calls.append("start")
+            await booths.set_broadcast_unlocked(booth_key, False, "Spanish", channel_id)
+            return True
+
+        monkeypatch.setattr("portal.routers.api.start_transcription_worker", lock_during_start)
+        race_resp = client.post(
+            f"/api/events/team-event/rooms/{room_id}/booths/es/transcription/start?participant_id={live_id}",
+            cookies=cookies,
+            headers=SAME_ORIGIN,
+        )
+        assert race_resp.status_code == 409, race_resp.text
+        assert calls == ["start", "stop"]
+
+        # If another active interpreter already owns a running worker (start returns False), stale call must NOT stop it.
+        calls.clear()
+        anyio.run(booths.set_broadcast_unlocked, booth_key, True, "Spanish", channel_id)
+
+        async def switch_owner_during_start(*args, **kwargs):
+            calls.append("start")
+            await booths.set_active_interpreter(booth_key, live_id, standby_id, "Spanish", channel_id)
+            await booths.update_participant_state(
+                booth_key, standby_id, "Spanish", channel_id, mic_active=True, ingest_connected=True
+            )
+            return False
+
+        monkeypatch.setattr("portal.routers.api.start_transcription_worker", switch_owner_during_start)
+        takeover_resp = client.post(
+            f"/api/events/team-event/rooms/{room_id}/booths/es/transcription/start?participant_id={live_id}",
+            cookies=cookies,
+            headers=SAME_ORIGIN,
+        )
+        assert takeover_resp.status_code == 409, takeover_resp.text
+        assert calls == ["start"]

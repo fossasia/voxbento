@@ -10,7 +10,7 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), languageCode = 'en' } = {}) {
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), languageCode = 'en', fetchImpl = null } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
@@ -26,10 +26,15 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), la
     message(data) { this.handlers.message({ data: JSON.stringify(data) }) }
   }
   const context = vm.createContext({
-    console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
+    console, URL, Promise, AbortController, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
     fetch: async (url, init = {}) => {
-      fetches.push({ url, init })
-      return { ok: true, status: 200, json: async () => ({ status: 'started' }) }
+      const entry = { url, init, aborted: Boolean(init?.signal?.aborted) }
+      if (init?.signal && typeof init.signal.addEventListener === 'function') {
+        init.signal.addEventListener('abort', () => { entry.aborted = true })
+      }
+      fetches.push(entry)
+      if (fetchImpl) return fetchImpl(url, init, entry)
+      return { ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) }
     },
     document: { getElementById: (id) => id === 'interpreter-portal'
       ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1', languageCode } } : null },
@@ -46,11 +51,22 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), la
     showError = (message) => events.push(message);
     acquireJwt = async () => {};
     applyBoothState = (payload) => {
+      const prevActive = state.activeInterpreterId;
       state.activeInterpreterId = payload.active_interpreter_id;
       state.broadcastUnlocked = payload.broadcast_unlocked;
+      if (state.ingestConnected && state.participantId && (
+        (prevActive === state.participantId && state.activeInterpreterId !== state.participantId)
+        || (!state.broadcastUnlocked && state.activeInterpreterId === state.participantId)
+      )) {
+        stopLiveIngest();
+      }
     };
     joinMonitoringFeed = () => events.push('monitor-started');
-    stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
+    stopLiveIngest = async () => {
+      if (typeof cancelTranscriptionStart === 'function') cancelTranscriptionStart();
+      events.push('publish-stopped');
+      state.ingestConnected = false;
+    };
     renderMicControls = () => {};
     startMicMeter = () => {};
     globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
@@ -84,7 +100,7 @@ assert.equal(h.sockets[1].sent.at(-1).ingest_connected, true, 'surviving ingest 
 assert.equal(h.events.filter((e) => e === 'monitor-started').length, 1, 'monitor is not reloaded')
 assert.deepEqual(
   h.fetches.map((f) => [f.init?.method, f.url]),
-  [['POST', '/api/events/test/rooms/1/booths/en/transcription/start']],
+  [['POST', '/api/events/test/rooms/1/booths/en/transcription/start?participant_id=original']],
   'rejoin while live asks the portal to ensure the transcription worker is running',
 )
 
@@ -148,8 +164,9 @@ for (let attempt = 0; attempt < 3; attempt++) {
     activeInterpreterId = 'ana',
     jwt = null,
     languageCode = 'en',
+    fetchImpl = null,
   } = {}) {
-    const h = harness({ languageCode })
+    const h = harness({ languageCode, fetchImpl })
     h.state.joinRequested = true
     if (jwt) h.state.jwt = jwt
     const opening = h.connectWebSocket()
@@ -172,10 +189,11 @@ for (let attempt = 0; attempt < 3; attempt++) {
 
   const restarted = await rejoinAfterRestart({ jwt: 'refreshed-jwt' })
   assert.deepEqual(
-    JSON.parse(JSON.stringify(restarted.fetches)),
+    JSON.parse(JSON.stringify(restarted.fetches.map((f) => ({ url: f.url, method: f.init?.method, headers: f.init?.headers })))),
     [{
-      url: '/api/events/test/rooms/1/booths/en/transcription/start',
-      init: { method: 'POST', headers: { Authorization: 'Bearer refreshed-jwt' } },
+      url: '/api/events/test/rooms/1/booths/en/transcription/start?participant_id=ana',
+      method: 'POST',
+      headers: { Authorization: 'Bearer refreshed-jwt' },
     }],
     'portal restart rejoin restarts transcription with current auth headers',
   )
@@ -189,6 +207,141 @@ for (let attempt = 0; attempt < 3; attempt++) {
 
   const noLang = await rejoinAfterRestart({ languageCode: '' })
   assert.equal(noLang.fetches.length, 0, 'missing languageCode skips transcription/start')
+
+  // Stale in-flight start when booth is locked before response resolves:
+  // aborts the in-flight request and sends a compensating stop if the server already processed it.
+  {
+    let resolveStart
+    const pending = await rejoinAfterRestart({
+      fetchImpl: (url) => {
+        if (url.includes('/transcription/start')) {
+          return new Promise((resolve) => { resolveStart = resolve })
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'stopped' }) })
+      },
+    })
+    assert.equal(pending.fetches.length, 1)
+    assert.equal(pending.fetches[0].aborted, false)
+
+    // Booth is locked while /transcription/start is still in flight.
+    pending.sockets[1].message({ type: 'booth:state', state: {
+      active_interpreter_id: 'ana', broadcast_unlocked: false,
+    } })
+    assert.equal(pending.fetches[0].aborted, true, 'locking booth aborts in-flight transcription/start')
+
+    // Even if the server response resolves after lock, compensating stop runs.
+    resolveStart({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(
+      pending.fetches.at(-1).url,
+      '/api/events/test/rooms/1/booths/en/transcription/stop',
+      'late 200 response on locked booth triggers compensating stop',
+    )
+  }
+
+  // Stale in-flight start when ownership moves to a new active interpreter:
+  // aborts in-flight start and must NOT stop the new interpreter's worker.
+  {
+    let resolveStart
+    const pending = await rejoinAfterRestart({
+      fetchImpl: () => new Promise((resolve) => { resolveStart = resolve }),
+    })
+    pending.sockets[1].message({ type: 'booth:state', state: {
+      active_interpreter_id: 'backup', broadcast_unlocked: true,
+    } })
+    assert.equal(pending.fetches[0].aborted, true, 'ownership change aborts in-flight transcription/start')
+    resolveStart({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(
+      pending.fetches.some((f) => f.url.includes('/transcription/stop')),
+      false,
+      'stale interpreter never sends /transcription/stop over a new active interpreter',
+    )
+  }
+
+  // Retries on 429 (respecting Retry-After), 503, and network errors; stops on permanent 401/403/409 and cap.
+  {
+    const responses = [
+      { ok: false, status: 429, headers: new Map([['Retry-After', '3']]) },
+      { ok: false, status: 503, headers: new Map() },
+      new TypeError('network down'),
+      { ok: true, status: 200, headers: new Map() },
+    ]
+    let idx = 0
+    const retried = await rejoinAfterRestart({
+      fetchImpl: async () => {
+        const next = responses[idx++]
+        if (next instanceof Error) throw next
+        return next
+      },
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(retried.fetches.length, 1)
+    assert.equal(retried.timers.size, 1)
+    const t1 = [...retried.timers.values()][0]
+    assert.equal(t1.delay, 3000, '429 Retry-After: 3 schedules 3000ms delay')
+    retried.timers.clear()
+    await t1.fn()
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(retried.fetches.length, 2)
+    const t2 = [...retried.timers.values()][0]
+    assert.equal(t2.delay, 2000, 'second retry backs off to 2000ms on 503')
+    retried.timers.clear()
+    await t2.fn()
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(retried.fetches.length, 3)
+    const t3 = [...retried.timers.values()][0]
+    assert.equal(t3.delay, 4000, 'third retry backs off to 4000ms on network error')
+    retried.timers.clear()
+    await t3.fn()
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(retried.fetches.length, 4, 'succeeds on fourth attempt')
+    assert.equal(retried.timers.size, 0, 'no retry timer left after 200 OK')
+  }
+
+  // Permanent 401/403/409 must not retry, and pending retry is canceled when booth locks.
+  {
+    for (const status of [401, 403, 409]) {
+      const perm = await rejoinAfterRestart({
+        fetchImpl: async () => ({ ok: false, status, headers: new Map() }),
+      })
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(perm.fetches.length, 1)
+      assert.equal(perm.timers.size, 0, `HTTP ${status} must not schedule a retry`)
+    }
+
+    const canceled = await rejoinAfterRestart({
+      fetchImpl: async () => ({ ok: false, status: 503, headers: new Map() }),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(canceled.timers.size, 1)
+    const pendingRetry = [...canceled.timers.values()][0]
+    canceled.sockets[1].message({ type: 'booth:state', state: {
+      active_interpreter_id: 'ana', broadcast_unlocked: false,
+    } })
+    assert.equal(canceled.timers.size, 0, 'locking booth clears pending retry timer')
+    await pendingRetry.fn()
+    assert.equal(canceled.fetches.length, 1, 'even a stray timer callback does not fetch when locked')
+  }
+
+  // Bounded retries stop after the configured maximum without looping infinitely.
+  {
+    const capped = await rejoinAfterRestart({
+      fetchImpl: async () => ({ ok: false, status: 503, headers: new Map() }),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    while (capped.timers.size > 0) {
+      const next = [...capped.timers.values()][0]
+      capped.timers.clear()
+      await next.fn()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.equal(capped.fetches.length, 5, '1 initial + 4 bounded retries = 5 total attempts')
+  }
 }
 // Muting the device itself, not the booth's Mute button, must reach the other participants (#1214).
 {
