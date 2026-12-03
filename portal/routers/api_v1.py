@@ -1140,10 +1140,11 @@ async def start_transcription(
 
     booth_id = make_booth_id(event_slug, target_room_id, language_code)
 
+    # Keep booth settings stable until the worker has been registered.
     booth = await db.scalar(
-        select(DBBooth).where(
-            DBBooth.event_id == event.id, DBBooth.room_id == target_room_id, DBBooth.language_code == language_code
-        )
+        select(DBBooth)
+        .where(DBBooth.event_id == event.id, DBBooth.room_id == target_room_id, DBBooth.language_code == language_code)
+        .with_for_update()
     )
     if booth is None:
         raise HTTPException(status_code=404, detail="Booth not found")
