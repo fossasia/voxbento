@@ -1445,8 +1445,15 @@ async def export_transcript(
         )
     )
     booth = result.scalars().first()
+    # A removed booth's transcript is kept (#1364), so it can still be exported.
     if not booth:
-        raise HTTPException(status_code=404, detail="Booth not found")
+        kept = await db.execute(
+            select(TranscriptSegment.id)
+            .where(TranscriptSegment.room_id == target_room_id, TranscriptSegment.language_code == language_code)
+            .limit(1)
+        )
+        if language_code == "floor" or kept.scalars().first() is None:
+            raise HTTPException(status_code=404, detail="Booth not found")
 
     raw_after = after if isinstance(after, datetime) else (start_time if isinstance(start_time, datetime) else None)
     raw_before = before if isinstance(before, datetime) else (end_time if isinstance(end_time, datetime) else None)

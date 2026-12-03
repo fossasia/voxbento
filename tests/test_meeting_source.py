@@ -393,6 +393,86 @@ async def test_browser_sender_takeover_releases_the_meeting_agent(env):
     assert env["room_id"] not in meeting.health
 
 
+def floor_publish(env, protocol: str, **overrides) -> dict:
+    return {
+        "action": "publish",
+        "path": env["path"],
+        "protocol": protocol,
+        "token": "",
+        "id": "3f2b8c1e-2222-4b8e-9b9e-123456789abc",
+        "ip": "172.18.0.2" if protocol == "rtsp" else "198.51.100.7",
+        **overrides,
+    }
+
+
+@pytest.mark.anyio
+async def test_encoder_ingest_keeps_meeting_agent_stopped_without_flapping(env, monkeypatch, caplog):
+    """#1045: the agent and an encoder never take turns kicking each other off the floor path."""
+    monkeypatch.setattr(settings, "mediamtx_auth_hook_secret", "")
+    caplog.set_level(logging.INFO, logger="portal.meeting_source")
+    client, agents = env["client"], env["agents"]
+    await client.post(env["url"], json={"action": "connect"})
+    agents.rooms[env["key"]]["stage"] = "in_meeting"
+    publish(env, 1024)
+    await meeting.reconcile_once()
+    env["clock"].now += 2
+    publish(env, 2048)
+    await meeting.reconcile_once()
+    assert meeting.health[env["room_id"]].state == "processing"
+
+    # While the agent owns the floor, an encoder cannot displace it with a stray WHIP publish.
+    response = await client.post("/internal/media-auth", json=floor_publish(env, "webrtc", token="guess"))
+    assert response.status_code == 401
+    assert not any("/kick/" in path for path in env["media_calls"])
+
+    # The owner switches to the encoder; the floor-bot misses the stop, so its agent lingers.
+    agents.stop_unreachable = True
+    response = await client.post(
+        f"/workspace/events/{env['event_id']}/rooms/{env['room_id']}/program-ingest", json={"action": "enable"}
+    )
+    assert response.status_code == 200, response.text
+    secret = response.json()["secret"]
+    agents.stop_unreachable = False
+    assert (
+        await client.post("/internal/media-auth", json=floor_publish(env, "webrtc", token=secret))
+    ).status_code == 204
+    env["media"][env["path"]] = {
+        "name": env["path"],
+        "ready": True,
+        "source": {"type": "webRTCSession", "id": "3f2b8c1e-2222-4b8e-9b9e-123456789abc"},
+        "tracks": ["Opus"],
+        "bytesReceived": 4096,
+    }
+    # The lingering agent's RTSP leg cannot take the floor back from the encoder.
+    assert (await client.post("/internal/media-auth", json=floor_publish(env, "rtsp"))).status_code == 401
+
+    # A desired state left over from a racing writer is dropped, never acted on.
+    async with get_session() as session:
+        (await session.get(Room, env["room_id"])).meeting_agent_enabled = True
+    env["media_calls"].clear()
+    starts = len(agents.starts)
+    for _ in range(40):
+        env["clock"].now += meeting.RECONCILE_INTERVAL_SECS
+        await meeting.reconcile_once()
+    assert len(agents.starts) == starts
+    assert "meeting_agent restart" not in caplog.text
+    room = await room_row(env["room_id"])
+    assert room.floor_source == "program_ingest" and not room.meeting_agent_enabled
+    assert env["key"] not in agents.rooms  # the lingering agent was swept, not restarted
+    assert not any("/kick/" in path for path in env["media_calls"])
+    status = (await client.get(env["url"])).json()
+    assert status["state"] == "stopped" and status["floor_source"] == "program_ingest"
+
+    # Handing the floor back to the meeting restarts the agent once, by explicit owner choice.
+    response = await client.post(env["url"], json={"action": "connect", "confirm_source_change": True})
+    assert response.status_code == 200, response.text
+    assert len(agents.starts) == starts + 1
+    assert (
+        await client.post("/internal/media-auth", json=floor_publish(env, "webrtc", token=secret))
+    ).status_code == 401
+    assert (await client.post("/internal/media-auth", json=floor_publish(env, "rtsp"))).status_code == 204
+
+
 @pytest.mark.anyio
 async def test_unreachable_agent_service_leaves_floor_unchanged(env):
     async with get_session() as session:
