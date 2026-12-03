@@ -854,8 +854,8 @@ function finishSegmentWithDelay(seg, seqId) {
   var isTranslationActive =
     Boolean(translationLangSelect.value) && mode !== "original";
 
-  if (!isTranslationActive || seg.empty) {
-    // Nothing to read or hear (no translation wanted, or an empty one): advance immediately.
+  if (!isTranslationActive || seg.empty || (ttsSyncEnabled && seg.error)) {
+    // Failed AI speech must not hold up the next sentence; its text stays in history.
     isSegmentPlaying = false;
     delete segmentStore[seqId];
     expectedSeq++;

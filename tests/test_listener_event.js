@@ -743,6 +743,77 @@ async function run() {
   await waitFor(() => timeline.length >= 2);
   assert(order() === '[31,32]', 'the feed plays its first two sentences in order, got ' + order());
   assert(gapless(), 'back to back');
+
+  console.log('\n── AI voice continues after a failed segment (#415) ──');
+
+  useFakeTimers();
+  try {
+    for (const error of ['tts_error', 'tts_timeout', 'tts_unavailable', 'pipeline_failed', null]) {
+      timeline = [];
+      choose(translationLangSelect, 'fr');
+      sendFloorSegment(1, 'failed-1', 'Failed sentence', 'Phrase indisponible.', 'text');
+      for (const stage of ['text', 'audio']) sendFloorSegment(2, 'ready-2', 'Next sentence', 'Phrase suivante.', stage);
+      assert(order() === '[]', 'ready speech waits while the preceding segment is still pending');
+
+      ttsSocket().onmessage({
+        data: bundleFrame({ seq: 1, segment_id: 'failed-1', caption: 'Failed sentence',
+          translation: error === 'pipeline_failed' ? '' : 'Phrase indisponible.', error, audio_pending: false }),
+      });
+      const outcome = error || 'no_audio';
+      assert(order() === '[2]', outcome + ': ready speech is scheduled without a caption-reading pause, got ' + order());
+      assert(historyBox.textContent.includes('Failed sentence'), outcome + ': the failed sentence keeps its caption');
+      if (error !== 'pipeline_failed') {
+        assert(historyBox.textContent.includes('Phrase indisponible.'), outcome + ': translated text remains readable');
+      }
+      const beforeLateAudio = order();
+      sendFloorSegment(1, 'failed-1', 'Failed sentence', 'Phrase indisponible.', 'audio');
+      assert(order() === beforeLateAudio, outcome + ': late audio from the failed sentence is not replayed');
+    }
+
+    timeline = [];
+    choose(translationLangSelect, 'fr');
+    for (const seq of [1, 2]) {
+      ttsSocket().onmessage({
+        data: bundleFrame({ seq, segment_id: 'unavailable-' + seq, caption: 'Unavailable ' + seq,
+          translation: 'Indisponible.', error: 'tts_unavailable', audio_pending: false }),
+      });
+    }
+    sendFloorSegment(3, 'ready-3', 'Available', 'Disponible.', 'audio');
+    assert(order() === '[3]', 'consecutive synthesis failures do not accumulate reading pauses');
+
+    timeline = [];
+    choose(translationLangSelect, 'fr');
+    sendFloorSegment(1, 'pending-1', 'Pending', 'En attente.', 'text');
+    sendFloorSegment(2, 'ready-2', 'Ready', 'Prête.', 'audio');
+    assert(order() === '[]', 'a segment still awaiting audio is not skipped');
+    sendFloorSegment(1, 'pending-1', 'Pending', 'En attente.', 'audio');
+    runTimers(30);
+    assert(order() === '[1,2]', 'pending audio that succeeds still plays in sentence order');
+    assert(gapless(), 'successful recovery keeps the scheduled audio contiguous');
+
+    // Caption-only listeners keep their reading time even when voice synthesis failed.
+    ttsToggle.checked = false;
+    ttsToggle.dispatchEvent(new Event('change'));
+    choose(translationLangSelect, 'fr');
+    ttsSocket().onmessage({
+      data: bundleFrame({ seq: 1, segment_id: 'reading-1', caption: 'Reading control first',
+        translation: 'Première phrase.', error: 'tts_error', audio_pending: false }),
+    });
+    ttsSocket().onmessage({
+      data: bundleFrame({ seq: 2, segment_id: 'reading-2', caption: 'Reading control second',
+        translation: 'Deuxième phrase.', error: null, audio_pending: false }),
+    });
+    assert(!historyBox.textContent.includes('Reading control second'), 'text-only mode holds the next caption for reading');
+    runTimers(2500);
+    assert(historyBox.textContent.includes('Reading control second'), 'text-only mode advances after the normal reading delay');
+  } finally {
+    choose(translationLangSelect, 'fr');
+    fakeTimers.clear();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    ttsToggle.checked = true;
+    ttsToggle.dispatchEvent(new Event('change'));
+  }
   window.AudioScheduler = stubScheduler;
 
   console.log('\n── Empty translations (#1184) ──');
