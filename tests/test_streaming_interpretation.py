@@ -44,6 +44,46 @@ class Socket:
         self.frames.append((json.loads(frame[5 : 5 + length]), frame[5 + length :]))
 
 
+class TerminalSocket(Socket):
+    def __init__(self):
+        super().__init__()
+        self.terminal = asyncio.Event()
+
+    async def send_bytes(self, frame):
+        await super().send_bytes(frame)
+        if self.frames[-1][0].get("audio_final"):
+            self.terminal.set()
+
+
+class StalledLegacySocket(Socket):
+    def __init__(self):
+        super().__init__()
+        self.waiting = asyncio.Event()
+        self.release = asyncio.Event()
+        self.stopped = asyncio.Event()
+
+    async def send_bytes(self, frame):
+        length = struct.unpack(">I", frame[1:5])[0]
+        header = json.loads(frame[5 : 5 + length])
+        if header.get("translation") and header.get("audio_pending"):
+            self.waiting.set()
+            try:
+                await self.release.wait()
+            finally:
+                self.stopped.set()
+        await super().send_bytes(frame)
+
+
+@pytest.fixture
+def slow_legacy(monkeypatch):
+    manager = TTSConnectionManager()
+    modern, legacy = TerminalSocket(), StalledLegacySocket()
+    manager.add(modern, 1, "fr", "floor", streaming=True)
+    manager.add(legacy, 1, "fr", "floor")
+    monkeypatch.setattr(streaming, "tts_manager", manager)
+    return modern, legacy
+
+
 @pytest.fixture
 def audience(monkeypatch):
     manager = TTSConnectionManager()
@@ -65,6 +105,162 @@ async def run_delivery(chunks, completed=None):
         caption="Hello everyone",
         completed=completed or AsyncMock(),
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("speech_fails", [False, True])
+async def test_legacy_text_stall_cannot_hold_streaming_terminal(monkeypatch, slow_legacy, speech_fails):
+    modern, legacy = slow_legacy
+    completed = AsyncMock()
+
+    async def tokens():
+        yield "Bonjour."
+
+    async def speak(room, chunks, language, on_audio):
+        async for _ in chunks:
+            pass
+        await on_audio(b"\x01\x00")
+        if speech_fails:
+            raise OSError("speech failed after partial PCM")
+        return True
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    task = asyncio.create_task(run_delivery(tokens(), completed))
+    try:
+        await asyncio.wait_for(legacy.waiting.wait(), 1)
+        completed.assert_awaited_once_with("Bonjour.")
+        await asyncio.wait_for(modern.terminal.wait(), 1)
+        assert not task.done() and not legacy.release.is_set()
+        terminal = [header for header, _ in modern.frames if header.get("audio_final")][-1]
+        assert terminal["translation"] == "Bonjour."
+        assert terminal["audio_chunk_index"] == 1
+        assert terminal["error"] == ("tts_error" if speech_fails else None)
+        legacy.release.set()
+        await asyncio.wait_for(task, 1)
+        assert [header["audio_pending"] for header, _ in legacy.frames] == [True, True, False]
+        assert legacy.frames[-1][1] == (b"" if speech_fails else b"\x01\x00")
+        assert legacy.frames[-1][0]["error"] == terminal["error"]
+    finally:
+        legacy.release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_legacy_text_still_arrives_before_speech_finishes(monkeypatch, slow_legacy):
+    modern, legacy = slow_legacy
+    legacy.release.set()
+    finish_speech = asyncio.Event()
+
+    async def tokens():
+        yield "Bonjour."
+
+    async def speak(room, chunks, language, on_audio):
+        async for _ in chunks:
+            pass
+        await finish_speech.wait()
+        await on_audio(b"\x01\x00")
+        return True
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    task = asyncio.create_task(run_delivery(tokens()))
+    try:
+        await asyncio.wait_for(legacy.stopped.wait(), 1)
+        assert legacy.frames[-1][0]["translation"] == "Bonjour."
+        assert legacy.frames[-1][0]["audio_pending"] is True
+        assert not modern.terminal.is_set() and not task.done()
+        finish_speech.set()
+        await asyncio.wait_for(task, 1)
+        assert legacy.frames[-1][0]["audio_pending"] is False
+        assert legacy.frames[-1][1] == b"\x01\x00"
+    finally:
+        finish_speech.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("after_terminal", [False, True])
+async def test_cancellation_joins_the_stalled_legacy_text_send(monkeypatch, slow_legacy, after_terminal):
+    modern, legacy = slow_legacy
+    finish_speech = asyncio.Event()
+    terminal_sent = asyncio.Event()
+    broadcast = streaming.tts_manager.broadcast_bundle
+
+    async def send(*args, **kwargs):
+        await broadcast(*args, **kwargs)
+        if kwargs.get("audio_final"):
+            terminal_sent.set()
+
+    monkeypatch.setattr(streaming.tts_manager, "broadcast_bundle", send)
+    if after_terminal:
+        finish_speech.set()
+
+    async def tokens():
+        yield "Bonjour."
+
+    async def speak(room, chunks, language, on_audio):
+        async for _ in chunks:
+            pass
+        await finish_speech.wait()
+        await on_audio(b"\x01\x00")
+        return True
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    task = asyncio.create_task(run_delivery(tokens()))
+    try:
+        await asyncio.wait_for(legacy.waiting.wait(), 1)
+        if after_terminal:
+            await asyncio.wait_for(terminal_sent.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert legacy.stopped.is_set(), "the owned legacy send must be joined on cancellation"
+        assert legacy.frames[-1][0]["audio_pending"] is False
+        assert modern.terminal.is_set()
+    finally:
+        finish_speech.set()
+        legacy.release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_cancellation_during_streaming_terminal_joins_legacy_send(monkeypatch, slow_legacy):
+    modern, legacy = slow_legacy
+    terminal_sending = asyncio.Event()
+    send = modern.send_bytes
+
+    async def hold_terminal(frame):
+        length = struct.unpack(">I", frame[1:5])[0]
+        if json.loads(frame[5 : 5 + length]).get("audio_final"):
+            terminal_sending.set()
+            await asyncio.Event().wait()
+        await send(frame)
+
+    async def tokens():
+        yield "Bonjour."
+
+    async def speak(room, chunks, language, on_audio):
+        async for _ in chunks:
+            pass
+        await on_audio(b"\x01\x00")
+        return True
+
+    monkeypatch.setattr(modern, "send_bytes", hold_terminal)
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    task = asyncio.create_task(run_delivery(tokens()))
+    try:
+        await asyncio.wait_for(legacy.waiting.wait(), 1)
+        await asyncio.wait_for(terminal_sending.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert legacy.stopped.is_set()
+    finally:
+        legacy.release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.anyio

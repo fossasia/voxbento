@@ -49,6 +49,7 @@ async def deliver_stream(
     error: str | None = None
     drained = False
     production_completed = False
+    legacy_text_task: asyncio.Task[None] | None = None
     text_ready = asyncio.Event()
 
     async def send(audio: bytes = b"", *, final: bool = False) -> None:
@@ -84,7 +85,7 @@ async def deliver_stream(
         audio_index += 1
 
     async def produce() -> None:
-        nonlocal production_completed, pending_text, text_length, text_finished
+        nonlocal production_completed, pending_text, text_length, text_finished, legacy_text_task
         try:
             async with aclosing(chunks):
                 async for delta in chunks:
@@ -109,18 +110,22 @@ async def deliver_stream(
             announce_changed.set()
         await completed("".join(parts).strip())
         production_completed = True
-        await tts_manager.broadcast_bundle(
-            room_id,
-            language_code,
-            booth_id,
-            b"",
-            segment_id,
-            seq,
-            caption,
-            "".join(parts).strip(),
-            None,
-            audio_pending=True,
-            streaming_only=False,
+        # Join this owned send after streaming finality, preserving early legacy
+        # captions without letting a slow legacy socket hold the main task group.
+        legacy_text_task = asyncio.create_task(
+            tts_manager.broadcast_bundle(
+                room_id,
+                language_code,
+                booth_id,
+                b"",
+                segment_id,
+                seq,
+                caption,
+                "".join(parts).strip(),
+                None,
+                audio_pending=True,
+                streaming_only=False,
+            )
         )
 
     async def announce() -> None:
@@ -208,20 +213,32 @@ async def deliver_stream(
         # Cancellation must stop both producers and still terminate any chunks
         # already sent. Re-raise so the scheduler retains its normal failure policy.
         error = "pipeline_failed"
+        if legacy_text_task is not None:
+            legacy_text_task.cancel()
         raise
     finally:
         # A cancellation raised inside TaskGroup has already joined its children.
-        await send(final=True)
-        await tts_manager.broadcast_bundle(
-            room_id,
-            language_code,
-            booth_id,
-            bytes(legacy_audio) if error is None else b"",
-            segment_id,
-            seq,
-            caption,
-            "".join(parts).strip(),
-            error,
-            audio_pending=False,
-            streaming_only=False,
-        )
+        try:
+            await send(final=True)
+            try:
+                if legacy_text_task is not None and not legacy_text_task.cancelled():
+                    await legacy_text_task
+            finally:
+                await tts_manager.broadcast_bundle(
+                    room_id,
+                    language_code,
+                    booth_id,
+                    bytes(legacy_audio) if error is None else b"",
+                    segment_id,
+                    seq,
+                    caption,
+                    "".join(parts).strip(),
+                    error,
+                    audio_pending=False,
+                    streaming_only=False,
+                )
+        finally:
+            if legacy_text_task is not None:
+                if not legacy_text_task.done():
+                    legacy_text_task.cancel()
+                await asyncio.gather(legacy_text_task, return_exceptions=True)

@@ -113,6 +113,9 @@ bundle. Their fallback audio is bounded to 8 MiB per segment. New clients do not
 receive that atomic bundle as well. Existing subscription authorization and
 revocation checks apply to both formats. The five-second send deadline applies
 only to streaming frames, preserving legacy delivery on slower connections.
+The legacy text-ready send runs independently of the main streaming task group.
+It is joined after the streaming terminal marker and before the final legacy
+bundle, keeping legacy frame order without delaying streaming finality on that send.
 
 Incremental translation output is capped at 16,384 characters. An already
 completed result above that limit uses atomic delivery so its stored translation
