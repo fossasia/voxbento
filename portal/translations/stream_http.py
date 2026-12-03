@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 
 import httpx
@@ -12,20 +13,41 @@ from portal.translations.engine import TranslationEngineError
 MAX_EVENT_CHARS = 65536
 
 
+async def bounded_sse_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """Bound the physical event, including fields, before a line parser can buffer it."""
+    pending = ""
+    size = 0
+    async for chunk in response.aiter_text():
+        # Do not set HTTPX's chunk_size: that would hold small live events until
+        # enough network bytes arrive. Slice each already available chunk instead.
+        for offset in range(0, len(chunk), 4096):
+            pending += chunk[offset : offset + 4096]
+            while match := re.search(r"\r\n|\r|\n", pending):
+                if match.group() == "\r" and match.end() == len(pending):
+                    break  # A CRLF delimiter may straddle network reads.
+                line, pending = pending[: match.start()], pending[match.end() :]
+                size += match.end()
+                if size > MAX_EVENT_CHARS:
+                    raise TranslationEngineError("Translation stream event exceeds its limit")
+                yield line
+                if not line:
+                    size = 0
+            if size + len(pending) > MAX_EVENT_CHARS:
+                raise TranslationEngineError("Translation stream event exceeds its limit")
+    if pending:
+        yield pending.removesuffix("\r")
+
+
 async def sse_events(response: httpx.Response) -> AsyncIterator[dict]:
     """Parse complete SSE data events, including comments and multiline data fields."""
     data: list[str] = []
-    size = 0
-    async for line in response.aiter_lines():
+    async for line in bounded_sse_lines(response):
         if line.startswith("data:"):
             value = line[5:].removeprefix(" ")
-            size += len(value)
-            if size > MAX_EVENT_CHARS:
-                raise TranslationEngineError("Translation stream event exceeds its limit")
             data.append(value)
         elif not line and data:
             raw = "\n".join(data)
-            data, size = [], 0
+            data = []
             if raw == "[DONE]":
                 return
             try:

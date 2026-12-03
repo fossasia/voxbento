@@ -130,7 +130,7 @@ class DeepgramProvider(TranscriptionProvider):
             consecutive_errors = 0
             while process.returncode is None:
                 if aggregator.streaming:
-                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
+                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False, confirmed_only=True)
                 try:
                     async with websockets.connect(url, additional_headers=headers) as ws:
                         consecutive_errors = 0
@@ -190,7 +190,7 @@ class DeepgramProvider(TranscriptionProvider):
                                 except websockets.exceptions.WebSocketException as e:
                                     logger.warning("[%s] Deepgram receiver error at end of stream: %s", booth_id, e)
                                 # Whatever was still being said when the audio ended.
-                                await aggregator.handle_clear(booth_id)
+                                await aggregator.handle_clear(booth_id, confirmed_only=True)
                                 for task in pending:
                                     task.cancel()
                                 return  # Clean exit
@@ -222,6 +222,6 @@ class DeepgramProvider(TranscriptionProvider):
 
             # The stream ended without a clean end of audio (connection given up, ffmpeg gone): publish
             # the settled words still waiting for the end of their sentence, so they are not lost.
-            await aggregator.handle_clear(booth_id)
+            await aggregator.handle_clear(booth_id, confirmed_only=True)
         finally:
             await aggregator.close()

@@ -913,6 +913,8 @@ async function run() {
   assert(order() === '[1]', 'a delayed initial text frame does not reset an active PCM stream');
   streamFrame(2, 0, false, true);
   streamFrame(2, 1, true);
+  streamFrame(2, 0, false, true);
+  streamFrame(2, 1, false);
   assert(order() === '[1]', 'a completed successor waits for the active speech stream');
   streamFrame(1, 0, false, true);
   assert(order() === '[1]', 'a duplicate audio chunk does not repeat speech');
@@ -937,7 +939,41 @@ async function run() {
   assert(historyBox.textContent.includes('Completed translation after failed speech'), 'translation can finish after its failed voice was skipped');
   assert(order() === '[1,1,2,3,4]', 'a completed caption update never replays failed speech');
 
+  for (const missing of ['first', 'last']) {
+    timeline = [];
+    choose(translationLangSelect, 'fr');
+    streamFrame(1, missing === 'first' ? 1 : 0, false, true);
+    streamFrame(2, 0, false, true);
+    streamFrame(2, 1, true);
+    streamFrame(1, 2, true);
+    await waitFor(() => timeline.some(item => item.seq === 2));
+    assert(order() === (missing === 'first' ? '[2]' : '[1,2]'), 'missing ' + missing + ' PCM recovers without playing incomplete speech as success');
+    assert(historyBox.textContent.includes('Source 1'), 'a missing PCM frame keeps the source caption');
+  }
+
   timeline = [];
+  choose(translationLangSelect, 'fr');
+  streamFrame(1, 0, false, true);
+  streamFrame(2, 1, false, true);
+  streamFrame(2, 2, false, true);
+  streamFrame(2, 3, true);
+  streamFrame(3, 0, false, true);
+  streamFrame(3, 1, true);
+  streamFrame(1, 1, true);
+  await waitFor(() => timeline.length >= 2);
+  assert(order() === '[1,3]', 'later PCM and a final marker cannot clear an earlier missing-chunk failure');
+
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  ttsSocket().onmessage({data: ttsFrame({seq: 1, caption: 'Empty streamed translation',
+    translation: '', error: null, audio_pending: false, audio_chunk_index: 0, audio_final: true}, false)});
+  streamFrame(2, 0, false, true);
+  streamFrame(2, 1, true);
+  await waitFor(() => timeline.length >= 1);
+  assert(order() === '[2]', 'an empty successful stream advances without a generic no-audio reading pause');
+
+  timeline = [];
+  choose(translationLangSelect, 'fr');
   streamFrame(5, 0, false, true);
   const oldStreamSocket = ttsSocket();
   choose(translationLangSelect, 'fr');

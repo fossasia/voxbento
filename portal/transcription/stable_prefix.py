@@ -113,6 +113,8 @@ class StablePrefixBuffer:
         self.text = ""
         self.units: tuple[str, ...] = ()
         self.committed = 0
+        self._spoken_hypothesis: tuple[str, ...] = ()
+        self._spoken_boundary = 0
         self.stable_end = 0
         self.pending_since: float | None = None
         self.revisions = 0
@@ -124,6 +126,10 @@ class StablePrefixBuffer:
 
     @property
     def remaining(self) -> str:
+        if self.overflow:
+            return ""
+        if self.committed == 0:
+            return self.text
         matches = list(recognition_units(self.text))
         if self.committed >= len(matches):
             return ""
@@ -142,7 +148,7 @@ class StablePrefixBuffer:
             self.overflow = True
             self.stable_end = self.committed
             return
-        boundary = revised_boundary(self.units, units, self.committed)
+        boundary = revised_boundary(self._spoken_hypothesis, units, self._spoken_boundary)
         if self.units[: self.committed] != units[:boundary]:
             self.revisions += 1
         common = 0
@@ -164,20 +170,28 @@ class StablePrefixBuffer:
             return None
         matches = list(recognition_units(self.text))
         end_word = self.committed + min(self.available, self.maximum)
-        start = matches[self.committed].start()
+        start = matches[self.committed].start() if self.committed else 0
         end = matches[end_word].start() if end_word < len(matches) else len(self.text)
         result = SourceCommit(self.text[start:end].strip(), self.text[end:].strip())
         self.committed = end_word
+        # Keep the last spoken alignment through temporary recognition retractions.
+        # Mapping only from the latest hypothesis can forget a spoken suffix.
+        self._spoken_hypothesis = self.units
+        self._spoken_boundary = end_word
         if not self.available:
             self.pending_since = None
         return result
 
     def finish(self, text: str | None = None) -> str:
         """Return the unspoken tail; the caller discards this buffer after finalization."""
+        if text is None and self.overflow:
+            return ""
         final = self.text if text is None else unicodedata.normalize("NFC", text.strip())
         matches = list(recognition_units(final))
         units = tuple(unicodedata.normalize("NFC", match.group()).casefold() for match in matches)
-        boundary = revised_boundary(self.units, units, self.committed)
+        boundary = revised_boundary(self._spoken_hypothesis, units, self._spoken_boundary)
+        if boundary == 0:
+            return final
         if boundary >= len(matches):
             return ""
         return final[matches[boundary].start() :].strip()

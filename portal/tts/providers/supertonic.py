@@ -5,6 +5,7 @@ import logging
 import re
 import threading
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 import numpy as np
@@ -101,8 +102,6 @@ class SupertonicTTSProvider(TTSProvider):
                 if cls._tts is None:
                     from supertonic import TTS
 
-                    from portal.config import settings
-
                     threads = settings.supertonic_intra_op_threads or None
                     logger.info("[TTS] Initialising Supertonic engine (first use; may download model)...")
                     cls._tts = TTS(auto_download=True, intra_op_num_threads=threads)
@@ -131,11 +130,14 @@ class SupertonicTTSProvider(TTSProvider):
         resolved_voice = self._resolve_voice(voice, language_code)
 
         if settings.streaming_interpretation_enabled:
-            async for phrase in spoken_phrases(text_chunks):
-                audio = await asyncio.to_thread(self._synthesize_sync, phrase.strip(), language_code, resolved_voice)
-                if not audio:
-                    raise RuntimeError("Supertonic returned no speech for a phrase")
-                await on_audio(audio)
+            async with aclosing(spoken_phrases(text_chunks)) as phrases:
+                async for phrase in phrases:
+                    audio = await asyncio.to_thread(
+                        self._synthesize_sync, phrase.strip(), language_code, resolved_voice
+                    )
+                    if not audio:
+                        raise RuntimeError("Supertonic returned no speech for a phrase")
+                    await on_audio(audio)
             return
 
         async def synth_and_broadcast(sentence: str) -> None:
@@ -171,8 +173,6 @@ class SupertonicTTSProvider(TTSProvider):
 
         primary_lang = language_code.split("-")[0].lower()
         lang_tag = primary_lang if primary_lang in SUPERTONIC_SUPPORTED_LANGS else "na"
-
-        from portal.config import settings
 
         # ONNX session and the shared style cache are not thread-safe; serialise
         # cache population and inference under one lock.

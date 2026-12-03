@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 
 from portal import youtube_captions
@@ -24,6 +25,7 @@ from portal.translations.providers.openai import OpenAIProvider
 from portal.translations.registry import get_translation_model
 from portal.translations.rolling_context import SourceWindow, source_window
 from portal.translations.scheduler import StaleTranslationJob, TranslationJob, TranslationScheduler
+from portal.translations.streaming import MAX_TRANSLATION_CHARS, deliver_stream
 from portal.translations.vocabulary import VocabularyEntryInput, resolve_vocabulary_entries
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,22 @@ VOCABULARY_LOOKUP_TIMEOUT = 2.0
 BATCH_DELIVERY_TIMEOUT = 5.0
 
 openai_provider = OpenAIProvider()
+
+
+async def inference_deltas(chunks: AsyncGenerator[str, None], timeout: float) -> AsyncGenerator[str, None]:
+    """Charge only inference reads to its deadline, never downstream backpressure."""
+    remaining = timeout
+    loop = asyncio.get_running_loop()
+    async with aclosing(chunks):
+        while True:
+            started = loop.time()
+            try:
+                async with asyncio.timeout(remaining):
+                    delta = await anext(chunks)
+            except StopAsyncIteration:
+                return
+            remaining -= loop.time() - started
+            yield delta
 
 
 def _api_concurrency() -> int:
@@ -630,8 +648,6 @@ class TranslationWorker:
                 and engine is not None
                 and engine.kind in (EngineKind.LLM_API, EngineKind.OPENAI_COMPATIBLE_LLM)
             ):
-                from portal.translations.streaming import deliver_stream
-
                 speech_required = True
 
                 async def deltas() -> AsyncGenerator[str, None]:
@@ -645,21 +661,26 @@ class TranslationWorker:
                         timeout = _inference_timeout(provider, model)
                         if timeout is None:
                             return
-                        async with asyncio.timeout(timeout):
-                            async for delta in engine.translate_stream(
-                                Language(source_lang_code or "", source_lang_name),
-                                Language(lang_code, lang_name),
-                                text,
-                                TranslationContext(
-                                    previous_source=(source_window.get() or SourceWindow()).previous,
-                                    source_lookahead=(source_window.get() or SourceWindow()).lookahead,
-                                    persona=room.floor_ai_interpreter_persona,
-                                    style=room.floor_ai_interpretation_style,
-                                    vocabulary={lang_code: vocabulary_entries} if vocabulary_entries else {},
+                        async with aclosing(
+                            inference_deltas(
+                                engine.translate_stream(
+                                    Language(source_lang_code or "", source_lang_name),
+                                    Language(lang_code, lang_name),
+                                    text,
+                                    TranslationContext(
+                                        previous_source=(source_window.get() or SourceWindow()).previous,
+                                        source_lookahead=(source_window.get() or SourceWindow()).lookahead,
+                                        persona=room.floor_ai_interpreter_persona,
+                                        style=room.floor_ai_interpretation_style,
+                                        vocabulary={lang_code: vocabulary_entries} if vocabulary_entries else {},
+                                    ),
+                                    model=model,
+                                    api_key=api_key,
                                 ),
-                                model=model,
-                                api_key=api_key,
-                            ):
+                                timeout,
+                            )
+                        ) as stream:
+                            async for delta in stream:
                                 yield delta
 
                 async def completed(translation: str) -> None:
@@ -782,8 +803,11 @@ class TranslationWorker:
             delivered()
             return
 
-        if settings.streaming_interpretation_enabled and synthesize_audio:
-            from portal.translations.streaming import deliver_stream
+        if (
+            settings.streaming_interpretation_enabled
+            and synthesize_audio
+            and len(translated_text) <= MAX_TRANSLATION_CHARS
+        ):
 
             async def one_result() -> AsyncGenerator[str, None]:
                 yield translated_text

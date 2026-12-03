@@ -37,13 +37,14 @@ async def deliver_stream(
     Old tabs receive one atomic audio bundle; clients that advertised streaming
     receive numbered PCM chunks and an explicit terminal marker instead.
     """
-    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
     parts: list[str] = []
     legacy_audio = bytearray()
     leftover = b""
     audio_index = 0
     error: str | None = None
     drained = False
+    production_completed = False
     text_ready = asyncio.Event()
 
     async def send(audio: bytes = b"", *, final: bool = False) -> None:
@@ -79,43 +80,52 @@ async def deliver_stream(
         audio_index += 1
 
     async def produce() -> None:
+        nonlocal production_completed
         length = 0
         published_length = 0
-        async with aclosing(chunks):
-            async for delta in chunks:
-                if not isinstance(delta, str):
-                    raise TranslationEngineError("Translation delta must be text")
-                length += len(delta)
-                if length > MAX_TRANSLATION_CHARS:
-                    raise TranslationEngineError("Translation exceeds the segment limit")
-                parts.append(delta)
-                await queue.put(delta)
-                text_ready.set()
-                if error is None and (published_length == 0 or length - published_length >= 32):
-                    await send()
-                    published_length = length
-        await queue.put(None)
-        text_ready.set()
-        await completed("".join(parts).strip())
-        await tts_manager.broadcast_bundle(
-            room_id,
-            language_code,
-            booth_id,
-            b"",
-            segment_id,
-            seq,
-            caption,
-            "".join(parts).strip(),
-            None,
-            audio_pending=True,
-            streaming_only=False,
-        )
+        try:
+            async with aclosing(chunks):
+                async for delta in chunks:
+                    if not isinstance(delta, str):
+                        raise TranslationEngineError("Translation delta must be text")
+                    length += len(delta)
+                    if length > MAX_TRANSLATION_CHARS:
+                        raise TranslationEngineError("Translation exceeds the segment limit")
+                    parts.append(delta)
+                    await queue.put(delta)
+                    text_ready.set()
+                    if error is None and (published_length == 0 or length - published_length >= 32):
+                        await send()
+                        published_length = length
+            queue.shutdown()
+            text_ready.set()
+            await completed("".join(parts).strip())
+            production_completed = True
+            await tts_manager.broadcast_bundle(
+                room_id,
+                language_code,
+                booth_id,
+                b"",
+                segment_id,
+                seq,
+                caption,
+                "".join(parts).strip(),
+                None,
+                audio_pending=True,
+                streaming_only=False,
+            )
+        finally:
+            # Unlike a single sentinel, shutdown wakes every current/future reader
+            # after the queued text drains, including recovery after cancellation.
+            queue.shutdown()
+            text_ready.set()
 
     async def text() -> AsyncIterator[str]:
         nonlocal drained
         while True:
-            delta = await queue.get()
-            if delta is None:
+            try:
+                delta = await queue.get()
+            except asyncio.QueueShutDown:
                 drained = True
                 return
             yield delta
@@ -124,6 +134,8 @@ async def deliver_stream(
         nonlocal error
         try:
             await text_ready.wait()
+            if not parts:
+                return
             async with asyncio.timeout(SPEECH_TIMEOUT_SECONDS):
                 if speech_required is None or speech_required():
                     available = await synthesize_stream(room_id, text(), language_code, on_audio)
@@ -142,17 +154,19 @@ async def deliver_stream(
             await send(final=True)
         # A provider can return before consuming all text (missing voice, refused
         # model, closed socket). Drain it so inference cannot deadlock on a full queue.
-        while not drained:
-            if await queue.get() is None:
-                break
+        async for _ in text():
+            pass
 
-    await tts_manager.broadcast_bundle(
-        room_id, language_code, booth_id, b"", segment_id, seq, caption, "", None, audio_pending=True
-    )
     try:
+        await tts_manager.broadcast_bundle(
+            room_id, language_code, booth_id, b"", segment_id, seq, caption, "", None, audio_pending=True
+        )
         async with asyncio.TaskGroup() as group:
             group.create_task(produce())
             group.create_task(consume())
+        if not production_completed:
+            error = "pipeline_failed"
+            raise TranslationEngineError("Translation producer stopped before completion")
         if leftover:
             error = "tts_error"
         if (

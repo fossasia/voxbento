@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 
 import httpx
 
@@ -49,8 +50,9 @@ class ElevenLabsTTSProvider(TTSProvider):
         on_audio: AudioCallback,
     ) -> None:
         if settings.streaming_interpretation_enabled:
-            async for phrase in spoken_phrases(text_chunks):
-                await self._speak_phrase(phrase.strip(), language_code, on_audio)
+            async with aclosing(spoken_phrases(text_chunks)) as phrases:
+                async for phrase in phrases:
+                    await self._speak_phrase(phrase.strip(), language_code, on_audio)
             return
         text = "".join([chunk async for chunk in text_chunks]).strip()
         if not text:
@@ -109,6 +111,8 @@ class ElevenLabsTTSProvider(TTSProvider):
                     if usable:
                         emitted = True
                         await on_audio(data[:usable])
+                if leftover and settings.streaming_interpretation_enabled:
+                    raise RuntimeError("ElevenLabs response ended inside a PCM sample")
         except httpx.HTTPStatusError as e:
             if settings.streaming_interpretation_enabled:
                 raise

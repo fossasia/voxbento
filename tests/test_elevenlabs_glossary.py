@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -12,9 +13,12 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
+from portal.config import settings
 from portal.database import configure, dispose, get_session, init_db
 from portal.live_demo import AudioPipe
 from portal.models import AIVocabularyEntry, Event, Room
+from portal.transcription import aggregator as aggregator_module
+from portal.transcription.aggregator import CaptionAggregator
 from portal.transcription.providers import elevenlabs as stt
 from portal.transcription.providers.base import ProviderConfig
 from portal.translations.vocabulary import speech_keyterms
@@ -161,6 +165,44 @@ async def _run(monkeypatch, sockets, config: ProviderConfig | None = None, room_
         2,
     )
     return urls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("commit_fails", [False, True])
+async def test_eof_clears_unconfirmed_preview_after_joining_receiver(monkeypatch, commit_fails):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+    aggregator = CaptionAggregator(AsyncMock(), room_id=1)
+    aggregator.partial_timing = AsyncMock(return_value={})
+    aggregator._allocate_floor_sequence = AsyncMock(return_value=(1, None))
+    aggregator.publish_final = AsyncMock()
+    await aggregator.handle_chunk("booth", "Settled words")
+    aggregator._allocate_booth_sequence = AsyncMock(return_value=(1, None))
+    monkeypatch.setattr(aggregator_module, "CaptionAggregator", lambda *args, **kwargs: aggregator)
+    monkeypatch.setattr(stt, "load_keyterms", AsyncMock(return_value=[]))
+    received, stopped = asyncio.Event(), asyncio.Event()
+
+    class Socket(_Socket):
+        async def send(self, raw):
+            await super().send(raw)
+            if json.loads(raw).get("commit"):
+                await received.wait()
+                if commit_fails:
+                    raise OSError("EOF commit failed")
+
+        async def __anext__(self):
+            if not received.is_set():
+                received.set()
+                return json.dumps({"message_type": "partial_transcript", "text": "Unconfirmed words"})
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+    socket = Socket(STARTED)
+    await _run(monkeypatch, [socket])
+    assert stopped.is_set()
+    assert [call.args[1] for call in aggregator.publish_final.await_args_list] == ["Settled words"]
+    assert aggregator.broadcast_callback.await_args.args[1]["status"] == "clear"
 
 
 def _room_terms(monkeypatch, terms: list[str]) -> list[int | None]:

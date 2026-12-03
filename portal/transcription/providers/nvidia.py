@@ -2,10 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import queue
+import threading
 
+from portal.config import settings
+from portal.transcription.aggregator import CaptionAggregator
 from portal.transcription.providers.base import BoothTranscriptionState, ProviderConfig, TranscriptionProvider
 
 logger = logging.getLogger(__name__)
+
+
+async def finish_audio(audio: queue.Queue[bytes | None], worker: asyncio.Future) -> None:
+    """Enqueue EOF in order without blocking caption callbacks on the event loop."""
+    while not worker.done():
+        try:
+            audio.put_nowait(None)
+            break
+        except queue.Full:
+            await asyncio.wait({worker}, timeout=0.01)
+    await asyncio.shield(worker)
 
 
 class NVIDIAProvider(TranscriptionProvider):
@@ -34,17 +49,12 @@ class NVIDIAProvider(TranscriptionProvider):
         except ImportError:
             raise RuntimeError("nvidia-riva-client is not installed. Please install the [nvidia] extra.")
 
-        import queue
-        import threading
-
         api_key = config.get_key()
         if not api_key:
             logger.error("NVIDIA API key missing")
             return
 
         riva_lang = "en-US" if language_code == "en" else language_code
-
-        from portal.config import settings
 
         function_id = settings.nvidia_function_id
         if not function_id:
@@ -66,8 +76,6 @@ class NVIDIAProvider(TranscriptionProvider):
             max_alternatives=1,
             enable_automatic_punctuation=True,
         )
-
-        from portal.transcription.aggregator import CaptionAggregator
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
         try:
@@ -113,12 +121,20 @@ class NVIDIAProvider(TranscriptionProvider):
                                         delivered = asyncio.run_coroutine_threadsafe(
                                             aggregator.handle_final(booth_id, transcript), loop
                                         )
-                                        delivered.result(timeout=30)
+                                        try:
+                                            delivered.result(timeout=30)
+                                        except TimeoutError:
+                                            delivered.cancel()
+                                            raise
                                     else:
                                         delivered = asyncio.run_coroutine_threadsafe(
                                             aggregator.handle_partial(booth_id, transcript), loop
                                         )
-                                        delivered.result(timeout=30)
+                                        try:
+                                            delivered.result(timeout=30)
+                                        except TimeoutError:
+                                            delivered.cancel()
+                                            raise
                         except Exception as e:
                             logger.error(f"[{booth_id}] NVIDIA streaming error: {e}")
 
@@ -131,13 +147,11 @@ class NVIDIAProvider(TranscriptionProvider):
                                 chunk = await process.stdout.read(4096)
                             except Exception as e:
                                 logger.error(f"[{booth_id}] Error reading stdout: {e}")
-                                q.put(None)
-                                await thread_task
+                                await finish_audio(q, thread_task)
                                 return
 
                             if not chunk:
-                                q.put(None)
-                                await thread_task
+                                await finish_audio(q, thread_task)
                                 return  # EOF, cleanly exit
 
                             try:

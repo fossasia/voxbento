@@ -67,15 +67,14 @@ class ReasoningFilter:
         output = []
         while self.pending:
             marker = "</think>" if self.thinking else "<think>"
-            lower = self.pending.lower()
-            at = lower.find(marker)
-            if at >= 0:
+            match = re.search(re.escape(marker), self.pending, re.IGNORECASE)
+            if match is not None:
                 if not self.thinking:
-                    output.append(self.pending[:at])
-                self.pending = self.pending[at + len(marker) :]
+                    output.append(self.pending[: match.start()])
+                self.pending = self.pending[match.end() :]
                 self.thinking = not self.thinking
                 continue
-            held = max((n for n in range(1, len(marker)) if lower.endswith(marker[:n])), default=0)
+            held = max((n for n in range(1, len(marker)) if self.pending[-n:].lower() == marker[:n]), default=0)
             complete = self.pending[:-held] if held else self.pending
             self.pending = self.pending[-held:] if held else ""
             if not self.thinking:
@@ -87,8 +86,6 @@ class ReasoningFilter:
         if self.thinking:
             raise TranslationEngineError("Translation stopped inside a reasoning block")
         tail, self.pending = self.pending, ""
-        if tail and "<think>".startswith(tail.lower()):
-            raise TranslationEngineError("Translation stopped inside a reasoning tag")
         return tail
 
 

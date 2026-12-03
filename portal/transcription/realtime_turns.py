@@ -37,7 +37,7 @@ class RealtimeTurns:
 
     async def feed(self, data: dict) -> None:
         kind = data.get("type", "")
-        if kind not in {
+        if not isinstance(kind, str) or kind not in {
             "input_audio_buffer.committed",
             "conversation.item.input_audio_transcription.delta",
             "conversation.item.input_audio_transcription.completed",

@@ -138,7 +138,7 @@ class ElevenLabsProvider(TranscriptionProvider):
             consecutive_errors = 0
             while process.returncode is None:
                 if aggregator.streaming:
-                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
+                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False, confirmed_only=True)
                 try:
                     import base64
 
@@ -214,29 +214,33 @@ class ElevenLabsProvider(TranscriptionProvider):
                         sender_task = asyncio.create_task(sender())
                         receiver_task = asyncio.create_task(receiver())
 
+                        eof = False
                         try:
                             done, _ = await asyncio.wait(
                                 [sender_task, receiver_task], return_when=asyncio.FIRST_COMPLETED
                             )
                             if sender_task in done and sender_task.result() == "EOF":
+                                eof = True
                                 # Commit does not close the socket. Keep receiving delayed finals
                                 # for a bounded interval, including replies to earlier VAD commits.
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "message_type": "input_audio_chunk",
-                                            "audio_base_64": "",
-                                            "commit": True,
-                                            "sample_rate": 16000,
-                                        }
+                                try:
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "message_type": "input_audio_chunk",
+                                                "audio_base_64": "",
+                                                "commit": True,
+                                                "sample_rate": 16000,
+                                            }
+                                        )
                                     )
-                                )
+                                except (OSError, websockets.exceptions.WebSocketException):
+                                    logger.warning("[%s] ElevenLabs EOF commit failed; clearing its preview", booth_id)
+                                    return
                                 try:
                                     await asyncio.wait_for(receiver_task, FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
                                 except TimeoutError:
                                     logger.debug("[%s] Final transcript drain finished", booth_id)
-                                if aggregator.streaming:
-                                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
                                 return
                             if receiver_task in done:
                                 receiver_task.result()
@@ -246,6 +250,8 @@ class ElevenLabsProvider(TranscriptionProvider):
                                 if not task.done():
                                     task.cancel()
                             await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+                            if eof and aggregator.streaming:
+                                await aggregator.handle_clear(booth_id, broadcast_if_empty=False, confirmed_only=True)
 
                 except Exception as e:
                     if keyterms and isinstance(e, InvalidStatus) and e.response.status_code == 400:

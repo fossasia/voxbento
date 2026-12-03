@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from portal.config import settings
-from portal.transcription.aggregator import CaptionAggregator
+from portal.transcription import aggregator as aggregator_module
+from portal.transcription.aggregator import CaptionAggregator, booth_caption_lock, floor_caption_lock
 from portal.transcription.realtime_turns import RealtimeTurns
 from portal.transcription.stable_prefix import MAX_HYPOTHESIS_CHARS, StablePrefixBuffer
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngineError
@@ -35,6 +37,57 @@ def test_stable_prefix_waits_for_agreement_and_keeps_lookahead():
     assert commit.text == "We are testing live translation"
     assert commit.lookahead == "today together"
     assert buffer.finish("We are testing live translation today together.") == "today together."
+
+
+def test_restored_hypothesis_does_not_repeat_an_already_spoken_prefix():
+    buffer = StablePrefixBuffer(minimum=2, holdback=1)
+    buffer.observe("Send it to Paris today", 0)
+    buffer.observe("Send it to Paris today please", 0.1)
+    assert buffer.pop().text == "Send it to Paris today"
+    buffer.observe("Send it", 0.2)
+    buffer.observe("Send it to Paris today please", 0.3)
+    assert buffer.pop(force=True) is None
+    assert buffer.finish("Send it to Paris today please.") == "please."
+
+
+@pytest.mark.parametrize("text", ["€50 today", "$50 today", '"Hello today"'])
+def test_uncommitted_source_preserves_leading_symbols(text):
+    buffer = StablePrefixBuffer(minimum=1, holdback=0)
+    buffer.observe(text, 0)
+    assert buffer.remaining == text
+    assert buffer.finish(text) == text
+    buffer.observe(text, 0.1)
+    assert buffer.pop().text == text
+
+
+def test_overflow_does_not_finalize_a_retracted_hypothesis():
+    buffer = StablePrefixBuffer()
+    buffer.observe("Send it to Paris", 0)
+    buffer.observe("x" * (MAX_HYPOTHESIS_CHARS + 1), 0.1)
+    assert buffer.finish() == ""
+    assert buffer.finish("Send it to London.") == "Send it to London."
+
+
+@pytest.mark.parametrize("split", [1, 7, 100])
+def test_reasoning_filter_uses_original_unicode_offsets(split):
+    text = "<THINK>İ</ThInK>Bonjour"
+    filter_ = ReasoningFilter()
+    assert (
+        "".join(filter_.push(text[i : i + split]) for i in range(0, len(text), split)) + filter_.finish() == "Bonjour"
+    )
+
+
+def test_reasoning_filter_preserves_a_literal_trailing_less_than_sign():
+    filter_ = ReasoningFilter()
+    assert filter_.push("x <") + filter_.finish() == "x <"
+
+
+@pytest.mark.anyio
+async def test_realtime_turns_ignore_non_string_event_types(aggregate):
+    turns = RealtimeTurns(aggregate, "room-1-floor")
+    for kind in ([], {}, None, 7):
+        await turns.feed({"type": kind})
+    assert not turns.turns
 
 
 @pytest.mark.parametrize(
@@ -133,6 +186,77 @@ async def test_close_cancels_deadlines_and_late_callbacks(aggregate, monkeypatch
     assert timers and all(task.done() for task in timers)
     assert not aggregate._stream_timers
     assert not aggregate.publish_final.await_count
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("booth", ["room-1-floor", "room-1-en"])
+async def test_close_joins_finals_waiting_for_a_shared_sequence_lock(aggregate, booth):
+    lock = floor_caption_lock(1) if booth.endswith("-floor") else booth_caption_lock(booth)
+    aggregate._allocate_booth_sequence = AsyncMock(return_value=(1, None))
+    await lock.acquire()
+    task = asyncio.create_task(aggregate.handle_final(booth, "Must not publish after close."))
+    await asyncio.sleep(0)
+    await asyncio.wait_for(aggregate.close(), 1)
+    lock.release()
+    await asyncio.gather(task, return_exceptions=True)
+    aggregate.publish_final.assert_not_awaited()
+    aggregate._allocate_floor_sequence.assert_not_awaited()
+    aggregate._allocate_booth_sequence.assert_not_awaited()
+    aggregate.broadcast_callback.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("handler", ["handle_final", "handle_clear"])
+async def test_close_stops_handlers_waiting_for_the_stream_lock(aggregate, handler):
+    lock = aggregate._stream_lock("room-1-floor")
+    await lock.acquire()
+    call = getattr(aggregate, handler)
+    task = asyncio.create_task(call("room-1-floor", "late") if handler == "handle_final" else call("room-1-floor"))
+    await asyncio.sleep(0)
+    await asyncio.wait_for(aggregate.close(), 1)
+    lock.release()
+    await asyncio.gather(task, return_exceptions=True)
+    aggregate.broadcast_callback.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_settled_chunks_keep_the_original_buffer_deadline(aggregate, monkeypatch):
+    clock = SimpleNamespace(value=100.0)
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        aggregator_module, "time", SimpleNamespace(time=lambda: clock.value, monotonic=lambda: clock.value)
+    )
+    monkeypatch.setattr(
+        aggregator_module,
+        "asyncio",
+        SimpleNamespace(**{name: getattr(asyncio, name) for name in dir(asyncio) if name != "sleep"}, sleep=sleep),
+    )
+    monkeypatch.setattr(settings, "streaming_caption_max_seconds", 2.0)
+    try:
+        await aggregate.handle_chunk("room-1-floor", "one")
+        await asyncio.sleep(0)
+        clock.value += 1.9
+        await aggregate.handle_chunk("room-1-floor", "two")
+        await asyncio.sleep(0)
+        assert delays[0] == pytest.approx(2.0)
+        assert delays[-1] == pytest.approx(0.1)
+    finally:
+        await aggregate.close()
+
+
+@pytest.mark.anyio
+async def test_word_limit_keeps_the_sentence_punctuation(aggregate):
+    sentence = " ".join(f"word{i}" for i in range(12)) + "."
+    try:
+        await aggregate.handle_final("room-1-floor", sentence)
+        assert [call.args[1] for call in aggregate.publish_final.await_args_list] == [sentence]
+    finally:
+        await aggregate.close()
 
 
 @pytest.mark.anyio
@@ -458,9 +582,8 @@ async def test_riva_callbacks_complete_in_order_before_stream_closes(monkeypatch
     import sys
     from types import ModuleType, SimpleNamespace
 
-    import portal.transcription.aggregator as am
+    from portal.transcription.providers import nvidia
     from portal.transcription.providers.base import ProviderConfig
-    from portal.transcription.providers.nvidia import NVIDIAProvider
 
     client = ModuleType("riva.client")
     client.Auth = lambda **kwargs: None
@@ -484,10 +607,10 @@ async def test_riva_callbacks_complete_in_order_before_stream_closes(monkeypatch
     monkeypatch.setitem(sys.modules, "riva", parent)
     monkeypatch.setitem(sys.modules, "riva.client", client)
     monkeypatch.setattr(settings, "nvidia_function_id", "fake")
-    monkeypatch.setattr(am, "CaptionAggregator", lambda *args, **kwargs: aggregate)
+    monkeypatch.setattr(nvidia, "CaptionAggregator", lambda *args, **kwargs: aggregate)
     process = SimpleNamespace(returncode=None, stdout=SimpleNamespace(read=AsyncMock(return_value=b"")))
     await asyncio.wait_for(
-        NVIDIAProvider().run_stream(
+        nvidia.NVIDIAProvider().run_stream(
             process,
             "en",
             "test",

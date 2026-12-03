@@ -5,8 +5,10 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 
 import websockets
+from websockets.exceptions import WebSocketException
 
 from portal.config import settings
 from portal.tts.constants import get_deepgram_voice_for_language
@@ -41,7 +43,10 @@ class DeepgramTTSProvider(TTSProvider):
         on_audio: AudioCallback,
     ) -> None:
         if settings.streaming_interpretation_enabled:
-            await self._speak_phrases(text_chunks, language_code, voice, on_audio)
+            try:
+                await self._speak_phrases(text_chunks, language_code, voice, on_audio)
+            except WebSocketException as exc:
+                raise RuntimeError("Deepgram speech socket failed") from exc
             return
         # The room-level voice field is shared across providers; a value that is
         # not a Deepgram Aura model (e.g. a Supertonic preset like "M1") must be
@@ -136,6 +141,8 @@ class DeepgramTTSProvider(TTSProvider):
                         await on_audio(message)
                     else:
                         event = json.loads(message)
+                        if not isinstance(event, dict):
+                            continue
                         if event.get("type") == "Flushed":
                             if pending_flushes == 0:
                                 raise RuntimeError("Unexpected Deepgram flush acknowledgement")
@@ -151,23 +158,23 @@ class DeepgramTTSProvider(TTSProvider):
 
             async def send_phrases() -> None:
                 nonlocal pending_flushes
-                phrases = spoken_phrases(chunks)
                 flushes = 0
-                async for phrase in phrases:
-                    # The v1 socket permits 20 flushes per minute. Bound each
-                    # segment to that many rather than flushing every tiny clause.
-                    if flushes == 19:
-                        phrase += "".join([tail async for tail in phrases])
-                    if receiver.done():
-                        await receiver
-                    # Keep at most two phrases in flight, so ingestion can overlap
-                    # synthesis without building an unbounded remote speech queue.
-                    await asyncio.wait_for(slots.acquire(), FLUSH_TIMEOUT_SECONDS)
-                    pending_flushes += 1
-                    all_flushed.clear()
-                    await socket.send(json.dumps({"type": "Speak", "text": phrase}))
-                    await socket.send(json.dumps({"type": "Flush"}))
-                    flushes += 1
+                async with aclosing(spoken_phrases(chunks)) as phrases:
+                    async for phrase in phrases:
+                        # The v1 socket permits 20 flushes per minute. Bound each
+                        # segment to that many rather than flushing every tiny clause.
+                        if flushes == 19:
+                            phrase += "".join([tail async for tail in phrases])
+                        if receiver.done():
+                            await receiver
+                        # Keep at most two phrases in flight, so ingestion can overlap
+                        # synthesis without building an unbounded remote speech queue.
+                        await asyncio.wait_for(slots.acquire(), FLUSH_TIMEOUT_SECONDS)
+                        pending_flushes += 1
+                        all_flushed.clear()
+                        await socket.send(json.dumps({"type": "Speak", "text": phrase}))
+                        await socket.send(json.dumps({"type": "Flush"}))
+                        flushes += 1
                 await asyncio.wait_for(all_flushed.wait(), FLUSH_TIMEOUT_SECONDS)
 
             sender = asyncio.create_task(send_phrases())

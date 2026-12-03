@@ -456,7 +456,7 @@ function openTtsWs(roomId, langCode, boothId) {
           seq: seq,
           caption: frame.header.caption || "",
           translation: frame.header.translation || "",
-          error: frame.header.error || (frame.header.audio_pending === false && !frame.audioBytes.byteLength ? 'no_audio' : null),
+          error: frame.header.error || (!streaming && frame.header.audio_pending === false && !frame.audioBytes.byteLength ? 'no_audio' : null),
           // The translator ran and had nothing to say, or the segment was skipped so the language could
           // catch up with the speaker ("stale"): the segment is finished, with nothing to show.
           empty:
@@ -471,20 +471,21 @@ function openTtsWs(roomId, langCode, boothId) {
             segment.audioBuffers = [];
             segment.lastChunkIndex = -1;
           }
+          var hasPcm = frame.audioBytes.byteLength > 0;
+          if (hasPcm && (segment.audioFinal || frame.header.audio_chunk_index <= segment.lastChunkIndex)) return;
           segment.caption = frame.header.caption || segment.caption;
           segment.translation = frame.header.translation || segment.translation;
-          segment.error = frame.header.error || null;
-          segment.audioFinal = frame.header.audio_final === true;
-          segment.empty = segment.audioFinal && !segment.translation && (!segment.error || segment.error === 'stale');
-          if (frame.audioBytes.byteLength) {
-            if (frame.header.audio_chunk_index <= segment.lastChunkIndex) return;
-            if (segment.lastChunkIndex >= 0 && frame.header.audio_chunk_index !== segment.lastChunkIndex + 1) {
+          segment.error = segment.error || frame.header.error || null;
+          segment.audioFinal = segment.audioFinal || frame.header.audio_final === true;
+          if (hasPcm || frame.header.audio_final === true) {
+            if (frame.header.audio_chunk_index !== segment.lastChunkIndex + 1) {
               segment.error = 'tts_error';
               segment.audioFinal = true;
               console.error('Missing streamed speech chunk for sequence', seq);
             }
-            segment.lastChunkIndex = frame.header.audio_chunk_index;
+            if (hasPcm) segment.lastChunkIndex = frame.header.audio_chunk_index;
           }
+          segment.empty = segment.audioFinal && !segment.translation && (!segment.error || segment.error === 'stale');
         }
         segmentStore[seq] = segment;
 
@@ -495,7 +496,7 @@ function openTtsWs(roomId, langCode, boothId) {
         }
 
         if (
-          !frame.header.error &&
+          !segment.error &&
           frame.audioBytes &&
           frame.audioBytes.byteLength > 0
         ) {

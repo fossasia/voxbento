@@ -5,17 +5,33 @@ import json
 import struct
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from sqlalchemy import select
+from websockets.exceptions import ConnectionClosedError
 
+import portal.globals as pg
 from portal.config import settings
+from portal.database import configure, dispose, get_session, init_db
+from portal.models import Event, Room, TranscriptSegment, TranscriptTranslation
 from portal.transcription.aggregator import CaptionAggregator
 from portal.translations import streaming
-from portal.translations.engine import TranslationEngineError
+from portal.translations import worker as wm
+from portal.translations.engine import (
+    EngineKind,
+    Language,
+    TranslationContext,
+    TranslationEngine,
+    TranslationEngineError,
+)
 from portal.translations.stream_http import sse_events, stream_text
+from portal.translations.worker import ENGINES
+from portal.tts import worker as tts_worker
+from portal.tts.providers import deepgram, elevenlabs, supertonic
 from portal.tts.text_stream import spoken_phrases
+from portal.websockets import manager as manager_module
 from portal.websockets.manager import TTSConnectionManager
 
 
@@ -49,6 +65,129 @@ async def run_delivery(chunks, completed=None):
         caption="Hello everyone",
         completed=completed or AsyncMock(),
     )
+
+
+@pytest.mark.anyio
+async def test_completed_oversized_translation_keeps_its_database_row_and_caption(monkeypatch, audience):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+    monkeypatch.setattr(manager_module, "tts_manager", audience[0])
+    monkeypatch.setattr(tts_worker, "synthesize", AsyncMock(return_value=b"\0\0"))
+    configure("sqlite+aiosqlite://")
+    await init_db()
+    try:
+        async with get_session() as session:
+            event = Event(slug="oversized", display_name="Oversized")
+            session.add(event)
+            await session.flush()
+            room = Room(event_id=event.id, display_name="Room")
+            session.add(room)
+            await session.flush()
+            segment = TranscriptSegment(room_id=room.id, language_code="en", text="Hello")
+            session.add(segment)
+            await session.flush()
+        text = "x" * (streaming.MAX_TRANSLATION_CHARS + 1)
+        delivered = Mock()
+        await wm.TranslationWorker(AsyncMock())._deliver_translation(
+            text, room, "fr", segment.id, "Hello", "floor", "s1", 1, None, True, delivered
+        )
+        delivered.assert_called_once_with()
+        async with get_session() as session:
+            saved = await session.scalar(select(TranscriptTranslation))
+            assert saved.text == text
+        assert audience[2].frames[-1][0]["translation"] == text
+        assert audience[2].frames[-1][1] == b"\0\0"
+    finally:
+        await dispose()
+
+
+@pytest.mark.anyio
+async def test_legacy_audio_is_not_subject_to_the_streaming_send_deadline(monkeypatch, audience):
+    manager, modern, legacy = audience
+    deadlines = []
+
+    async def deadline(awaitable, timeout):
+        deadlines.append(timeout)
+        awaitable.close()
+        raise TimeoutError
+
+    monkeypatch.setattr(
+        manager_module,
+        "asyncio",
+        SimpleNamespace(
+            **{name: getattr(asyncio, name) for name in dir(asyncio) if name != "wait_for"}, wait_for=deadline
+        ),
+    )
+    modern.close = AsyncMock()
+    legacy.close = AsyncMock()
+    await manager.broadcast_bundle(
+        1, "fr", "floor", b"\0\0" * 100000, "s1", 1, "Hi", "Salut", None, streaming_only=False
+    )
+    assert legacy.frames[-1][1] == b"\0\0" * 100000
+    assert deadlines == []
+    await manager.broadcast_bundle(1, "fr", "floor", b"\0\0", "s1", 1, "Hi", "Salut", None, streaming_only=True)
+    assert deadlines == [5.0, 2.0]
+    assert not modern.frames
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("chunks", [[b"\x01\x00\xff"], [b"\x01", b"\x00\xff"]])
+async def test_elevenlabs_rejects_an_incomplete_sample_at_each_phrase_eof(monkeypatch, chunks):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in chunks:
+                yield chunk
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=Body()))) as client:
+        monkeypatch.setattr(pg, "shared_http_client", client)
+        pcm = AsyncMock()
+        provider = elevenlabs.ElevenLabsTTSProvider("unused")
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="PCM sample"):
+                await provider._stream("test", "Bonjour", "fr", pcm)
+        assert [call.args[0] for call in pcm.await_args_list] == [b"\x01\x00"] * 2
+
+
+@pytest.mark.anyio
+async def test_inference_deadline_does_not_run_while_the_consumer_is_paused():
+    async def chunks():
+        yield "Bonjour "
+        yield "monde."
+
+    stream = wm.inference_deltas(chunks(), 0.01)
+    try:
+        assert await anext(stream) == "Bonjour "
+        await asyncio.sleep(0.03)
+        assert await anext(stream) == "monde."
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.anyio
+async def test_inference_read_timeout_terminates_the_pipeline(monkeypatch, audience):
+    closed = asyncio.Event()
+
+    async def chunks():
+        try:
+            yield "Bonjour "
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    async def speak(room, chunks, language, on_audio):
+        async for _ in chunks:
+            await on_audio(b"\0\0")
+        return True
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    with pytest.raises(ExceptionGroup) as failure:
+        await asyncio.wait_for(run_delivery(wm.inference_deltas(chunks(), 0.01)), 1)
+    assert any(isinstance(exc, TimeoutError) for exc in failure.value.exceptions)
+    assert closed.is_set()
+    assert audience[1].frames[-1][0]["error"] == "pipeline_failed"
 
 
 @pytest.mark.anyio
@@ -96,8 +235,11 @@ async def test_audio_arrives_before_translation_or_synthesis_completes(monkeypat
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("failure", ["unavailable", "error", "early_return"])
-async def test_unavailable_or_failed_tts_does_not_deadlock_translation(monkeypatch, audience, failure):
+@pytest.mark.parametrize(
+    "failure,expected",
+    [("unavailable", "tts_unavailable"), ("error", "tts_error"), ("early_return", "tts_unavailable")],
+)
+async def test_unavailable_or_failed_tts_does_not_deadlock_translation(monkeypatch, audience, failure, expected):
     async def deltas():
         for _ in range(100):
             yield "mot "
@@ -111,8 +253,84 @@ async def test_unavailable_or_failed_tts_does_not_deadlock_translation(monkeypat
     completed = AsyncMock()
     await asyncio.wait_for(run_delivery(deltas(), completed), 1)
     completed.assert_awaited_once_with(("mot " * 100).strip())
-    assert audience[1].frames[-1][0]["error"] in {"tts_unavailable", "tts_error"}
+    assert audience[1].frames[-1][0]["error"] == expected
     assert audience[1].frames[-1][0]["audio_final"] is True
+
+
+@pytest.mark.anyio
+async def test_cancelled_producer_terminates_the_speech_queue(monkeypatch, audience):
+    async def deltas():
+        yield "Bonjour "
+        raise asyncio.CancelledError
+
+    async def speak(room, chunks, language, on_audio):
+        async for _ in chunks:
+            await on_audio(b"\0\0")
+        return True
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    completed = AsyncMock()
+    with pytest.raises(TranslationEngineError):
+        await asyncio.wait_for(run_delivery(deltas(), completed), 0.5)
+    completed.assert_not_awaited()
+    assert audience[1].frames[-1][0]["error"] == "pipeline_failed"
+
+
+@pytest.mark.anyio
+async def test_cancellation_during_initial_broadcast_still_sends_terminal_frames(monkeypatch, audience):
+    manager, modern, legacy = audience
+    announced = asyncio.Event()
+    broadcast = manager.broadcast_bundle
+
+    async def interrupted(*args, **kwargs):
+        await broadcast(*args, **kwargs)
+        if kwargs.get("streaming_only") is None:
+            announced.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(manager, "broadcast_bundle", interrupted)
+
+    async def deltas():
+        yield "Bonjour."
+
+    task = asyncio.create_task(run_delivery(deltas()))
+    await asyncio.wait_for(announced.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert modern.frames[-1][0].get("audio_final") is True
+    assert legacy.frames[-1][0]["error"] == "pipeline_failed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_name", ["elevenlabs", "supertonic"])
+async def test_failed_phrase_provider_closes_its_pending_token_read(monkeypatch, audience, provider_name):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+    release = asyncio.Event()
+    input_closed = asyncio.Event()
+
+    async def tokens():
+        try:
+            yield "Bonjour le "
+            await release.wait()
+        finally:
+            input_closed.set()
+
+    if provider_name == "elevenlabs":
+        provider = elevenlabs.ElevenLabsTTSProvider("unused")
+        monkeypatch.setattr(provider, "_speak_phrase", AsyncMock(side_effect=OSError("failed")))
+    else:
+        provider = supertonic.SupertonicTTSProvider()
+
+        def fail(*args):
+            raise OSError("failed")
+
+        monkeypatch.setattr(provider, "_synthesize_sync", fail)
+    with pytest.raises(OSError):
+        await asyncio.wait_for(
+            provider.synthesize_stream(text_chunks=tokens(), language_code="fr", voice="F1", on_audio=AsyncMock()), 1
+        )
+    assert input_closed.is_set(), "the provider must join the shielded token read before recovery"
 
 
 @pytest.mark.anyio
@@ -220,7 +438,7 @@ async def test_source_time_budget_releases_committed_words(monkeypatch):
     aggregator.partial_timing = AsyncMock(return_value={})
     aggregator.publish_final = AsyncMock()
     await aggregator.handle_chunk("demo-1-floor", "We are discussing")
-    aggregator.states["demo-1-floor"].utterance_start_time = time.time() - 3
+    aggregator.states["demo-1-floor"].buffered_since = time.monotonic() - 3
     await aggregator.handle_chunk("demo-1-floor", "live translation today")
     assert aggregator.publish_final.await_args.args[1] == "We are discussing live translation today"
 
@@ -284,13 +502,6 @@ async def test_sse_rejects_malformed_or_truncated_events(body):
 
 @pytest.mark.anyio
 async def test_worker_releases_engine_slot_and_saves_text_before_speech_finishes(monkeypatch, audience):
-    from sqlalchemy import select
-
-    from portal.database import configure, dispose, get_session, init_db
-    from portal.models import Event, Room, TranscriptSegment, TranscriptTranslation
-    from portal.translations import worker as wm
-    from portal.translations.engine import EngineKind, TranslationEngine
-
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     finish_translation, finish_speech, audio = (asyncio.Event() for _ in range(3))
 
@@ -402,10 +613,73 @@ class DeepgramSocket:
 
 
 @pytest.mark.anyio
+async def test_deepgram_ignores_non_object_control_messages(monkeypatch):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+    socket = DeepgramSocket()
+    await socket.responses.put("[]")
+    await socket.responses.put("null")
+    monkeypatch.setattr(deepgram, "websockets", SimpleNamespace(connect=lambda *args, **kwargs: socket))
+
+    async def tokens():
+        yield "Bonjour."
+
+    pcm = AsyncMock()
+    await asyncio.wait_for(
+        deepgram.DeepgramTTSProvider("unused").synthesize_stream(
+            text_chunks=tokens(), language_code="fr", voice="", on_audio=pcm
+        ),
+        1,
+    )
+    pcm.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_deepgram_socket_failure_does_not_cancel_caption_completion(monkeypatch, audience):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+
+    class FailedSocket(DeepgramSocket):
+        async def __anext__(self):
+            item = await self.responses.get()
+            if isinstance(item, ConnectionClosedError):
+                raise item
+            return item
+
+    socket = FailedSocket()
+    monkeypatch.setattr(deepgram, "websockets", SimpleNamespace(connect=lambda *args, **kwargs: socket))
+    provider = deepgram.DeepgramTTSProvider("unused")
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def tokens():
+        yield "Bonjour, "
+        ready.set()
+        await release.wait()
+        yield "monde."
+
+    async def speak(room, chunks, language, on_audio):
+        await provider.synthesize_stream(text_chunks=chunks, language_code=language, voice="", on_audio=on_audio)
+        return True
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    completed = AsyncMock()
+    task = asyncio.create_task(run_delivery(tokens(), completed))
+    try:
+        await asyncio.wait_for(ready.wait(), 1)
+        await socket.responses.put(ConnectionClosedError(None, None))
+        while not any(header.get("audio_final") for header, _ in audience[1].frames):
+            await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        await asyncio.wait_for(task, 1)
+        completed.assert_awaited_once_with("Bonjour, monde.")
+        assert audience[1].frames[-1][0]["error"] == "tts_error"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("provider_name", ["deepgram", "elevenlabs", "supertonic"])
 async def test_real_tts_provider_consumes_phrases_before_token_stream_ends(monkeypatch, provider_name):
-    from portal.tts.providers import deepgram, elevenlabs, supertonic
-
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     ready, finish = asyncio.Event(), asyncio.Event()
     pcm = []
@@ -462,10 +736,6 @@ async def test_real_tts_provider_consumes_phrases_before_token_stream_ends(monke
 @pytest.mark.anyio
 @pytest.mark.parametrize("name,protocol", [("groq", "openai"), ("anthropic", "anthropic"), ("gemini", "gemini")])
 async def test_real_engine_adapter_yields_before_http_stream_finishes(monkeypatch, name, protocol):
-    import portal.globals as pg
-    from portal.translations.engine import Language, TranslationContext
-    from portal.translations.worker import ENGINES
-
     release = asyncio.Event()
     requests = []
     events = STREAMS[protocol]
@@ -534,13 +804,12 @@ async def test_caption_only_audience_does_not_synthesize_or_report_failure(monke
 
 @pytest.mark.anyio
 async def test_stale_streaming_job_keeps_the_stale_status(monkeypatch, audience):
-    from portal.translations import worker as wm
-    from portal.translations.engine import EngineKind
-
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     monkeypatch.setattr(settings, "translation_max_lag_seconds", 0.001)
     monkeypatch.setitem(wm.ENGINES, "groq", SimpleNamespace(kind=EngineKind.LLM_API, max_concurrency=1))
     monkeypatch.setattr("portal.websockets.manager.tts_manager", audience[0])
+    speak = AsyncMock()
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
     wm.reset_worker_state()
     try:
         await wm.TranslationWorker(AsyncMock())._translate_and_broadcast(
@@ -562,14 +831,13 @@ async def test_stale_streaming_job_keeps_the_stale_status(monkeypatch, audience)
         )
         terminal = [header for header, _ in audience[1].frames if header.get("error")]
         assert terminal and all(header["error"] == "stale" for header in terminal)
+        speak.assert_not_awaited()
     finally:
         wm.reset_worker_state()
 
 
 @pytest.mark.anyio
 async def test_deepgram_flush_budget_coalesces_tail_without_losing_text(monkeypatch):
-    from portal.tts.providers import deepgram
-
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     socket = DeepgramSocket()
     monkeypatch.setattr(deepgram, "websockets", SimpleNamespace(connect=lambda *args, **kwargs: socket))
@@ -645,8 +913,6 @@ async def test_provider_returning_after_partial_audio_is_not_a_success(monkeypat
 
 @pytest.mark.anyio
 async def test_deepgram_failure_interrupts_a_wait_for_more_translation(monkeypatch):
-    from portal.tts.providers import deepgram
-
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     socket = DeepgramSocket()
     monkeypatch.setattr(deepgram, "websockets", SimpleNamespace(connect=lambda *args, **kwargs: socket))
@@ -680,9 +946,6 @@ async def test_deepgram_failure_interrupts_a_wait_for_more_translation(monkeypat
 
 @pytest.mark.anyio
 async def test_last_listener_leaving_skips_inference_and_speech(monkeypatch, audience):
-    from portal.translations import worker as wm
-    from portal.translations.engine import EngineKind
-
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     monkeypatch.setitem(wm.ENGINES, "groq", SimpleNamespace(kind=EngineKind.LLM_API, max_concurrency=1))
     monkeypatch.setattr(wm, "_audience", lambda *args: None)

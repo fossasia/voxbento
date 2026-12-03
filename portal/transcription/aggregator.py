@@ -5,7 +5,10 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import wraps
+from typing import Concatenate, ParamSpec
 from weakref import WeakValueDictionary
 
 from sqlalchemy import select, update
@@ -24,6 +27,28 @@ from portal.translations.rolling_context import MAX_CONTEXT_CHARS, MAX_LOOKAHEAD
 logger = logging.getLogger(__name__)
 _floor_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _booth_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+P = ParamSpec("P")
+
+
+def caption_handler(
+    method: Callable[Concatenate[CaptionAggregator, P], Awaitable[None]],
+) -> Callable[Concatenate[CaptionAggregator, P], Awaitable[None]]:
+    """Let shutdown join handlers, including those still waiting for a caption lock."""
+
+    @wraps(method)
+    async def handle(self: CaptionAggregator, *args: P.args, **kwargs: P.kwargs) -> None:
+        if self._closed:
+            return
+        task = asyncio.current_task()
+        self._handlers[task] = self._handlers.get(task, 0) + 1
+        try:
+            await method(self, *args, **kwargs)
+        finally:
+            self._handlers[task] -= 1
+            if not self._handlers[task]:
+                del self._handlers[task]
+
+    return handle
 
 
 def floor_caption_lock(room_id: int) -> asyncio.Lock:
@@ -49,6 +74,7 @@ class CaptionState:
     booth_id: str
     current_utterance: str = ""
     utterance_start_time: float = 0.0
+    buffered_since: float | None = None
     current_word_count: int = 0
     segment_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
@@ -65,6 +91,9 @@ class CaptionAggregator:
         self._stream_timers: dict[str, asyncio.Task] = {}
         self._source_history: dict[str, str] = {}
         self._closed = False
+        self._handlers: dict[asyncio.Task, int] = {}
+        self._deadline_tasks: set[asyncio.Task] = set()
+        self._close_task: asyncio.Task | None = None
 
     @property
     def streaming(self) -> bool:
@@ -79,14 +108,20 @@ class CaptionAggregator:
             task.cancel()
 
     async def close(self) -> None:
-        """Cancel speculative deadlines when the owning recognition stream ends."""
-        self._closed = True
-        tasks = list(self._stream_timers.values())
-        self._stream_timers.clear()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._hypotheses.clear()
+        """Stop and join caption handlers; providers drain authoritative finals first."""
+        if self._close_task is None:
+            self._closed = True
+            tasks = (set(self._handlers) | self._deadline_tasks) - {asyncio.current_task()}
+            self._stream_timers.clear()
+            for task in tasks:
+                task.cancel()
+
+            async def finish() -> None:
+                await asyncio.gather(*tasks, return_exceptions=True)
+                self._hypotheses.clear()
+
+            self._close_task = asyncio.create_task(finish())
+        await asyncio.shield(self._close_task)
 
     def _schedule_deadline(self, booth_id: str) -> None:
         if self._closed:
@@ -98,10 +133,16 @@ class CaptionAggregator:
             return
         if booth_id in self._stream_timers:
             return
+        starts = [
+            start
+            for start in (state.buffered_since, hypothesis.pending_since if hypothesis else None)
+            if start is not None
+        ]
+        deadline = min(starts, default=time.monotonic()) + settings.streaming_caption_max_seconds
 
         async def flush() -> None:
             try:
-                await asyncio.sleep(settings.streaming_caption_max_seconds)
+                await asyncio.sleep(max(0.0, deadline - time.monotonic()))
                 async with self._stream_lock(booth_id):
                     if self._closed:
                         return
@@ -114,6 +155,8 @@ class CaptionAggregator:
 
         task = asyncio.create_task(flush(), name=f"caption-deadline-{booth_id}")
         self._stream_timers[booth_id] = task
+        self._deadline_tasks.add(task)
+        task.add_done_callback(self._deadline_tasks.discard)
         track_task(task)
 
     async def _preview_hypothesis(self, booth_id: str) -> None:
@@ -139,6 +182,8 @@ class CaptionAggregator:
             return
         while commit := hypothesis.pop(force=force):
             state = self._get_state(booth_id)
+            if state.buffered_since is None:
+                state.buffered_since = time.monotonic()
             state.current_utterance = " ".join(part for part in (state.current_utterance, commit.text) if part)
             await self._emit_stream_buffer(booth_id, force=True, lookahead=commit.lookahead)
 
@@ -175,26 +220,34 @@ class CaptionAggregator:
             words = list(recognition_units(text))
             end = boundary.end() if boundary else None
             if len(words) >= settings.streaming_caption_max_words:
-                word_end = words[settings.streaming_caption_max_words - 1].end()
-                end = min(end, word_end) if end is not None else word_end
-            if force or time.time() - state.utterance_start_time >= settings.streaming_caption_max_seconds:
+                maximum = settings.streaming_caption_max_words
+                word_end = words[maximum - 1].end()
+                if end is None or (len(words) > maximum and end > words[maximum].start()):
+                    end = word_end
+            if force or (
+                state.buffered_since is not None
+                and time.monotonic() - state.buffered_since >= settings.streaming_caption_max_seconds
+            ):
                 end = end if end is not None else len(text)
             if end is None:
                 state.current_word_count = len(words)
                 return
             remainder = text[end:].strip()
             context_tail = " ".join(part for part in (remainder, lookahead) if part)
+            buffered_since = state.buffered_since
             await self._commit_final(booth_id, text[:end], lookahead=context_tail)
             if self.states.get(booth_id) is not state:
                 return
             state.current_utterance = remainder
             state.utterance_start_time = time.time() if remainder else 0.0
+            state.buffered_since = buffered_since if remainder else None
 
     def _get_state(self, booth_id: str) -> CaptionState:
         if booth_id not in self.states:
             self.states[booth_id] = CaptionState(booth_id=booth_id)
         return self.states[booth_id]
 
+    @caption_handler
     async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True):
         """Broadcast live partial text, finalizing utterances that exceed the size/time limits."""
         if self._closed or not text.strip():
@@ -247,6 +300,7 @@ class CaptionAggregator:
             logger.debug("[%s] Partial-caption timing unavailable during database failure.", booth_id, exc_info=True)
         return {}
 
+    @caption_handler
     async def handle_interim(self, booth_id: str, text: str):
         """Show words still being recognised after the ones already settled, without keeping them.
 
@@ -271,6 +325,7 @@ class CaptionAggregator:
             },
         )
 
+    @caption_handler
     async def handle_chunk(self, booth_id: str, text: str):
         """Used by Local Whisper and Deepgram. Appends finalized chunks and splits on punctuation."""
         if self._closed or not text.strip():
@@ -284,6 +339,8 @@ class CaptionAggregator:
                 tail = hypothesis.finish(text) if hypothesis else text.strip()
                 state = self._get_state(booth_id)
                 if tail:
+                    if state.buffered_since is None:
+                        state.buffered_since = time.monotonic()
                     if not state.utterance_start_time:
                         state.utterance_start_time = time.time()
                     state.current_utterance = " ".join(part for part in (state.current_utterance, tail) if part)
@@ -348,11 +405,14 @@ class CaptionAggregator:
             # ensuring the frontend's partial box is cleared out.
             await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
 
+    @caption_handler
     async def handle_final(self, booth_id: str, text: str):
         if self._closed:
             return
         if self.streaming:
             async with self._stream_lock(booth_id):
+                if self._closed:
+                    return
                 self._cancel_timer(booth_id)
                 hypothesis = self._hypotheses.pop(booth_id, None)
                 tail = hypothesis.finish(text) if hypothesis else text.strip()
@@ -364,6 +424,7 @@ class CaptionAggregator:
             return
         await self._commit_final(booth_id, text)
 
+    @caption_handler
     async def _commit_final(self, booth_id: str, text: str, *, lookahead: str = "") -> None:
         """Publish final room captions in allocation order across concurrent aggregators."""
         if self._closed:
@@ -379,6 +440,8 @@ class CaptionAggregator:
 
     async def _finalize(self, booth_id: str, text: str, *, stream: str | None, lookahead: str = ""):
         """Finalize one utterance, dropping deleted floors/booths and degrading DB outages to text."""
+        if self._closed:
+            return
         state = self._get_state(booth_id)
         final_text = text.strip() or state.current_utterance
 
@@ -406,6 +469,8 @@ class CaptionAggregator:
             if allocation is None:
                 self.states[booth_id] = CaptionState(booth_id=booth_id)
                 return
+        if self._closed:
+            return
         seq, timing = allocation
         context_token = segment_timing.set(timing)
         window_token = source_window.set(
@@ -426,6 +491,7 @@ class CaptionAggregator:
             ]
         state.current_utterance = ""
         state.utterance_start_time = 0.0
+        state.buffered_since = None
         state.current_word_count = 0
         state.segment_id = str(uuid.uuid4())
 
@@ -513,21 +579,24 @@ class CaptionAggregator:
 
             track_task(asyncio.create_task(_save_and_translate()))
 
-    async def handle_clear(self, booth_id: str, *, broadcast_if_empty: bool = True):
+    @caption_handler
+    async def handle_clear(self, booth_id: str, *, broadcast_if_empty: bool = True, confirmed_only: bool = False):
         """Called when silence is explicitly detected or a turn ends."""
         if self._closed:
             return
         if self.streaming:
             async with self._stream_lock(booth_id):
+                if self._closed:
+                    return
                 self._cancel_timer(booth_id)
                 hypothesis = self._hypotheses.pop(booth_id, None)
                 state = self._get_state(booth_id)
-                tail = hypothesis.finish() if hypothesis else ""
+                tail = hypothesis.finish() if hypothesis and not confirmed_only else ""
                 if tail:
                     state.current_utterance = " ".join(part for part in (state.current_utterance, tail) if part)
                 had_text = bool(state.current_utterance)
                 await self._emit_stream_buffer(booth_id, force=True)
-                if had_text or broadcast_if_empty:
+                if not self._closed and (had_text or hypothesis or broadcast_if_empty):
                     await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
             return
         state = self._get_state(booth_id)

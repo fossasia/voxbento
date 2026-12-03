@@ -13,13 +13,14 @@ def phrase_end(text: str, *, max_words: int = 8, max_chars: int = 96) -> int | N
     """Prefer punctuation; otherwise commit whole words or a bounded unspaced run."""
     candidates = []
     match = BOUNDARY.search(text)
-    if match:
+    if match and match.end() <= max_chars:
         candidates.append(match.end())
     words = list(re.finditer(r"\S+\s+", text))
-    if len(words) >= max_words:
+    if len(words) >= max_words and words[max_words - 1].end() <= max_chars:
         candidates.append(words[max_words - 1].end())
     if len(text) >= max_chars:
-        candidates.append(words[-1].end() if words else max_chars)
+        fitting = [word.end() for word in words if word.end() <= max_chars]
+        candidates.append(fitting[-1] if fitting else max_chars)
     return min(candidates) if candidates else None
 
 

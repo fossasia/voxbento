@@ -47,9 +47,10 @@ commits continuous voiced audio after the configured source interval instead of
 waiting exclusively for silence. Batch recognizers, including local Whisper,
 retain completed audio chunks, capped at the smaller of three seconds and the
 configured interval. Settled text uses the same punctuation/word/deadline limits.
-Recognition reconnects flush the remaining old turn; cancellation closes its
-deadlines so a stopped stream cannot later publish speculative text. Room-less
-home-page demos retain their existing behaviour.
+Deepgram and ElevenLabs reconnects flush settled text and discard the unconfirmed
+interim tail. Shutdown joins active caption handlers as well as deadlines, so a
+stopped stream cannot later publish or clear a caption. Room-less home-page demos
+retain their existing behaviour.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -92,16 +93,24 @@ arrived. No fixed end-to-end latency is guaranteed by this setting.
 Clients advertise chunk support with `?streaming=1` on the existing TTS WebSocket.
 Version-1 frames then carry `audio_chunk_index` and `audio_final`. Audio indices
 increase within a segment; the terminal frame carries the next index and no PCM.
-Text-only updates do not consume an audio index. Duplicate audio indices and late
-chunks of an expired segment do not replay speech. Switching channels resets the
-queue and stops scheduled sources.
+Text-only updates do not consume an audio index. The first PCM index must be zero;
+missing first, intermediate or final chunks mark speech as failed. Duplicate
+audio indices cannot undo finality, and late chunks of an expired segment do not
+replay speech. Switching channels resets the queue and stops scheduled sources.
 When program presentation is delayed, chunks of one segment share a presentation
 timer so a long offset does not exhaust the ordinary 512-update timer limit.
 
 Older tabs receive the existing text-ready frame followed by one complete PCM
 bundle. Their fallback audio is bounded to 8 MiB per segment. New clients do not
 receive that atomic bundle as well. Existing subscription authorization and
-revocation checks apply to both formats.
+revocation checks apply to both formats. The five-second send deadline applies
+only to streaming frames, preserving legacy delivery on slower connections.
+
+Incremental translation output is capped at 16,384 characters. An already
+completed result above that limit uses atomic delivery so its stored translation
+and caption remain available. Hosted SSE events are bounded, including field
+overhead and incomplete lines. Inference deadlines cover token reads rather than
+time spent waiting for downstream speech to accept a token.
 
 The listener requests chunks only while reading translations aloud. Text-only
 listeners receive the full translated text once inference finishes, independently

@@ -103,9 +103,7 @@ class ConnectionManager:
         """Inject an asynchronous batch membership checker."""
         self.membership_checker = checker
 
-    def set_token_checker(
-        self, checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None
-    ) -> None:
+    def set_token_checker(self, checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None) -> None:
         """Inject an asynchronous batch invite token checker."""
         self.token_checker = checker
 
@@ -143,7 +141,11 @@ class ConnectionManager:
         for room_sockets in list(self._rooms.values()):
             for ws in list(room_sockets):
                 session = self._sessions.get(id(ws))
-                if session is not None and session.invite_token_id is not None and str(session.invite_token_id) == str(token_id):
+                if (
+                    session is not None
+                    and session.invite_token_id is not None
+                    and str(session.invite_token_id) == str(token_id)
+                ):
                     if booth_id is None or session.booth_id == booth_id:
                         session.granted_role = None
                         session.revoked = True
@@ -448,10 +450,7 @@ class ConnectionManager:
 
             async def _close_stale_tokens(sockets: list[WebSocket]) -> None:
                 await asyncio.gather(
-                    *[
-                        self.close_session(ws, code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED)
-                        for ws in sockets
-                    ],
+                    *[self.close_session(ws, code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED) for ws in sockets],
                     return_exceptions=True,
                 )
 
@@ -706,7 +705,7 @@ class TTSConnectionManager:
                             self._authorized_at[ws] = started
                 if ws not in self._rooms.get(key, set()):
                     return
-                if streaming_only is not None:
+                if streaming_only is True:
                     await asyncio.wait_for(ws.send_bytes(frame), timeout=5.0)
                 else:
                     await ws.send_bytes(frame)
@@ -842,7 +841,9 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
     for old_ws in manager.detach_participant(session.booth_id, participant.participant_id, keep=ws):
-        track_task(asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED)))
+        track_task(
+            asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED))
+        )
     session.participant_id = participant.participant_id
     session.language = language
     session.channel_id = channel_id

@@ -132,6 +132,7 @@ async def rehearse(browser, run: int) -> None:
                 await page.route(f"{origin}/media/**", lambda route: route.fulfill(status=503))
                 await page.route("https://cdn.tailwindcss.com/**", offline_cdn)
                 started = time.monotonic()
+                aggregator = CaptionAggregator(broadcast_transcription, room_id=ch.room_id)
                 try:
                     await page.goto(f"{origin}/listener/{ch.slug}?code={JOIN_CODE}")
                     await choose(page, "Source Audio", "Floor Audio (Original)")
@@ -156,7 +157,6 @@ async def rehearse(browser, run: int) -> None:
                         legacy_path,
                     )
                     assert any(tts_manager._streaming_clients), "new client must negotiate streaming"
-                    aggregator = CaptionAggregator(broadcast_transcription, room_id=ch.room_id)
                     await aggregator.handle_partial(ch.booth("floor"), "Today we are testing continuous interpreted")
                     await aggregator.handle_partial(
                         ch.booth("floor"), "Today we are testing continuous interpreted speech"
@@ -186,10 +186,14 @@ async def rehearse(browser, run: int) -> None:
                     )
                 finally:
                     finish_translation.set()
-                    await aggregator.close()
-                    await context.close()
-                    tts_worker.invalidate_config(ch.room_id)
-                    reset_worker_state()
+                    try:
+                        await aggregator.close()
+                    finally:
+                        try:
+                            await context.close()
+                        finally:
+                            tts_worker.invalidate_config(ch.room_id)
+                            reset_worker_state()
 
 
 async def latency_trial(browser, enabled: bool) -> float:
