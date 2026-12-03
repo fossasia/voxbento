@@ -10,7 +10,13 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), languageCode = 'en', fetchImpl = null } = {}) {
+function harness({
+  getUserMedia = async () => ({ getAudioTracks: () => [] }),
+  languageCode = 'en',
+  fetchImpl = null,
+  realLifecycle = false,
+  onBeforeStopLiveIngest = null,
+} = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
@@ -45,31 +51,51 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), la
     navigator: { mediaDevices: { getUserMedia } },
     events,
   })
+  const lifecycleOverrides = realLifecycle
+    ? `
+      setBoothVolume = () => {};
+      startBoothAudioListening = () => events.push('monitor-started');
+      attemptRelayStart = () => {};
+      stopMicMeter = () => {};
+      const productionStopLiveIngest = stopLiveIngest;
+      stopLiveIngest = (...args) => {
+        if (typeof globalThis.__onBeforeStopLiveIngest === 'function') globalThis.__onBeforeStopLiveIngest();
+        events.push('publish-stopped');
+        return productionStopLiveIngest(...args);
+      };
+    `
+    : `
+      applyBoothState = (payload) => {
+        const prevActive = state.activeInterpreterId;
+        state.activeInterpreterId = payload.active_interpreter_id;
+        state.broadcastUnlocked = payload.broadcast_unlocked;
+        if (state.ingestConnected && state.participantId && (
+          (prevActive === state.participantId && state.activeInterpreterId !== state.participantId)
+          || (!state.broadcastUnlocked && state.activeInterpreterId === state.participantId)
+        )) {
+          stopLiveIngest();
+        }
+      };
+      stopLiveIngest = async () => {
+        if (typeof cancelTranscriptionStart === 'function') cancelTranscriptionStart();
+        events.push('publish-stopped');
+        state.ingestConnected = false;
+      };
+    `
+  context.__onBeforeStopLiveIngest = onBeforeStopLiveIngest
   vm.runInContext(source + `
     render = () => {};
     setBadge = (_, label) => events.push(label);
     showError = (message) => events.push(message);
     acquireJwt = async () => {};
-    applyBoothState = (payload) => {
-      const prevActive = state.activeInterpreterId;
-      state.activeInterpreterId = payload.active_interpreter_id;
-      state.broadcastUnlocked = payload.broadcast_unlocked;
-      if (state.ingestConnected && state.participantId && (
-        (prevActive === state.participantId && state.activeInterpreterId !== state.participantId)
-        || (!state.broadcastUnlocked && state.activeInterpreterId === state.participantId)
-      )) {
-        stopLiveIngest();
-      }
-    };
     joinMonitoringFeed = () => events.push('monitor-started');
-    stopLiveIngest = async () => {
-      if (typeof cancelTranscriptionStart === 'function') cancelTranscriptionStart();
-      events.push('publish-stopped');
-      state.ingestConnected = false;
-    };
     renderMicControls = () => {};
     startMicMeter = () => {};
-    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
+    ${lifecycleOverrides}
+    globalThis.api = {
+      state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream,
+      applyBoothState, stopLiveIngest,
+    };
   `, context)
   return { ...context.api, timers, sockets, events, fetches }
 }
@@ -165,8 +191,10 @@ for (let attempt = 0; attempt < 3; attempt++) {
     jwt = null,
     languageCode = 'en',
     fetchImpl = null,
+    realLifecycle = false,
+    onBeforeStopLiveIngest = null,
   } = {}) {
-    const h = harness({ languageCode, fetchImpl })
+    const h = harness({ languageCode, fetchImpl, realLifecycle, onBeforeStopLiveIngest })
     h.state.joinRequested = true
     if (jwt) h.state.jwt = jwt
     const opening = h.connectWebSocket()
@@ -208,11 +236,14 @@ for (let attempt = 0; attempt < 3; attempt++) {
   const noLang = await rejoinAfterRestart({ languageCode: '' })
   assert.equal(noLang.fetches.length, 0, 'missing languageCode skips transcription/start')
 
-  // Stale in-flight start when booth is locked before response resolves:
-  // aborts the in-flight request and sends a compensating stop if the server already processed it.
+  // Stale in-flight start when booth is locked before response resolves (production applyBoothState + stopLiveIngest):
+  // aborts the in-flight request before stopLiveIngest runs and sends a compensating stop if the server already processed it.
   {
     let resolveStart
+    let abortedBeforeStop = null
     const pending = await rejoinAfterRestart({
+      realLifecycle: true,
+      onBeforeStopLiveIngest: () => { abortedBeforeStop = pending.fetches[0]?.aborted ?? null },
       fetchImpl: (url) => {
         if (url.includes('/transcription/start')) {
           return new Promise((resolve) => { resolveStart = resolve })
@@ -227,6 +258,7 @@ for (let attempt = 0; attempt < 3; attempt++) {
     pending.sockets[1].message({ type: 'booth:state', state: {
       active_interpreter_id: 'ana', broadcast_unlocked: false,
     } })
+    assert.equal(abortedBeforeStop, true, 'production applyBoothState aborts in-flight start before calling stopLiveIngest')
     assert.equal(pending.fetches[0].aborted, true, 'locking booth aborts in-flight transcription/start')
 
     // Even if the server response resolves after lock, compensating stop runs.
@@ -239,16 +271,20 @@ for (let attempt = 0; attempt < 3; attempt++) {
     )
   }
 
-  // Stale in-flight start when ownership moves to a new active interpreter:
+  // Stale in-flight start when ownership moves to a new active interpreter (production applyBoothState + stopLiveIngest):
   // aborts in-flight start and must NOT stop the new interpreter's worker.
   {
     let resolveStart
+    let abortedBeforeStop = null
     const pending = await rejoinAfterRestart({
+      realLifecycle: true,
+      onBeforeStopLiveIngest: () => { abortedBeforeStop = pending.fetches[0]?.aborted ?? null },
       fetchImpl: () => new Promise((resolve) => { resolveStart = resolve }),
     })
     pending.sockets[1].message({ type: 'booth:state', state: {
       active_interpreter_id: 'backup', broadcast_unlocked: true,
     } })
+    assert.equal(abortedBeforeStop, true, 'production applyBoothState aborts in-flight start before stopLiveIngest on handover')
     assert.equal(pending.fetches[0].aborted, true, 'ownership change aborts in-flight transcription/start')
     resolveStart({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
     await new Promise((resolve) => setImmediate(resolve))
@@ -256,6 +292,48 @@ for (let attempt = 0; attempt < 3; attempt++) {
       pending.fetches.some((f) => f.url.includes('/transcription/stop')),
       false,
       'stale interpreter never sends /transcription/stop over a new active interpreter',
+    )
+  }
+
+  // Direct production stopLiveIngest() call (without applyBoothState):
+  // aborts in-flight /transcription/start and clears any pending retry timer.
+  {
+    let resolveStart
+    const stoppedDirect = await rejoinAfterRestart({
+      realLifecycle: true,
+      fetchImpl: (url) => {
+        if (url.includes('/transcription/start')) {
+          return new Promise((resolve) => { resolveStart = resolve })
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'stopped' }) })
+      },
+    })
+    assert.equal(stoppedDirect.fetches.length, 1)
+    assert.equal(stoppedDirect.fetches[0].aborted, false)
+    await stoppedDirect.stopLiveIngest()
+    assert.equal(stoppedDirect.fetches[0].aborted, true, 'production stopLiveIngest aborts in-flight transcription/start')
+    assert.equal(stoppedDirect.state.ingestConnected, false)
+    resolveStart({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
+    await new Promise((resolve) => setImmediate(resolve))
+
+    const stoppedRetry = await rejoinAfterRestart({
+      realLifecycle: true,
+      fetchImpl: async (url) => (
+        url.includes('/transcription/start')
+          ? { ok: false, status: 503, headers: new Map() }
+          : { ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'stopped' }) }
+      ),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(stoppedRetry.timers.size, 1)
+    const retryCb = [...stoppedRetry.timers.values()][0]
+    await stoppedRetry.stopLiveIngest()
+    assert.equal(stoppedRetry.timers.size, 0, 'production stopLiveIngest clears pending retry timer')
+    await retryCb.fn()
+    assert.equal(
+      stoppedRetry.fetches.filter((f) => f.url.includes('/transcription/start')).length,
+      1,
+      'stray retry callback does not fetch after production stopLiveIngest',
     )
   }
 
@@ -352,7 +430,12 @@ for (let attempt = 0; attempt < 3; attempt++) {
     }
 
     const canceled = await rejoinAfterRestart({
-      fetchImpl: async () => ({ ok: false, status: 503, headers: new Map() }),
+      realLifecycle: true,
+      fetchImpl: async (url) => (
+        url.includes('/transcription/start')
+          ? { ok: false, status: 503, headers: new Map() }
+          : { ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'stopped' }) }
+      ),
     })
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(canceled.timers.size, 1)
@@ -362,7 +445,11 @@ for (let attempt = 0; attempt < 3; attempt++) {
     } })
     assert.equal(canceled.timers.size, 0, 'locking booth clears pending retry timer')
     await pendingRetry.fn()
-    assert.equal(canceled.fetches.length, 1, 'even a stray timer callback does not fetch when locked')
+    assert.equal(
+      canceled.fetches.filter((f) => f.url.includes('/transcription/start')).length,
+      1,
+      'even a stray timer callback does not fetch when locked',
+    )
   }
 
   // Bounded retries stop after the configured maximum without looping infinitely.
