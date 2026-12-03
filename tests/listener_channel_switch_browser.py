@@ -491,6 +491,20 @@ class Feeds:
         assert not repeated, f"live feed shown more than once: {repeated}"
 
 
+async def enable_voice_recovery(page: Page, ch: Channels) -> None:
+    """Re-enable AI voice after returning from a booth and await the new socket."""
+    toggle = page.locator("#tts-sync-toggle")
+    if not await toggle.is_checked():
+        await page.locator('label[for="tts-sync-toggle"]').click()
+    await expect(toggle).to_be_checked()
+    path = f"/ws/tts/{ch.room_id}/fr/{ch.booth('floor')}"
+    await page.wait_for_function(
+        "path => window.__probe.sockets.some(socket => new URL(socket.url).pathname === path && socket.readyState === 1)",
+        arg=path,
+    )
+    await until(lambda: ch.server_tts_sockets() == {ch.tts_key("floor", "fr"): 1}, "French AI voice subscription")
+
+
 async def expect_voice_recovery(page: Page, feeds: Feeds) -> float:
     """Ready AI speech bypasses a failed segment, while its captions remain readable."""
     failed_seq = feeds.next_seq("floor")
@@ -630,6 +644,7 @@ async def rehearse(browser, origin: str, run: int, artifacts: Path | None) -> No
         await choose(page, "Source Audio", SOURCES["floor"])
         await choose(page, "Target Language", "French")
         await expect_only_channel(page, media, ch, "floor", "fr")
+        await enable_voice_recovery(page, ch)
         await expect_voice_recovery(page, feeds)
         await shot("2b-voice-recovered")
         await choose(page, "Source Audio", "Spanish")

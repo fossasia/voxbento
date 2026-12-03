@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from portal.config import settings
 from portal.tts.constants import (
     SUPERTONIC_DEFAULT_VOICE,
     SUPERTONIC_PRESET_VOICES,
@@ -16,6 +17,7 @@ from portal.tts.constants import (
     SUPERTONIC_VOICE_BY_LANG,
 )
 from portal.tts.providers.base import AudioCallback, TTSProvider
+from portal.tts.text_stream import spoken_phrases
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +129,14 @@ class SupertonicTTSProvider(TTSProvider):
         on_audio: AudioCallback,
     ) -> None:
         resolved_voice = self._resolve_voice(voice, language_code)
+
+        if settings.streaming_interpretation_enabled:
+            async for phrase in spoken_phrases(text_chunks):
+                audio = await asyncio.to_thread(self._synthesize_sync, phrase.strip(), language_code, resolved_voice)
+                if not audio:
+                    raise RuntimeError("Supertonic returned no speech for a phrase")
+                await on_audio(audio)
+            return
 
         async def synth_and_broadcast(sentence: str) -> None:
             if not sentence:

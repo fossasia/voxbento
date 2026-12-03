@@ -605,6 +605,7 @@ logger = logging.getLogger(__name__)
 class TTSConnectionManager:
     def __init__(self, reauthorize_seconds: float = 5.0, max_concurrent_authorizations: int = 4) -> None:
         self._rooms: dict[str, set[WebSocket]] = {}
+        self._streaming_clients: set[WebSocket] = set()
         self._authorizers: dict[WebSocket, Callable[[], Awaitable[None]]] = {}
         # Rechecking on every bundle would cost one DB read per subscriber per segment, so a
         # subscriber is rechecked at most once per window, the same staleness the booth channel allows.
@@ -624,13 +625,17 @@ class TTSConnectionManager:
         booth_id: str,
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
+        streaming: bool = False,
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         self._rooms.setdefault(key, set()).add(ws)
+        if streaming:
+            self._streaming_clients.add(ws)
         if authorize is not None:
             self._authorizers[ws] = authorize
 
     def remove(self, ws: WebSocket, room_id: int, language_code: str, booth_id: str) -> None:
+        self._streaming_clients.discard(ws)
         self._authorizers.pop(ws, None)
         self._authorized_at.pop(ws, None)
         key = self._get_key(room_id, language_code, booth_id)
@@ -655,6 +660,10 @@ class TTSConnectionManager:
         translation: str = "",
         error: str | None = None,
         audio_pending: bool | None = None,
+        *,
+        audio_chunk_index: int | None = None,
+        audio_final: bool | None = None,
+        streaming_only: bool | None = None,
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         from portal.transcription.timing import timing_metadata
@@ -668,11 +677,18 @@ class TTSConnectionManager:
             "audio_pending": (not audio_bytes and error is None) if audio_pending is None else audio_pending,
             **timing_metadata(),
         }
+        if audio_chunk_index is not None:
+            header["audio_chunk_index"] = audio_chunk_index
+            header["audio_final"] = bool(audio_final)
         header_bytes = json.dumps(header).encode("utf-8")
         # Frame: [1-byte version][4-byte length L][L-bytes header][audio_bytes]
         frame = struct.pack(">BI", 1, len(header_bytes)) + header_bytes + audio_bytes
 
-        sockets = [(ws, self._authorizers.get(ws)) for ws in list(self._rooms.get(key, set()))]
+        sockets = [
+            (ws, self._authorizers.get(ws))
+            for ws in list(self._rooms.get(key, set()))
+            if streaming_only is None or (ws in self._streaming_clients) == streaming_only
+        ]
         check_failed = False
 
         async def deliver(ws: WebSocket, authorize: Callable[[], Awaitable[None]] | None) -> None:
@@ -690,7 +706,10 @@ class TTSConnectionManager:
                             self._authorized_at[ws] = started
                 if ws not in self._rooms.get(key, set()):
                     return
-                await ws.send_bytes(frame)
+                if streaming_only is not None:
+                    await asyncio.wait_for(ws.send_bytes(frame), timeout=5.0)
+                else:
+                    await ws.send_bytes(frame)
             except WSAuthError:
                 self.remove(ws, room_id, language_code, booth_id)
                 try:
@@ -701,6 +720,12 @@ class TTSConnectionManager:
                 # Withhold this bundle but keep the socket, as the booth channel does: a database
                 # blip must not disconnect the whole audience. The next bundle rechecks.
                 check_failed = True
+            except TimeoutError:
+                self.remove(ws, room_id, language_code, booth_id)
+                try:
+                    await asyncio.wait_for(ws.close(code=1011), timeout=2.0)
+                except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+                    pass
             except Exception:
                 self.remove(ws, room_id, language_code, booth_id)
 

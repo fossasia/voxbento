@@ -5,9 +5,11 @@ from collections.abc import AsyncIterator
 
 import httpx
 
+from portal.config import settings
 from portal.globals import get_http_client
 from portal.tts.constants import ELEVENLABS_DEFAULT_VOICE_ID
 from portal.tts.providers.base import AudioCallback, TTSProvider
+from portal.tts.text_stream import spoken_phrases
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +48,16 @@ class ElevenLabsTTSProvider(TTSProvider):
         voice: str,
         on_audio: AudioCallback,
     ) -> None:
+        if settings.streaming_interpretation_enabled:
+            async for phrase in spoken_phrases(text_chunks):
+                await self._speak_phrase(phrase.strip(), language_code, on_audio)
+            return
         text = "".join([chunk async for chunk in text_chunks]).strip()
         if not text:
             return
+        await self._speak_phrase(text, language_code, on_audio)
+
+    async def _speak_phrase(self, text: str, language_code: str, on_audio: AudioCallback) -> None:
         language = language_code.split("-")[0].lower()
         for model in MODELS:
             if model in _refused_models and model != MODELS[-1]:
@@ -57,6 +66,8 @@ class ElevenLabsTTSProvider(TTSProvider):
             if not refused:
                 return
             _refused_models.add(model)
+        if settings.streaming_interpretation_enabled:
+            raise RuntimeError("ElevenLabs refused the speech models")
 
     async def _stream(self, model: str, text: str, language: str, on_audio: AudioCallback) -> bool:
         """Stream one phrase's audio. True when the API refused this model, so the next can try.
@@ -99,9 +110,11 @@ class ElevenLabsTTSProvider(TTSProvider):
                         emitted = True
                         await on_audio(data[:usable])
         except httpx.HTTPStatusError as e:
+            if settings.streaming_interpretation_enabled:
+                raise
             logger.error("[TTS] ElevenLabs error for lang %s: HTTP %s", language, e.response.status_code)
         except httpx.HTTPError as e:
-            if emitted:
+            if emitted or settings.streaming_interpretation_enabled:
                 # Part of the phrase is already out: report the failure so the caller drops the
                 # partial audio, instead of playing half a sentence as if it were complete.
                 raise

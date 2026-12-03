@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from dataclasses import dataclass
 
 from portal import youtube_captions
@@ -22,6 +22,7 @@ from portal.translations.providers.libretranslate import LibreTranslateProvider
 from portal.translations.providers.local import LocalProvider
 from portal.translations.providers.openai import OpenAIProvider
 from portal.translations.registry import get_translation_model
+from portal.translations.rolling_context import SourceWindow, source_window
 from portal.translations.scheduler import StaleTranslationJob, TranslationJob, TranslationScheduler
 from portal.translations.vocabulary import VocabularyEntryInput, resolve_vocabulary_entries
 
@@ -98,9 +99,7 @@ def reset_worker_state(prefix: str | None = None) -> None:
         SCHEDULERS.clear()
     else:
         for key in [
-            k
-            for k in SCHEDULERS
-            if (k[0].startswith(prefix) if isinstance(k, tuple) else str(k).startswith(prefix))
+            k for k in SCHEDULERS if (k[0].startswith(prefix) if isinstance(k, tuple) else str(k).startswith(prefix))
         ]:
             del SCHEDULERS[key]
 
@@ -266,6 +265,41 @@ async def _broadcast_source_language(
         # language code needs it offered under that code too.
         timing = segment_timing.get()
         youtube_captions.offer(room_id, language_code, text, timing.source_received_at_ms if timing else None)
+
+
+async def save_streamed_translation(
+    translation: str,
+    room: Room,
+    lang_code: str,
+    segment_id: int,
+    booth_id: str,
+    uuid_segment_id: str,
+    seq: int,
+    target_booth_id: str | None,
+) -> None:
+    """Persist and publish one completed translation, independent of speech completion."""
+    if not translation:
+        return
+    async with get_session() as session:
+        session.add(TranscriptTranslation(segment_id=segment_id, language_code=lang_code, text=translation))
+        await session.flush()
+    if target_booth_id:
+        from portal.websockets.manager import listener_manager
+
+        await listener_manager.broadcast(
+            target_booth_id,
+            {
+                "type": "translated_caption",
+                "status": "final",
+                "text": translation,
+                "segment_id": uuid_segment_id,
+                "seq": seq,
+                **timing_metadata(),
+            },
+        )
+    if booth_id.endswith("-floor"):
+        timing = segment_timing.get()
+        youtube_captions.offer(room.id, lang_code, translation, timing.source_received_at_ms if timing else None)
 
 
 class TranslationWorker:
@@ -589,6 +623,64 @@ class TranslationWorker:
                     vocabulary_entries = []
 
             # The slot covers the engine call only; saving and broadcasting happen after it is free.
+            engine = ENGINES.get(provider)
+            if (
+                settings.streaming_interpretation_enabled
+                and synthesize_audio
+                and engine is not None
+                and engine.kind in (EngineKind.LLM_API, EngineKind.OPENAI_COMPATIBLE_LLM)
+            ):
+                from portal.translations.streaming import deliver_stream
+
+                speech_required = True
+
+                async def deltas() -> AsyncGenerator[str, None]:
+                    nonlocal speech_required
+                    async with job:
+                        if recheck_audience and target_booth_id:
+                            audience = _audience(room.id, lang_code, booth_id_str, target_booth_id)
+                            speech_required = audience == LISTENERS
+                            if audience is None:
+                                return
+                        timeout = _inference_timeout(provider, model)
+                        if timeout is None:
+                            return
+                        async with asyncio.timeout(timeout):
+                            async for delta in engine.translate_stream(
+                                Language(source_lang_code or "", source_lang_name),
+                                Language(lang_code, lang_name),
+                                text,
+                                TranslationContext(
+                                    previous_source=(source_window.get() or SourceWindow()).previous,
+                                    source_lookahead=(source_window.get() or SourceWindow()).lookahead,
+                                    persona=room.floor_ai_interpreter_persona,
+                                    style=room.floor_ai_interpretation_style,
+                                    vocabulary={lang_code: vocabulary_entries} if vocabulary_entries else {},
+                                ),
+                                model=model,
+                                api_key=api_key,
+                            ):
+                                yield delta
+
+                async def completed(translation: str) -> None:
+                    await save_streamed_translation(
+                        translation, room, lang_code, segment_id, booth_id_str, uuid_segment_id, seq, target_booth_id
+                    )
+                    job.close()
+
+                await deliver_stream(
+                    deltas(),
+                    room_id=room.id,
+                    language_code=lang_code,
+                    booth_id=booth_id_str,
+                    segment_id=uuid_segment_id,
+                    seq=seq,
+                    caption=text,
+                    completed=completed,
+                    speech_required=lambda: speech_required,
+                )
+                return
+
             translated_text = None
             nobody_listens = False
             async with job:
@@ -688,6 +780,30 @@ class TranslationWorker:
                 room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", None, audio_pending=False
             )
             delivered()
+            return
+
+        if settings.streaming_interpretation_enabled and synthesize_audio:
+            from portal.translations.streaming import deliver_stream
+
+            async def one_result() -> AsyncGenerator[str, None]:
+                yield translated_text
+
+            async def completed(translation: str) -> None:
+                await save_streamed_translation(
+                    translation, room, lang_code, segment_id, booth_id_str, uuid_segment_id, seq, target_booth_id
+                )
+                delivered()
+
+            await deliver_stream(
+                one_result(),
+                room_id=room.id,
+                language_code=lang_code,
+                booth_id=booth_id_str,
+                segment_id=uuid_segment_id,
+                seq=seq,
+                caption=text,
+                completed=completed,
+            )
             return
 
         # Save to DB using an independent session to avoid concurrent transaction crashes
@@ -853,6 +969,8 @@ class TranslationWorker:
                             [Language(target.code, target.name) for target in targets],
                             [text],
                             TranslationContext(
+                                previous_source=(source_window.get() or SourceWindow()).previous,
+                                source_lookahead=(source_window.get() or SourceWindow()).lookahead,
                                 persona=resolved.room.floor_ai_interpreter_persona,
                                 style=resolved.room.floor_ai_interpretation_style,
                                 vocabulary=vocabulary,
@@ -1044,6 +1162,8 @@ class TranslationWorker:
             Language(code=target_lang_code, name=target_lang_name),
             text,
             TranslationContext(
+                previous_source=(source_window.get() or SourceWindow()).previous,
+                source_lookahead=(source_window.get() or SourceWindow()).lookahead,
                 persona=persona,
                 style=style,
                 vocabulary={target_lang_code: vocabulary_entries} if vocabulary_entries else {},
