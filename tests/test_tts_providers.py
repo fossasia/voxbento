@@ -150,6 +150,7 @@ async def test_only_ai_voice_languages_are_spoken(monkeypatch):
 # ── ElevenLabs ───────────────────────────────────────────────────────────
 
 import json  # noqa: E402
+from collections import OrderedDict  # noqa: E402
 
 import httpx  # noqa: E402
 
@@ -165,7 +166,7 @@ async def _byte_chunks(*chunks: bytes):
 @pytest.fixture
 def elevenlabs_api(monkeypatch):
     """A fake ElevenLabs API: answers each model with the status and audio chunks given for it."""
-    monkeypatch.setattr(elevenlabs, "_refused_models", set())
+    monkeypatch.setattr(elevenlabs, "_refused_models", OrderedDict())
     requests: list[httpx.Request] = []
     answers: dict[str, tuple[int, tuple[bytes, ...]]] = {}
 
@@ -242,7 +243,7 @@ async def test_elevenlabs_auth_failure_gives_no_audio(elevenlabs_api):
 @pytest.mark.anyio
 async def test_elevenlabs_stream_broken_mid_phrase_is_raised(monkeypatch):
     """Half a phrase must not be played as if it were complete: the caller drops it on the error."""
-    monkeypatch.setattr(elevenlabs, "_refused_models", set())
+    monkeypatch.setattr(elevenlabs, "_refused_models", OrderedDict())
 
     async def broken_stream():
         yield b"\x00\x01"
@@ -278,3 +279,56 @@ async def test_elevenlabs_factory_voice_id_reaches_request(elevenlabs_api, voice
     assert json.loads(requests[0].content)["inputs"][0]["voice_id"] == (
         voice_id or elevenlabs.ELEVENLABS_DEFAULT_VOICE_ID
     )
+
+
+@pytest.mark.anyio
+async def test_elevenlabs_refused_model_is_isolated_per_api_key(elevenlabs_api):
+    requests, answers = elevenlabs_api
+    answers["eleven_v4_turbo"] = (422, ())
+    answers["eleven_v4"] = (200, (b"\x00\x01",))
+
+    emitted_a: list[bytes] = []
+
+    async def on_audio_a(chunk: bytes):
+        emitted_a.append(chunk)
+
+    await ElevenLabsTTSProvider(api_key="key-a").synthesize_stream(
+        text_chunks=_achunks("Hello"), language_code="th", voice="", on_audio=on_audio_a
+    )
+    assert emitted_a == [b"\x00\x01"]
+
+    # Key B should still try eleven_v4_turbo first rather than being poisoned by Key A.
+    answers["eleven_v4_turbo"] = (200, (b"\x02\x03",))
+    emitted_b: list[bytes] = []
+
+    async def on_audio_b(chunk: bytes):
+        emitted_b.append(chunk)
+
+    await ElevenLabsTTSProvider(api_key="key-b").synthesize_stream(
+        text_chunks=_achunks("Hello"), language_code="th", voice="", on_audio=on_audio_b
+    )
+    assert emitted_b == [b"\x02\x03"]
+    assert [json.loads(r.content)["model_id"] for r in requests] == ["eleven_v4_turbo", "eleven_v4", "eleven_v4_turbo"]
+
+
+@pytest.mark.anyio
+async def test_elevenlabs_double_rejection_does_not_poison_turbo(elevenlabs_api):
+    requests, answers = elevenlabs_api
+    answers["eleven_v4_turbo"] = (422, ())
+    answers["eleven_v4"] = (422, ())
+
+    async def on_audio(_):
+        pass
+
+    await ElevenLabsTTSProvider(api_key="key-a").synthesize_stream(
+        text_chunks=_achunks("Bad input"), language_code="th", voice="", on_audio=on_audio
+    )
+    answers["eleven_v4_turbo"] = (200, (b"\x01\x02",))
+    await ElevenLabsTTSProvider(api_key="key-a").synthesize_stream(
+        text_chunks=_achunks("Good input"), language_code="th", voice="", on_audio=on_audio
+    )
+    assert [json.loads(r.content)["model_id"] for r in requests] == [
+        "eleven_v4_turbo",
+        "eleven_v4",
+        "eleven_v4_turbo",
+    ]

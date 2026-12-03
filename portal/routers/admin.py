@@ -204,7 +204,12 @@ from portal.translations.vocabulary import (
     serialize_vocabulary_csv,
     validate_vocabulary_scope,
 )
-from portal.tts.worker import invalidate_config as invalidate_tts_config
+from portal.tts.worker import (
+    invalidate_config as invalidate_tts_config,
+)
+from portal.tts.worker import (
+    invalidate_event_configs as invalidate_tts_event_configs,
+)
 from portal.user_admin import ERROR_MESSAGES as USER_ADMIN_ERRORS
 from portal.user_admin import FIELDS as USER_ACCESS_FIELDS
 from portal.user_admin import AccessChange, UserAdminError, delete_user_account, is_last_active_admin, set_user_access
@@ -1526,6 +1531,7 @@ async def admin_event_api_settings_post(
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=f"API Key encryption failed: {e}")
         await session.flush()
+    invalidate_tts_event_configs(event_id)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/api-settings/"),
         status_code=status.HTTP_303_SEE_OTHER,
@@ -1543,6 +1549,7 @@ async def admin_delete_event(request: Request, event_id: int):
             deleted = await delete_event(session, event_id)
             if not deleted:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+        invalidate_tts_event_configs(event_id)
     except HTTPException:
         raise
     except SQLAlchemyError as e:
@@ -2129,6 +2136,8 @@ async def admin_edit_room(request: Request, event_id: int, room_id: int):
                 await _process_room_ai_section(session, room, event_id, form)
 
             await session.flush()
+        if form_section in ("", "translation", "tts", "ai"):
+            invalidate_tts_config(room_id)
     except TranslationLanguageError as error:
         return await _translation_form_response(request, error, event_id, room_id)
     return safe_redirect(
@@ -2444,6 +2453,7 @@ async def admin_delete_room(request: Request, event_id: int, room_id: int):
             raise HTTPException(status_code=404, detail="Room not found.")
         await revoke_booths_for_deleted_entity(session, level="room", target_id=room_id)
         await delete_room(session, room_id)
+    invalidate_tts_config(room_id)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/rooms/"), status_code=status.HTTP_303_SEE_OTHER
     )

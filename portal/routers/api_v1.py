@@ -38,6 +38,7 @@ from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
+from portal.tts.worker import schedule_event_invalidation, schedule_room_invalidation
 from portal.websockets.revocation import revoke_booths_for_deleted_entity
 
 logger = logging.getLogger(__name__)
@@ -506,6 +507,7 @@ async def delete_event(
         status_code=status.HTTP_204_NO_CONTENT,
     )
     db.add(audit)
+    schedule_event_invalidation(db, event.id)
     await db.flush()
     return None
 
@@ -909,6 +911,8 @@ async def upsert_room(
         status_code=status_code_ret,
     )
     db.add(audit)
+    if action == "room.updated":
+        schedule_room_invalidation(db, room.id)
 
     await db.flush()
 
@@ -959,6 +963,7 @@ async def delete_room(
         status_code=status.HTTP_204_NO_CONTENT,
     )
     db.add(audit)
+    schedule_room_invalidation(db, room.id)
     await db.flush()
     return None
 
@@ -1630,5 +1635,6 @@ async def update_event_api_keys(
         if value is not None:
             setattr(event, event_attr, encrypt_val(value) if value else None)
 
+    schedule_event_invalidation(db, event.id)
     await db.commit()
     return {"status": "ok"}

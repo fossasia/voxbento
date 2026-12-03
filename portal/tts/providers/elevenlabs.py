@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 
 import httpx
@@ -23,8 +24,29 @@ _REJECTED_STATUSES = {400, 422}
 # Synthesis of one translated phrase; the translation worker sets its own, shorter deadline.
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 
-# Models this server's key was refused for, so later phrases go straight to one that speaks.
-_refused_models: set[str] = set()
+_MAX_REFUSED_KEY_ENTRIES = 256
+# Keyed by API key in process memory (never logged or serialized), mapping to refused model IDs.
+_refused_models: OrderedDict[str, set[str]] = OrderedDict()
+
+
+def _get_refused_models(api_key: str) -> set[str]:
+    models = _refused_models.get(api_key)
+    if models is not None:
+        _refused_models.move_to_end(api_key)
+        return models
+    return set()
+
+
+def _mark_model_refused(api_key: str, model: str) -> None:
+    models = _refused_models.get(api_key)
+    if models is None:
+        if len(_refused_models) >= _MAX_REFUSED_KEY_ENTRIES:
+            _refused_models.popitem(last=False)
+        models = set()
+        _refused_models[api_key] = models
+    else:
+        _refused_models.move_to_end(api_key)
+    models.add(model)
 
 
 class ElevenLabsTTSProvider(TTSProvider):
@@ -50,16 +72,23 @@ class ElevenLabsTTSProvider(TTSProvider):
         if not text:
             return
         language = language_code.split("-")[0].lower()
+        refused_for_key = _get_refused_models(self.api_key)
+        pending_refusal: str | None = None
         for model in MODELS:
-            if model in _refused_models and model != MODELS[-1]:
+            if model in refused_for_key and model != MODELS[-1]:
                 continue
-            refused = await self._stream(model, text, language, on_audio)
-            if not refused:
+            succeeded, refused = await self._stream(model, text, language, on_audio)
+            if succeeded:
+                if pending_refusal is not None:
+                    _mark_model_refused(self.api_key, pending_refusal)
                 return
-            _refused_models.add(model)
+            if refused:
+                pending_refusal = model
+            else:
+                return
 
-    async def _stream(self, model: str, text: str, language: str, on_audio: AudioCallback) -> bool:
-        """Stream one phrase's audio. True when the API refused this model, so the next can try.
+    async def _stream(self, model: str, text: str, language: str, on_audio: AudioCallback) -> tuple[bool, bool]:
+        """Stream one phrase's audio. Returns ``(succeeded, refused)``.
 
         Raises ``httpx.HTTPError`` when the stream breaks after audio was sent.
         """
@@ -88,7 +117,7 @@ class ElevenLabsTTSProvider(TTSProvider):
                         response.status_code,
                         detail,
                     )
-                    return True
+                    return False, True
                 response.raise_for_status()
                 async for chunk in response.aiter_bytes():
                     # Keep whole 16-bit samples: a split sample would shift every later one into noise.
@@ -98,6 +127,7 @@ class ElevenLabsTTSProvider(TTSProvider):
                     if usable:
                         emitted = True
                         await on_audio(data[:usable])
+                return True, False
         except httpx.HTTPStatusError as e:
             logger.error("[TTS] ElevenLabs error for lang %s: HTTP %s", language, e.response.status_code)
         except httpx.HTTPError as e:
@@ -106,4 +136,4 @@ class ElevenLabsTTSProvider(TTSProvider):
                 # partial audio, instead of playing half a sentence as if it were complete.
                 raise
             logger.error("[TTS] ElevenLabs request failed for lang %s: %s", language, type(e).__name__)
-        return False
+        return False, False
