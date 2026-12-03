@@ -1,4 +1,4 @@
-"""Tests for the /api/v1 room transcription stop and status routes.
+"""Tests for the /api/v1 room transcription and transcript export routes.
 
 Both routes used to call make_booth_id without room_id and raised TypeError on
 every request. The status route additionally called a BoothRegistry method that
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -170,6 +170,64 @@ async def real_db():
             yield session
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
+
+
+@pytest.mark.anyio
+async def test_start_uses_the_requested_booths_transcription_settings(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Test Event")
+    other_room = await create_room(real_db, event_id=event.id, display_name="Other Room")
+    room = await create_room(real_db, event_id=event.id, display_name="Test Room")
+    await create_booth(real_db, event_id=event.id, room_id=other_room.id, language_code="en", language_name="English")
+    booth = await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    booth.transcription_enabled = True
+    booth.transcription_provider = "local"
+    booth.transcription_model = "base"
+    await real_db.flush()
+
+    start = create_autospec(api_v1.start_transcription_worker, return_value=True)
+    with patch.object(api_v1, "start_transcription_worker", start):
+        response = await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    booth_id = f"{EVENT_SLUG}-{room.id}-en"
+    assert response == {"status": "started", "booth_id": booth_id}
+    start.assert_awaited_once()
+    args, kwargs = start.await_args
+    assert args[:6] == (EVENT_SLUG, "en", booth_id, api_v1.broadcast_transcription, "local", "base")
+    assert args[6].api_key is None
+    assert kwargs == {"room_id": room.id}
+
+
+@pytest.mark.anyio
+async def test_start_leaves_disabled_transcription_off(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Test Event")
+    room = await create_room(real_db, event_id=event.id, display_name="Test Room")
+    booth = await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    booth.transcription_enabled = False
+    await real_db.flush()
+
+    with patch.object(api_v1, "start_transcription_worker", new_callable=AsyncMock) as start:
+        response = await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    assert response == {"status": "disabled", "booth_id": f"{EVENT_SLUG}-{room.id}-en"}
+    start.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_start_rejects_external_transcription_when_event_disallows_it(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Test Event")
+    event.transcription_api_enabled = False
+    room = await create_room(real_db, event_id=event.id, display_name="Test Room")
+    booth = await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    booth.transcription_enabled = True
+    booth.transcription_provider = "deepgram"
+    await real_db.flush()
+
+    with patch.object(api_v1, "start_transcription_worker", new_callable=AsyncMock) as start:
+        with pytest.raises(api_v1.HTTPException, match="External API transcription is disabled") as exc_info:
+            await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    assert exc_info.value.status_code == 400
+    start.assert_not_awaited()
 
 
 @pytest.mark.anyio
