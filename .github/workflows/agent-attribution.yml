@@ -21,30 +21,22 @@ on:
         required: true
         type: number
 
-concurrency:
-  group: agent-attribution-${{ github.event.workflow_run.head_repository.full_name || 'manual' }}-${{ github.event.workflow_run.head_branch || github.event.inputs.pr_number }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
   actions: read
 
 jobs:
-  attribute:
+  resolve:
     runs-on: ubuntu-latest
-    # Manual runs are only allowed from the default branch, so a run started on
-    # another branch cannot execute that branch's script with this token.
     if: |
       (github.event_name == 'workflow_dispatch' &&
        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
       (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success')
+       github.event.workflow_run.conclusion != 'skipped' &&
+       github.event.workflow_run.conclusion != 'cancelled')
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
     steps:
-      # SECURITY: always check out the trusted default branch. Never point `ref:`
-      # at the pull request head or the dispatch ref; with this write token that
-      # would run untrusted code.
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
@@ -60,54 +52,72 @@ jobs:
           github-token: ${{ github.token }}
           path: .pr
 
-      - uses: actions/github-script@v9
+      - id: resolve
+        uses: actions/github-script@v9
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const { existsSync, readFileSync } = await import('node:fs');
+            const { resolveWorkflowRunPr } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/workflow-run-pr.mjs`
+            );
 
-            let prNumber;
+            let pr;
             if (context.eventName === 'workflow_dispatch') {
-              prNumber = Number(context.payload.inputs.pr_number);
+              const prNumber = Number(context.payload.inputs.pr_number);
               if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
                 core.setFailed('pr_number must be a positive integer.');
                 return;
               }
+              const { data } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: prNumber,
+              });
+              pr = data;
             } else {
-              const raw = existsSync('.pr/NR') ? readFileSync('.pr/NR', 'utf8').trim() : '';
-              prNumber = Number(raw || context.payload.workflow_run?.pull_requests?.[0]?.number);
-              if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
-                core.info('Could not determine a valid pull request number; skipping.');
+              const resolved = await resolveWorkflowRunPr({ github, context, core });
+              if (resolved.status === 'skipped') return;
+              if (resolved.status !== 'resolved') {
+                core.setFailed('Could not resolve pull request for workflow_run.');
                 return;
               }
+              pr = resolved.pr;
             }
 
-            const { data } = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-            });
-
-            if (context.eventName === 'workflow_run') {
-              const run = context.payload.workflow_run;
-              const shaMatches = Boolean(run.head_sha && data.head?.sha === run.head_sha);
-              const branchMatches = Boolean(run.head_branch && data.head?.ref === run.head_branch);
-              if (!shaMatches && !branchMatches) {
-                core.warning(`PR #${prNumber} does not match workflow_run head; skipping.`);
-                return;
-              }
-            }
-
-            if (data.state !== 'open' || data.merged_at || !['dev', 'main'].includes(data.base.ref)) {
+            if (pr.state !== 'open' || pr.merged_at || !['dev', 'main'].includes(pr.base.ref)) {
               core.info('Skipping: only open, unmerged PRs targeting dev or main are eligible.');
               return;
             }
 
-            context.payload.pull_request = {
-              number: prNumber,
-              state: data.state,
-              base: { ref: data.base.ref },
-            };
+            core.setOutput('pr_number', String(pr.number));
+
+  attribute:
+    needs: resolve
+    if: needs.resolve.outputs.pr_number != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: agent-attribution-${{ needs.resolve.outputs.pr_number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      # SECURITY: always check out the trusted default branch. Never point `ref:`
+      # at the pull request head or the dispatch ref; with this write token that
+      # would run untrusted code.
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+            context.payload.pull_request = { number: prNumber };
 
             const { runAgentAttribution } = await import(
               `${process.env.GITHUB_WORKSPACE}/.github/scripts/agent-attribution-lib.mjs`

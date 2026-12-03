@@ -16,8 +16,11 @@ jobs:
   discover-prs:
     name: Discover pull requests
     if: |
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
-      (github.event_name != 'workflow_run' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion != 'skipped' &&
+       github.event.workflow_run.conclusion != 'cancelled') ||
+      (github.event_name != 'workflow_run' &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -40,20 +43,33 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
           path: .pr
+      - name: Resolve single PR for workflow_run
+        id: resolve
+        if: github.event_name == 'workflow_run'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { resolveWorkflowRunPr } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/workflow-run-pr.mjs`
+            );
+            const resolved = await resolveWorkflowRunPr({ github, context, core });
+            if (resolved.status === 'skipped') {
+              core.setOutput('skip', 'true');
+              return;
+            }
+            if (resolved.status !== 'resolved') {
+              core.setFailed('Could not resolve pull request for workflow_run.');
+              return;
+            }
+            core.setOutput('pr_number', String(resolved.pr.number));
+            core.setOutput('skip', 'false');
       - name: Discover eligible PRs
         id: discover
+        if: github.event_name != 'workflow_run' || steps.resolve.outputs.skip != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          PR_NUMBER=""
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_run" ] && [ -f .pr/NR ]; then
-            CANDIDATE="$(tr -d '[:space:]' < .pr/NR)"
-            if [[ "${CANDIDATE}" =~ ^[1-9][0-9]*$ ]]; then
-              PR_NUMBER="${CANDIDATE}"
-            fi
-          fi
-          export PR_NUMBER
-          node .github/scripts/jules-review.mjs discover
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number || '' }}
+        run: node .github/scripts/jules-review.mjs discover
 
   review:
     name: Jules Review #${{ matrix.pr.number }}

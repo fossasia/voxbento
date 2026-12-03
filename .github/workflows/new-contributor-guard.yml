@@ -28,13 +28,10 @@ on:
     types: [completed]
 
 permissions:
+  contents: read
   pull-requests: write # enough to comment on, label and close PRs
   issues: write
   actions: read
-
-concurrency:
-  group: new-contributor-guard-${{ github.event.workflow_run.head_repository.full_name || 'run' }}-${{ github.event.workflow_run.head_branch || github.event.workflow_run.id }}
-  cancel-in-progress: false
 
 env:
   ORG: ${{ github.repository_owner }} # the organisation to count PRs in (e.g. fossasia)
@@ -46,14 +43,21 @@ env:
 
 jobs:
   guard:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: |
+      github.event.workflow_run.conclusion != 'skipped' &&
+      github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     steps:
-      - name: Download PR event artifact
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download PR number artifact
         uses: actions/download-artifact@v8
         continue-on-error: true
         with:
-          name: pr-event
+          name: pr-number
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
           path: .pr
@@ -61,42 +65,25 @@ jobs:
       - uses: actions/github-script@v9
         with:
           script: |
-            const { existsSync, readFileSync } = await import('node:fs');
-            if (!existsSync('.pr/event.json')) {
-              core.info('Missing pr-event artifact; skipping.');
+            const { isTrustedReadyForReview, resolveWorkflowRunPr } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/workflow-run-pr.mjs`
+            );
+
+            const resolved = await resolveWorkflowRunPr({ github, context, core });
+            if (resolved.status === 'skipped') return;
+            if (resolved.status !== 'resolved') {
+              core.setFailed('Could not resolve pull request for workflow_run.');
               return;
             }
 
-            let eventPayload;
-            try {
-              eventPayload = JSON.parse(readFileSync('.pr/event.json', 'utf8'));
-            } catch (err) {
-              core.warning(`Invalid pr-event artifact: ${err.message}`);
-              return;
-            }
-
-            const n = Number(eventPayload?.pr_number);
-            const action = eventPayload?.action;
-            if (!Number.isSafeInteger(n) || n < 1 || !['opened', 'reopened', 'ready_for_review'].includes(action)) {
-              core.warning('Invalid PR event payload in artifact; skipping.');
-              return;
-            }
-
-            const { owner, repo } = context.repo;
-            const run = context.payload.workflow_run;
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: n });
-
-            const shaMatches = Boolean(run.head_sha && pr.head?.sha === run.head_sha);
-            const branchMatches = Boolean(run.head_branch && pr.head?.ref === run.head_branch);
-            if (!shaMatches && !branchMatches) {
-              core.warning(`PR #${n} does not match workflow_run head; skipping.`);
-              return;
-            }
+            const pr = resolved.pr;
+            const n = pr.number;
             if (pr.user?.type === 'Bot' || pr.state !== 'open') {
               core.info(`#${n}: skipping (bot=${pr.user?.type === 'Bot'}, state=${pr.state}).`);
               return;
             }
 
+            const { owner, repo } = context.repo;
             const author = pr.user.login;
             const ORG = process.env.ORG;
             const MAX_OPEN = Number(process.env.MAX_OPEN_PRS);
@@ -138,16 +125,26 @@ jobs:
               await github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: [NEW_LABEL] });
             }
 
+            const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+              owner, repo, issue_number: n, per_page: 100,
+            });
+            const isReadyForReview = isTrustedReadyForReview({
+              events,
+              pr,
+              run: context.payload.workflow_run,
+              newContributorLabel: NEW_LABEL,
+            });
+
             // 3. Open PR limit: count their OTHER open PRs across the organisation.
             //    Only when a PR is opened or reopened, not when a draft becomes ready for review.
             let others = [];
-            if (action !== 'ready_for_review') {
+            if (!isReadyForReview) {
               const open = await search(`is:pr is:open author:${author} org:${ORG}`);
               others = open.items.filter(i => i.html_url !== pr.html_url);
               core.info(`${author} has ${others.length} other open PR(s) in ${ORG} (limit ${MAX_OPEN})`);
             }
 
-            if (action !== 'ready_for_review' && others.length >= MAX_OPEN) {
+            if (!isReadyForReview && others.length >= MAX_OPEN) {
               const list = others.slice(0, 10).map(i => `- ${i.html_url}`).join('\n');
               // Already closed for the limit before (reopened while still over the limit):
               // post a short note instead of repeating the full explanation.
