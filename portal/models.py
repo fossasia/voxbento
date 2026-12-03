@@ -316,6 +316,29 @@ class TranscriptSegment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class TranscriptExportSnapshot(Base):
+    __tablename__ = "transcript_export_snapshots"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
+    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
+    language_code: Mapped[str] = mapped_column(String(10))
+    target_lang: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class TranscriptExportSnapshotItem(Base):
+    __tablename__ = "transcript_export_snapshot_items"
+
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("transcript_export_snapshots.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(primary_key=True)
+    segment_id: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 # ---------------------------------------------------------------------------
 # RoomTranslationLanguage
 # ---------------------------------------------------------------------------
@@ -370,9 +393,7 @@ class AIVocabularyEntry(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
-    room_id: Mapped[int | None] = mapped_column(
-        ForeignKey("rooms.id", ondelete="CASCADE"), nullable=True, default=None
-    )
+    room_id: Mapped[int | None] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"), nullable=True, default=None)
     booth_id: Mapped[int | None] = mapped_column(
         ForeignKey("booths.id", ondelete="CASCADE"), nullable=True, default=None
     )
@@ -415,7 +436,9 @@ class InviteToken(Base):
     __tablename__ = "invite_tokens"
 
     token: Mapped[str] = mapped_column(String(TOKEN_LENGTH), primary_key=True, default=generate_token)
-    public_id: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False, default=generate_public_id)
+    public_id: Mapped[str] = mapped_column(
+        String(32), unique=True, index=True, nullable=False, default=generate_public_id
+    )
     booth_id: Mapped[int] = mapped_column(ForeignKey("booths.id", ondelete="CASCADE"))
     role: Mapped[str] = mapped_column(String(20))
     label: Mapped[str] = mapped_column(String(200), default="")
@@ -1149,7 +1172,6 @@ class EmailDelivery(Base):
     last_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
 
 
 class MeetingReport(Base):

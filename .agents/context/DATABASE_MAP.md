@@ -190,6 +190,17 @@ deletes the segments its booths recorded (`delete_event`).
 
 ---
 
+### `transcript_export_snapshots` and `transcript_export_snapshot_items`
+
+Limited API v1 transcript exports materialize the matching rows and text at the first request.
+The snapshot stores its event, room, language, target language, and one-hour expiry.
+Items store the ordered segment ID, text, and creation time. An opaque cursor carries the snapshot ID
+and next position. Later pages read these items, so rows committed after the first page cannot alter
+that export. Expired snapshots are removed when a new limited export starts; event and room deletion
+cascade to their snapshots.
+
+---
+
 ### `transcript_translations`
 
 | Column | Type | Notes |
@@ -317,6 +328,7 @@ Tracks which languages the translation worker should generate for a given room o
 | 051 | `051_keep_transcripts_on_booth_delete.py` | `transcript_segments.booth_id` FK becomes `ON DELETE SET NULL`, so removing a booth keeps its transcript (#1364) |
 | 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
 | 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
+| 054 | `054_transcript_export_snapshots.py` | Short-lived transcript export snapshot and item tables (#1460) |
 
 Run migrations: `uv run alembic upgrade head`
 

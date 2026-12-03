@@ -31,9 +31,18 @@ from portal.models import (
     TranscriptSegment,
     TranscriptTranslation,
     User,
+    utc_now,
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER
+from portal.transcript_export_snapshot import (
+    SnapshotCursor,
+    create_snapshot,
+    get_snapshot,
+    normalize_utc,
+    parse_snapshot_cursor,
+    read_snapshot_page,
+)
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
@@ -1389,7 +1398,7 @@ async def export_transcript(
         description="Optional segment ID tie-breaker for continuation when created_at matches after/start_time",
     ),
     cursor: str | None = Query(
-        None, description="Continuation cursor ('<iso_timestamp>_<id>' or '<id>') from previous response"
+        None, description="Opaque continuation cursor from the previous response (legacy timestamp/ID cursors accepted)"
     ),
     limit: int | None = Query(None, ge=1, description="Optional maximum number of segments to export (default: all)"),
     accept: str | None = Header(
@@ -1403,12 +1412,17 @@ async def export_transcript(
     Supports JSON (default), WebVTT (text/vtt), and SubRip (text/plain, text/srt, application/x-subrip).
     By default, exports the complete transcript without truncation. Results can be filtered by time range
     (after/start_time, before/end_time) and optionally bounded by limit with cursor/after_id continuation.
+    A limited export freezes its matching rows for one hour; pass next_cursor unchanged to read later pages.
     """
     target_lang = target_lang if isinstance(target_lang, str) else None
 
-    result = await db.execute(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
-    event = result.scalars().first()
-    if not event:
+    new_snapshot_requested = isinstance(limit, int) and limit >= 1 and not (isinstance(cursor, str) and cursor.strip())
+    if new_snapshot_requested:
+        event = await _get_event_for_request(db, event_slug, write_lock=True)
+    else:
+        result = await db.execute(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
+        event = result.scalars().first()
+    if not event or getattr(event, "deleted_at", None) is not None:
         raise HTTPException(status_code=404, detail="Event not found")
 
     room = await _verify_token_rbac(db, token, event, room_id, lock_event=True)
@@ -1438,8 +1452,13 @@ async def export_transcript(
     raw_before = before if isinstance(before, datetime) else (end_time if isinstance(end_time, datetime) else None)
     parsed_after_id = after_id if isinstance(after_id, int) and after_id >= 1 else None
     parsed_limit = limit if isinstance(limit, int) and limit >= 1 else None
+    cursor = cursor if isinstance(cursor, str) and cursor.strip() else None
+    try:
+        snapshot_cursor = parse_snapshot_cursor(cursor.strip()) if cursor else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid export cursor") from exc
 
-    if cursor and isinstance(cursor, str):
+    if cursor and snapshot_cursor is None:
         cursor_clean = cursor.strip()
         if "_" in cursor_clean:
             ts_part, _, id_part = cursor_clean.rpartition("_")
@@ -1478,7 +1497,33 @@ async def export_transcript(
     if before_dt:
         conditions.append(TranscriptSegment.created_at < before_dt)
 
-    if target_lang:
+    if snapshot_cursor is not None:
+        snapshot = await get_snapshot(db, snapshot_cursor)
+        if snapshot is None or normalize_utc(snapshot.expires_at) <= utc_now():
+            raise HTTPException(status_code=410, detail="Export cursor expired; start a new export")
+        if (snapshot.event_id, snapshot.room_id, snapshot.language_code) != (event.id, target_room_id, language_code):
+            raise HTTPException(status_code=404, detail="Export cursor not found")
+        if target_lang is not None and target_lang != snapshot.target_lang:
+            raise HTTPException(status_code=400, detail="Export target language differs from the first page")
+        target_lang = snapshot.target_lang
+        snapshot_rows, has_more = await read_snapshot_page(
+            db, snapshot_cursor, parsed_limit, after_at=after_dt, before_at=before_dt, after_id=parsed_after_id
+        )
+        items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at) for row in snapshot_rows]
+        next_cursor = SnapshotCursor(snapshot.id, snapshot_rows[-1].position).encode() if has_more else None
+    elif new_snapshot_requested:
+        snapshot_id = await create_snapshot(
+            db,
+            event_id=event.id,
+            room_id=target_room_id,
+            language_code=language_code,
+            target_lang=target_lang,
+            conditions=conditions,
+        )
+        snapshot_rows, has_more = await read_snapshot_page(db, SnapshotCursor(snapshot_id, 0), parsed_limit)
+        items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at) for row in snapshot_rows]
+        next_cursor = SnapshotCursor(snapshot_id, snapshot_rows[-1].position).encode() if has_more else None
+    elif target_lang:
         stmt = (
             select(TranscriptSegment, TranscriptTranslation)
             .join(TranscriptSegment, TranscriptTranslation.segment_id == TranscriptSegment.id)
@@ -1515,11 +1560,12 @@ async def export_transcript(
             has_more = False
             items = all_rows
 
-    if has_more and items:
-        last_item = items[-1]
-        next_cursor = f"{_to_utc(last_item.created_at).isoformat()}_{last_item.id}"
-    else:
-        next_cursor = None
+    if snapshot_cursor is None and not new_snapshot_requested:
+        if has_more and items:
+            last_item = items[-1]
+            next_cursor = f"{_to_utc(last_item.created_at).isoformat()}_{last_item.id}"
+        else:
+            next_cursor = None
 
     format_str = format if isinstance(format, str) else None
     accepted_types = _parse_accept_header(accept)

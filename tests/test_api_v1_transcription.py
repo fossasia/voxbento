@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import portal.routers.api_v1 as api_v1
 from portal.database import create_booth, create_event, create_room
-from portal.models import Base, TranscriptSegment, TranscriptTranslation
+from portal.models import Base, TranscriptExportSnapshot, TranscriptSegment, TranscriptTranslation
+from portal.transcript_export_snapshot import parse_snapshot_cursor
 from portal.transcription.worker import active_workers
 
 EVENT_SLUG = "pycon2026"
@@ -844,8 +845,7 @@ async def test_export_continuation_with_equal_timestamps(real_db):
     p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=2, db=real_db, token=object())
     assert [s["text"] for s in p1["segments"]] == ["Segment 1", "Segment 2 tied"]
     assert p1["has_more"] is True
-    expected_cursor = f"{t1.isoformat()}_{s2.id}"
-    assert p1["next_cursor"] == expected_cursor
+    assert p1["next_cursor"].startswith("s1:")
 
     # Page 2 via next_cursor: continues after (t1, s2.id), returning s3 and s4 without dropping s3
     p2 = await api_v1.export_transcript(
@@ -855,11 +855,189 @@ async def test_export_continuation_with_equal_timestamps(real_db):
     assert p2["has_more"] is False
     assert p2["next_cursor"] is None
 
+    legacy = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", cursor=f"{t1.isoformat()}_{s2.id}", limit=2, db=real_db, token=object()
+    )
+    assert [s["text"] for s in legacy["segments"]] == ["Segment 3 tied", "Segment 4"]
+
     # Page 2 via explicit after and after_id yields identical continuation
     p2_explicit = await api_v1.export_transcript(
         EVENT_SLUG, room.id, "en", after=t1, after_id=s2.id, db=real_db, token=object()
     )
     assert [s["text"] for s in p2_explicit["segments"]] == ["Segment 3 tied", "Segment 4"]
+
+
+@pytest.mark.anyio
+async def test_export_snapshot_excludes_segments_added_after_the_first_page(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Snapshot export")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 9, tzinfo=timezone.utc)
+    real_db.add_all(
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}", created_at=start + timedelta(minutes=n))
+        for n in (1, 3, 4)
+    )
+    await real_db.flush()
+
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=2, db=real_db, token=object())
+    assert [row["text"] for row in first["segments"]] == ["S1", "S3"]
+    assert parse_snapshot_cursor(first["next_cursor"]) is not None
+
+    real_db.add_all(
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}", created_at=start + timedelta(minutes=n))
+        for n in (2, 5)
+    )
+    await real_db.flush()
+
+    second = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", cursor=first["next_cursor"], limit=2, db=real_db, token=object()
+    )
+    fresh = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    assert [row["text"] for row in second["segments"]] == ["S4"]
+    assert second["has_more"] is False
+    assert [row["text"] for row in fresh["segments"]] == ["S1", "S2", "S3", "S4", "S5"]
+
+
+@pytest.mark.anyio
+async def test_export_snapshot_freezes_translations_and_accepts_repeated_filters(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Translated snapshot")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 9, tzinfo=timezone.utc)
+    segments = [
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}", created_at=start + timedelta(minutes=n))
+        for n in (1, 3, 4)
+    ]
+    real_db.add_all(segments)
+    await real_db.flush()
+    translations = [
+        TranscriptTranslation(segment_id=segment.id, language_code="es", text=f"ES{n}")
+        for n, segment in zip((1, 3, 4), segments, strict=True)
+    ]
+    real_db.add_all(translations)
+    await real_db.flush()
+
+    query = {"after": start, "target_lang": "es", "limit": 2, "db": real_db, "token": object()}
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    translations[-1].text = "changed after page one"
+    late = TranscriptSegment(room_id=room.id, language_code="en", text="S2", created_at=start + timedelta(minutes=2))
+    real_db.add(late)
+    await real_db.flush()
+    real_db.add(TranscriptTranslation(segment_id=late.id, language_code="es", text="ES2"))
+    await real_db.flush()
+
+    second = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=first["next_cursor"], **query)
+    assert [row["text"] for row in second["segments"]] == ["ES4"]
+    assert second["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_snapshot_applies_later_time_filters_to_frozen_rows(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Snapshot filters")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 9, tzinfo=timezone.utc)
+    real_db.add_all(
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}", created_at=start + timedelta(minutes=n))
+        for n in (1, 2)
+    )
+    await real_db.flush()
+
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", after=start, limit=1, db=real_db, token=object())
+    second = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=start + timedelta(minutes=1),
+        cursor=first["next_cursor"],
+        db=real_db,
+        token=object(),
+    )
+    assert [row["text"] for row in second["segments"]] == ["S2"]
+
+
+@pytest.mark.anyio
+async def test_export_snapshot_survives_separate_request_transactions():
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    start = datetime(2026, 10, 24, 9, tzinfo=timezone.utc)
+    try:
+        async with factory.begin() as db:
+            event = await create_event(db, slug=EVENT_SLUG, display_name="Committed snapshot")
+            room = await create_room(db, event_id=event.id, display_name="Hall")
+            await create_booth(db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+            db.add_all(
+                TranscriptSegment(
+                    room_id=room.id, language_code="en", text=f"S{n}", created_at=start + timedelta(minutes=n)
+                )
+                for n in (1, 3, 4)
+            )
+
+        async with factory.begin() as db:
+            first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=2, db=db, token=object())
+
+        async with factory.begin() as db:
+            db.add(
+                TranscriptSegment(
+                    room_id=room.id, language_code="en", text="S2", created_at=start + timedelta(minutes=2)
+                )
+            )
+
+        async with factory.begin() as db:
+            second = await api_v1.export_transcript(
+                EVENT_SLUG, room.id, "en", cursor=first["next_cursor"], limit=2, db=db, token=object()
+            )
+            fresh = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", db=db, token=object())
+
+        assert [row["text"] for row in second["segments"]] == ["S4"]
+        assert [row["text"] for row in fresh["segments"]] == ["S1", "S2", "S3", "S4"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_export_snapshot_cursor_expires(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Expiring snapshot")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    now = datetime(2026, 10, 24, 9, tzinfo=timezone.utc)
+    real_db.add_all(
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}", created_at=now + timedelta(minutes=n))
+        for n in (1, 2)
+    )
+    await real_db.flush()
+
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+    snapshot_cursor = parse_snapshot_cursor(first["next_cursor"])
+    snapshot = await real_db.get(TranscriptExportSnapshot, snapshot_cursor.snapshot_id)
+    snapshot.expires_at = now
+    await real_db.flush()
+
+    with pytest.raises(api_v1.HTTPException) as exc_info:
+        await api_v1.export_transcript(
+            EVENT_SLUG, room.id, "en", cursor=first["next_cursor"], db=real_db, token=object()
+        )
+    assert exc_info.value.status_code == 410
+
+
+@pytest.mark.anyio
+async def test_export_snapshot_cursor_cannot_be_used_for_another_room(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Scoped snapshot")
+    first_room = await create_room(real_db, event_id=event.id, display_name="First hall")
+    second_room = await create_room(real_db, event_id=event.id, display_name="Second hall")
+    for room in (first_room, second_room):
+        await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+        real_db.add_all(TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}") for n in (1, 2))
+    await real_db.flush()
+
+    first = await api_v1.export_transcript(EVENT_SLUG, first_room.id, "en", limit=1, db=real_db, token=object())
+    with pytest.raises(api_v1.HTTPException) as exc_info:
+        await api_v1.export_transcript(
+            EVENT_SLUG, second_room.id, "en", cursor=first["next_cursor"], db=real_db, token=object()
+        )
+    assert exc_info.value.status_code == 404
 
 
 @pytest.mark.anyio
@@ -875,7 +1053,7 @@ async def test_export_vtt_and_srt_headers_when_truncated(event):
 
     db_vtt = _db(_result(first=event), _result(first=booth), _result(all_=segments))
     res_vtt = await api_v1.export_transcript(
-        EVENT_SLUG, ROOM_ID, "en", format="vtt", limit=1, db=db_vtt, token=object()
+        EVENT_SLUG, ROOM_ID, "en", format="vtt", limit=1, cursor="1", db=db_vtt, token=object()
     )
     assert res_vtt.headers.get("X-Has-More") == "true"
     assert res_vtt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
@@ -884,7 +1062,7 @@ async def test_export_vtt_and_srt_headers_when_truncated(event):
 
     db_srt = _db(_result(first=event), _result(first=booth), _result(all_=segments))
     res_srt = await api_v1.export_transcript(
-        EVENT_SLUG, ROOM_ID, "en", format="srt", limit=1, db=db_srt, token=object()
+        EVENT_SLUG, ROOM_ID, "en", format="srt", limit=1, cursor="1", db=db_srt, token=object()
     )
     assert res_srt.headers.get("X-Has-More") == "true"
     assert res_srt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
