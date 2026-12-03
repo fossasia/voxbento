@@ -10,10 +10,11 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } = {}) {
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), languageCode = 'en' } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
+  const fetches = []
   let timerId = 0
   class Socket {
     static OPEN = 1
@@ -26,8 +27,12 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
   }
   const context = vm.createContext({
     console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
+    fetch: async (url, init = {}) => {
+      fetches.push({ url, init })
+      return { ok: true, status: 200, json: async () => ({ status: 'started' }) }
+    },
     document: { getElementById: (id) => id === 'interpreter-portal'
-      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } } : null },
+      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1', languageCode } } : null },
     localStorage: { getItem: () => null },
     window: { location: { protocol: 'https:', host: 'example.test' } },
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
@@ -50,7 +55,7 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     startMicMeter = () => {};
     globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
   `, context)
-  return { ...context.api, timers, sockets, events }
+  return { ...context.api, timers, sockets, events, fetches }
 }
 
 const h = harness()
@@ -77,16 +82,23 @@ h.sockets[1].message({ type: 'booth:joined', participant_id: 'original', state: 
 } })
 assert.equal(h.sockets[1].sent.at(-1).ingest_connected, true, 'surviving ingest is reported again')
 assert.equal(h.events.filter((e) => e === 'monitor-started').length, 1, 'monitor is not reloaded')
+assert.deepEqual(
+  h.fetches.map((f) => [f.init?.method, f.url]),
+  [['POST', '/api/events/test/rooms/1/booths/en/transcription/start']],
+  'rejoin while live asks the portal to ensure the transcription worker is running',
+)
 
 h.sockets[0].message({ type: 'booth:joined', participant_id: 'stale', state: {} })
 assert.equal(h.state.participantId, 'original', 'messages from an old socket are ignored')
 h.sockets[0].close()
 assert.equal(h.state.ws, h.sockets[1], 'old close cannot replace the current socket')
 
+const fetchCountBeforePassive = h.fetches.length
 h.sockets[1].message({ type: 'booth:joined', participant_id: 'new-id', state: {
   active_interpreter_id: 'backup', broadcast_unlocked: true,
 } })
 assert.ok(h.events.includes('publish-stopped'), 'rejoin cannot keep publishing over the backup')
+assert.equal(h.fetches.length, fetchCountBeforePassive, 'non-active interpreter rejoin does not start transcription')
 
 for (const code of [4001, 4003]) {
   const revoked = harness()
@@ -125,6 +137,58 @@ for (let attempt = 0; attempt < 3; attempt++) {
   assert.ok(delay >= 500 * (2 ** attempt), 'opening without joining must not reset backoff')
   denied.timers.clear()
   denied.state.reconnectTimer = null
+}
+
+// Rejoining after a portal restart (1012) while publishing must restart transcription only when
+// this interpreter is active, broadcast is unlocked, and booth dataset metadata is present (#1453).
+{
+  async function rejoinAfterRestart({
+    ingestConnected = true,
+    broadcastUnlocked = true,
+    activeInterpreterId = 'ana',
+    jwt = null,
+    languageCode = 'en',
+  } = {}) {
+    const h = harness({ languageCode })
+    h.state.joinRequested = true
+    if (jwt) h.state.jwt = jwt
+    const opening = h.connectWebSocket()
+    h.sockets[0].open()
+    await opening
+    h.sockets[0].message({ type: 'booth:joined', participant_id: 'ana', state: {
+      active_interpreter_id: 'ana', broadcast_unlocked: true,
+    } })
+    h.state.ingestConnected = ingestConnected
+    h.sockets[0].close(1012)
+    const retry = [...h.timers.values()][0]
+    h.timers.clear()
+    await retry.fn()
+    h.sockets[1].open()
+    h.sockets[1].message({ type: 'booth:joined', participant_id: 'ana', state: {
+      active_interpreter_id: activeInterpreterId, broadcast_unlocked: broadcastUnlocked,
+    } })
+    return h
+  }
+
+  const restarted = await rejoinAfterRestart({ jwt: 'refreshed-jwt' })
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(restarted.fetches)),
+    [{
+      url: '/api/events/test/rooms/1/booths/en/transcription/start',
+      init: { method: 'POST', headers: { Authorization: 'Bearer refreshed-jwt' } },
+    }],
+    'portal restart rejoin restarts transcription with current auth headers',
+  )
+
+  const locked = await rejoinAfterRestart({ broadcastUnlocked: false })
+  assert.equal(locked.fetches.length, 0, 'locked booth rejoin does not start transcription')
+  assert.ok(locked.events.includes('publish-stopped'), 'locked booth rejoin stops publishing')
+
+  const idleRejoin = await rejoinAfterRestart({ ingestConnected: false })
+  assert.equal(idleRejoin.fetches.length, 0, 'idle rejoin does not start transcription')
+
+  const noLang = await rejoinAfterRestart({ languageCode: '' })
+  assert.equal(noLang.fetches.length, 0, 'missing languageCode skips transcription/start')
 }
 // Muting the device itself, not the booth's Mute button, must reach the other participants (#1214).
 {

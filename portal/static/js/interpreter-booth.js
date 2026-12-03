@@ -249,6 +249,7 @@ function reconcileIngestAfterRejoin() {
   if (!state.ingestConnected || state.relayingOut) return
   if (state.activeInterpreterId === state.participantId && state.broadcastUnlocked) {
     wsSend({ type: 'booth:update-state', mic_active: currentMicActive(), ingest_connected: true })
+    startTranscription()
   } else {
     stopLiveIngest().catch((error) => console.warn('Could not finish stopping previous booth audio:', error))
   }
@@ -1309,6 +1310,7 @@ async function startLiveIngest() {
 }
 
 async function startTranscription() {
+  if (!portal.dataset.eventSlug || !portal.dataset.roomId || !portal.dataset.languageCode) return
   try {
     const response = await fetch(`/api/events/${portal.dataset.eventSlug}/rooms/${portal.dataset.roomId}/booths/${portal.dataset.languageCode}/transcription/start`, { method: 'POST', headers: authHeaders() })
     if (!response.ok) {
