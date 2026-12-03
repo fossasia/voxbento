@@ -1238,14 +1238,28 @@ def _to_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _format_playback_time(seconds: float, sep: str = ".") -> str:
-    """Format elapsed seconds as HH:MM:SS.mmm (or HH:MM:SS,mmm)."""
-    total_ms = int(round(seconds * 1000))
+def _format_playback_time(total_ms: int, sep: str) -> str:
+    """Format elapsed milliseconds as HH:MM:SS.mmm or HH:MM:SS,mmm."""
     hours = total_ms // 3_600_000
     minutes = (total_ms % 3_600_000) // 60_000
     secs = (total_ms % 60_000) // 1000
     ms = total_ms % 1000
     return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{ms:03d}"
+
+
+def _subtitle_timestamps(
+    created_at: datetime, next_created_at: datetime | None, origin_utc: datetime, sep: str
+) -> tuple[str, str]:
+    start = max(0.0, (_to_utc(created_at) - origin_utc).total_seconds())
+    end = start + 5.0
+    if next_created_at is not None:
+        next_start = (_to_utc(next_created_at) - origin_utc).total_seconds()
+        if next_start > start:
+            end = min(end, next_start)
+
+    start_ms = round(start * 1000)
+    end_ms = max(start_ms + 1, round(end * 1000))
+    return _format_playback_time(start_ms, sep), _format_playback_time(end_ms, sep)
 
 
 def _sanitize_vtt_text(text: str) -> str:
@@ -1276,16 +1290,8 @@ def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
     origin_utc = _to_utc(origin)
     lines = ["WEBVTT", ""]
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=".")
-        end = _format_playback_time(end_sec, sep=".")
+        next_created_at = items[i].created_at if i < len(items) else None
+        start, end = _subtitle_timestamps(item.created_at, next_created_at, origin_utc, ".")
         cue_text = _sanitize_vtt_text(item.text)
         lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
@@ -1300,16 +1306,8 @@ def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
     origin_utc = _to_utc(origin)
     lines: list[str] = []
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=",")
-        end = _format_playback_time(end_sec, sep=",")
+        next_created_at = items[i].created_at if i < len(items) else None
+        start, end = _subtitle_timestamps(item.created_at, next_created_at, origin_utc, ",")
         cue_text = _sanitize_srt_text(item.text)
         lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
