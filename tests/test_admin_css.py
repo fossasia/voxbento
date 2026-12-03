@@ -37,10 +37,19 @@ def _rule(selector: str, css_file: str = "admin.css"):
     return found[-1]
 
 
+def _position(selector: str, css_file: str = "admin.css") -> int:
+    """Where the last rule written for exactly this selector sits in the stylesheet (later wins on a tie)."""
+    found = [i for i, (rule_selector, _body) in enumerate(_rules(css_file)) if rule_selector == selector]
+    assert found, f"{selector} not found in {css_file}"
+    return found[-1]
+
+
 def test_ai_settings_panel_is_not_held_to_the_narrow_room_panel_width():
     # The room page panels are capped, and the AI settings panel opts out with the wide modifier (#1444).
     assert _rule(".room-panel")["max-width"] == "920px"
     assert _rule(".room-panel--wide")["max-width"] == "none"
+    # Both are one class, so they tie on specificity and the later rule wins: the modifier must come after the cap.
+    assert _position(".room-panel--wide") > _position(".room-panel")
     # Its model fields follow the service fields beside them; every other page keeps the 420px cap.
     assert _rule("#room-panel-ai .room-model")["max-width"] == "none"
     assert _rule(".room-model")["max-width"] == "420px"
