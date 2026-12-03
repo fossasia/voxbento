@@ -87,13 +87,13 @@ Jitsi Meet Floor Conference
 | `portal/transcription/providers/atlascloud.py` | `AtlasCloudProvider` — Seed ASR 2.0 async Audio API |
 | `portal/transcription/providers/deepgram.py` | `DeepgramProvider` — nova-3/nova-2 WebSocket streaming; glossary source terms (`speech_keyterms` in `portal/translations/vocabulary.py`, read once per stream, honours `floor_ai_vocabulary_enabled`) sent as nova-3 `keyterm`s or nova-2 `keywords=term:2`; settled chunks collected until `speech_final`/`UtteranceEnd` |
 | `portal/transcription/providers/nvidia.py` | `NVIDIAProvider` — Parakeet-RNNT/CTC via Riva gRPC |
-| `portal/transcription/providers/elevenlabs.py` | `ElevenLabsProvider` — scribe_v2 |
-| `portal/translations/worker.py` | `TranslationWorker`: per-language translation dispatch, timeouts and delivery; `ENGINES` maps each provider to its `TranslationEngine`; `scheduler_for` gives each local model, the self-hosted server and each event on a hosted provider one shared `TranslationScheduler`; listeners are checked when a segment is queued and again when it gets its engine slot |
-| `portal/translations/scheduler.py` | `TranslationScheduler`: at most `max_concurrency` engine calls in flight; rooms take turns, then languages, and a room below its fair share of slots goes first; per-language limits (2 running, 15 admitted in all, waiting or running); a job that cannot start within the lag budget (`TRANSLATION_MAX_LAG_SECONDS`, counted from when the segment reached `handle_translation`) raises `StaleTranslationJob` and is dropped as `stale`. The live demo's local translations use it too |
+| `portal/transcription/providers/elevenlabs.py` | `ElevenLabsProvider` — scribe_v2_realtime WebSocket; glossary source terms (`load_glossary_terms` with ElevenLabs' 100-term / 1,000-character limits, read once per stream, honours `floor_ai_vocabulary_enabled`) sent as repeated `keyterms`; reconnects without them if refused |
+| `portal/translations/worker.py` | `TranslationWorker`: per-language translation dispatch (or one multi-target batch for capable registered models), timeouts and delivery; `ENGINES` maps each provider to its `TranslationEngine`; `scheduler_for` gives each local model, the self-hosted server and each event on a hosted provider one shared `TranslationScheduler` |
+| `portal/translations/scheduler.py` | `TranslationScheduler`: at most `max_concurrency` engine calls in flight; rooms take turns, then languages, and a room below its fair share of slots goes first; per-language limits (2 running, 15 admitted in all, waiting or running). Batched worker segments use one shared source-stream channel (same 2-running/15-admitted bounds) rather than one queue entry per language.; listeners are rechecked on engine admission and stale jobs obey the configured lag budget. The live demo's local translations use it too |
 | `portal/translations/engine.py` | `TranslationEngine` interface (`translate_batch`, `translate_text`), `Language`, `TranslationContext`, `EngineKind`; the worker calls engines only through it |
-| `portal/translations/providers/` | Backends: `LocalProvider` (NLLB-200 and MADLAD-400 through CTranslate2, an engine itself) and the prompt-based cloud providers, wrapped by `ProviderEngine` in `base.py` |
+| `portal/translations/providers/` | Backends: `LocalProvider` (NLLB-200, MADLAD-400 and M2M100 through CTranslate2, an engine itself) and the prompt-based cloud providers, wrapped by `ProviderEngine` in `base.py` |
 | `portal/translations/constants.py` | Translation providers and the hosted models offered for each; the self-hosted list comes from the registry |
-| `portal/translations/registry.py` | `TranslationModel`: one entry per self-hosted model (engine kind, pinned Hugging Face repo and revision, ISO 639-1 to model language codes, memory, capabilities, licence, and how the languages are tagged: NLLB-style language tokens or a MADLAD `<2xx>` target tag); `get_translation_model()` |
+| `portal/translations/registry.py` | `TranslationModel`: one entry per self-hosted model (engine kind, pinned Hugging Face repo and revision, ISO 639-1 to model language codes, memory, capabilities, licence, and how the languages are tagged: NLLB-style language tokens or a MADLAD `<2xx>` target tag), tokenizer type when the repository names none; `get_translation_model()` |
 | `portal/translations/prompts.py` | Contextual prompt construction incorporating room AI persona and style instructions |
 | `portal/translations/vocabulary.py` | AI interpretation vocabulary & glossary resolution, CSV import/export, and matching |
 | `portal/tts/worker.py` | `TTSWorker`, buffers punctuation, chunks text, routes to a TTS provider, pushes raw PCM binary to `tts_manager` |
@@ -107,7 +107,7 @@ Jitsi Meet Floor Conference
 | `ProviderEnum` value | Class | Models | Auth | Protocol |
 |---|---|---|---|---|
 | `local` | `LocalProvider` | `tiny`, `base`, `small`, `medium`, `large-v2`, `large-v3` | None | CPU inference via `faster-whisper` (in thread pool) |
-| `openai` | `OpenAIProvider` | `whisper-1`, `gpt-4o-realtime-preview`, `gpt-4o-mini-realtime-preview` | `openai_api_key` | REST (whisper-1) or WebSocket realtime |
+| `openai` | `OpenAIProvider` | `whisper-1`, `gpt-live-transcribe` (rooms also offer `gpt-4o-mini-transcribe`, `gpt-4o-transcribe`, `gpt-realtime-whisper`; retired `gpt-4o-*-realtime-preview` stream as `gpt-live-transcribe`) | `openai_api_key` | REST (whisper-1, gpt-4o-*-transcribe) or WebSocket realtime (`?intent=transcription`) |
 | `atlascloud` | `AtlasCloudProvider` | `bytedance/seed-asr-2.0` | `atlascloud_api_key` | Async JSON submit + prediction polling |
 | `deepgram` | `DeepgramProvider` | `nova-3`, `nova-2` | `deepgram_api_key` | WebSocket streaming (with `numerals=true` for interpretation) |
 | `nvidia` | `NVIDIAProvider` | `parakeet-rnnt`, `parakeet-ctc` | `nvidia_api_key` | Riva gRPC |
@@ -179,6 +179,16 @@ original captions still arrive with their UUID and no sequence, and skip storage
 translation and TTS until allocation recovers. This avoids inventing a fallback
 counter that could conflict with the durable stream. Missing/deleted rooms drop
 pending finals rather than publishing an invalid sequence.
+
+Interpreter booth finals follow the same rules with their own counter,
+`DBBooth.caption_seq` (#1365), so a handover, WHIP reconnect or portal restart
+that builds a new aggregator continues the booth's sequence instead of restarting
+at 1. Allocation and broadcast share a per-booth lock; each booth and the floor
+advance independently. Deleted booths drop pending finals. Only aggregators
+without a room (the home-page demo) still number captions in memory. Migration
+051 starts every booth at 0 because the old in-memory value was never stored;
+as with the floor upgrade, a listener page left open across that deploy may
+need one reload before translated speech resumes.
 
 Every published floor final is also offered to the room's YouTube caption track
 (`youtube_captions.offer`, non-blocking), inside the same per-room lock so posts
