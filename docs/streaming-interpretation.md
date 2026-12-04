@@ -24,6 +24,9 @@ This setting affects AI interpretation, not interpreter WHIP/WHEP audio.
    limit. Slow speech or socket delivery does not suspend token production or
    retain the engine slot after inference ends. A provider's terminal event is
    required for success.
+   Per-channel admission stays reserved until caption delivery, so a stalled
+   legacy sender cannot admit unlimited completed segments. This reservation
+   does not hold an engine slot.
 4. Speech providers receive bounded phrases as translated text becomes available.
    A phrase prefers punctuation, otherwise complete words, with a 0.5-second
    deadline that does not reset with every incoming token. Fullwidth and
@@ -111,11 +114,18 @@ timer so a long offset does not exhaust the ordinary 512-update timer limit.
 Older tabs receive the existing text-ready frame followed by one complete PCM
 bundle. Their fallback audio is bounded to 8 MiB per segment. New clients do not
 receive that atomic bundle as well. Existing subscription authorization and
-revocation checks apply to both formats. The five-second send deadline applies
-only to streaming frames, preserving legacy delivery on slower connections.
-The legacy text-ready send runs independently of the main streaming task group.
-It is joined after the streaming terminal marker and before the final legacy
-bundle, keeping legacy frame order without delaying streaming finality on that send.
+revocation checks apply to both formats, retaining concurrent authorization checks.
+The five-second streaming send budget includes waiting for authorization; legacy
+audio keeps its existing delivery window on slower connections.
+Initial and text-ready legacy updates run in one owned task outside the inference
+and streaming-audio group. Streaming finality and the final atomic legacy bundle
+have independent cleanup paths; legacy pending/text/final ordering is preserved.
+Cancellation or a pipeline failure gives finalization a five-second grace period without restarting
+that period on repeated cancellation. Interrupted or timed-out writes remove and
+close their sockets (with a two-second close deadline). A terminal bundle withheld
+by a failed authorization database check also closes that socket, because no later
+frame is guaranteed to resolve it. Nonterminal database failures still withhold
+the frame and allow a later authorization recheck.
 
 Incremental translation output is capped at 16,384 characters. An already
 completed result above that limit uses atomic delivery so its stored translation
@@ -141,7 +151,7 @@ ready segment while keeping text in history. Text-only reading delays are retain
 Run the focused CPU-only checks:
 
 ```bash
-uv run pytest tests/test_incremental_source.py tests/test_streaming_interpretation.py -q
+uv run pytest tests/test_incremental_source.py tests/test_streaming_interpretation.py tests/test_streaming_delivery_lifecycle.py tests/test_streaming_boundaries.py -q
 node tests/test_listener_event.js
 PYTHONPATH=. uv run --with playwright==1.58.0 python tests/listener_streaming_browser.py
 ```

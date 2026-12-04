@@ -688,7 +688,6 @@ class TranslationWorker:
                     await save_streamed_translation(
                         translation, room, lang_code, segment_id, booth_id_str, uuid_segment_id, seq, target_booth_id
                     )
-                    job.close()
 
                 await deliver_stream(
                     deltas(),
@@ -700,6 +699,7 @@ class TranslationWorker:
                     caption=text,
                     completed=completed,
                     speech_required=lambda: speech_required,
+                    delivered=job.close,
                 )
                 return
 
@@ -817,7 +817,6 @@ class TranslationWorker:
                 await save_streamed_translation(
                     translation, room, lang_code, segment_id, booth_id_str, uuid_segment_id, seq, target_booth_id
                 )
-                delivered()
 
             await deliver_stream(
                 one_result(),
@@ -828,6 +827,7 @@ class TranslationWorker:
                 seq=seq,
                 caption=text,
                 completed=completed,
+                delivered=delivered,
             )
             return
 

@@ -599,6 +599,8 @@ class ListenerConnectionManager:
 
 
 logger = logging.getLogger(__name__)
+TTS_STREAM_SEND_SECONDS = 5.0
+TTS_CLOSE_SECONDS = 2.0
 
 
 class TTSConnectionManager:
@@ -690,9 +692,17 @@ class TTSConnectionManager:
         ]
         check_failed = False
 
+        async def close(ws: WebSocket, code: int) -> None:
+            self.remove(ws, room_id, language_code, booth_id)
+            try:
+                await asyncio.wait_for(ws.close(code=code), timeout=TTS_CLOSE_SECONDS)
+            except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+                pass
+
         async def deliver(ws: WebSocket, authorize: Callable[[], Awaitable[None]] | None) -> None:
             nonlocal check_failed
-            try:
+
+            async def write() -> None:
                 if ws not in self._rooms.get(key, set()):
                     return
                 if authorize is not None:
@@ -705,26 +715,29 @@ class TTSConnectionManager:
                             self._authorized_at[ws] = started
                 if ws not in self._rooms.get(key, set()):
                     return
-                if streaming_only is True:
-                    await asyncio.wait_for(ws.send_bytes(frame), timeout=5.0)
-                else:
-                    await ws.send_bytes(frame)
+                await ws.send_bytes(frame)
+
+            try:
+                # Include authorization waits: a stuck recheck must not hold
+                # streaming startup or finality beyond the socket's send budget.
+                async with asyncio.timeout(TTS_STREAM_SEND_SECONDS if streaming_only is True else None):
+                    await write()
+            except asyncio.CancelledError:
+                # A cancelled ASGI write has unknown wire state. Never reuse the
+                # socket for a later frame and leave a listener waiting for finality.
+                await close(ws, 1011)
+                raise
             except WSAuthError:
-                self.remove(ws, room_id, language_code, booth_id)
-                try:
-                    await asyncio.wait_for(ws.close(code=WS_CLOSE_REVOKED), timeout=2.0)
-                except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
-                    pass
+                await close(ws, WS_CLOSE_REVOKED)
             except SQLAlchemyError:
                 # Withhold this bundle but keep the socket, as the booth channel does: a database
                 # blip must not disconnect the whole audience. The next bundle rechecks.
                 check_failed = True
+                if audio_final is True or audio_pending is False or error is not None:
+                    # There is no later frame guaranteed to resolve a withheld terminal.
+                    await close(ws, 1011)
             except TimeoutError:
-                self.remove(ws, room_id, language_code, booth_id)
-                try:
-                    await asyncio.wait_for(ws.close(code=1011), timeout=2.0)
-                except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
-                    pass
+                await close(ws, 1011)
             except Exception:
                 self.remove(ws, room_id, language_code, booth_id)
 

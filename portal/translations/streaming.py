@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 MAX_TRANSLATION_CHARS = 16384
 MAX_LEGACY_AUDIO_BYTES = 8 * 1024 * 1024
 SPEECH_TIMEOUT_SECONDS = 60.0
+CANCELLATION_GRACE_SECONDS = 5.0
 
 
 async def deliver_stream(
@@ -31,6 +32,7 @@ async def deliver_stream(
     caption: str,
     completed: Callable[[str], Awaitable[None]],
     speech_required: Callable[[], bool] | None = None,
+    delivered: Callable[[], None] | None = None,
 ) -> None:
     """Run inference independently of delivery, bounded by the segment character cap.
 
@@ -49,10 +51,13 @@ async def deliver_stream(
     error: str | None = None
     drained = False
     production_completed = False
-    legacy_text_task: asyncio.Task[None] | None = None
+    legacy_ready = asyncio.Event()
+    initial_ready = asyncio.Event()
+    aborting = False
     text_ready = asyncio.Event()
 
     async def send(audio: bytes = b"", *, final: bool = False) -> None:
+        await initial_ready.wait()
         await tts_manager.broadcast_bundle(
             room_id,
             language_code,
@@ -85,7 +90,7 @@ async def deliver_stream(
         audio_index += 1
 
     async def produce() -> None:
-        nonlocal production_completed, pending_text, text_length, text_finished, legacy_text_task
+        nonlocal production_completed, pending_text, text_length, text_finished
         try:
             async with aclosing(chunks):
                 async for delta in chunks:
@@ -110,10 +115,27 @@ async def deliver_stream(
             announce_changed.set()
         await completed("".join(parts).strip())
         production_completed = True
-        # Join this owned send after streaming finality, preserving early legacy
-        # captions without letting a slow legacy socket hold the main task group.
-        legacy_text_task = asyncio.create_task(
-            tts_manager.broadcast_bundle(
+        legacy_ready.set()
+
+    async def legacy_updates() -> None:
+        # One owned task preserves initial/text-ready order without putting any
+        # legacy write in the inference or streaming-audio task group.
+        await tts_manager.broadcast_bundle(
+            room_id,
+            language_code,
+            booth_id,
+            b"",
+            segment_id,
+            seq,
+            caption,
+            "",
+            None,
+            audio_pending=True,
+            streaming_only=False,
+        )
+        await legacy_ready.wait()
+        if production_completed:
+            await tts_manager.broadcast_bundle(
                 room_id,
                 language_code,
                 booth_id,
@@ -126,7 +148,26 @@ async def deliver_stream(
                 audio_pending=True,
                 streaming_only=False,
             )
-        )
+            if delivered is not None:
+                delivered()
+
+    async def initial() -> None:
+        try:
+            await tts_manager.broadcast_bundle(
+                room_id,
+                language_code,
+                booth_id,
+                b"",
+                segment_id,
+                seq,
+                caption,
+                "",
+                None,
+                audio_pending=True,
+                streaming_only=True,
+            )
+        finally:
+            initial_ready.set()
 
     async def announce() -> None:
         published_length = 0
@@ -183,15 +224,15 @@ async def deliver_stream(
         async for _ in text():
             pass
 
+    legacy_task = asyncio.create_task(legacy_updates())
     try:
-        await tts_manager.broadcast_bundle(
-            room_id, language_code, booth_id, b"", segment_id, seq, caption, "", None, audio_pending=True
-        )
         async with asyncio.TaskGroup() as group:
+            group.create_task(initial())
             group.create_task(produce())
             group.create_task(consume())
             group.create_task(announce())
         if not production_completed:
+            aborting = True
             error = "pipeline_failed"
             raise TranslationEngineError("Translation producer stopped before completion")
         if leftover:
@@ -204,6 +245,7 @@ async def deliver_stream(
         ):
             error = "tts_unavailable"
     except ExceptionGroup as exc:
+        aborting = True
         if len(exc.exceptions) == 1 and isinstance(exc.exceptions[0], StaleTranslationJob):
             error = "stale"
             raise exc.exceptions[0] from exc
@@ -213,32 +255,72 @@ async def deliver_stream(
         # Cancellation must stop both producers and still terminate any chunks
         # already sent. Re-raise so the scheduler retains its normal failure policy.
         error = "pipeline_failed"
-        if legacy_text_task is not None:
-            legacy_text_task.cancel()
+        aborting = True
         raise
     finally:
-        # A cancellation raised inside TaskGroup has already joined its children.
-        try:
-            await send(final=True)
+        # A child cancelled before its first instruction cannot set its own event.
+        initial_ready.set()
+        legacy_ready.set()
+
+        async def finish_legacy() -> None:
             try:
-                if legacy_text_task is not None and not legacy_text_task.cancelled():
-                    await legacy_text_task
+                await legacy_task
+            except asyncio.CancelledError:
+                if not aborting:
+                    raise
             finally:
-                await tts_manager.broadcast_bundle(
-                    room_id,
-                    language_code,
-                    booth_id,
-                    bytes(legacy_audio) if error is None else b"",
-                    segment_id,
-                    seq,
-                    caption,
-                    "".join(parts).strip(),
-                    error,
-                    audio_pending=False,
-                    streaming_only=False,
+                # A cancellation may interrupt an initial/text-ready write. Its
+                # socket is removed by the manager; other legacy tabs still end.
+                async with asyncio.timeout(CANCELLATION_GRACE_SECONDS if aborting else None):
+                    await tts_manager.broadcast_bundle(
+                        room_id,
+                        language_code,
+                        booth_id,
+                        bytes(legacy_audio) if error is None else b"",
+                        segment_id,
+                        seq,
+                        caption,
+                        "".join(parts).strip(),
+                        error,
+                        audio_pending=False,
+                        streaming_only=False,
+                    )
+
+        async def finalize() -> None:
+            # Neither audience's finalization is a prerequisite for the other's.
+            async with asyncio.TaskGroup() as group:
+                group.create_task(send(final=True))
+                group.create_task(finish_legacy())
+
+        finalizer = asyncio.create_task(finalize())
+        loop = asyncio.get_running_loop()
+        deadline = None
+        expired = False
+        interrupted: asyncio.CancelledError | None = None
+        while not finalizer.done():
+            if aborting and deadline is None and not expired:
+                legacy_task.cancel()
+                deadline = loop.time() + CANCELLATION_GRACE_SECONDS
+            try:
+                done, _ = await asyncio.wait(
+                    (finalizer,), timeout=max(0.0, deadline - loop.time()) if deadline is not None else None
                 )
-        finally:
-            if legacy_text_task is not None:
-                if not legacy_text_task.done():
-                    legacy_text_task.cancel()
-                await asyncio.gather(legacy_text_task, return_exceptions=True)
+            except asyncio.CancelledError as exc:
+                # Repeated parent cancellation must not orphan final sends or
+                # restart their grace period. Socket cancellation closes in the manager.
+                aborting = True
+                interrupted = exc
+                continue
+            if not done:
+                finalizer.cancel()
+                expired = True
+                deadline = None
+        # Retrieve every owned task's result, including cancellation and errors.
+        if not finalizer.cancelled():
+            failure = finalizer.exception()
+            if failure is not None:
+                if not aborting:
+                    raise failure
+                logger.error("Streaming finalization failed during cancellation: %s", failure)
+        if interrupted is not None:
+            raise interrupted

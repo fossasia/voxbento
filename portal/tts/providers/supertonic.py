@@ -9,6 +9,17 @@ from contextlib import aclosing
 from typing import Any
 
 import numpy as np
+from onnxruntime.capi.onnxruntime_pybind11_state import (
+    EngineError,
+    EPFail,
+    Fail,
+    InvalidArgument,
+    InvalidGraph,
+    InvalidProtobuf,
+    NoSuchFile,
+    NotImplemented,
+    RuntimeException,
+)
 
 from portal.config import settings
 from portal.tts.constants import (
@@ -132,9 +143,29 @@ class SupertonicTTSProvider(TTSProvider):
         if settings.streaming_interpretation_enabled:
             async with aclosing(spoken_phrases(text_chunks)) as phrases:
                 async for phrase in phrases:
-                    audio = await asyncio.to_thread(
-                        self._synthesize_sync, phrase.strip(), language_code, resolved_voice
-                    )
+                    try:
+                        audio = await asyncio.to_thread(
+                            self._synthesize_sync, phrase.strip(), language_code, resolved_voice
+                        )
+                    except (
+                        ArithmeticError,
+                        AssertionError,
+                        ImportError,
+                        LookupError,
+                        TypeError,
+                        EPFail,
+                        EngineError,
+                        Fail,
+                        InvalidArgument,
+                        InvalidGraph,
+                        InvalidProtobuf,
+                        NoSuchFile,
+                        NotImplemented,
+                        RuntimeException,
+                    ) as exc:
+                        # Normalize engine/model failures only. Iterator, callback
+                        # and cancellation errors retain their original semantics.
+                        raise RuntimeError("Supertonic phrase synthesis failed") from exc
                     if not audio:
                         raise RuntimeError("Supertonic returned no speech for a phrase")
                     await on_audio(audio)

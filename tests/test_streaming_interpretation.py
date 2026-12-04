@@ -38,6 +38,10 @@ from portal.websockets.manager import TTSConnectionManager
 class Socket:
     def __init__(self):
         self.frames = []
+        self.closed = False
+
+    async def close(self, code):
+        self.closed = True
 
     async def send_bytes(self, frame):
         length = struct.unpack(">I", frame[1:5])[0]
@@ -77,6 +81,7 @@ class StalledLegacySocket(Socket):
 @pytest.fixture
 def slow_legacy(monkeypatch):
     manager = TTSConnectionManager()
+    monkeypatch.setattr(streaming, "CANCELLATION_GRACE_SECONDS", 0.05)
     modern, legacy = TerminalSocket(), StalledLegacySocket()
     manager.add(modern, 1, "fr", "floor", streaming=True)
     manager.add(legacy, 1, "fr", "floor")
@@ -216,7 +221,7 @@ async def test_cancellation_joins_the_stalled_legacy_text_send(monkeypatch, slow
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 1)
         assert legacy.stopped.is_set(), "the owned legacy send must be joined on cancellation"
-        assert legacy.frames[-1][0]["audio_pending"] is False
+        assert legacy.closed or legacy.frames[-1][0]["audio_pending"] is False
         assert modern.terminal.is_set()
     finally:
         finish_speech.set()
@@ -486,30 +491,37 @@ async def test_completed_oversized_translation_keeps_its_database_row_and_captio
 @pytest.mark.anyio
 async def test_legacy_audio_is_not_subject_to_the_streaming_send_deadline(monkeypatch, audience):
     manager, modern, legacy = audience
-    deadlines = []
+    monkeypatch.setattr(manager_module, "TTS_STREAM_SEND_SECONDS", 0.01)
+    entered, release = asyncio.Event(), asyncio.Event()
+    send = legacy.send_bytes
 
-    async def deadline(awaitable, timeout):
-        deadlines.append(timeout)
-        awaitable.close()
-        raise TimeoutError
+    async def slow_legacy(frame):
+        entered.set()
+        await release.wait()
+        await send(frame)
 
-    monkeypatch.setattr(
-        manager_module,
-        "asyncio",
-        SimpleNamespace(
-            **{name: getattr(asyncio, name) for name in dir(asyncio) if name != "wait_for"}, wait_for=deadline
-        ),
+    monkeypatch.setattr(legacy, "send_bytes", slow_legacy)
+    pending = asyncio.create_task(
+        manager.broadcast_bundle(1, "fr", "floor", b"\0\0" * 100000, "s1", 1, "Hi", "Salut", None, streaming_only=False)
     )
-    modern.close = AsyncMock()
-    legacy.close = AsyncMock()
-    await manager.broadcast_bundle(
-        1, "fr", "floor", b"\0\0" * 100000, "s1", 1, "Hi", "Salut", None, streaming_only=False
-    )
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.sleep(0.03)
+        assert not pending.done() and not legacy.closed
+        release.set()
+        await asyncio.wait_for(pending, 1)
+    finally:
+        release.set()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
     assert legacy.frames[-1][1] == b"\0\0" * 100000
-    assert deadlines == []
+
+    async def stalled_modern(frame):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(modern, "send_bytes", stalled_modern)
     await manager.broadcast_bundle(1, "fr", "floor", b"\0\0", "s1", 1, "Hi", "Salut", None, streaming_only=True)
-    assert deadlines == [5.0, 2.0]
-    assert not modern.frames
+    assert not modern.frames and modern.closed
 
 
 @pytest.mark.anyio
@@ -662,12 +674,13 @@ async def test_cancelled_producer_terminates_the_speech_queue(monkeypatch, audie
 @pytest.mark.anyio
 async def test_cancellation_during_initial_broadcast_still_sends_terminal_frames(monkeypatch, audience):
     manager, modern, legacy = audience
+    monkeypatch.setattr(streaming, "synthesize_stream", AsyncMock(return_value=False))
     announced = asyncio.Event()
     broadcast = manager.broadcast_bundle
 
     async def interrupted(*args, **kwargs):
         await broadcast(*args, **kwargs)
-        if kwargs.get("streaming_only") is None:
+        if kwargs.get("streaming_only") is True and "audio_chunk_index" not in kwargs:
             announced.set()
             await asyncio.Event().wait()
 
