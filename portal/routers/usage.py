@@ -29,7 +29,7 @@ SERVICE_LABELS = {
     usage.LISTENING: "Listening",
     usage.LISTENERS: "Listener connections",
 }
-LISTENING_LABELS = {usage.WEBRTC: "Audio stream", usage.AI_VOICE: "AI voice"}
+LISTENING_LABELS = {usage.WEBRTC: "Audio stream", usage.AI_TRANSLATION: "AI translation"}
 
 
 def _format(quantity: float, unit: str) -> str:

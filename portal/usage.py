@@ -18,7 +18,8 @@ What is counted:
 - ``listening`` and ``listeners``: seconds listeners were connected to a channel, and the
   connections they opened. ``ListeningSampler`` reads them every ``LISTENING_SAMPLE_SECS``:
   WHEP audio from the MediaMTX Control API (the portal never sees WHEP playback, which
-  needs no token), and AI voice from the portal's own ``/ws/tts`` sockets. Interpreter and
+  needs no token), and AI translation channels (translated captions, and AI voice where the room
+  has it) from the portal's own ``/ws/tts`` sockets. Interpreter and
   Mission Control players add ``MONITOR_QUERY`` to their WHEP URL, so staff monitoring is
   not counted as listening.
 """
@@ -62,7 +63,7 @@ UNITS = {
 }
 # The "provider" of listening: how the audio reached the listener.
 WEBRTC = "webrtc"
-AI_VOICE = "ai_voice"
+AI_TRANSLATION = "ai_translation"
 
 FLUSH_INTERVAL_SECS = 60.0
 # A stopped worker asks for a save; others stopping around the same time share it.
@@ -218,7 +219,7 @@ async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
         events = (await session.execute(found)).all()
         existing = {event_id for event_id, _ in events}
         by_slug = {slug: event_id for event_id, slug in events}
-        # A listener's AI voice URL names its room; one of another event's rooms is not this event's usage.
+        # A listener's AI translation URL names its room; one of another event's rooms is not this event's usage.
         room_ids = {key.room_id for key in batch if key.room_id is not None}
         room_events = (
             dict((await session.execute(select(Room.id, Room.event_id).where(Room.id.in_(room_ids)))).all())
@@ -394,14 +395,16 @@ async def whep_sessions() -> list[Any]:
 def voice_sessions(
     subscriptions: Iterable[tuple[Any, int, str, str, datetime]],
 ) -> list[tuple[Any, datetime, _Channel]]:
-    """AI voice sockets as ``(socket, connected_at, channel)``."""
+    """AI translation sockets as ``(socket, connected_at, channel)``."""
     sessions = []
     for ws, room_id, language_code, booth_id, connected_at in subscriptions:
         try:
             event_slug, _, _ = parse_booth_id(booth_id)
         except ValueError:
             event_slug = None
-        sessions.append((ws, connected_at, _Channel(event_slug, room_id, language_code.strip().lower(), AI_VOICE)))
+        sessions.append(
+            (ws, connected_at, _Channel(event_slug, room_id, language_code.strip().lower(), AI_TRANSLATION))
+        )
     return sessions
 
 

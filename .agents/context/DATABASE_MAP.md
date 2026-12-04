@@ -240,7 +240,7 @@ live path: each flush adds to the row for its hour. `usage_metrics` (API key eve
 | `event_id` | FK → events.id CASCADE | Resolved from the event id or slug the counter was recorded with |
 | `room_id` | Integer nullable | Plain value, no FK, so usage outlives a removed room |
 | `service` | String(20) | `transcription`, `translation`, `speech` (AI voice), `listening`, `listeners` |
-| `provider` | String(32) | Engine provider; for listening, `webrtc` (WHEP audio) or `ai_voice` (`/ws/tts`) |
+| `provider` | String(32) | Engine provider; for listening, `webrtc` (WHEP audio) or `ai_translation` (`/ws/tts`) |
 | `model` | String(100) | Model, or the voice for `speech`; empty for listening |
 | `language_code` | String(10) | Booth language or `floor` (transcription), target language (translation, speech), channel (listening) |
 | `unit` | String(16) | `seconds`, `characters` or `connections` |

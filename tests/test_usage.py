@@ -116,10 +116,10 @@ def test_an_event_id_wins_over_a_slug_and_long_values_are_cut_to_the_column(mete
 
 
 def test_a_room_id_no_room_can_have_is_not_counted(meter):
-    # A listener's AI voice URL carries any number; on Postgres a too-big id would fail every save.
+    # A listener's AI translation URL carries any number; on Postgres a too-big id would fail every save.
     for room_id in (0, -4, 2**31, 10**20):
-        meter.record(usage.LISTENING, 15, event_slug="conf", room_id=room_id, provider=usage.AI_VOICE)
-    meter.record(usage.LISTENING, 15, event_slug="conf", room_id=2**31 - 1, provider=usage.AI_VOICE)
+        meter.record(usage.LISTENING, 15, event_slug="conf", room_id=room_id, provider=usage.AI_TRANSLATION)
+    meter.record(usage.LISTENING, 15, event_slug="conf", room_id=2**31 - 1, provider=usage.AI_TRANSLATION)
     assert [key.room_id for key in meter.pending()] == [2**31 - 1]
 
 
@@ -237,7 +237,7 @@ async def test_usage_without_a_room_or_for_a_deleted_event_is_handled(event_setu
 async def test_another_events_room_is_not_counted_for_this_event(event_setup, meter):
     async with get_session() as session:
         foreign = await create_room(session, event_id=event_setup["other"], display_name="Elsewhere")
-    where = {"event_slug": "conf", "provider": usage.AI_VOICE, "language_code": "de"}
+    where = {"event_slug": "conf", "provider": usage.AI_TRANSLATION, "language_code": "de"}
     meter.record(usage.LISTENING, 30, room_id=foreign.id, **where)  # this event's link, another event's room
     meter.record(usage.LISTENING, 20, room_id=event_setup["room"], **where)
     meter.record(usage.LISTENING, 10, room_id=4321, **where)  # a room deleted since still counts
@@ -889,7 +889,7 @@ async def test_mediamtx_clock_ahead_of_the_portal_never_credits_negative_time(sa
 
 
 @pytest.mark.anyio
-async def test_ai_voice_listeners_are_counted_from_their_sockets(sampler, clock, meter, monkeypatch):
+async def test_ai_translation_listeners_are_counted_from_their_sockets(sampler, clock, meter, monkeypatch):
     sampler, _ = sampler
     monkeypatch.setattr(usage.settings, "mediamtx_api_base", "")
     ws = object()
@@ -900,8 +900,8 @@ async def test_ai_voice_listeners_are_counted_from_their_sockets(sampler, clock,
     await sampler.sample(subscribed)
     await sampler.sample([(object(), 4, "fr", "not a booth", T0)])
     assert listening(meter) == {
-        ("listening", "ai_voice", "de", 4): 30.0,
-        ("listeners", "ai_voice", "de", 4): 1,
+        ("listening", "ai_translation", "de", 4): 30.0,
+        ("listeners", "ai_translation", "de", 4): 1,
     }
     usage.whep_sessions.assert_not_awaited()  # no MediaMTX configured
 
@@ -954,7 +954,7 @@ async def test_a_mediamtx_error_does_not_stop_sampling(meter, clock, monkeypatch
 
 
 @pytest.mark.anyio
-async def test_the_sampler_loop_reads_the_ai_voice_sockets(meter, monkeypatch):
+async def test_the_sampler_loop_reads_the_ai_translation_sockets(meter, monkeypatch):
     calls = []
     sampler = usage.ListeningSampler(meter)
 
