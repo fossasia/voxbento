@@ -33,10 +33,11 @@ from portal.models import (
     User,
     utc_now,
 )
-from portal.rate_limit import auth_rate_limiter
+from portal.rate_limit import InMemoryRateLimiter, auth_rate_limiter
 from portal.roles import EVENT_OWNER
 from portal.transcript_export_snapshot import (
     SnapshotCursor,
+    SnapshotTooLargeError,
     create_snapshot,
     get_snapshot,
     normalize_utc,
@@ -48,6 +49,8 @@ from portal.transcription.worker import active_workers, start_transcription_work
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
 from portal.websockets.revocation import revoke_booths_for_deleted_entity
+
+export_snapshot_limiter = InMemoryRateLimiter(max_requests=8, window_seconds=3600)
 
 logger = logging.getLogger(__name__)
 
@@ -1423,10 +1426,6 @@ async def export_transcript(
         raise HTTPException(status_code=404, detail="Event not found")
 
     room = await _verify_token_rbac(db, token, event, room_id, lock_event=True)
-    if new_snapshot_requested:
-        event = await _lock_event_for_request(db, event, write_lock=True)
-        if event is None or event.deleted_at is not None:
-            raise HTTPException(status_code=404, detail="Event not found")
     target_room_id = _extract_room_id(room, room_id)
     language_code = _validate_lang(language_code)
 
@@ -1513,14 +1512,23 @@ async def export_transcript(
         items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at) for row in snapshot_rows]
         next_cursor = SnapshotCursor(snapshot.id, snapshot_rows[-1].position).encode() if has_more else None
     elif new_snapshot_requested:
-        snapshot_id = await create_snapshot(
-            db,
-            event_id=event.id,
-            room_id=target_room_id,
-            language_code=language_code,
-            target_lang=target_lang,
-            conditions=conditions,
-        )
+        user_id = getattr(token, "user_id", None)
+        if isinstance(user_id, int) and await export_snapshot_limiter.is_rate_limited(str(user_id)):
+            raise HTTPException(status_code=429, detail="Too many new transcript exports; continue an existing export")
+        event = await _lock_event_for_request(db, event, write_lock=True)
+        if event is None or event.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="Event not found")
+        try:
+            snapshot_id = await create_snapshot(
+                db,
+                event_id=event.id,
+                room_id=target_room_id,
+                language_code=language_code,
+                target_lang=target_lang,
+                conditions=conditions,
+            )
+        except SnapshotTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         snapshot_rows, has_more = await read_snapshot_page(db, SnapshotCursor(snapshot_id, 0), parsed_limit)
         items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at) for row in snapshot_rows]
         next_cursor = SnapshotCursor(snapshot_id, snapshot_rows[-1].position).encode() if has_more else None

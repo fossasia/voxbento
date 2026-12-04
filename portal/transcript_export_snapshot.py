@@ -19,6 +19,13 @@ from portal.models import (
 )
 
 SNAPSHOT_LIFETIME = timedelta(hours=1)
+MAX_SNAPSHOT_ROWS = 10_000
+MAX_SNAPSHOT_TEXT_LENGTH = 8_000_000
+SNAPSHOT_CLEANUP_BATCH = 100
+
+
+class SnapshotTooLargeError(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -64,11 +71,22 @@ async def create_snapshot(
     conditions: list[ColumnElement[bool]],
 ) -> str:
     now = utc_now()
-    expired_ids = select(TranscriptExportSnapshot.id).where(TranscriptExportSnapshot.expires_at <= now)
-    await db.execute(
-        delete(TranscriptExportSnapshotItem).where(TranscriptExportSnapshotItem.snapshot_id.in_(expired_ids))
-    )
-    await db.execute(delete(TranscriptExportSnapshot).where(TranscriptExportSnapshot.expires_at <= now))
+    text_column = TranscriptTranslation.text if target_lang else TranscriptSegment.text
+    matching = select(
+        TranscriptSegment.id.label("segment_id"),
+        text_column.label("text"),
+        TranscriptSegment.created_at,
+    ).where(*conditions)
+    if target_lang:
+        matching = matching.join(TranscriptTranslation, TranscriptTranslation.segment_id == TranscriptSegment.id).where(
+            TranscriptTranslation.language_code == target_lang
+        )
+
+    bounded = matching.limit(MAX_SNAPSHOT_ROWS + 1).subquery()
+    size_query = select(func.count(), func.coalesce(func.sum(func.length(bounded.c.text)), 0)).select_from(bounded)
+    row_count, text_length = (await db.execute(size_query)).one()
+    if row_count > MAX_SNAPSHOT_ROWS or text_length > MAX_SNAPSHOT_TEXT_LENGTH:
+        raise SnapshotTooLargeError("Transcript export snapshot exceeds the supported size")
 
     snapshot_id = uuid4().hex
     db.add(
@@ -85,22 +103,43 @@ async def create_snapshot(
 
     source = select(
         literal(snapshot_id),
-        func.row_number().over(order_by=(TranscriptSegment.created_at, TranscriptSegment.id)),
-        TranscriptSegment.id,
-        TranscriptTranslation.text if target_lang else TranscriptSegment.text,
-        TranscriptSegment.created_at,
-    ).where(*conditions)
-    if target_lang:
-        source = source.join(TranscriptTranslation, TranscriptTranslation.segment_id == TranscriptSegment.id).where(
-            TranscriptTranslation.language_code == target_lang
-        )
+        func.row_number().over(order_by=(bounded.c.created_at, bounded.c.segment_id)),
+        bounded.c.segment_id,
+        bounded.c.text,
+        bounded.c.created_at,
+    ).select_from(bounded)
 
     await db.execute(
         insert(TranscriptExportSnapshotItem).from_select(
             ["snapshot_id", "position", "segment_id", "text", "created_at"], source
         )
     )
+    inserted_size = select(
+        func.count(), func.coalesce(func.sum(func.length(TranscriptExportSnapshotItem.text)), 0)
+    ).where(TranscriptExportSnapshotItem.snapshot_id == snapshot_id)
+    row_count, text_length = (await db.execute(inserted_size)).one()
+    if row_count > MAX_SNAPSHOT_ROWS or text_length > MAX_SNAPSHOT_TEXT_LENGTH:
+        raise SnapshotTooLargeError("Transcript export snapshot exceeds the supported size")
     return snapshot_id
+
+
+async def cleanup_expired_snapshots(db: AsyncSession) -> None:
+    expired_ids = list(
+        (
+            await db.scalars(
+                select(TranscriptExportSnapshot.id)
+                .where(TranscriptExportSnapshot.expires_at <= utc_now())
+                .order_by(TranscriptExportSnapshot.expires_at)
+                .limit(SNAPSHOT_CLEANUP_BATCH)
+            )
+        ).all()
+    )
+    if not expired_ids:
+        return
+    await db.execute(
+        delete(TranscriptExportSnapshotItem).where(TranscriptExportSnapshotItem.snapshot_id.in_(expired_ids))
+    )
+    await db.execute(delete(TranscriptExportSnapshot).where(TranscriptExportSnapshot.id.in_(expired_ids)))
 
 
 async def get_snapshot(db: AsyncSession, cursor: SnapshotCursor) -> TranscriptExportSnapshot | None:

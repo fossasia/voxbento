@@ -12,11 +12,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import portal.routers.api_v1 as api_v1
+import portal.transcript_export_snapshot as snapshots
 from portal.database import create_booth, create_event, create_room
-from portal.models import Base, TranscriptExportSnapshot, TranscriptSegment, TranscriptTranslation
+from portal.models import (
+    Base,
+    TranscriptExportSnapshot,
+    TranscriptExportSnapshotItem,
+    TranscriptSegment,
+    TranscriptTranslation,
+)
 from portal.transcript_export_snapshot import parse_snapshot_cursor
 from portal.transcription.worker import active_workers
 
@@ -1050,6 +1058,61 @@ async def test_export_rejects_oversized_snapshot_position(event):
     with pytest.raises(api_v1.HTTPException) as exc_info:
         await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", cursor=cursor, db=db, token=object())
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("row_cap,text_cap", [(2, 100), (10, 4)])
+async def test_export_rejects_snapshot_over_size_limit(real_db, monkeypatch, row_cap, text_cap):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Oversized snapshot")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    real_db.add_all(TranscriptSegment(room_id=room.id, language_code="en", text=value) for value in ("ab", "cd", "ef"))
+    await real_db.flush()
+    monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_ROWS", row_cap)
+    monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_TEXT_LENGTH", text_cap)
+
+    with pytest.raises(api_v1.HTTPException) as exc_info:
+        await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+    assert exc_info.value.status_code == 413
+
+
+@pytest.mark.anyio
+async def test_expired_snapshots_are_cleaned_without_another_export(real_db, monkeypatch):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Expired snapshot")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    real_db.add_all(TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}") for n in (1, 2))
+    await real_db.flush()
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+    second = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+    for page in (first, second):
+        snapshot = await real_db.get(TranscriptExportSnapshot, parse_snapshot_cursor(page["next_cursor"]).snapshot_id)
+        snapshot.expires_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    await real_db.flush()
+    monkeypatch.setattr(snapshots, "SNAPSHOT_CLEANUP_BATCH", 1)
+
+    await snapshots.cleanup_expired_snapshots(real_db)
+    assert await real_db.scalar(select(func.count()).select_from(TranscriptExportSnapshot)) == 1
+    await snapshots.cleanup_expired_snapshots(real_db)
+
+    assert await real_db.scalar(select(func.count()).select_from(TranscriptExportSnapshot)) == 0
+    assert await real_db.scalar(select(func.count()).select_from(TranscriptExportSnapshotItem)) == 0
+
+
+@pytest.mark.anyio
+async def test_new_snapshot_rate_limit_is_checked_before_write_lock(event):
+    db = _db(_result(first=SimpleNamespace(id=10)))
+    token = SimpleNamespace(user_id=42)
+    with (
+        patch.object(api_v1, "_get_event_for_request", AsyncMock(return_value=event)),
+        patch.object(api_v1.export_snapshot_limiter, "is_rate_limited", AsyncMock(return_value=True)) as limited,
+        patch.object(api_v1, "_lock_event_for_request", AsyncMock()) as lock_event,
+    ):
+        with pytest.raises(api_v1.HTTPException) as exc_info:
+            await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", limit=1, db=db, token=token)
+    assert exc_info.value.status_code == 429
+    limited.assert_awaited_once_with("42")
+    lock_event.assert_not_awaited()
 
 
 @pytest.mark.anyio
