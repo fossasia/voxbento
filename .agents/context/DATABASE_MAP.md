@@ -74,6 +74,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `floor_tts_provider` | String(20) | Default `'deepgram'`; TTS engine — `'deepgram'` (cloud) or `'supertonic'` (self-hosted ONNX) |
 | `floor_tts_voice` | String(50) | Default `'M1'`; Supertonic preset voice (M1–M5, F1–F5) |
 | `audio_delay_ms` | Integer | Default 0; optional listener-side WHEP playback delay for all sources in the room |
+| `auto_floor_enabled` | Boolean | Default on (migration 054); listeners on an interpreter channel hear the floor while that booth is off air (#1397) |
 | `created_at` | DateTime(tz) | UTC |
 
 ---
@@ -87,6 +88,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `room_id` | FK → rooms.id CASCADE | — |
 | `language_code` | String(2) | ISO 639-1; validated by `validate_language_code` |
 | `language_name` | String(100) | Human-readable (e.g. "French") |
+| `return_language_code` | String(2) nullable | Two-way booth (#1397, migration 055): the room's spoken language, which the booth can also interpret into. Validated by `portal.room_setup.return_language_error` |
 | `transcription_enabled` | Boolean | Default False |
 | `transcription_provider` | String(20) | Default `'local'`; validated against `ProviderEnum` |
 | `transcription_model` | String(20) | Default `'tiny'`; validated against `ALLOWED_MODELS` |
@@ -243,6 +245,7 @@ something live, written by `portal/booth_recovery.py` shortly after the in-memor
 | `active_session_key` | String(100) nullable | `booth_session_key` of the active interpreter; only that session may reclaim the slot |
 | `active_display_name`, `active_role`, `active_user_id`, `active_invite_public_id` | | Placeholder details (attendance) |
 | `active_mic_active`, `active_ingest_connected` | Boolean | So listeners keep seeing the booth live while the interpreter reconnects |
+| `output_language_code` | String(2) nullable | The return language a two-way booth interprets into; null while it outputs into its own (#1397, migration 055) |
 | `updated_at` | DateTime(tz) | Refreshed every 60 s for live booths; rows older than `BOOTH_STATE_MAX_AGE_SECONDS` are not restored |
 
 A booth with Go Live off and no active interpreter has no row.
@@ -317,6 +320,8 @@ Tracks which languages the translation worker should generate for a given room o
 | 051 | `051_keep_transcripts_on_booth_delete.py` | `transcript_segments.booth_id` FK becomes `ON DELETE SET NULL`, so removing a booth keeps its transcript (#1364) |
 | 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
 | 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
+| 054 | `054_room_auto_floor.py` | `rooms.auto_floor_enabled` (#1397) |
+| 055 | `055_two_way_booths.py` | `booths.return_language_code`, `booth_live_state.output_language_code` (#1397) |
 
 Run migrations: `uv run alembic upgrade head`
 
