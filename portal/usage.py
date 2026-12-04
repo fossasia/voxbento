@@ -44,7 +44,7 @@ from portal.booth_identity import parse_booth_id
 from portal.config import settings
 from portal.database import get_session
 from portal.globals import get_http_client
-from portal.models import Event, Room, UsageRecord
+from portal.models import Event, Room, UsageRecord, utc_now
 from portal.outage_log import OutageLog
 
 logger = logging.getLogger(__name__)
@@ -91,10 +91,6 @@ _LANGUAGE_LEN = 10
 _MAX_ID = 2**31 - 1
 
 
-def _utc_now() -> datetime:
-    return datetime.now(tz=timezone.utc)
-
-
 def _hour(value: datetime) -> datetime:
     return value.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
@@ -115,7 +111,7 @@ class UsageKey:
 
 @dataclass
 class UsageMeter:
-    clock: Callable[[], datetime] = _utc_now
+    clock: Callable[[], datetime] = utc_now
     _pending: dict[UsageKey, float] = field(default_factory=dict)
     # Made by ``run``, on the loop that waits on it.
     _wake: asyncio.Event | None = None
@@ -347,7 +343,7 @@ def _parse_time(value: Any) -> datetime | None:
 
 
 def is_monitor(query: str) -> bool:
-    return "1" in parse_qs(query or "").get("monitor", [])
+    return "1" in parse_qs(query).get("monitor", [])
 
 
 @dataclass(frozen=True)
@@ -420,7 +416,7 @@ class ListeningSampler:
     """
 
     meter: UsageMeter
-    clock: Callable[[], datetime] = _utc_now
+    clock: Callable[[], datetime] = utc_now
     started_at: datetime = field(init=False)
     _webrtc: dict[str, datetime] = field(default_factory=dict)
     _voice: dict[Any, datetime] = field(default_factory=dict)
@@ -491,7 +487,7 @@ class UsageLine:
         return UNITS.get(self.service, "")
 
 
-_SERVICE_ORDER = {TRANSCRIPTION: 0, TRANSLATION: 1, SPEECH: 2, LISTENING: 3, LISTENERS: 4}
+_SERVICE_ORDER = {service: index for index, service in enumerate(UNITS)}
 
 
 def _order(room_id: int | None, service: str, provider: str, model: str, language_code: str) -> tuple:

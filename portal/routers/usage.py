@@ -29,6 +29,8 @@ SERVICE_LABELS = {
     usage.LISTENING: "Listening",
     usage.LISTENERS: "Listener connections",
 }
+# The summary names translation by what it counts.
+SUMMARY_LABELS = {**SERVICE_LABELS, usage.TRANSLATION: "Characters translated"}
 LISTENING_LABELS = {usage.WEBRTC: "Audio stream", usage.AI_TRANSLATION: "AI translation"}
 
 
@@ -38,14 +40,7 @@ def _format(quantity: float, unit: str) -> str:
 
 def _summary(lines: list[usage.UsageLine]) -> list[tuple[str, str]]:
     totals = usage.total_by_service(lines)
-    labels = (
-        (usage.TRANSCRIPTION, "Transcription"),
-        (usage.TRANSLATION, "Characters translated"),
-        (usage.SPEECH, "AI voice"),
-        (usage.LISTENING, "Listening"),
-        (usage.LISTENERS, "Listener connections"),
-    )
-    return [(_format(totals[service], usage.UNITS[service]), label) for service, label in labels]
+    return [(_format(totals[service], usage.UNITS[service]), label) for service, label in SUMMARY_LABELS.items()]
 
 
 def _provider(line: usage.UsageLine) -> str:
