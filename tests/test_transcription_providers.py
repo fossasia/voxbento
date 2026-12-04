@@ -933,6 +933,14 @@ async def test_a_long_segment_without_spaces_keeps_the_text_after_the_cut(monkey
 
 
 @pytest.mark.anyio
+async def test_unspaced_text_that_grows_onto_a_number_after_the_cut_is_kept(monkeypatch):
+    """The cut token can end in a digit or Latin letter, and the text that grows onto it is still new."""
+    steps = [("今日は", 0.0, False), ("今日は2026", 16.0, False), ("今日は2026年です", 17.0, False)]
+    finals = await _running_finals(monkeypatch, [*steps, ("今日は2026年です。", 18.0, True)])
+    assert finals == ["今日は2026", "年です。"]
+
+
+@pytest.mark.anyio
 async def test_a_word_that_grows_after_the_cut_is_not_split(monkeypatch):
     """In a spaced language the published word is kept whole, as before: no "d" caption from "Goo" to "Good"."""
     steps = [("Goo", 0.0, False), ("Goo", 16.0, False), ("Good morning", 17.0, False), ("Good morning.", 18.0, True)]
