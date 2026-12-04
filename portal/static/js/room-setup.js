@@ -42,10 +42,14 @@ export function loadRoomDraft(storage, key) {
 }
 
 export function clearRoomDraft(storage, key) {
-  if (!key || !storage) return;
+  if (!key || !storage) return false;
   try {
     storage.removeItem(key);
-  } catch (_) {}
+    return true;
+  } catch (err) {
+    console.warn('Room setup draft could not be cleared', err);
+    return false;
+  }
 }
 
 export function buildDraftFromForm({
@@ -82,7 +86,7 @@ export function applyDraftToForm({
   chipsBox,
   moreSelect,
   spokenSelect,
-  addChip = () => {},
+  addChip = () => { },
 }) {
   if (!draft || typeof draft !== 'object') return;
   const submissionInput = form?.querySelector('#rs-submission-id') || form?.querySelector('input[name="submission_id"]');
@@ -134,7 +138,7 @@ if (root && form) {
           : 'draft-' + Date.now() + '-' + Math.random().toString(36).slice(2);
         sessionStorage.setItem(`voxbento_setup_room_draft_token_${eventId}`, draftToken);
       }
-    } catch (_) {}
+    } catch (_) { }
     const tokenInput = form.querySelector('#rs-draft-token');
     if (tokenInput && draftToken) tokenInput.value = draftToken;
   }

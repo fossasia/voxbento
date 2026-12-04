@@ -902,8 +902,26 @@ class _RoomCreationOutcome:
         return self.room_id is not None
 
 
-_recent_room_creations: dict[tuple[int, str], int] = {}
 _in_flight_room_creations: dict[tuple[int, str], asyncio.Future[_RoomCreationOutcome]] = {}
+
+
+def _room_submission_claim(raw_value: object) -> tuple[str, str | None]:
+    submission_id = str(raw_value or "").strip()
+    if not submission_id:
+        return "", None
+    # Persist the claim in Room.eventyay_room_id under a namespaced prefix so the existing
+    # (event_id, eventyay_room_id) unique constraint enforces idempotency across restarts.
+    claim = f"submission:{submission_id}"
+    if len(claim) > 200:
+        claim = f"submission:sha256:{hashlib.sha256(submission_id.encode('utf-8')).hexdigest()}"
+    return submission_id, claim
+
+
+async def _find_room_by_claim(session: AsyncSession, event_id: int, claim_token: str) -> Room | None:
+    result = await session.execute(
+        select(Room).where(Room.event_id == event_id, Room.eventyay_room_id == claim_token)
+    )
+    return result.scalar_one_or_none()
 
 
 async def require_setup_access(request: Request) -> None:
@@ -1452,20 +1470,11 @@ async def admin_room_setup_create(request: Request, event_id: int):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid request origin.")
     form = await request.form()
     from_setup = form.get("from") == "setup"
-    submission_id = str(form.get("submission_id", "")).strip()
+    submission_id, claim_token = _room_submission_claim(form.get("submission_id"))
     setup_draft_token = _sanitize_draft_token(form.get("setup_draft_token"))
 
     claim_key = (event_id, submission_id) if submission_id else None
     if claim_key:
-        if claim_key in _recent_room_creations:
-            existing_room_id = _recent_room_creations[claim_key]
-            return _room_creation_success_response(
-                request,
-                event_id=event_id,
-                room_id=existing_room_id,
-                from_setup=from_setup,
-                setup_draft_token=setup_draft_token,
-            )
         in_flight_fut = _in_flight_room_creations.get(claim_key)
         if in_flight_fut is not None:
             outcome = await asyncio.shield(in_flight_fut)
@@ -1490,15 +1499,6 @@ async def admin_room_setup_create(request: Request, event_id: int):
                 submission_id=submission_id,
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        if claim_key in _recent_room_creations:
-            existing_room_id = _recent_room_creations[claim_key]
-            return _room_creation_success_response(
-                request,
-                event_id=event_id,
-                room_id=existing_room_id,
-                from_setup=from_setup,
-                setup_draft_token=setup_draft_token,
-            )
 
     fut = None
     if claim_key:
@@ -1507,50 +1507,68 @@ async def admin_room_setup_create(request: Request, event_id: int):
         _in_flight_room_creations[claim_key] = fut
 
     try:
-        async with get_session() as session:
-            event = await get_event_by_id(session, event_id)
-            if event is None:
-                raise HTTPException(status_code=404, detail="Event not found.")
-            catalog = engine_catalog(event)
-            plan, errors = parse_plan(form, catalog)
-            if errors:
-                outcome = _RoomCreationOutcome(
-                    event=event,
-                    plan=plan,
-                    catalog=catalog,
-                    errors=errors,
-                )
-                if fut and not fut.done():
-                    fut.set_result(outcome)
-                admin_flags = await get_access_flags(request, event_id=event_id)
-                return _room_setup_response(
-                    request,
-                    event=event,
-                    room=None,
-                    plan=plan,
-                    catalog=catalog,
-                    admin_flags=admin_flags,
-                    errors=errors,
-                    from_setup=from_setup,
-                    submission_id=submission_id,
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                )
-            room = await create_room(
-                session,
-                event_id=event_id,
-                display_name=plan.display_name,
-                jitsi_url=default_jitsi_url(event.slug, plan.display_name),
-            )
-            await apply_plan(session, event, room, plan, catalog)
-            room_id = room.id
+        room_id: int | None = None
+        validation_outcome: _RoomCreationOutcome | None = None
+        try:
+            async with get_session() as session:
+                event = await get_event_by_id(session, event_id)
+                if event is None:
+                    raise HTTPException(status_code=404, detail="Event not found.")
+                if claim_token is not None:
+                    existing_room = await _find_room_by_claim(session, event_id, claim_token)
+                    if existing_room is not None:
+                        room_id = existing_room.id
+                if room_id is None:
+                    catalog = engine_catalog(event)
+                    plan, errors = parse_plan(form, catalog)
+                    if errors:
+                        validation_outcome = _RoomCreationOutcome(
+                            event=event,
+                            plan=plan,
+                            catalog=catalog,
+                            errors=errors,
+                        )
+                    else:
+                        room = await create_room(
+                            session,
+                            event_id=event_id,
+                            display_name=plan.display_name,
+                            eventyay_room_id=claim_token,
+                            jitsi_url=default_jitsi_url(event.slug, plan.display_name),
+                        )
+                        await apply_plan(session, event, room, plan, catalog)
+                        room_id = room.id
+        except IntegrityError:
+            if claim_token is None:
+                raise
+            async with get_session() as lookup_session:
+                existing_room = await _find_room_by_claim(lookup_session, event_id, claim_token)
+            if existing_room is None:
+                raise
+            room_id = existing_room.id
 
-        if claim_key:
-            _recent_room_creations[claim_key] = room_id
-            if len(_recent_room_creations) > 500:
-                for k in list(_recent_room_creations.keys())[:100]:
-                    _recent_room_creations.pop(k, None)
+        if validation_outcome is not None:
             if fut and not fut.done():
-                fut.set_result(_RoomCreationOutcome(room_id=room_id))
+                fut.set_result(validation_outcome)
+            admin_flags = await get_access_flags(request, event_id=event_id)
+            return _room_setup_response(
+                request,
+                event=validation_outcome.event,
+                room=None,
+                plan=validation_outcome.plan,
+                catalog=validation_outcome.catalog,
+                admin_flags=admin_flags,
+                errors=validation_outcome.errors,
+                from_setup=from_setup,
+                submission_id=submission_id,
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if room_id is None:
+            raise RuntimeError("Room creation completed without a room ID.")
+
+        if fut and not fut.done():
+            fut.set_result(_RoomCreationOutcome(room_id=room_id))
 
     except BaseException as exc:
         if fut and not fut.done():
