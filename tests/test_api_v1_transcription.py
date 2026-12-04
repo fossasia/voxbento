@@ -1133,30 +1133,34 @@ async def test_unauthorized_limited_export_does_not_take_write_lock(event):
 
 
 @pytest.mark.anyio
-async def test_export_vtt_and_srt_headers_when_truncated(event):
-    """Verify WebVTT and SRT responses expose X-Has-More and X-Next-Cursor headers when limited."""
-    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+@pytest.mark.parametrize("export_format", ["vtt", "srt"])
+async def test_export_vtt_and_srt_headers_when_truncated(real_db, export_format):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Caption export")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
     t0 = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
     t1 = t0 + timedelta(seconds=5)
-    segments = [
-        SimpleNamespace(id=1, text="First cue", language_code="en", created_at=t0),
-        SimpleNamespace(id=2, text="Second cue", language_code="en", created_at=t1),
-    ]
-
-    db_vtt = _db(_result(first=event), _result(first=booth), _result(all_=segments))
-    res_vtt = await api_v1.export_transcript(
-        EVENT_SLUG, ROOM_ID, "en", format="vtt", limit=1, cursor="1", db=db_vtt, token=object()
+    real_db.add_all(
+        [
+            TranscriptSegment(room_id=room.id, language_code="en", text="First cue", created_at=t0),
+            TranscriptSegment(room_id=room.id, language_code="en", text="Second cue", created_at=t1),
+        ]
     )
-    assert res_vtt.headers.get("X-Has-More") == "true"
-    assert res_vtt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
-    assert "First cue" in res_vtt.body.decode("utf-8")
-    assert "Second cue" not in res_vtt.body.decode("utf-8")
+    await real_db.flush()
 
-    db_srt = _db(_result(first=event), _result(first=booth), _result(all_=segments))
-    res_srt = await api_v1.export_transcript(
-        EVENT_SLUG, ROOM_ID, "en", format="srt", limit=1, cursor="1", db=db_srt, token=object()
+    first = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", format=export_format, limit=1, db=real_db, token=object()
     )
-    assert res_srt.headers.get("X-Has-More") == "true"
-    assert res_srt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
-    assert "First cue" in res_srt.body.decode("utf-8")
-    assert "Second cue" not in res_srt.body.decode("utf-8")
+    assert first.headers["X-Has-More"] == "true"
+    cursor = first.headers["X-Next-Cursor"]
+    assert parse_snapshot_cursor(cursor) is not None
+    assert "First cue" in first.body.decode("utf-8")
+    assert "Second cue" not in first.body.decode("utf-8")
+
+    second = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", format=export_format, limit=1, cursor=cursor, db=real_db, token=object()
+    )
+    assert "X-Has-More" not in second.headers
+    assert "X-Next-Cursor" not in second.headers
+    assert "Second cue" in second.body.decode("utf-8")
+    assert "First cue" not in second.body.decode("utf-8")

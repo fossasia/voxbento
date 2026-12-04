@@ -318,6 +318,10 @@ class TranscriptSegment(Base):
 
 class TranscriptExportSnapshot(Base):
     __tablename__ = "transcript_export_snapshots"
+    __table_args__ = (
+        Index("ix_transcript_export_snapshots_event_id", "event_id"),
+        Index("ix_transcript_export_snapshots_room_id", "room_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))

@@ -23,6 +23,8 @@ def upgrade() -> None:
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
     )
     op.create_index("ix_transcript_export_snapshots_expires_at", "transcript_export_snapshots", ["expires_at"])
+    op.create_index("ix_transcript_export_snapshots_event_id", "transcript_export_snapshots", ["event_id"])
+    op.create_index("ix_transcript_export_snapshots_room_id", "transcript_export_snapshots", ["room_id"])
     op.create_table(
         "transcript_export_snapshot_items",
         sa.Column(
@@ -40,5 +42,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("transcript_export_snapshot_items")
+    op.drop_index("ix_transcript_export_snapshots_room_id", table_name="transcript_export_snapshots")
+    op.drop_index("ix_transcript_export_snapshots_event_id", table_name="transcript_export_snapshots")
     op.drop_index("ix_transcript_export_snapshots_expires_at", table_name="transcript_export_snapshots")
     op.drop_table("transcript_export_snapshots")
