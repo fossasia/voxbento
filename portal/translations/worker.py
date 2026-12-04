@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from portal import youtube_captions
+from portal import usage, youtube_captions
 from portal.config import settings
 from portal.database import get_session
 from portal.models import DBBooth, Event, Room, TranscriptTranslation
@@ -266,6 +266,24 @@ async def _broadcast_source_language(
         # language code needs it offered under that code too.
         timing = segment_timing.get()
         youtube_captions.offer(room_id, language_code, text, timing.source_received_at_ms if timing else None)
+
+
+def _count_translation(
+    event_id: int, room_id: int, provider: str, model: str, language_codes: Sequence[str], text: str
+) -> None:
+    """Characters the engine was asked to translate, once per target language (#1166)."""
+    if provider not in ENGINES:
+        return  # nothing was called
+    for code in language_codes:
+        usage.record(
+            usage.TRANSLATION,
+            len(text),
+            event_id=event_id,
+            room_id=room_id,
+            provider=provider,
+            model=model,
+            language_code=code,
+        )
 
 
 class TranslationWorker:
@@ -619,6 +637,8 @@ class TranslationWorker:
                         room,
                         vocabulary_entries,
                     )
+                    # Answered or timed out, the engine had the text: a hosted provider bills it either way.
+                    _count_translation(event.id, room.id, provider, model, [lang_code], text)
 
             if nobody_listens:
                 logger.info("[%s] Nobody listens to %s any more. Skipping segment %s.", booth_id_str, lang_code, seq)
@@ -869,6 +889,14 @@ class TranslationWorker:
                         if not call.done():
                             call.cancel()
                             job.keep_slot_until(call)
+                    _count_translation(
+                        resolved.event.id,
+                        resolved.room.id,
+                        resolved.provider,
+                        resolved.model,
+                        [target.code for target in targets],
+                        text,
+                    )
             if timeout is None:
                 await asyncio.gather(*(notify_target(target, downloading=True) for target in targets))
                 return

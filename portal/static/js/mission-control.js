@@ -244,7 +244,8 @@ function handleVolumeChange(boothId, volume) {
   const vol = parseInt(volume, 10);
 
   if (vol > 0 && !entry.whep) {
-    const whepUrl = `${config.whipBase}/${entry.state.mediamtx_path}/whep`;
+    // Marked as staff monitoring so the event's listening time leaves it out (#1166).
+    const whepUrl = `${config.whipBase}/${entry.state.mediamtx_path}/whep?monitor=1`;
     const whep = window.createWhepClient();
     whep.start({ whepUrl, audioEl: entry.audioElement });
     entry.whep = whep;

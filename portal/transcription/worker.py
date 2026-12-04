@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Dict
 
 import portal.webhooks.worker as _wh_worker
+from portal import usage
 from portal.config import settings
 from portal.transcription.process import FfmpegProcess
 from portal.transcription.providers.atlascloud import AtlasCloudProvider
@@ -112,6 +113,18 @@ class TranscriptionWorkerSession:
             except Exception as e:
                 logger.error(f"[{self.booth_id}][{self.session_id}] Task ended with exception: {e}")
 
+    def _count_audio(self, seconds: float) -> None:
+        usage.record(
+            usage.TRANSCRIPTION,
+            seconds,
+            event_slug=self.event_slug,
+            room_id=self.room_id,
+            # The provider that actually runs: an unknown name falls back to local Whisper.
+            provider=self.provider_name if self.provider_name in PROVIDERS else "local",
+            model=self.model_size,
+            language_code=self.language_code,
+        )
+
     async def _run_loop(self):
         """Run provider retries, audio capture, and webhook/model cleanup on exit."""
         self.loop_entered = True
@@ -131,6 +144,7 @@ class TranscriptionWorkerSession:
                 # The context manager entirely encapsulates ffmpeg process lifecycle and cleanup.
                 async with FfmpegProcess(self.rtsp_url, self.sample_rate, self.booth_id) as process:
                     self.ready.set()
+                    process = usage.MeteredProcess(process, self.provider.sample_rate, self._count_audio)
                     try:
                         actual_language = self.transcription_language or self.language_code
                         if actual_language == "floor":
@@ -204,6 +218,7 @@ class TranscriptionWorkerSession:
                 from portal.transcription.providers.local import decrement_model_ref
 
                 decrement_model_ref(self.model_size)
+            usage.meter.request_flush()
             logger.info(f"[{self.booth_id}][{self.session_id}] Transcription worker exited and cleaned up cleanly.")
 
 
