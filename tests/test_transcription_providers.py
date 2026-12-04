@@ -709,18 +709,11 @@ async def test_chunks_still_queued_when_the_audio_ends_are_transcribed():
     assert any("words 1000." in text for text in captions), captions
 
 
-@pytest.mark.anyio
-async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monkeypatch):
-    """nvidia-riva-client's ASRService has streaming_response_generator, not streaming_recognize."""
-    import sys
+def _riva(received: bytearray, results: list[tuple[str, bool]]):
+    """nvidia-riva-client's surface: ``ASRService`` has offline_recognize and streaming_response_generator."""
     from types import SimpleNamespace
 
-    from portal.live_demo import AudioPipe
-    from portal.transcription.providers.nvidia import NVIDIAProvider
-
-    received = bytearray()
-
-    class ASRService:  # the client's real surface: offline_recognize and streaming_response_generator
+    class ASRService:
         def __init__(self, auth):
             pass
 
@@ -730,19 +723,31 @@ async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monke
         def streaming_response_generator(self, audio_chunks, streaming_config):
             for chunk in audio_chunks:
                 received.extend(chunk)
-            alternative = SimpleNamespace(transcript="Good morning everyone.")
-            yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+            for transcript, is_final in results:
+                alternative = SimpleNamespace(transcript=transcript)
+                yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=is_final)])
 
     def anything(*args, **kwargs):
         return SimpleNamespace()
 
-    client = SimpleNamespace(
+    return SimpleNamespace(
         Auth=anything,
         ASRService=ASRService,
         RecognitionConfig=anything,
         StreamingRecognitionConfig=anything,
         AudioEncoding=SimpleNamespace(LINEAR_PCM=1),
     )
+
+
+async def _run_nvidia(monkeypatch, results: list[tuple[str, bool]], *, slow: bool = False) -> tuple[bytearray, list]:
+    import sys
+    from types import SimpleNamespace
+
+    from portal.live_demo import AudioPipe
+    from portal.transcription.providers.nvidia import NVIDIAProvider
+
+    received = bytearray()
+    client = _riva(received, results)
     monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
     monkeypatch.setitem(sys.modules, "riva.client", client)
     monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
@@ -752,11 +757,60 @@ async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monke
     captions = []
 
     async def broadcast(booth_id, message):
+        if slow and message.get("status") == "final":
+            await asyncio.sleep(0.02)  # a final takes a while to publish (database, delivery)
         captions.append(message)
 
     await asyncio.wait_for(
         NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None), 5
     )
-    await asyncio.sleep(0.05)
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        if any(c.get("status") == "final" and c["text"].endswith(".") for c in captions):
+            break
+    return received, captions
+
+
+def _finals(captions: list) -> list[str]:
+    return [c["text"] for c in captions if c.get("status") == "final"]
+
+
+@pytest.mark.anyio
+async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monkeypatch):
+    received, captions = await _run_nvidia(monkeypatch, [("Good morning", False), ("Good morning everyone.", True)])
     assert len(received) == 32000, "the audio reached Riva"
-    assert any("Good morning everyone." in str(caption) for caption in captions), captions
+    assert _finals(captions) == ["Good morning everyone."]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("slow", [False, True])
+async def test_a_long_nvidia_utterance_is_split_once_not_repeated(monkeypatch, slow):
+    """Riva's interim text is the whole utterance so far; each word is published once."""
+    words = [f"w{i}" for i in range(120)]
+    interims = [(" ".join(words[:count]), False) for count in range(5, 121, 5)]
+    _, captions = await _run_nvidia(monkeypatch, [*interims, (" ".join(words) + ".", True)], slow=slow)
+    finals = _finals(captions)
+    assert " ".join(finals).split() == [*words[:-1], words[-1] + "."], finals
+    assert [len(final.split()) for final in finals] == [50, 50, 20]
+
+
+@pytest.mark.anyio
+async def test_a_final_with_nothing_new_clears_the_live_line(monkeypatch):
+    words = [f"w{i}" for i in range(50)]
+    _, captions = await _run_nvidia(monkeypatch, [(" ".join(words), False), (" ".join(words), True)])
+    assert _finals(captions) == [" ".join(words)]
+    assert captions[-1] == {"type": "caption", "status": "clear", "text": ""}
+
+
+@pytest.mark.anyio
+async def test_handle_partial_says_whether_the_limits_made_it_final():
+    from portal.transcription.aggregator import CaptionAggregator
+
+    async def broadcast(*args):
+        pass
+
+    aggregator = CaptionAggregator(broadcast)
+    assert await aggregator.handle_partial("b", "") is False
+    assert await aggregator.handle_partial("b", "a few words") is False
+    assert await aggregator.handle_partial("b", " ".join(["word"] * 50)) is True
+    assert await aggregator.handle_partial("b", " ".join(["word"] * 50), finalize_on_limit=False) is False
