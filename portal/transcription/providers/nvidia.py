@@ -6,6 +6,36 @@ from portal.transcription.providers.base import BoothTranscriptionState, Provide
 logger = logging.getLogger(__name__)
 
 
+class _RunningTranscript:
+    """Riva's interim text is the whole utterance so far, not the words since the last result.
+
+    Only the words not yet published go to the aggregator, so its size and time limits split a
+    long utterance once instead of publishing it again on every interim result. Results arrive
+    from the recognition thread; the lock keeps them in order across the aggregator's awaits.
+    """
+
+    def __init__(self, aggregator, booth_id: str) -> None:
+        self.aggregator = aggregator
+        self.booth_id = booth_id
+        self.published = 0
+        self.lock = asyncio.Lock()
+
+    async def interim(self, transcript: str) -> None:
+        async with self.lock:
+            words = transcript.split()[self.published :]
+            if words and await self.aggregator.handle_partial(self.booth_id, " ".join(words)):
+                self.published += len(words)
+
+    async def final(self, transcript: str) -> None:
+        async with self.lock:
+            words = transcript.split()[self.published :]
+            self.published = 0
+            if words:
+                await self.aggregator.handle_final(self.booth_id, " ".join(words))
+            else:
+                await self.aggregator.handle_clear(self.booth_id)
+
+
 class NVIDIAProvider(TranscriptionProvider):
     async def process_chunk(
         self,
@@ -75,6 +105,8 @@ class NVIDIAProvider(TranscriptionProvider):
         while process.returncode is None:
             try:
                 q = queue.Queue(maxsize=100)
+                # Each connection is a new recognition stream, counting its words from zero.
+                running = _RunningTranscript(aggregator, booth_id)
 
                 stop_event = threading.Event()
 
@@ -90,7 +122,7 @@ class NVIDIAProvider(TranscriptionProvider):
 
                 loop = asyncio.get_running_loop()
 
-                def run_riva_sync(stop_ev):
+                def run_riva_sync(stop_ev, running):
                     try:
                         responses = asr_service.streaming_response_generator(audio_generator(stop_ev), streaming_config)
                         for response in responses:
@@ -106,17 +138,13 @@ class NVIDIAProvider(TranscriptionProvider):
                                     continue
 
                                 if result.is_final:
-                                    asyncio.run_coroutine_threadsafe(
-                                        aggregator.handle_final(booth_id, transcript), loop
-                                    )
+                                    asyncio.run_coroutine_threadsafe(running.final(transcript), loop)
                                 else:
-                                    asyncio.run_coroutine_threadsafe(
-                                        aggregator.handle_partial(booth_id, transcript), loop
-                                    )
+                                    asyncio.run_coroutine_threadsafe(running.interim(transcript), loop)
                     except Exception as e:
                         logger.error(f"[{booth_id}] NVIDIA streaming error: {e}")
 
-                thread_task = loop.run_in_executor(None, run_riva_sync, stop_event)
+                thread_task = loop.run_in_executor(None, run_riva_sync, stop_event, running)
 
                 try:
                     consecutive_errors = 0

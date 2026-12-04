@@ -62,10 +62,13 @@ class CaptionAggregator:
             self.states[booth_id] = CaptionState(booth_id=booth_id)
         return self.states[booth_id]
 
-    async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True):
-        """Broadcast live partial text, finalizing utterances that exceed the size/time limits."""
+    async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True) -> bool:
+        """Broadcast live partial text, finalizing utterances that exceed the size/time limits.
+
+        Returns True when the limits made ``text`` final.
+        """
         if not text.strip():
-            return
+            return False
 
         state = self._get_state(booth_id)
 
@@ -81,7 +84,7 @@ class CaptionAggregator:
         ):
             logger.info(f"[{booth_id}] Forced utterance finalization triggered (words: {state.current_word_count})")
             await self.handle_final(booth_id, text)
-            return
+            return True
 
         await self.broadcast_callback(
             booth_id,
@@ -93,6 +96,7 @@ class CaptionAggregator:
                 **await self.partial_timing(booth_id),
             },
         )
+        return False
 
     async def partial_timing(self, booth_id: str) -> dict:
         """Return program presentation metadata when available, without blocking live text on DB errors."""
