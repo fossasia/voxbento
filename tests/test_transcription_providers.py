@@ -938,6 +938,8 @@ async def test_unspaced_text_that_grows_onto_a_number_after_the_cut_is_kept(monk
     steps = [("今日は", 0.0, False), ("今日は2026", 16.0, False), ("今日は2026年です", 17.0, False)]
     finals = await _running_finals(monkeypatch, [*steps, ("今日は2026年です。", 18.0, True)])
     assert finals == ["今日は2026", "年です。"]
+    steps = [("今日は", 0.0, False), ("今日はAB", 16.0, False)]
+    assert await _running_finals(monkeypatch, [*steps, ("今日はABC", 18.0, True)]) == ["今日はAB", "C"]
 
 
 @pytest.mark.anyio
