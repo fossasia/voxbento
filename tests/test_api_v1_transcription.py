@@ -402,8 +402,8 @@ async def test_export_normalizes_naive_timestamps_in_translations(event):
     assert response["segments"][0]["created_at"] == "2026-08-01T12:00:00+00:00"
 
 
-def test_export_rejects_empty_target_lang():
-    """Empty target_lang query param fails validation with HTTP 422."""
+@pytest.mark.parametrize("target_lang", ["", "x" * 21])
+def test_export_rejects_invalid_target_lang(target_lang):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -414,7 +414,9 @@ def test_export_rejects_empty_target_lang():
     app.dependency_overrides[auth_dep] = lambda: None
 
     client = TestClient(app, raise_server_exceptions=False)
-    response = client.get(f"/api/v1/events/{EVENT_SLUG}/rooms/{ROOM_ID}/booths/en/transcripts/export?target_lang=")
+    response = client.get(
+        f"/api/v1/events/{EVENT_SLUG}/rooms/{ROOM_ID}/booths/en/transcripts/export?target_lang={target_lang}"
+    )
     assert response.status_code == 422
     errors = response.json().get("detail", [])
     assert any(err.get("loc") == ["query", "target_lang"] for err in errors)
@@ -1038,6 +1040,33 @@ async def test_export_snapshot_cursor_cannot_be_used_for_another_room(real_db):
             EVENT_SLUG, second_room.id, "en", cursor=first["next_cursor"], db=real_db, token=object()
         )
     assert exc_info.value.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_export_rejects_oversized_snapshot_position(event):
+    db = _db(_result(first=event), _result(first=SimpleNamespace(id=10)))
+    cursor = f"s1:{'a' * 32}:{2**63}"
+
+    with pytest.raises(api_v1.HTTPException) as exc_info:
+        await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", cursor=cursor, db=db, token=object())
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_unauthorized_limited_export_does_not_take_write_lock(event):
+    db = _db()
+    with (
+        patch.object(api_v1, "_get_event_for_request", AsyncMock(return_value=event)) as get_event,
+        patch.object(api_v1, "_verify_token_rbac", AsyncMock(side_effect=api_v1.HTTPException(404))) as verify,
+        patch.object(api_v1, "_lock_event_for_request", AsyncMock()) as lock_event,
+    ):
+        with pytest.raises(api_v1.HTTPException) as exc_info:
+            await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", limit=1, db=db, token=object())
+
+    assert exc_info.value.status_code == 404
+    get_event.assert_awaited_once_with(db, EVENT_SLUG, write_lock=False)
+    verify.assert_awaited_once()
+    lock_event.assert_not_awaited()
 
 
 @pytest.mark.anyio

@@ -1382,6 +1382,7 @@ async def export_transcript(
         str | None,
         Query(
             min_length=1,
+            max_length=20,
             description="Return translations in this language instead of source segments",
         ),
     ] = None,
@@ -1417,15 +1418,15 @@ async def export_transcript(
     target_lang = target_lang if isinstance(target_lang, str) else None
 
     new_snapshot_requested = isinstance(limit, int) and limit >= 1 and not (isinstance(cursor, str) and cursor.strip())
-    if new_snapshot_requested:
-        event = await _get_event_for_request(db, event_slug, write_lock=True)
-    else:
-        result = await db.execute(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
-        event = result.scalars().first()
+    event = await _get_event_for_request(db, event_slug, write_lock=False)
     if not event or getattr(event, "deleted_at", None) is not None:
         raise HTTPException(status_code=404, detail="Event not found")
 
     room = await _verify_token_rbac(db, token, event, room_id, lock_event=True)
+    if new_snapshot_requested:
+        event = await _lock_event_for_request(db, event, write_lock=True)
+        if event is None or event.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="Event not found")
     target_room_id = _extract_room_id(room, room_id)
     language_code = _validate_lang(language_code)
 
