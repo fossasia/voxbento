@@ -43,7 +43,7 @@ from portal.booth_identity import parse_booth_id
 from portal.config import settings
 from portal.database import get_session
 from portal.globals import get_http_client
-from portal.models import Event, UsageRecord
+from portal.models import Event, Room, UsageRecord
 from portal.outage_log import OutageLog
 
 logger = logging.getLogger(__name__)
@@ -86,6 +86,8 @@ _CHANNEL_PATH = re.compile(r"(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*)/(?P<room>\d+)/(?
 _PROVIDER_LEN = 32
 _MODEL_LEN = 100
 _LANGUAGE_LEN = 10
+# Largest id an Integer column holds; a room id from a URL can be bigger.
+_MAX_ID = 2**31 - 1
 
 
 def _utc_now() -> datetime:
@@ -135,6 +137,8 @@ class UsageMeter:
     ) -> None:
         if not math.isfinite(amount) or amount <= 0 or (event_id is None and not event_slug):
             return
+        if room_id is not None and not 0 < room_id <= _MAX_ID:
+            return  # not a room that can exist; saving it would fail every later save
         key = UsageKey(
             event_id=event_id,
             event_slug=None if event_id is not None else event_slug,
@@ -214,12 +218,21 @@ async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
         events = (await session.execute(found)).all()
         existing = {event_id for event_id, _ in events}
         by_slug = {slug: event_id for event_id, slug in events}
+        # A listener's AI voice URL names its room; one of another event's rooms is not this event's usage.
+        room_ids = {key.room_id for key in batch if key.room_id is not None}
+        room_events = (
+            dict((await session.execute(select(Room.id, Room.event_id).where(Room.id.in_(room_ids)))).all())
+            if room_ids
+            else {}
+        )
 
         rows: dict[tuple, float] = {}
         for key, amount in batch.items():
             event_id = key.event_id if key.event_id in existing else by_slug.get(key.event_slug)
             if event_id is None:
                 continue  # the event was deleted; nothing to report under
+            if room_events.get(key.room_id, event_id) != event_id:
+                continue
             row = (event_id, key.room_id, key.service, key.provider, key.model, key.language_code, key.period_start)
             rows[row] = rows.get(row, 0.0) + amount
 
@@ -533,5 +546,10 @@ def total_by_service(lines: Iterable[UsageLine]) -> dict[str, float]:
 def day_range(start: date | None, end: date | None) -> tuple[datetime | None, datetime | None]:
     """UTC bounds of the hours that make up ``start``..``end`` (inclusive days)."""
     lower = datetime(start.year, start.month, start.day, tzinfo=timezone.utc) if start else None
-    upper = datetime(end.year, end.month, end.day, tzinfo=timezone.utc) + timedelta(days=1) if end else None
+    # The last representable day has no next day to stop before; nothing comes after it anyway.
+    upper = (
+        datetime(end.year, end.month, end.day, tzinfo=timezone.utc) + timedelta(days=1)
+        if end and end < date.max
+        else None
+    )
     return lower, upper

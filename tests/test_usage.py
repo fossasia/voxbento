@@ -115,6 +115,14 @@ def test_an_event_id_wins_over_a_slug_and_long_values_are_cut_to_the_column(mete
     assert (len(key.provider), len(key.model), len(key.language_code)) == (32, 100, 10)
 
 
+def test_a_room_id_no_room_can_have_is_not_counted(meter):
+    # A listener's AI voice URL carries any number; on Postgres a too-big id would fail every save.
+    for room_id in (0, -4, 2**31, 10**20):
+        meter.record(usage.LISTENING, 15, event_slug="conf", room_id=room_id, provider=usage.AI_VOICE)
+    meter.record(usage.LISTENING, 15, event_slug="conf", room_id=2**31 - 1, provider=usage.AI_VOICE)
+    assert [key.room_id for key in meter.pending()] == [2**31 - 1]
+
+
 def test_recording_never_touches_the_database(meter, monkeypatch):
     def no_database(*args, **kwargs):
         raise AssertionError("record() opened a database session")
@@ -223,6 +231,18 @@ async def test_usage_without_a_room_or_for_a_deleted_event_is_handled(event_setu
     rows = await saved()
     assert [(row[0], row[1], row[7]) for row in rows] == [(event_setup["event"], None, 6.0)]
     assert meter.pending() == {}, "usage of deleted events is dropped, not retried forever"
+
+
+@pytest.mark.anyio
+async def test_another_events_room_is_not_counted_for_this_event(event_setup, meter):
+    async with get_session() as session:
+        foreign = await create_room(session, event_id=event_setup["other"], display_name="Elsewhere")
+    where = {"event_slug": "conf", "provider": usage.AI_VOICE, "language_code": "de"}
+    meter.record(usage.LISTENING, 30, room_id=foreign.id, **where)  # this event's link, another event's room
+    meter.record(usage.LISTENING, 20, room_id=event_setup["room"], **where)
+    meter.record(usage.LISTENING, 10, room_id=4321, **where)  # a room deleted since still counts
+    assert await meter.flush() == 2
+    assert sorted((row[1], row[7]) for row in await saved()) == [(event_setup["room"], 20.0), (4321, 10.0)]
 
 
 @pytest.mark.anyio
@@ -1077,6 +1097,7 @@ async def test_dates_narrow_the_page_and_the_csv(event_setup, meter):
         swapped = await http.get(f"{base}export?start=2026-11-11&end=2026-11-10", cookies=owner)
         open_end = await http.get(f"{base}export?start=2026-11-11", cookies=owner)
         bad = await http.get(f"{base}export?start=11/10/2026&end=never", cookies=owner)
+        far = await http.get(f"{base}export?start=0001-01-01&end=9999-12-31", cookies=owner)
         page = await http.get(f"{base}?start=2026-11-11", cookies=owner)
         both = await http.get(f"{base}?start=2026-11-10&end=2026-11-10", cookies=owner)
         empty = await http.get(f"{base}?start=2027-01-01&end=2027-01-31", cookies=owner)
@@ -1089,6 +1110,7 @@ async def test_dates_narrow_the_page_and_the_csv(event_setup, meter):
     assert days(swapped) == {"2026-11-10", "2026-11-11"}
     assert days(open_end) == {"2026-11-11"}
     assert days(bad) == {"2026-11-10", "2026-11-11"}, "unreadable dates are ignored"
+    assert far.status_code == 200 and days(far) == {"2026-11-10", "2026-11-11"}, "the widest dates still work"
     assert "value='2026-11-11'" in page.text and "12,345" not in page.text and "All dates" in page.text
     assert "30s" not in page.text, "unsaved usage from another day stays out"
     assert "30s" in both.text and "12,345" in both.text
