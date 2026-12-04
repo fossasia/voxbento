@@ -92,7 +92,7 @@ class NVIDIAProvider(TranscriptionProvider):
 
                 def run_riva_sync(stop_ev):
                     try:
-                        responses = asr_service.streaming_recognize(audio_generator(stop_ev), streaming_config)
+                        responses = asr_service.streaming_response_generator(audio_generator(stop_ev), streaming_config)
                         for response in responses:
                             if stop_ev.is_set():
                                 break

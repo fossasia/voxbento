@@ -707,3 +707,56 @@ async def test_chunks_still_queued_when_the_audio_ends_are_transcribed():
     process = EndedProcess(b"\0" * (three_seconds * 2 + 1000))
     await SlowProvider().run_stream(process, "en", "m", ProviderConfig(None), broadcast, "b")
     assert any("words 1000." in text for text in captions), captions
+
+
+@pytest.mark.anyio
+async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monkeypatch):
+    """nvidia-riva-client's ASRService has streaming_response_generator, not streaming_recognize."""
+    import sys
+    from types import SimpleNamespace
+
+    from portal.live_demo import AudioPipe
+    from portal.transcription.providers.nvidia import NVIDIAProvider
+
+    received = bytearray()
+
+    class ASRService:  # the client's real surface: offline_recognize and streaming_response_generator
+        def __init__(self, auth):
+            pass
+
+        def offline_recognize(self, audio, config):
+            raise AssertionError("streaming is expected")
+
+        def streaming_response_generator(self, audio_chunks, streaming_config):
+            for chunk in audio_chunks:
+                received.extend(chunk)
+            alternative = SimpleNamespace(transcript="Good morning everyone.")
+            yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+
+    def anything(*args, **kwargs):
+        return SimpleNamespace()
+
+    client = SimpleNamespace(
+        Auth=anything,
+        ASRService=ASRService,
+        RecognitionConfig=anything,
+        StreamingRecognitionConfig=anything,
+        AudioEncoding=SimpleNamespace(LINEAR_PCM=1),
+    )
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    pipe = AudioPipe()
+    pipe.write(b"\x10\x27" * 16000)
+    pipe.close()
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    await asyncio.wait_for(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None), 5
+    )
+    await asyncio.sleep(0.05)
+    assert len(received) == 32000, "the audio reached Riva"
+    assert any("Good morning everyone." in str(caption) for caption in captions), captions
