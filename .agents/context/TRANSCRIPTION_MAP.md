@@ -80,7 +80,7 @@ Jitsi Meet Floor Conference
 | `portal/transcription/__init__.py` | Re-exports public API; holds `shared_http_client` (AsyncClient) |
 | `portal/transcription/constants.py` | `ProviderEnum`, `ALLOWED_MODELS` dict |
 | `portal/transcription/worker.py` | `transcription_worker`, `start_transcription_worker`, `stop_transcription_worker`; `active_workers`/`active_processes` dicts |
-| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState` — partial/final merging, forced finalization |
+| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState` — partial/final merging, forced finalization; `RunningTranscript` for providers that resend the whole segment |
 | `portal/transcription/providers/base.py` | `TranscriptionProvider` ABC, `ProviderConfig`, `BoothTranscriptionState`, `pcm_to_wav`, `get_api_key` |
 | `portal/transcription/providers/local.py` | `LocalProvider` — faster-whisper CPU; model cache + LRU eviction |
 | `portal/transcription/providers/openai.py` | `OpenAIProvider` — whisper-1 (REST) + gpt-4o-realtime (WebSocket) |
@@ -160,10 +160,14 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 
 | Method | Input | Behavior |
 |---|---|---|
-| `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Force-finalizes if ≥50 words or ≥15 seconds in same utterance |
+| `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Force-finalizes if ≥50 words or ≥15 seconds in same utterance, and returns whether it did |
 | `handle_final(booth_id, text)` | completed utterance | Broadcasts `{type:"caption", status:"final", text}`; resets state |
 | `handle_chunk(booth_id, text)` | Whisper text chunk | Appends to buffer; splits on sentence boundary (`[.?!]+`); broadcasts `final` for each sentence, `partial` for remainder |
 | `handle_clear(booth_id)` | silence/endpoint | Broadcasts `{type:"caption", status:"clear"}` |
+
+`RunningTranscript` (same module) sits in front of the aggregator for providers whose interim
+text is the whole segment so far (NVIDIA Riva, ElevenLabs): it passes on only the words not yet
+published, so a segment past the limits is split once instead of finalized again on every result.
 
 Final captions on a room's canonical floor feed allocate `seq` atomically from
 `Room.floor_caption_seq` for both Jitsi and program ingest. The counter survives
