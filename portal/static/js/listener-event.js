@@ -301,6 +301,7 @@ var pendingRoomId = null;
 var lastBroadcastUnlocked = null; // last broadcast_unlocked seen for the selected booth
 var segmentStore = Object.create(null);
 var expectedSeq = null;
+var firstQueuedSeq = null;
 var isSegmentPlaying = false;
 var fallbackQueueTimer = null;
 var seqWaitTimer = null;
@@ -421,9 +422,14 @@ function openTtsWs(roomId, langCode, boothId) {
         var seq = frame.header.seq;
         if (!seq) return;
 
-        // Align sequence counter to the stream if it was reset (e.g. after language switch)
-        if (expectedSeq === null || expectedSeq === undefined) {
-          expectedSeq = seq;
+        // The queue starts at the first segment this feed sends. Translations can
+        // finish out of order, so an earlier one goes first until one is scheduled.
+        if (
+          expectedSeq === null ||
+          expectedSeq === undefined ||
+          (seq < expectedSeq && expectedSeq === firstQueuedSeq && !isSegmentPlaying)
+        ) {
+          expectedSeq = firstQueuedSeq = seq;
         }
         if (seq < expectedSeq) return; // Late stage-2 audio must not replay an expired segment.
 
@@ -941,7 +947,8 @@ function handleCaptionsMessage(event) {
           });
         }
       } else if (data.status === "final") {
-        if (expectedSeq === null && data.seq) expectedSeq = data.seq;
+        // Only the TTS feed moves the speech queue: a caption's segment may have
+        // been translated before that feed subscribed, and then never arrives on it.
         var mode = captionModeSelect ? captionModeSelect.value : "original";
         var isTranslationActive =
           Boolean(translationLangSelect.value) && mode !== "original";
@@ -949,10 +956,6 @@ function handleCaptionsMessage(event) {
         var sid = data.seq
           ? "seq-" + data.seq
           : data.segment_id || "legacy-" + Date.now();
-        if (!segmentStore[sid]) {
-          segmentStore[sid] = { id: sid };
-        }
-        segmentStore[sid].caption = data.text;
 
         // Seamlessly rename the partial block to the seq ID so pumpSegmentQueue can target it
         if (data.segment_id && data.seq) {

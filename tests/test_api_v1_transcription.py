@@ -260,10 +260,14 @@ async def test_export_404_for_soft_deleted_event(real_db):
 
 @pytest.mark.anyio
 async def test_export_404_for_unknown_booth(event):
-    """Missing booth in event/room raises HTTP 404."""
+    """A language with no booth and no kept transcript in the event/room raises HTTP 404."""
     with pytest.raises(api_v1.HTTPException) as exc_info:
         await api_v1.export_transcript(
-            EVENT_SLUG, ROOM_ID, "en", db=_db(_result(first=event), _result(first=None)), token=object()
+            EVENT_SLUG,
+            ROOM_ID,
+            "en",
+            db=_db(_result(first=event), _result(first=None), _result(first=None)),
+            token=object(),
         )
 
     assert exc_info.value.status_code == 404
