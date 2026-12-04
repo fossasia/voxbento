@@ -9,9 +9,7 @@ services:
       - path: .env
         required: false
     ports:
-      # Host port only; containers always reach the portal at portal:8000.
-      # Change it when another app on the host already uses 8000.
-      - "127.0.0.1:${PORTAL_HOST_PORT:-8000}:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       HOST: "0.0.0.0"
       PORT: "8000"
