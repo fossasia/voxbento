@@ -323,6 +323,30 @@ async def test_shutdown_retries_a_failed_save(event_setup, meter, monkeypatch, c
 
 
 @pytest.mark.anyio
+async def test_shutdown_during_a_slow_save_saves_that_batch(event_setup, meter, monkeypatch):
+    """The app stops while a save waits on a slow database: the batch goes to the shutdown save."""
+    real_save = usage.save_usage
+    started = asyncio.Event()
+    calls = 0
+
+    async def slow_first(batch, now):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await asyncio.Future()
+        return await real_save(batch, now)
+
+    monkeypatch.setattr(usage, "save_usage", slow_first)
+    task = asyncio.create_task(meter.run(interval=0.01))
+    meter.record(usage.TRANSCRIPTION, 10, event_slug="conf")
+    await started.wait()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert [row[7] for row in await saved()] == [10.0]
+
+
+@pytest.mark.anyio
 async def test_the_loop_saves_every_interval(event_setup, meter):
     task = asyncio.create_task(meter.run(interval=0.01))
     meter.record(usage.TRANSCRIPTION, 10, event_slug="conf")
@@ -622,6 +646,8 @@ class _Engine(TranslationEngine):
             raise self.result
         if self.result == "slow":
             await asyncio.sleep(5)
+        if self.result == "fr fails":
+            return [[None if target.code == "fr" else f"{text}:{target.code}" for target in targets] for text in texts]
         return [[f"{text}:{target.code}" for target in targets] for text in texts]
 
 
@@ -666,10 +692,10 @@ async def _translate(worker, event, room, provider="openai", text="Guten Morgen"
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("result", ["Hallo", "", None, "slow"])
+@pytest.mark.parametrize("result", ["Hallo", "", "slow"])
 async def test_translation_counts_characters_the_engine_was_given(translation_env, result):
     worker, engine, event, room = translation_env
-    engine.result = result  # answered, empty, nothing, or timed out: the engine had the text each time
+    engine.result = result  # answered, empty or timed out: the engine had the text each time
     await _translate(worker, event, room)
     assert counts(usage.meter) == {("translation", "openai", "gpt-x", "de", 7): 12}
     (key,) = usage.meter.pending()
@@ -680,6 +706,10 @@ async def test_translation_counts_characters_the_engine_was_given(translation_en
 async def test_failed_or_skipped_translations_are_not_counted(translation_env, monkeypatch):
     worker, engine, event, room = translation_env
     engine.result = RuntimeError("401 Unauthorized")
+    await _translate(worker, event, room)
+    # Providers catch their own errors (a 401, a missing key, a model the server no longer
+    # offers) and return None, so None is a failed call too.
+    engine.result = None
     await _translate(worker, event, room)
     await _translate(worker, event, room, provider="retired")
 
@@ -716,6 +746,11 @@ async def test_a_batch_counts_the_segment_once_per_target_language(translation_e
     await worker._translate_batch_and_broadcast(job, targets, 1, "Hello", "conf-7-floor", "u", 1)
     assert usage.meter.pending() == {}, "failed and downloading batches are not counted"
 
+    monkeypatch.setattr(translation_worker, "_inference_timeout", lambda *args: 12.0)
+    engine.result = "fr fails"
+    await worker._translate_batch_and_broadcast(job, targets, 1, "Hello", "conf-7-floor", "u", 1)
+    assert counts(usage.meter) == {("translation", "openai", "gpt-x", "de", 7): 5}, "only targets that came back"
+
 
 # ── AI voice ──────────────────────────────────────────────────────────────────
 
@@ -750,6 +785,27 @@ async def test_ai_voice_counts_seconds_of_audio_made(meter, monkeypatch):
     config["tts_provider"] = _Voice(b"")
     assert await tts_worker.synthesize(7, "Hallo", "de") == b""
     assert meter.pending() == {}
+
+
+class _BrokenVoice:
+    async def synthesize_stream(self, text_chunks, language_code, voice, on_audio):
+        await on_audio(b"\0" * 48000)
+        raise RuntimeError("stream closed")
+
+
+@pytest.mark.anyio
+async def test_ai_voice_made_before_a_stream_error_is_counted(meter, monkeypatch):
+    config = {
+        "tts_provider": _BrokenVoice(),
+        "provider_name": "elevenlabs",
+        "event_id": 5,
+        "voice": "v1",
+        "voice_languages": {"de"},
+    }
+    monkeypatch.setattr(tts_worker, "_load_config_cached", AsyncMock(return_value=config))
+    with pytest.raises(RuntimeError, match="stream closed"):
+        await tts_worker.synthesize(7, "Hallo", "de")
+    assert counts(meter) == {("speech", "elevenlabs", "v1", "de", 7): 1.0}
 
 
 @pytest.mark.anyio

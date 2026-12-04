@@ -104,18 +104,19 @@ async def synthesize(room_id: int, text: str, language_code: str) -> bytes | Non
     async def _text_iterator() -> AsyncIterator[str]:
         yield text
 
-    await tts_provider.synthesize_stream(
-        text_chunks=_text_iterator(), language_code=language_code, voice=voice, on_audio=_on_audio
-    )
-
-    audio = b"".join(chunks)
-    usage.record(
-        usage.SPEECH,
-        len(audio) / PCM_BYTES_PER_SECOND,
-        event_id=cfg.get("event_id"),
-        room_id=room_id,
-        provider=cfg.get("provider_name", ""),
-        model=voice,
-        language_code=language_code,
-    )
-    return audio
+    try:
+        await tts_provider.synthesize_stream(
+            text_chunks=_text_iterator(), language_code=language_code, voice=voice, on_audio=_on_audio
+        )
+    finally:
+        # Counted even when the stream fails part way: the provider already made that audio.
+        usage.record(
+            usage.SPEECH,
+            sum(len(chunk) for chunk in chunks) / PCM_BYTES_PER_SECOND,
+            event_id=cfg.get("event_id"),
+            room_id=room_id,
+            provider=cfg.get("provider_name", ""),
+            model=voice,
+            language_code=language_code,
+        )
+    return b"".join(chunks)

@@ -170,18 +170,25 @@ class UsageMeter:
         batch, self._pending = self._pending, {}
         try:
             written = await save_usage(batch, self.clock())
+        except asyncio.CancelledError:
+            # Shutdown while the save waited: the batch goes to the shutdown save, not away.
+            self._put_back(batch)
+            raise
         except (SQLAlchemyError, OSError):
             self._outage.failed()
             logger.debug("Usage flush failed", exc_info=True)
-            for key, amount in batch.items():
-                if key in self._pending or len(self._pending) < MAX_PENDING_KEYS:
-                    self._pending[key] = self._pending.get(key, 0.0) + amount
-                else:
-                    self._full.failed()
+            self._put_back(batch)
             return 0
         self._outage.recovered()
         self._full.recovered()
         return written
+
+    def _put_back(self, batch: dict[UsageKey, float]) -> None:
+        for key, amount in batch.items():
+            if key in self._pending or len(self._pending) < MAX_PENDING_KEYS:
+                self._pending[key] = self._pending.get(key, 0.0) + amount
+            else:
+                self._full.failed()
 
     async def run(self, interval: float = FLUSH_INTERVAL_SECS) -> None:
         self._wake = wake = asyncio.Event()
