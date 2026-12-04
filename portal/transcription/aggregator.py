@@ -49,6 +49,39 @@ class CaptionState:
     segment_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
 
+class RunningTranscript:
+    """Feeds the aggregator from a provider whose interim text is the whole segment so far.
+
+    NVIDIA Riva and ElevenLabs send the full text of the current segment on every interim
+    result, then the full segment again when it ends. Passing that straight to
+    ``handle_partial`` and ``handle_final`` publishes a long segment many times: once the size or
+    time limit is reached, every later interim is finalized again. Only the words not yet
+    published go to the aggregator here. The lock keeps results in order across its awaits, as
+    NVIDIA hands them over from its recognition thread. Use one per provider connection.
+    """
+
+    def __init__(self, aggregator: CaptionAggregator, booth_id: str) -> None:
+        self.aggregator = aggregator
+        self.booth_id = booth_id
+        self.published = 0
+        self.lock = asyncio.Lock()
+
+    async def interim(self, transcript: str) -> None:
+        async with self.lock:
+            words = transcript.split()[self.published :]
+            if words and await self.aggregator.handle_partial(self.booth_id, " ".join(words)):
+                self.published += len(words)
+
+    async def final(self, transcript: str) -> None:
+        async with self.lock:
+            words = transcript.split()[self.published :]
+            self.published = 0
+            if words:
+                await self.aggregator.handle_final(self.booth_id, " ".join(words))
+            else:
+                await self.aggregator.handle_clear(self.booth_id)
+
+
 class CaptionAggregator:
     def __init__(self, broadcast_callback, room_id: int | None = None):
         logger.info(f"CaptionAggregator initialized with room_id={room_id}")

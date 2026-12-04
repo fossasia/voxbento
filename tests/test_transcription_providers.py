@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
@@ -814,3 +815,92 @@ async def test_handle_partial_says_whether_the_limits_made_it_final():
     assert await aggregator.handle_partial("b", "a few words") is False
     assert await aggregator.handle_partial("b", " ".join(["word"] * 50)) is True
     assert await aggregator.handle_partial("b", " ".join(["word"] * 50), finalize_on_limit=False) is False
+
+
+class _ScribeSocket:
+    """An ElevenLabs realtime session that replays ``messages`` once the audio has been sent."""
+
+    def __init__(self, messages: list[dict]):
+        self.messages = [json.dumps(message) for message in messages]
+        self.committed = asyncio.Event()
+
+    def connect(self, url, **kwargs):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def recv(self):
+        return json.dumps({"message_type": "session_started"})
+
+    async def send(self, raw):
+        if json.loads(raw).get("commit"):
+            self.committed.set()
+
+    def __aiter__(self):
+        return self._replay()
+
+    async def _replay(self):
+        await self.committed.wait()
+        for message in self.messages:
+            yield message
+        await asyncio.Future()
+
+
+async def _run_elevenlabs(monkeypatch, messages: list[dict], *, slow: bool = False) -> list:
+    import websockets
+
+    from portal.live_demo import AudioPipe
+    from portal.transcription.providers import elevenlabs
+
+    async def no_terms(room_id):
+        return []
+
+    monkeypatch.setattr(websockets, "connect", _ScribeSocket(messages).connect)
+    monkeypatch.setattr(elevenlabs, "load_keyterms", no_terms)
+    monkeypatch.setattr(elevenlabs, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 1.0)
+    pipe = AudioPipe()
+    pipe.write(b"\x10\x27" * 16000)
+    pipe.close()
+    captions = []
+
+    async def broadcast(booth_id, message):
+        if slow and message.get("status") == "final":
+            await asyncio.sleep(0.02)
+        captions.append(message)
+
+    await asyncio.wait_for(
+        elevenlabs.ElevenLabsProvider().run_stream(
+            pipe, "en", "scribe_v2_realtime", ProviderConfig("key"), broadcast, "b", None
+        ),
+        5,
+    )
+    return captions
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("slow", [False, True])
+async def test_a_long_elevenlabs_segment_is_split_once_not_repeated(monkeypatch, slow):
+    """Scribe's partial transcript is the whole segment so far, and the commit repeats all of it."""
+    words = [f"w{i}" for i in range(120)]
+    partials = [{"message_type": "partial_transcript", "text": " ".join(words[:count])} for count in range(5, 121, 5)]
+    commit = {"message_type": "committed_transcript", "text": " ".join(words) + "."}
+    finals = _finals(await _run_elevenlabs(monkeypatch, [*partials, commit], slow=slow))
+    assert " ".join(finals).split() == [*words[:-1], words[-1] + "."], finals
+    assert [len(final.split()) for final in finals] == [50, 50, 20]
+
+
+@pytest.mark.anyio
+async def test_a_short_elevenlabs_segment_is_published_as_committed(monkeypatch):
+    messages = [
+        {"message_type": "partial_transcript", "text": "Good"},
+        {"message_type": "partial_transcript", "text": ""},
+        {"message_type": "committed_transcript", "text": "Good morning."},
+        {"message_type": "committed_transcript", "text": ""},
+    ]
+    captions = await _run_elevenlabs(monkeypatch, messages)
+    assert _finals(captions) == ["Good morning."]
+    assert captions[-1] == {"type": "caption", "status": "clear", "text": ""}

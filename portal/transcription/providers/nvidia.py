@@ -6,36 +6,6 @@ from portal.transcription.providers.base import BoothTranscriptionState, Provide
 logger = logging.getLogger(__name__)
 
 
-class _RunningTranscript:
-    """Riva's interim text is the whole utterance so far, not the words since the last result.
-
-    Only the words not yet published go to the aggregator, so its size and time limits split a
-    long utterance once instead of publishing it again on every interim result. Results arrive
-    from the recognition thread; the lock keeps them in order across the aggregator's awaits.
-    """
-
-    def __init__(self, aggregator, booth_id: str) -> None:
-        self.aggregator = aggregator
-        self.booth_id = booth_id
-        self.published = 0
-        self.lock = asyncio.Lock()
-
-    async def interim(self, transcript: str) -> None:
-        async with self.lock:
-            words = transcript.split()[self.published :]
-            if words and await self.aggregator.handle_partial(self.booth_id, " ".join(words)):
-                self.published += len(words)
-
-    async def final(self, transcript: str) -> None:
-        async with self.lock:
-            words = transcript.split()[self.published :]
-            self.published = 0
-            if words:
-                await self.aggregator.handle_final(self.booth_id, " ".join(words))
-            else:
-                await self.aggregator.handle_clear(self.booth_id)
-
-
 class NVIDIAProvider(TranscriptionProvider):
     async def process_chunk(
         self,
@@ -95,7 +65,7 @@ class NVIDIAProvider(TranscriptionProvider):
             enable_automatic_punctuation=True,
         )
 
-        from portal.transcription.aggregator import CaptionAggregator
+        from portal.transcription.aggregator import CaptionAggregator, RunningTranscript
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
 
@@ -106,7 +76,7 @@ class NVIDIAProvider(TranscriptionProvider):
             try:
                 q = queue.Queue(maxsize=100)
                 # Each connection is a new recognition stream, counting its words from zero.
-                running = _RunningTranscript(aggregator, booth_id)
+                running = RunningTranscript(aggregator, booth_id)
 
                 stop_event = threading.Event()
 
