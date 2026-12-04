@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -18,6 +19,9 @@ from portal.tasks import track_task
 from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
 
 logger = logging.getLogger(__name__)
+
+# Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer, CJK punctuation, kana and CJK.
+_UNSPACED = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
 _floor_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _booth_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -63,21 +67,32 @@ class RunningTranscript:
     def __init__(self, aggregator: CaptionAggregator, booth_id: str) -> None:
         self.aggregator = aggregator
         self.booth_id = booth_id
-        self.published = 0
+        self.published: list[str] = []
         self.lock = asyncio.Lock()
+
+    def _unpublished(self, words: list[str]) -> list[str]:
+        new = words[len(self.published) :]
+        if not self.published or len(words) < len(self.published):
+            return new
+        # Without spaces the cut can fall inside one token, so what grew onto it is new text.
+        sent, now = self.published[-1], words[len(self.published) - 1]
+        if len(now) > len(sent) and now.startswith(sent) and _UNSPACED.match(sent[-1]):
+            return [now[len(sent) :], *new]
+        return new
 
     async def interim(self, transcript: str) -> None:
         async with self.lock:
-            words = transcript.split()[self.published :]
-            if words and await self.aggregator.handle_partial(self.booth_id, " ".join(words)):
-                self.published += len(words)
+            words = transcript.split()
+            new = self._unpublished(words)
+            if new and await self.aggregator.handle_partial(self.booth_id, " ".join(new)):
+                self.published = words
 
     async def final(self, transcript: str) -> None:
         async with self.lock:
-            words = transcript.split()[self.published :]
-            self.published = 0
-            if words:
-                await self.aggregator.handle_final(self.booth_id, " ".join(words))
+            new = self._unpublished(transcript.split())
+            self.published = []
+            if new:
+                await self.aggregator.handle_final(self.booth_id, " ".join(new))
             else:
                 await self.aggregator.handle_clear(self.booth_id)
 
