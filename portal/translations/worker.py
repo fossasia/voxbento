@@ -14,6 +14,7 @@ from portal.transcription.timing import segment_timing, timing_metadata
 from portal.translations.constants import OPENAI_COMPATIBLE_ENDPOINTS, TranslationProviderEnum
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine
 from portal.translations.keys import get_translation_api_key
+from portal.translations.model_languages import unsupported_languages
 from portal.translations.providers import local as local_provider
 from portal.translations.providers.anthropic import AnthropicProvider
 from portal.translations.providers.base import ProviderEngine
@@ -888,8 +889,15 @@ class TranslationWorker:
                         if not call.done():
                             call.cancel()
                             job.keep_slot_until(call)
-                    # Timed out, every target was sent. Otherwise a target whose cell is None failed.
-                    cells = [""] * len(targets) if rows is None else (rows[0] if rows else [])
+                    # Timed out, every target the model can translate was sent. Otherwise a target
+                    # whose cell is None failed.
+                    if rows is None:
+                        skipped = set(
+                            unsupported_languages(resolved.provider, resolved.model, [t.code for t in targets])
+                        )
+                        cells = [None if target.code in skipped else "" for target in targets]
+                    else:
+                        cells = rows[0] if rows else []
                     sent = [target.code for target, cell in zip(targets, cells) if cell is not None]
                     _count_translation(
                         resolved.event.id, resolved.room.id, resolved.provider, resolved.model, sent, text

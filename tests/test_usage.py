@@ -752,6 +752,22 @@ async def test_a_batch_counts_the_segment_once_per_target_language(translation_e
     assert counts(usage.meter) == {("translation", "openai", "gpt-x", "de", 7): 5}, "only targets that came back"
 
 
+@pytest.mark.anyio
+async def test_a_timed_out_local_batch_skips_languages_the_model_cannot_translate(translation_env, monkeypatch):
+    """A room saved before #1186 can keep a language the local model lacks; the model never gets that one."""
+    worker, engine, event, room = translation_env
+    monkeypatch.setitem(translation_worker.ENGINES, "local", engine)
+    engine.result = "slow"
+    langs = [SimpleNamespace(language_code=code, language_name=code) for code in ("en", "fr", "la")]
+    job = _ResolvedTranslation(event, room, "local", "gpt-x", None, langs, "en", "English")
+    targets = [
+        translation_worker._BatchTarget("fr", "French", "conf-7-fr", True),
+        translation_worker._BatchTarget("la", "Latin", "conf-7-la", True),
+    ]
+    await worker._translate_batch_and_broadcast(job, targets, 1, "Hello", "conf-7-floor", "u", 1)
+    assert counts(usage.meter) == {("translation", "local", "gpt-x", "fr", 7): 5}
+
+
 # ── AI voice ──────────────────────────────────────────────────────────────────
 
 
