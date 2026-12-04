@@ -904,3 +904,36 @@ async def test_a_short_elevenlabs_segment_is_published_as_committed(monkeypatch)
     captions = await _run_elevenlabs(monkeypatch, messages)
     assert _finals(captions) == ["Good morning."]
     assert captions[-1] == {"type": "caption", "status": "clear", "text": ""}
+
+
+async def _running_finals(monkeypatch, steps: list[tuple[str, float, bool]]) -> list[str]:
+    """Feed whole-segment-so-far results through RunningTranscript at the given times."""
+    from portal.transcription import aggregator as aggregator_module
+
+    clock = [0.0]
+    monkeypatch.setattr(aggregator_module.time, "time", lambda: clock[0])
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    running = aggregator_module.RunningTranscript(aggregator_module.CaptionAggregator(broadcast), "b")
+    for text, at, final in steps:
+        clock[0] = at
+        await (running.final(text) if final else running.interim(text))
+    return _finals(captions)
+
+
+@pytest.mark.anyio
+async def test_a_long_segment_without_spaces_keeps_the_text_after_the_cut(monkeypatch):
+    """Japanese, Chinese and Thai don't put spaces between words, so the cut can fall inside one token."""
+    steps = [("今日は", 0.0, False), ("今日は良い天気", 16.0, False), ("今日は良い天気ですね", 17.0, False)]
+    finals = await _running_finals(monkeypatch, [*steps, ("今日は良い天気ですね。", 18.0, True)])
+    assert finals == ["今日は良い天気", "ですね。"]
+
+
+@pytest.mark.anyio
+async def test_a_word_that_grows_after_the_cut_is_not_split(monkeypatch):
+    """In a spaced language the published word is kept whole, as before: no "d" caption from "Goo" to "Good"."""
+    steps = [("Goo", 0.0, False), ("Goo", 16.0, False), ("Good morning", 17.0, False), ("Good morning.", 18.0, True)]
+    assert await _running_finals(monkeypatch, steps) == ["Goo", "morning."]
