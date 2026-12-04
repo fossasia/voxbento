@@ -2291,3 +2291,15 @@ async def test_invite_acceptance_rejects_invalid_display_name(name):
         assert ok.status_code == 303
     async with get_session() as session:
         assert (await get_user_by_id(session, user.id)).display_name == "New Organizer"
+
+
+@pytest.mark.anyio
+async def test_request_demo_button_visibility_starts_at_tablet_breakpoint():
+    async with client() as http:
+        response = await http.get('/')
+
+    assert response.status_code == 200, response.text
+    button = next(line for line in response.text.splitlines() if 'data-demo-modal-open' in line)
+    classes = button.split('class="', 1)[1].split('"', 1)[0].split()
+    assert '!hidden' in classes
+    assert 'md:!inline-flex' in classes
