@@ -415,6 +415,42 @@ async def test_admin_mutation_routes_require_csrf():
 
 
 @pytest.mark.anyio
+async def test_management_routes_turn_away_signed_out_visitors():
+    """Every management route answers a signed-out request with 401/403 or a sign-in redirect, never content."""
+    import importlib
+    import pkgutil
+
+    from fastapi.routing import APIRoute
+
+    import portal.routers
+
+    management_prefixes = ("/admin", "/api/admin", "/workspace", "/api/workspace", "/mission-control")
+    public_paths = {"/admin/login", "/admin/logout"}
+    checked = 0
+    let_in = []
+
+    async with _raw_client() as client:
+        for module_info in pkgutil.iter_modules(portal.routers.__path__):
+            router = getattr(importlib.import_module(f"portal.routers.{module_info.name}"), "router", None)
+            for route in getattr(router, "routes", []):
+                if not isinstance(route, APIRoute) or not route.path.startswith(management_prefixes):
+                    continue
+                if route.path in public_paths:
+                    continue
+                url = re.sub(r"\{[^}]+\}", "1", route.path)
+                for method in sorted((route.methods or set()) - {"HEAD", "OPTIONS"}):
+                    response = await client.request(method, url, follow_redirects=False)
+                    checked += 1
+                    location = response.headers.get("location", "")
+                    if response.status_code in (401, 403) or (response.is_redirect and location.startswith("/login")):
+                        continue
+                    let_in.append(f"{method} {route.path} -> {response.status_code} {location}")
+
+    assert checked > 100, "The route inventory looks empty; the check would pass without checking anything."
+    assert not let_in, "Management routes answered a signed-out visitor:\n" + "\n".join(let_in)
+
+
+@pytest.mark.anyio
 async def test_management_post_forms_carry_the_csrf_field():
     """A new admin form without the hidden field would only fail in the browser, so check the templates."""
     import re

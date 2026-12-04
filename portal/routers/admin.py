@@ -1614,11 +1614,14 @@ async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id
     lookup_type = id_type or request.query_params.get("by") or request.query_params.get("type")
 
     async with get_session() as session:
+        principal = await resolve_principal(request, session)
         event = (await session.execute(select(Event).where(Event.slug == event_slug))).scalars().first()
         if not event:
             event = (await session.execute(select(Event).where(Event.display_name == event_slug))).scalars().first()
         if not event:
-            raise HTTPException(status_code=404, detail="Event not found")
+            if principal["is_admin"]:
+                raise HTTPException(status_code=404, detail="Event not found")
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have access to this event.")
 
         room = None
         if lookup_type in ("eventyay", "external"):
@@ -1666,6 +1669,14 @@ async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id
                     .first()
                 )
                 room = internal_room or ext_room
+
+        if not (
+            principal["is_admin"]
+            or event.id in principal["owned_event_ids"]
+            or (room is not None and coordinates_room(principal, room.id, event.id))
+        ):
+            # Same answer as an unknown event, so the link can't be used to find events or room ids.
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have access to this event.")
 
         target_room_id = room.id if room else room_id
         return safe_redirect(
