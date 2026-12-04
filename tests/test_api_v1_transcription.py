@@ -890,3 +890,75 @@ async def test_export_vtt_and_srt_headers_when_truncated(event):
     assert res_srt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
     assert "First cue" in res_srt.body.decode("utf-8")
     assert "Second cue" not in res_srt.body.decode("utf-8")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("output_format", ["vtt", "srt"])
+@pytest.mark.parametrize("translated", [False, True])
+async def test_paginated_subtitles_keep_one_timeline(real_db, output_format, translated):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Paged subtitles")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 10, tzinfo=timezone.utc)
+    segments = [
+        TranscriptSegment(
+            room_id=room.id, language_code="en", text=f"Cue {i}", created_at=start + timedelta(seconds=2 * i)
+        )
+        for i in range(3)
+    ]
+    real_db.add_all(segments)
+    await real_db.flush()
+    if translated:
+        real_db.add_all(
+            TranscriptTranslation(
+                segment_id=segment.id,
+                language_code="fr",
+                text=f"Sous-titre {i}",
+                created_at=segment.created_at,
+            )
+            for i, segment in enumerate(segments)
+        )
+        await real_db.flush()
+
+    query = {"format": output_format, "limit": 1, "db": real_db, "token": object()}
+    if translated:
+        query["target_lang"] = "fr"
+    pages = []
+    cursor = None
+    for _ in range(3):
+        page = await api_v1.export_transcript(
+            EVENT_SLUG, room.id, "en", **query, **({"cursor": cursor} if cursor else {})
+        )
+        pages.append(page.body.decode())
+        cursor = page.headers.get("X-Next-Cursor")
+    assert cursor is None
+    sep = "." if output_format == "vtt" else ","
+    for number, body in enumerate(pages, start=1):
+        end_second = 2 * number if number < 3 else 9
+        assert f"{number}\n00:00:0{2 * (number - 1)}{sep}000 --> 00:00:0{end_second}{sep}000" in body
+        assert (f"Sous-titre {number - 1}" if translated else f"Cue {number - 1}") in body
+
+
+@pytest.mark.anyio
+async def test_filtered_paginated_subtitles_use_the_filtered_origin(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Filtered subtitles")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 10, tzinfo=timezone.utc)
+    real_db.add_all(
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"Cue {i}", created_at=start + timedelta(minutes=i))
+        for i in range(4)
+    )
+    await real_db.flush()
+    query = {
+        "format": "vtt",
+        "limit": 1,
+        "before": start + timedelta(minutes=3),
+        "db": real_db,
+        "token": object(),
+    }
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    second = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=first.headers["X-Next-Cursor"], **query)
+
+    assert "\n1\n00:00:00.000 --> 00:00:05.000" in first.body.decode()
+    assert "\n2\n00:01:00.000 --> 00:01:05.000" in second.body.decode()
