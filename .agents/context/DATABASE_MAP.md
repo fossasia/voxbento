@@ -65,6 +65,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `floor_transcription_provider` | String(20) | Default `'local'` |
 | `floor_transcription_model` | String(40) | Default `'tiny'` |
 | `floor_language_code` | String(10) nullable | — |
+| `floor_language_override` | String(10) nullable | Migration 056; Mission Control's choice of the language spoken on the floor right now, None for `floor_language_code`; cleared when `floor_language_code` changes (#1397, `portal/floor_language.py`) |
 | `floor_translation_enabled` | Boolean | Default False |
 | `floor_translation_provider` | String(50) nullable | — |
 | `floor_translation_model` | String(100) nullable | — |
@@ -74,6 +75,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `floor_tts_provider` | String(20) | Default `'deepgram'`; TTS engine — `'deepgram'` (cloud) or `'supertonic'` (self-hosted ONNX) |
 | `floor_tts_voice` | String(50) | Default `'M1'`; Supertonic preset voice (M1–M5, F1–F5) |
 | `audio_delay_ms` | Integer | Default 0; optional listener-side WHEP playback delay for all sources in the room |
+| `auto_floor_enabled` | Boolean | Default on (migration 054); listeners on an interpreter channel hear the floor while that booth is off air (#1397) |
 | `created_at` | DateTime(tz) | UTC |
 
 ---
@@ -87,6 +89,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `room_id` | FK → rooms.id CASCADE | — |
 | `language_code` | String(2) | ISO 639-1; validated by `validate_language_code` |
 | `language_name` | String(100) | Human-readable (e.g. "French") |
+| `return_language_code` | String(2) nullable | Two-way booth (#1397, migration 055): the room's spoken language, which the booth can also interpret into. Validated by `portal.room_setup.return_language_error` |
 | `transcription_enabled` | Boolean | Default False |
 | `transcription_provider` | String(20) | Default `'local'`; validated against `ProviderEnum` |
 | `transcription_model` | String(20) | Default `'tiny'`; validated against `ALLOWED_MODELS` |
@@ -183,6 +186,7 @@ Unique on `(user_id, booth_id)`.
 | `booth_id` | FK → booths.id SET NULL, nullable | `NULL` for floor audio, once the booth is removed (its transcript is kept, #1364), and once the booth's language code changes (the transcript stays under its old language, #1366) |
 | `language_code` | String(10) | `floor` or the booth's language; readers select by `(room_id, language_code)` |
 | `text` | Text | The final canonical transcription text |
+| `source_language_code` | String(10) nullable | Migration 056; the language the worker transcribed the segment in, while `language_code` stays the channel (`floor` or a booth language). None on older rows (#1397) |
 | `created_at` | DateTime(tz) | UTC |
 
 Indexes: `(room_id, language_code, created_at, id)` and `(booth_id)` (050). Deleting an event
@@ -243,6 +247,7 @@ something live, written by `portal/booth_recovery.py` shortly after the in-memor
 | `active_session_key` | String(100) nullable | `booth_session_key` of the active interpreter; only that session may reclaim the slot |
 | `active_display_name`, `active_role`, `active_user_id`, `active_invite_public_id` | | Placeholder details (attendance) |
 | `active_mic_active`, `active_ingest_connected` | Boolean | So listeners keep seeing the booth live while the interpreter reconnects |
+| `output_language_code` | String(2) nullable | The return language a two-way booth interprets into; null while it outputs into its own (#1397, migration 055) |
 | `updated_at` | DateTime(tz) | Refreshed every 60 s for live booths; rows older than `BOOTH_STATE_MAX_AGE_SECONDS` are not restored |
 
 A booth with Go Live off and no active interpreter has no row.
@@ -317,6 +322,9 @@ Tracks which languages the translation worker should generate for a given room o
 | 051 | `051_keep_transcripts_on_booth_delete.py` | `transcript_segments.booth_id` FK becomes `ON DELETE SET NULL`, so removing a booth keeps its transcript (#1364) |
 | 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
 | 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
+| 054 | `054_room_auto_floor.py` | `rooms.auto_floor_enabled` (#1397) |
+| 055 | `055_two_way_booths.py` | `booths.return_language_code`, `booth_live_state.output_language_code` (#1397) |
+| 056 | `056_floor_language.py` | `rooms.floor_language_override`, `transcript_segments.source_language_code` (#1397) |
 
 Run migrations: `uv run alembic upgrade head`
 
