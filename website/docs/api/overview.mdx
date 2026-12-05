@@ -43,6 +43,8 @@ The tables below list every REST and WebSocket endpoint exposed by the Voxbento 
 | `/api/v1/events/{event_slug}/rooms/{room_id}/status` | `GET` | Bearer | Operational status of room media and transcription |
 | `/api/v1/events/{event_slug}/rooms/{room_id}/booths/{language_code}/transcripts/export` | `GET` | Bearer (OAuth access token with `transcripts:read` scope) | Export a booth's transcript segments in chronological order; add `?target_lang=xx` for its translations. A removed booth's kept transcript can still be exported by its language code |
 
+For VTT and SRT exports with `limit`, follow the `X-Next-Cursor` response header until it is absent. URL-encode the cursor when sending it back. All pages in the same export window use the first matching segment as playback time zero and keep cue numbers in chronological order. A cue at a page boundary ends when the next matching segment begins, up to the normal five-second maximum.
+
 ### WebSocket Endpoints
 
 | Endpoint | Auth | Description |

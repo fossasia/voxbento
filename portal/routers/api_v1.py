@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.attendance import csv_text, local_day, rows_for_event, summarize
@@ -1273,7 +1273,9 @@ def _sanitize_srt_text(text: str) -> str:
     return re.sub(r"(\r?\n\s*){2,}", "\n", text.strip())
 
 
-def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
+def _to_vtt(
+    items: list[Any], origin: datetime | None = None, *, first_number: int = 1, next_item: Any | None = None
+) -> str:
     """Serialize transcript items to WebVTT format using playback elapsed offsets."""
     if not items:
         return "WEBVTT\n\n"
@@ -1284,8 +1286,9 @@ def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
     for i, item in enumerate(items, 1):
         item_dt = _to_utc(item.created_at)
         start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
+        following = items[i] if i < len(items) else next_item
+        if following is not None:
+            next_dt = _to_utc(following.created_at)
             next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
             end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
         else:
@@ -1293,11 +1296,13 @@ def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
         start = _format_playback_time(start_sec, sep=".")
         end = _format_playback_time(end_sec, sep=".")
         cue_text = _sanitize_vtt_text(item.text)
-        lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
+        lines.extend([str(first_number + i - 1), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
 
 
-def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
+def _to_srt(
+    items: list[Any], origin: datetime | None = None, *, first_number: int = 1, next_item: Any | None = None
+) -> str:
     """Serialize transcript items to SubRip (SRT) format using playback elapsed offsets."""
     if not items:
         return ""
@@ -1308,8 +1313,9 @@ def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
     for i, item in enumerate(items, 1):
         item_dt = _to_utc(item.created_at)
         start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
+        following = items[i] if i < len(items) else next_item
+        if following is not None:
+            next_dt = _to_utc(following.created_at)
             next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
             end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
         else:
@@ -1317,7 +1323,7 @@ def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
         start = _format_playback_time(start_sec, sep=",")
         end = _format_playback_time(end_sec, sep=",")
         cue_text = _sanitize_srt_text(item.text)
-        lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
+        lines.extend([str(first_number + i - 1), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
 
 
@@ -1444,6 +1450,8 @@ async def export_transcript(
     raw_before = before if isinstance(before, datetime) else (end_time if isinstance(end_time, datetime) else None)
     parsed_after_id = after_id if isinstance(after_id, int) and after_id >= 1 else None
     parsed_limit = limit if isinstance(limit, int) and limit >= 1 else None
+    window_after_dt = _to_utc(raw_after)
+    window_after_id = parsed_after_id
 
     if cursor and isinstance(cursor, str):
         cursor_clean = cursor.strip()
@@ -1507,6 +1515,7 @@ async def export_transcript(
             rows = all_rows
 
         items = [SimpleNamespace(id=seg.id, text=tr.text, created_at=seg.created_at) for seg, tr in rows]
+        next_item = SimpleNamespace(created_at=all_rows[parsed_limit][0].created_at) if has_more else None
     else:
         stmt = select(TranscriptSegment).where(*conditions).order_by(TranscriptSegment.created_at, TranscriptSegment.id)
         if parsed_limit is not None:
@@ -1520,6 +1529,7 @@ async def export_transcript(
         else:
             has_more = False
             items = all_rows
+        next_item = all_rows[parsed_limit] if has_more else None
 
     if has_more and items:
         last_item = items[-1]
@@ -1557,10 +1567,59 @@ async def export_transcript(
     if next_cursor:
         headers["X-Next-Cursor"] = next_cursor
 
+    origin = None
+    first_number = 1
+    if items and isinstance(cursor, str) and cursor.strip() and resolved_format in ("vtt", "srt"):
+        window_conditions = [
+            TranscriptSegment.room_id == target_room_id,
+            TranscriptSegment.language_code == language_code,
+        ]
+        if window_after_dt and window_after_id is not None:
+            window_conditions.append(
+                or_(
+                    TranscriptSegment.created_at > window_after_dt,
+                    and_(TranscriptSegment.created_at == window_after_dt, TranscriptSegment.id > window_after_id),
+                )
+            )
+        elif window_after_dt:
+            window_conditions.append(TranscriptSegment.created_at > window_after_dt)
+        elif window_after_id is not None:
+            window_conditions.append(TranscriptSegment.id > window_after_id)
+        if before_dt:
+            window_conditions.append(TranscriptSegment.created_at < before_dt)
+
+        origin_query = select(TranscriptSegment.created_at).where(*window_conditions)
+        count_query = select(func.count(TranscriptSegment.id)).where(
+            *window_conditions,
+            or_(
+                TranscriptSegment.created_at < items[0].created_at,
+                and_(TranscriptSegment.created_at == items[0].created_at, TranscriptSegment.id < items[0].id),
+            ),
+        )
+        if target_lang:
+            origin_query = origin_query.join(TranscriptTranslation).where(
+                TranscriptTranslation.language_code == target_lang
+            )
+            count_query = count_query.join(TranscriptTranslation).where(
+                TranscriptTranslation.language_code == target_lang
+            )
+        origin = (
+            await db.execute(origin_query.order_by(TranscriptSegment.created_at, TranscriptSegment.id).limit(1))
+        ).scalar_one_or_none()
+        first_number += (await db.execute(count_query)).scalar_one()
+
     if resolved_format == "vtt":
-        return PlainTextResponse(_to_vtt(items), media_type="text/vtt", headers=headers)
+        return PlainTextResponse(
+            _to_vtt(items, origin, first_number=first_number, next_item=next_item),
+            media_type="text/vtt",
+            headers=headers,
+        )
     if resolved_format == "srt":
-        return PlainTextResponse(_to_srt(items), media_type=srt_media_type, headers=headers)
+        return PlainTextResponse(
+            _to_srt(items, origin, first_number=first_number, next_item=next_item),
+            media_type=srt_media_type,
+            headers=headers,
+        )
 
     return {
         "event_slug": event_slug,
