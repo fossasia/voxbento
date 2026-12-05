@@ -740,6 +740,28 @@ async def test_a_timed_out_local_batch_skips_languages_the_model_cannot_translat
     assert counts(usage.meter) == {("translation", "local", "gpt-x", "fr", 7): 5}
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("batch", [False, True])
+async def test_a_translation_cancelled_while_the_engine_has_it_is_counted(translation_env, monkeypatch, batch):
+    """The booth stops mid-call: the engine already had the text, as when the call times out."""
+    worker, engine, event, room = translation_env
+    monkeypatch.setattr(translation_worker, "_inference_timeout", lambda *args: 10.0)
+    engine.result = "slow"
+    if batch:
+        langs = [SimpleNamespace(language_code=code, language_name=code) for code in ("en", "de")]
+        job = _ResolvedTranslation(event, room, "openai", "gpt-x", "key", langs, "en", "English")
+        target = translation_worker._BatchTarget("de", "German", "conf-7-de", True)
+        call = worker._translate_batch_and_broadcast(job, [target], 1, "Guten Morgen", "conf-7-floor", "u", 1)
+    else:
+        call = _translate(worker, event, room)
+    task = asyncio.create_task(call)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert counts(usage.meter) == {("translation", "openai", "gpt-x", "de", 7): 12}
+
+
 # ── AI voice ──────────────────────────────────────────────────────────────────
 
 
