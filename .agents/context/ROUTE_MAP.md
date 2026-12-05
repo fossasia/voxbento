@@ -96,6 +96,12 @@ room-deletion helper to clear self-relay and incoming relay references and delet
 dependent data. Publishing booths return 409; missing or foreign events/rooms
 return 404; successful deletion returns 204.
 
+`GET /api/v1/events/{event_slug}/attendance` requires `events:read` and event
+ownership (or Admin / confidential client access). It merges saved
+`interpreter_attendance` rows with `AttendanceTracker.live_visits`, supports `day`,
+`tz`, `room_id`, `language_code`, `limit`/`offset`, and `format=json|csv` (UTF-8
+BOM with formula-escaped cells), and returns `Cache-Control: no-store`.
+
 ## WebSocket Endpoints
 
 | Path | Auth | Protocol |
