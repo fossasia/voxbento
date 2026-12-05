@@ -76,6 +76,8 @@ class NVIDIAProvider(TranscriptionProvider):
                 q = queue.Queue(maxsize=100)
                 # Each connection is a new recognition stream, counting its words from zero.
                 running = RunningTranscript(aggregator, booth_id)
+                # Captions handed over from the recognition thread, published before this stream ends.
+                handed_over = []
 
                 stop_event = threading.Event()
 
@@ -91,7 +93,7 @@ class NVIDIAProvider(TranscriptionProvider):
 
                 loop = asyncio.get_running_loop()
 
-                def run_riva_sync(stop_ev, running):
+                def run_riva_sync(stop_ev, running, handed_over):
                     try:
                         responses = asr_service.streaming_response_generator(audio_generator(stop_ev), streaming_config)
                         for response in responses:
@@ -106,14 +108,12 @@ class NVIDIAProvider(TranscriptionProvider):
                                 if not transcript:
                                     continue
 
-                                if result.is_final:
-                                    asyncio.run_coroutine_threadsafe(running.final(transcript), loop)
-                                else:
-                                    asyncio.run_coroutine_threadsafe(running.interim(transcript), loop)
+                                publish = running.final if result.is_final else running.interim
+                                handed_over.append(asyncio.run_coroutine_threadsafe(publish(transcript), loop))
                     except Exception as e:
                         logger.error(f"[{booth_id}] NVIDIA streaming error: {e}")
 
-                thread_task = loop.run_in_executor(None, run_riva_sync, stop_event, running)
+                thread_task = loop.run_in_executor(None, run_riva_sync, stop_event, running, handed_over)
 
                 try:
                     consecutive_errors = 0
@@ -138,6 +138,12 @@ class NVIDIAProvider(TranscriptionProvider):
                             break
                 finally:
                     stop_event.set()
+                    outcomes = await asyncio.gather(
+                        *(asyncio.wrap_future(future) for future in list(handed_over)), return_exceptions=True
+                    )
+                    for error in outcomes:
+                        if isinstance(error, Exception):
+                            logger.error(f"[{booth_id}] NVIDIA caption failed: {error}")
 
             except Exception as e:
                 consecutive_errors += 1
