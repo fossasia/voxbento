@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from huggingface_hub import constants as hub_constants
+from huggingface_hub.file_download import repo_folder_name
 from huggingface_hub.utils import LocalEntryNotFoundError
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -31,8 +35,13 @@ from portal.roles import EVENT_OWNER
 from portal.room_setup import blank_plan, engine_catalog
 from portal.routers.oauth import hash_token
 from portal.translations.providers.local import LocalProvider, get_download_progress, trigger_download
+from portal.translations.registry import M2M100_418M, NLLB_200_DISTILLED_600M
 
 NLLB = "nllb-200-distilled-600M"
+NLLB_REVISION = NLLB_200_DISTILLED_600M.hf_revision
+MADLAD = "madlad400-3b-mt"
+M2M = M2M100_418M.id
+EARLIER_REVISION = "0" * 40
 OWN_BUILD = "someone/their-nllb-build"
 ORIGIN = {"origin": "http://test"}
 ACCESS_TOKEN = "local-models-access-token"
@@ -209,6 +218,103 @@ def test_a_model_folder_on_the_server_counts_as_downloaded(tmp_path):
     cache_lookup.assert_not_called()
 
 
+@pytest.fixture
+def hub_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(local, "_download_progress", {})
+    return tmp_path
+
+
+def _snapshot(cache: Path, revision: str, files: dict[str, tuple[bytes, bytes]], shared: bool = False) -> Path:
+    repo = cache / repo_folder_name(repo_id=M2M100_418M.hf_repo, repo_type="model")
+    snapshot = repo / "snapshots" / revision
+    snapshot.mkdir(parents=True)
+    (repo / "blobs").mkdir(exist_ok=True)
+    for name, (published, stored) in files.items():
+        blob = repo / "blobs" / hashlib.sha256(published).hexdigest()
+        if shared:
+            content = cache / "blobs" / hashlib.blake2b(stored, digest_size=32).hexdigest()
+            content.parent.mkdir(exist_ok=True)
+            content.write_bytes(stored)
+            blob.symlink_to(content)
+        else:
+            blob.write_bytes(stored)
+        (snapshot / name).symlink_to(Path("..", "..", "blobs", blob.name))
+    return snapshot
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_download_whose_files_match_their_checksums_completes(hub_cache, shared):
+    snapshot = _snapshot(hub_cache, M2M100_418M.hf_revision, {"model.bin": (b"weights", b"weights")}, shared)
+    with patch("huggingface_hub.snapshot_download", return_value=str(snapshot)):
+        trigger_download(M2M)
+    assert local._download_progress[M2M]["status"] == "completed"
+    assert (snapshot / "model.bin").read_bytes() == b"weights"
+
+
+def test_a_tampered_file_in_the_shared_blob_store_is_removed(hub_cache):
+    snapshot = _snapshot(hub_cache, M2M100_418M.hf_revision, {"model.bin": (b"weights", b"tampered")}, shared=True)
+    content = (snapshot / "model.bin").resolve()
+    with patch("huggingface_hub.snapshot_download", return_value=str(snapshot)):
+        trigger_download(M2M)
+    assert local._download_progress[M2M]["status"] == "error"
+    assert not content.exists()
+    assert not (snapshot / "model.bin").exists()
+    assert not (snapshot.parent.parent / "blobs" / hashlib.sha256(b"weights").hexdigest()).is_symlink()
+
+
+def test_a_file_that_does_not_match_its_checksum_fails_the_download_and_is_removed(hub_cache, caplog):
+    snapshot = _snapshot(
+        hub_cache,
+        M2M100_418M.hf_revision,
+        {"config.json": (b"{}", b"{}"), "model.bin": (b"weights", b"tampered")},
+    )
+    with patch("huggingface_hub.snapshot_download", return_value=str(snapshot)), caplog.at_level(logging.ERROR):
+        trigger_download(M2M)
+    progress = local._download_progress[M2M]
+    assert progress["status"] == "error"
+    assert progress["error"] == "A downloaded file did not match its checksum."
+    assert not (snapshot / "model.bin").exists()
+    assert (snapshot / "config.json").exists()
+    assert "model.bin did not match its checksum" in caplog.text
+
+
+def test_a_failed_download_says_it_did_not_finish(hub_cache):
+    with patch("huggingface_hub.snapshot_download", side_effect=OSError("connection reset")):
+        trigger_download(M2M)
+    progress = local._download_progress[M2M]
+    assert (progress["status"], progress["error"]) == ("error", "The download did not finish.")
+
+
+def test_an_earlier_version_on_disk_shows_the_model_as_outdated(hub_cache):
+    assert get_download_progress(M2M) == {}
+    _snapshot(hub_cache, EARLIER_REVISION, {"model.bin": (b"old", b"old")})
+    assert get_download_progress(M2M) == {"status": "outdated"}
+    _snapshot(hub_cache, M2M100_418M.hf_revision, {"model.bin": (b"new", b"new")})
+    assert get_download_progress(M2M)["status"] == "completed"
+
+
+def test_rooms_keep_the_earlier_version_until_an_admin_updates_it(hub_cache, monkeypatch, caplog):
+    earlier = _snapshot(hub_cache, EARLIER_REVISION, {"model.bin": (b"old", b"old")})
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    with (
+        patch("ctranslate2.Translator") as translator,
+        patch("transformers.AutoTokenizer.from_pretrained"),
+        caplog.at_level(logging.WARNING),
+    ):
+        local.get_model_and_tokenizer(M2M)
+    local._loaded_models.pop(M2M)
+    assert translator.call_args.args == (str(earlier),)
+    assert f"revision {M2M100_418M.hf_revision[:12]} is not downloaded yet" in caplog.text
+
+
+def test_a_model_never_downloaded_still_does_not_load(hub_cache, monkeypatch):
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    with patch("ctranslate2.Translator") as translator, pytest.raises(LocalEntryNotFoundError):
+        local.get_model_and_tokenizer(M2M)
+    translator.assert_not_called()
+
+
 # ── HTTP ───────────────────────────────────────────────────────────────────
 
 
@@ -282,10 +388,21 @@ async def test_admin_cannot_download_a_model_that_is_not_offered(people, offered
 
 @pytest.mark.anyio
 @pytest.mark.usefixtures("auto_csrf")
-async def test_an_unlisted_registry_model_cannot_be_downloaded(people, none_offered, no_downloads):
+async def test_admin_downloads_a_registry_model_before_offering_it(people, none_offered, no_downloads):
     admin_cookie, _, _, _ = people
     async with _client(admin_cookie) as client:
-        res = await client.post("/admin/translation-models/download", data={"model": NLLB})
+        res = await client.post("/admin/translation-models/download", data={"model": M2M})
+    assert res.status_code == 303
+    no_downloads.assert_called_once_with(M2M)
+    assert not settings.local_translation_allows(M2M)
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("auto_csrf")
+async def test_an_own_build_that_is_not_offered_cannot_be_downloaded(people, none_offered, no_downloads):
+    admin_cookie, _, _, _ = people
+    async with _client(admin_cookie) as client:
+        res = await client.post("/admin/translation-models/download", data={"model": OWN_BUILD})
     assert res.status_code == 404
     assert res.json()["detail"] == "That model is not offered on this server."
     no_downloads.assert_not_called()
@@ -316,31 +433,77 @@ async def test_admin_page_lists_models_with_size_and_download_status(people, off
     html = page.text
     assert 'href="/admin/translation-models/" class="is-active">Translation models</a>' in html
     nllb_row = html[html.index(f"<code>{NLLB}</code>") : html.index(f"<code>{OWN_BUILD}</code>")]
-    own_row = html[html.index(f"<code>{OWN_BUILD}</code>") : html.index("</tbody>")]
+    own_row = html[html.index(f"<code>{OWN_BUILD}</code>") : html.index(f"<code>{MADLAD}</code>")]
     assert "~600 MB" in nllb_row and "CC-BY-NC-4.0" in nllb_row and "Downloaded" in nllb_row
+    assert f'<code title="{NLLB_REVISION}">{NLLB_REVISION[:7]}</code>' in nllb_row
     assert "<td>Unknown</td>" in own_row and "Downloading" in own_row
-    assert 'action="/admin/translation-models/download"' not in html
+    assert "<progress" in own_row
+    assert 'action="/admin/translation-models/download"' not in nllb_row + own_row
+
+
+def _download_cell(html: str, model: str) -> str:
+    start = html.index(f'data-model="{model}"')
+    return html[start : html.index("</td>", start)]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("models", "status", "shown", "button"),
+    ("models", "progress", "shown"),
     [
-        (NLLB, "", "Download</button>", True),
-        (NLLB, "error", "Try again</button>", True),
-        ("", "", "Not downloaded", False),
+        (NLLB, {}, "Download</button>"),
+        (NLLB, {"status": "error", "error": "The download did not finish."}, "Try again</button>"),
+        ("", {}, "Download</button>"),
+        ("", {"status": "outdated"}, "Update</button>"),
     ],
 )
-async def test_admin_page_offers_a_download_only_for_offered_models(people, monkeypatch, models, status, shown, button):
+async def test_admin_page_offers_a_download_for_every_model(people, monkeypatch, models, progress, shown):
     monkeypatch.setattr(settings, "local_translation_models", models)
     admin_cookie, _, _, _ = people
-    with patch("portal.routers.translation_models.get_download_progress", return_value={"status": status}):
+    with patch("portal.routers.translation_models.get_download_progress", return_value=progress):
         async with _client(admin_cookie) as client:
             html = (await client.get("/admin/translation-models/")).text
-    assert f"<code>{NLLB}</code>" in html
-    assert shown in html
-    assert ('<input type="hidden" name="model" value="nllb-200-distilled-600M" />' in html) is button
-    assert ("Failed" in html) is (status == "error")
+    for model in (NLLB, MADLAD, M2M):
+        cell = _download_cell(html, model)
+        assert shown in cell
+        assert f'<input type="hidden" name="model" value="{model}" />' in cell
+    assert ("Failed" in html) is (progress.get("status") == "error")
+    assert ("The download did not finish." in html) is (progress.get("status") == "error")
+    assert ("Update available" in html) is (progress.get("status") == "outdated")
+
+
+@pytest.mark.anyio
+async def test_a_downloaded_model_that_is_not_offered_says_how_to_offer_it(people, offered):
+    admin_cookie, _, _, _ = people
+    with patch("portal.routers.translation_models.get_download_progress", return_value={"status": "completed"}):
+        async with _client(admin_cookie) as client:
+            html = (await client.get("/admin/translation-models/")).text
+    hint = "to offer it to rooms"
+    assert hint not in _download_cell(html, NLLB)
+    assert hint in _download_cell(html, M2M)
+
+
+@pytest.mark.anyio
+async def test_download_progress_is_reported_to_admins_only(people, offered):
+    admin_cookie, owner_cookie, _, _ = people
+    states = {
+        M2M: {"status": "downloading", "n": 50, "total": 200, "rate": 2 * 1024 * 1024},
+        MADLAD: {"status": "error", "error": "A downloaded file did not match its checksum."},
+    }
+    with patch(
+        "portal.routers.translation_models.get_download_progress",
+        side_effect=lambda m: states.get(m, {"status": "completed"}),
+    ):
+        async with _client(owner_cookie) as client:
+            refused = await client.get("/admin/translation-models/progress")
+        async with _client(admin_cookie) as client:
+            res = await client.get("/admin/translation-models/progress")
+    assert refused.status_code == 403
+    assert res.status_code == 200
+    models = res.json()["models"]
+    assert list(models) == [NLLB, OWN_BUILD, MADLAD, M2M, "m2m100_1.2B"]
+    assert models[M2M] == {"status": "downloading", "percent": 25, "rate_mb": 2.0, "error": ""}
+    assert models[MADLAD]["error"] == "A downloaded file did not match its checksum."
+    assert models[NLLB]["status"] == "completed"
 
 
 # ── Room and booth settings ────────────────────────────────────────────────
