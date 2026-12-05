@@ -76,8 +76,21 @@ class NVIDIAProvider(TranscriptionProvider):
                 q = queue.Queue(maxsize=100)
                 # Each connection is a new recognition stream, counting its words from zero.
                 running = RunningTranscript(aggregator, booth_id)
-                # Captions handed over from the recognition thread, published before this stream ends.
-                handed_over = []
+                # Captions handed over from the recognition thread and not yet published. The thread adds
+                # to it while the loop removes from it, hence the lock.
+                pending = set()
+                pending_lock = threading.Lock()
+
+                def hand_over(future, pending=pending, pending_lock=pending_lock):
+                    def published(done):
+                        with pending_lock:
+                            pending.discard(done)
+                        if not done.cancelled() and done.exception() is not None:
+                            logger.error(f"[{booth_id}] NVIDIA caption failed: {done.exception()}")
+
+                    with pending_lock:
+                        pending.add(future)
+                    future.add_done_callback(published)
 
                 stop_event = threading.Event()
 
@@ -93,7 +106,7 @@ class NVIDIAProvider(TranscriptionProvider):
 
                 loop = asyncio.get_running_loop()
 
-                def run_riva_sync(stop_ev, running, handed_over):
+                def run_riva_sync(stop_ev, running, hand_over):
                     try:
                         responses = asr_service.streaming_response_generator(audio_generator(stop_ev), streaming_config)
                         for response in responses:
@@ -109,11 +122,11 @@ class NVIDIAProvider(TranscriptionProvider):
                                     continue
 
                                 publish = running.final if result.is_final else running.interim
-                                handed_over.append(asyncio.run_coroutine_threadsafe(publish(transcript), loop))
+                                hand_over(asyncio.run_coroutine_threadsafe(publish(transcript), loop))
                     except Exception as e:
                         logger.error(f"[{booth_id}] NVIDIA streaming error: {e}")
 
-                thread_task = loop.run_in_executor(None, run_riva_sync, stop_event, running, handed_over)
+                thread_task = loop.run_in_executor(None, run_riva_sync, stop_event, running, hand_over)
 
                 try:
                     consecutive_errors = 0
@@ -138,12 +151,10 @@ class NVIDIAProvider(TranscriptionProvider):
                             break
                 finally:
                     stop_event.set()
-                    outcomes = await asyncio.gather(
-                        *(asyncio.wrap_future(future) for future in list(handed_over)), return_exceptions=True
-                    )
-                    for error in outcomes:
-                        if isinstance(error, Exception):
-                            logger.error(f"[{booth_id}] NVIDIA caption failed: {error}")
+                    # Publish what this stream recognised before it returns or the next one starts.
+                    with pending_lock:
+                        unpublished = list(pending)
+                    await asyncio.gather(*map(asyncio.wrap_future, unpublished), return_exceptions=True)
 
             except Exception as e:
                 consecutive_errors += 1

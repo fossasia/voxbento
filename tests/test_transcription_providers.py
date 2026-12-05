@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import sys
 import threading
+import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
@@ -821,6 +824,54 @@ async def test_a_failed_nvidia_caption_is_logged(monkeypatch, caplog):
         _, captions = await _run_nvidia(monkeypatch, [("Good morning.", True)], fail=True)
     assert _finals(captions) == []
     assert "[b] NVIDIA caption failed: delivery failed" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_a_long_nvidia_stream_does_not_keep_its_published_captions(monkeypatch):
+    """A booth can stay on one Riva stream for hours: captions already published are not held until it ends."""
+    handed_over = []
+    submit = asyncio.run_coroutine_threadsafe
+
+    def tracked(coro, loop):
+        future = submit(coro, loop)
+        handed_over.append(weakref.ref(future))
+        return future
+
+    def still_held() -> int:
+        while any(ref() is not None and not ref().done() for ref in handed_over):
+            time.sleep(0.01)
+        gc.collect()
+        return sum(ref() is not None for ref in handed_over)
+
+    held = []
+    client = _riva(bytearray(), [])
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        for _ in audio_chunks:
+            pass
+        for count in range(500):
+            alternative = SimpleNamespace(transcript=f"word {count}")
+            yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=False)])
+        held.append(still_held())
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", tracked)
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    pipe = AudioPipe()
+    pipe.write(b"\x10\x27" * 16000)
+    pipe.close()
+    await asyncio.wait_for(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None), 5
+    )
+    assert len(captions) == 500
+    assert held[0] <= 1, held
 
 
 @pytest.mark.anyio
