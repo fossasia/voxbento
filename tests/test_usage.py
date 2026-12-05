@@ -383,9 +383,11 @@ async def test_shutdown_during_a_save_saves_that_batch_once(event_setup, meter, 
     monkeypatch.setattr(usage, "save_usage", save_then_wait)
     task = asyncio.create_task(meter.run(interval=0.01))
     meter.record(usage.TRANSCRIPTION, 10, event_slug="conf")
-    await started.wait()
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     assert [row[7] for row in await saved()] == [10.0]
 
 
@@ -560,17 +562,18 @@ async def test_a_transcription_worker_counts_the_audio_its_provider_reads(meter,
         nonlocal spawned
         spawned += 1
         # First run: 2 s of 16 kHz audio, then the stream ends. Later retries get nothing.
-        # It stays up a moment after writing: a reader that starts after the exit reads nothing.
-        size, linger = (64000, 1) if spawned == 1 else (0, 0)
+        # It closes its output but stays up until the worker stops it: a reader that checks
+        # the exit code before its first read would find the process gone and read nothing.
+        size = 64000 if spawned == 1 else 0
         self.process = await asyncio.create_subprocess_exec(
             "sh",
             "-c",
-            'head -c "$1" /dev/zero; sleep "$2"',
+            'head -c "$1" /dev/zero; exec sleep 30 >&-',
             "sh",
             str(size),
-            str(linger),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,  # as ffmpeg is started, so stopping the worker ends it
         )
         return self.process
 
