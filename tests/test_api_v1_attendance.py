@@ -35,6 +35,8 @@ from portal.models import (
     Room,
     User,
 )
+from portal.roles import ROOM_COORDINATOR
+from portal.routers.oauth import hash_token
 
 ACCESS_TOKEN = "test_attendance_oauth_token"
 OTHER_ACCESS_TOKEN = "other_attendance_oauth_token"
@@ -778,3 +780,32 @@ async def test_attendance_deleted_account_clears_user_id(seeded_attendance_envir
     # user_id must be cleared to None because account was deleted
     assert visit["user_id"] is None
     assert visit["display_name"] == "Temporary Interpreter"
+
+
+@pytest.mark.anyio
+async def test_attendance_coordinator_returns_403(seeded_attendance_environment):
+    env = seeded_attendance_environment
+    coordinator_token = "coordinator_attendance_token"
+    async with get_session() as session:
+        coordinator = await create_user(session, email="coord@example.com", display_name="Room Coordinator")
+        event = (await session.execute(select(Event).where(Event.slug == env["event_slug"]))).scalar_one()
+        client = (
+            await session.execute(select(OAuthClient).where(OAuthClient.client_id == "attendance_test_client"))
+        ).scalar_one()
+        session.add(EventMembership(user_id=coordinator.id, event_id=event.id, role=ROOM_COORDINATOR))
+        session.add(
+            OAuthToken(
+                client_id=client.id,
+                user_id=coordinator.id,
+                event_id=event.id,
+                scopes=["events:read"],
+                access_token_hash=hash_token(coordinator_token),
+                expires_at=datetime.now(timezone.utc) + timedelta(hours=2),
+            )
+        )
+        await session.commit()
+
+    headers = {"Authorization": f"Bearer {coordinator_token}"}
+    async with _client() as client:
+        res = await client.get(f"/api/v1/events/{env['event_slug']}/attendance", headers=headers)
+    assert res.status_code == 403

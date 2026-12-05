@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from portal.attendance import local_day, rows_for_event, summarize
+from portal.attendance import csv_text, local_day, rows_for_event, summarize
 from portal.auth import coordinates_room, load_membership_scope, require_oauth_scope
 from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_language_code
 from portal.booth_publish import stop_booth_publish, take_booth_publishers
@@ -1640,14 +1640,6 @@ async def update_event_api_keys(
     return {"status": "ok"}
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-
-
-def _csv_text(value: str) -> str:
-    """Prefix a leading formula character so spreadsheets treat the cell as text."""
-    return "'" + value if value.lstrip().startswith(_CSV_FORMULA_PREFIXES) else value
-
-
 class AttendanceVisitItem(BaseModel):
     id: str = Field(description="Unique visit UUID")
     room_id: int | None = Field(default=None, description="Room ID if assigned to a room")
@@ -1828,8 +1820,8 @@ async def get_event_attendance(
             for visit in sorted(person.visits, key=lambda v: (v.joined_at, v.room_id or 0, v.language_code)):
                 writer.writerow(
                     (
-                        _csv_text(person.name),
-                        _csv_text(person.detail),
+                        csv_text(person.name),
+                        csv_text(person.detail),
                         str(visit.room_id) if visit.room_id is not None else "",
                         visit.language_code,
                         f"{visit.joined_at.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S}",
