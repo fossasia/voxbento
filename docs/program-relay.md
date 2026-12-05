@@ -133,8 +133,8 @@ The badge at the top reads **Live on YouTube**. Check the preview in YouTube Stu
 | *Live* here, but YouTube Studio shows *No data* | Studio is showing a different stream/key | Open the stream whose key you saved |
 | YouTube preview plays but never goes public | Auto-start is off (recommended) | Click **Go live** in YouTube Studio |
 | *The YouTube relay service on the server is not responding* | `program-relay` container not running | Operator: `docker compose ps program-relay`, `docker compose logs program-relay` |
-| *Not switched on for this server yet* | Relay mode not deployed | Operator: run `scripts/setup-youtube-relay.sh` |
-| *Not switched on for this server yet* under **Add VoxBento as an extra destination** | RTMPS ingest not deployed | Operator: run `scripts/setup-youtube-relay.sh --ingest-only` (a relay deployment also covers it) |
+| **VoxBento forwards to YouTube** is not shown | Relay mode not deployed | Operator: run `scripts/setup-youtube-relay.sh` |
+| **Add VoxBento as an extra destination** is not shown | RTMPS ingest not deployed | Operator: run `scripts/setup-youtube-relay.sh --ingest-only` (a relay deployment also covers it) |
 | *At capacity* | `PROGRAM_RELAY_MAX` rooms already forwarding | Stop another room's forwarding, or the operator raises the limit |
 
 ## Security

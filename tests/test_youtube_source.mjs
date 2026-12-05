@@ -88,9 +88,13 @@ function page({ choice = 'youtube', initialRoute = '', relayDisabled = false } =
   const guide = root.appendChild(new FakeNode('youtube-source'));
   guide.dataset.initialRoute = initialRoute;
   const connectSlot = guide.appendChild(new FakeNode('connect-slot', { matches: ['[data-youtube-account-slot]'] }));
-  const routes = exclusive(['multi', 'forward', 'tab'].map((value) => guide.appendChild(radio('youtube-route', value))));
-  const notes = Object.fromEntries(['multi', 'forward'].map((value) => [value,
-    guide.appendChild(new FakeNode(`note-${value}`, { matches: [`[data-route-unavailable="${value}"]`], hidden: true }))]));
+  const routes = exclusive(['multi', 'forward', 'tab'].map((value) => {
+    const input = guide.appendChild(radio('youtube-route', value));
+    // The option the route sits in, which the guide leaves out when the server cannot offer the route.
+    input.option = { hidden: false };
+    input.closest = (selector) => (selector === '.program-mode-option' ? input.option : null);
+    return input;
+  }));
   const panels = Object.fromEntries(['', 'multi forward', 'tab'].map((value) => {
     const panel = guide.appendChild(new FakeNode(`panel-${value}`, { matches: ['[data-route-panel]'] }));
     panel.dataset.routePanel = value;
@@ -122,7 +126,7 @@ function page({ choice = 'youtube', initialRoute = '', relayDisabled = false } =
   vm.runInContext(source, context);
   // What program-ingest.js dispatches after each status check.
   const status = (detail) => ingest.dispatchEvent({ type: 'program-ingest:status', detail });
-  return { choices, routes, notes, panels, connectSlot, ingestSlot, tabBlocked, encoderPanel, ingest, picker, modes, setup, connect, status };
+  return { choices, routes, panels, connectSlot, ingestSlot, tabBlocked, encoderPanel, ingest, picker, modes, setup, connect, status };
 }
 
 const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'change' }); };
@@ -240,13 +244,50 @@ const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'c
   assert.equal(p.picker.hidden, false);
 }
 
-// A route the server cannot offer is shown with the operator hint and cannot be picked.
+// A route the server cannot offer cannot be picked and is not shown (#1442).
 {
   const p = page({ relayDisabled: true });
   assert.equal(p.routes[1].disabled, true);
-  assert.equal(p.notes.forward.hidden, false);
+  assert.equal(p.routes[1].option.hidden, true);
   assert.equal(p.routes[0].disabled, false);
-  assert.equal(p.notes.multi.hidden, true);
+  assert.equal(p.routes[0].option.hidden, false);
+}
+
+
+// A route the server cannot offer is not shown, whether or not the page was rendered for it.
+{
+  const p = page({ initialRoute: 'multi', relayDisabled: true });
+  assert.equal(p.routes[1].disabled, true);
+  assert.equal(p.routes[1].option.hidden, true);
+  assert.equal(p.routes[0].option.hidden, false);
+  assert.equal(p.routes[2].option.hidden, false);
+  // Picking a route that is on offer never hides it.
+  choose(p.routes[0]);
+  assert.equal(p.routes[0].option.hidden, false);
+}
+{
+  const p = page({ initialRoute: 'forward', relayDisabled: true });
+  assert.equal(p.routes[1].option.hidden, true);
+  // It is not left chosen out of sight, and its setup steps are not shown.
+  assert.equal(p.routes[1].checked, false);
+  assert.equal(p.panels['multi forward'].hidden, true);
+}
+// A status check that moves the room to a route the server cannot offer does not bring it back.
+{
+  const p = page({ relayDisabled: true });
+  p.status({ enabled: true, mode: 'rtmps_relay' });
+  assert.equal(p.routes[1].checked, false);
+  assert.equal(p.routes[1].option.hidden, true);
+}
+// The browser-tab route needs program ingest, so it goes when the server has that off, and returns when on.
+{
+  const p = page({ initialRoute: 'tab' });
+  assert.equal(p.routes[2].option.hidden, false);
+  p.status({ enabled: false, mode: 'whip', available: false });
+  assert.equal(p.routes[2].option.hidden, true);
+  assert.equal(p.routes[2].checked, false);
+  p.status({ enabled: false, mode: 'whip', available: true });
+  assert.equal(p.routes[2].option.hidden, false);
 }
 
 console.log('youtube-source.js: ok');
