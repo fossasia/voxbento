@@ -12,7 +12,7 @@ from portal.database import get_session
 from portal.models import DBBooth, Event, Room, TranscriptTranslation
 from portal.transcription.timing import segment_timing, timing_metadata
 from portal.translations.constants import OPENAI_COMPATIBLE_ENDPOINTS, TranslationProviderEnum
-from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine
+from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine, TranslationRows
 from portal.translations.keys import get_translation_api_key
 from portal.translations.model_languages import unsupported_languages
 from portal.translations.providers import local as local_provider
@@ -285,6 +285,21 @@ def _count_translation(
             model=model,
             language_code=code,
         )
+
+
+def _count_batch_translation(
+    resolved: _ResolvedTranslation, targets: Sequence[_BatchTarget], rows: TranslationRows | None, text: str
+) -> None:
+    """Count a batch call (#1166). Without rows (timed out or stopped) every target the model can
+    translate was sent. Otherwise a target whose cell is None failed.
+    """
+    if rows is None:
+        skipped = set(unsupported_languages(resolved.provider, resolved.model, [t.code for t in targets]))
+        cells = [None if target.code in skipped else "" for target in targets]
+    else:
+        cells = rows[0] if rows else []
+    sent = [target.code for target, cell in zip(targets, cells) if cell is not None]
+    _count_translation(resolved.event.id, resolved.room.id, resolved.provider, resolved.model, sent, text)
 
 
 class TranslationWorker:
@@ -885,23 +900,15 @@ class TranslationWorker:
                         rows = await asyncio.wait_for(asyncio.shield(call), timeout)
                     except asyncio.TimeoutError:
                         logger.warning("Batch translation timed out for room %s", resolved.room.id)
+                    except asyncio.CancelledError:
+                        # The booth stopped while the engine had the text: billed as when it times out.
+                        _count_batch_translation(resolved, targets, None, text)
+                        raise
                     finally:
                         if not call.done():
                             call.cancel()
                             job.keep_slot_until(call)
-                    # Timed out, every target the model can translate was sent. Otherwise a target
-                    # whose cell is None failed.
-                    if rows is None:
-                        skipped = set(
-                            unsupported_languages(resolved.provider, resolved.model, [t.code for t in targets])
-                        )
-                        cells = [None if target.code in skipped else "" for target in targets]
-                    else:
-                        cells = rows[0] if rows else []
-                    sent = [target.code for target, cell in zip(targets, cells) if cell is not None]
-                    _count_translation(
-                        resolved.event.id, resolved.room.id, resolved.provider, resolved.model, sent, text
-                    )
+                    _count_batch_translation(resolved, targets, rows, text)
             if timeout is None:
                 await asyncio.gather(*(notify_target(target, downloading=True) for target in targets))
                 return
@@ -1020,6 +1027,10 @@ class TranslationWorker:
             # The engine already had the text, so a hosted provider bills it.
             _count_translation(event_id, room.id, provider, model, [lang_code], text)
             return None
+        except asyncio.CancelledError:
+            # The booth stopped while the engine had the text: billed as when it times out.
+            _count_translation(event_id, room.id, provider, model, [lang_code], text)
+            raise
         finally:
             if not call.done():
                 # Stop the call, but keep its slot until it has ended: a local model runs in a

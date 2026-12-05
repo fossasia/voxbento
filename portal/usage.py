@@ -46,6 +46,7 @@ from portal.database import get_session
 from portal.globals import get_http_client
 from portal.models import Event, Room, UsageRecord, utc_now
 from portal.outage_log import OutageLog
+from portal.websockets.manager import tts_manager
 
 logger = logging.getLogger(__name__)
 
@@ -275,9 +276,28 @@ async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
 meter = UsageMeter()
 
 
-def record(service: str, amount: float, **where: Any) -> None:
+def record(
+    service: str,
+    amount: float,
+    *,
+    event_id: int | None = None,
+    event_slug: str | None = None,
+    room_id: int | None = None,
+    provider: str = "",
+    model: str = "",
+    language_code: str = "",
+) -> None:
     """Count usage on the shared meter (see ``UsageMeter.record``)."""
-    meter.record(service, amount, **where)
+    meter.record(
+        service,
+        amount,
+        event_id=event_id,
+        event_slug=event_slug,
+        room_id=room_id,
+        provider=provider,
+        model=model,
+        language_code=language_code,
+    )
 
 
 # ── Transcription audio ───────────────────────────────────────────────────────
@@ -337,7 +357,7 @@ class MeteredProcess:
 # ── Listening ─────────────────────────────────────────────────────────────────
 
 
-def _parse_time(value: Any) -> datetime | None:
+def _parse_time(value: object) -> datetime | None:
     """MediaMTX times are RFC 3339 with up to nine fractional digits; Python reads six."""
     if not isinstance(value, str):
         return None
@@ -361,7 +381,7 @@ class _Channel:
     provider: str
 
 
-def listener_session(item: Any) -> tuple[str, datetime, _Channel] | None:
+def listener_session(item: object) -> tuple[str, datetime, _Channel] | None:
     """A WHEP session from the MediaMTX list, if it is a listener playing a booth channel."""
     if not isinstance(item, dict) or item.get("state") != "read" or item.get("peerConnectionEstablished") is not True:
         return None
@@ -375,9 +395,9 @@ def listener_session(item: Any) -> tuple[str, datetime, _Channel] | None:
     return session_id, created, _Channel(match["slug"], int(match["room"]), match["lang"], WEBRTC)
 
 
-async def whep_sessions() -> list[Any]:
+async def whep_sessions() -> list[object]:
     """Every WebRTC session MediaMTX has, across its pages."""
-    items: list[Any] = []
+    items: list[object] = []
     page = 0
     while True:
         response = await get_http_client().get(
@@ -396,8 +416,8 @@ async def whep_sessions() -> list[Any]:
 
 
 def voice_sessions(
-    subscriptions: Iterable[tuple[Any, int, str, str, datetime]],
-) -> list[tuple[Any, datetime, _Channel]]:
+    subscriptions: Iterable[tuple[object, int, str, str, datetime]],
+) -> list[tuple[object, datetime, _Channel]]:
     """AI translation sockets as ``(socket, connected_at, channel)``."""
     sessions = []
     for ws, room_id, language_code, booth_id, connected_at in subscriptions:
@@ -425,15 +445,17 @@ class ListeningSampler:
     meter: UsageMeter
     clock: Callable[[], datetime] = utc_now
     started_at: datetime = field(init=False)
-    _webrtc: dict[str, datetime] = field(default_factory=dict)
-    _voice: dict[Any, datetime] = field(default_factory=dict)
+    _webrtc: dict[object, datetime] = field(default_factory=dict)
+    _voice: dict[object, datetime] = field(default_factory=dict)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
         self.started_at = self.clock()
 
-    def _credit(self, credited: dict, sessions: Iterable[tuple[Any, datetime, _Channel]], now: datetime) -> dict:
-        seen = {}
+    def _credit(
+        self, credited: dict[object, datetime], sessions: Iterable[tuple[object, datetime, _Channel]], now: datetime
+    ) -> dict[object, datetime]:
+        seen: dict[object, datetime] = {}
         for ident, connected_at, channel in sessions:
             where = {
                 "event_slug": channel.event_slug,
@@ -450,7 +472,7 @@ class ListeningSampler:
             seen[ident] = max(since, now)
         return seen
 
-    async def sample(self, voice_subscriptions: Iterable[tuple[Any, int, str, str, datetime]] = ()) -> None:
+    async def sample(self, voice_subscriptions: Iterable[tuple[object, int, str, str, datetime]] = ()) -> None:
         now = self.clock()
         self._voice = self._credit(self._voice, voice_sessions(voice_subscriptions), now)
         if not settings.mediamtx_api_base:
@@ -467,8 +489,6 @@ class ListeningSampler:
         self._webrtc = self._credit(self._webrtc, sessions, now)
 
     async def run(self, interval: float = LISTENING_SAMPLE_SECS) -> None:
-        from portal.websockets.manager import tts_manager
-
         while True:
             await asyncio.sleep(interval)
             await self.sample(tts_manager.subscriptions())
