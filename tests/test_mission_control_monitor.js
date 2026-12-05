@@ -128,8 +128,13 @@ const context = vm.createContext({
   clearTimeout,
   setInterval: () => 0,
   console,
+  // Stand-ins for the module imports, which a classic script cannot load.
+  createBackoff: () => ({ next: () => 1000, reset() {} }),
+  finalCloseMessage: () => '',
+  confirmChange: async () => true,
 });
-const source = fs.readFileSync(path.join(__dirname, '../portal/static/js/mission-control.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../portal/static/js/mission-control.js'), 'utf8')
+  .replace(/^import .* from '\.\/[\w-]+\.js';?\r?\n/gm, '');
 vm.runInContext(source, context);
 
 const slider = byId.get('mc-vol-conf-4-de');
