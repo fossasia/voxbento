@@ -353,7 +353,7 @@ def test_interpreter_monitors_room_floor(source, mode, label):
     assert res.status_code == 200
     assert f"<option value='floor' selected>Room floor audio ({label})</option>" in res.text
     if mode == "whip":
-        assert "/conference/1/floor/whep'" in res.text
+        assert "/conference/1/floor/whep?monitor=1'" in res.text
     else:
         assert "/conference/1/floor/?muted=false'" in res.text
 
@@ -2103,6 +2103,16 @@ def test_interpreter_booth_by_identity_whip_whep_urls():
     content = res.content.decode()
     assert "fossasia/1/fr/whip" in content
     assert "fossasia/1/fr/whep" in content
+
+
+def test_interpreter_booth_players_are_marked_as_staff_monitoring():
+    """Listening usage leaves out interpreters hearing their booth or the floor (#1166)."""
+    res = client.get("/interpreter/fossasia/1/fr", cookies=_interpreter_cookie("fossasia", "fr"))
+    assert res.status_code == 200, res.text
+    content = res.content.decode()
+    assert "data-whep-url='http://localhost:8889/fossasia/1/fr/whep?monitor=1'" in content
+    assert "data-url='http://localhost:8889/fossasia/1/floor/whep?monitor=1'" in content
+    assert "/whep'" not in content, "an unmarked player URL"
 
 
 def test_interpreter_booth_by_identity_no_role_returns_403():
