@@ -68,6 +68,7 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     globalThis.api = {
       state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream,
       requestPublishTicket, handleServerMessage, startPublishingIfAllowed, deleteWhipResource,
+      clearEndedPublishRefusal,
     };
   `, context)
   return {
@@ -348,6 +349,46 @@ for (let attempt = 0; attempt < 3; attempt++) {
   t.state.relayingOut = false
   t.startPublishingIfAllowed()
   assert.equal(t.events.filter((e) => e === 'publish-started').length, 1, 'starts once allowed again')
+}
+
+// A rejoin while a refusal still applies keeps the refusal's explanation on screen.
+{
+  const t = harness()
+  t.state.joinRequested = true
+  const opening = t.connectWebSocket()
+  t.sockets[0].open()
+  await opening
+  t.state.publishRefused = true
+  t.events.length = 0
+  t.sockets[0].message({ type: 'booth:joined', participant_id: 'p1', state: {
+    active_interpreter_id: 'p1', broadcast_unlocked: true,
+  } })
+  assert.ok(!t.events.includes(''), 'the refusal message is not cleared by the rejoin')
+  t.state.publishRefused = false
+  t.events.length = 0
+  t.sockets[0].message({ type: 'booth:joined', participant_id: 'p1', state: {
+    active_interpreter_id: 'p1', broadcast_unlocked: true,
+  } })
+  assert.ok(t.events.includes(''), 'without a refusal the rejoin clears old messages')
+}
+
+// When the refused grant ends, the badge leaves "Ingest refused" straight away.
+for (const ended of [{ broadcastUnlocked: false }, { activeInterpreterId: 'p2' }]) {
+  const t = harness()
+  Object.assign(t.state, {
+    joined: true, participantId: 'p1', activeInterpreterId: 'p1', broadcastUnlocked: true,
+    publishRefused: true, publishStatus: 'refused',
+  })
+  let stops = 0
+  t.publisher.stop = async () => { stops += 1 }
+  t.clearEndedPublishRefusal()
+  assert.equal(stops, 0, 'a refusal that still applies is kept')
+  assert.equal(t.state.publishRefused, true)
+  Object.assign(t.state, ended)
+  t.clearEndedPublishRefusal()
+  assert.equal(t.state.publishRefused, false, 'the ended grant drops its refusal')
+  assert.equal(stops, 1, 'the publisher is reset to idle, which redraws the badge')
+  assert.ok(t.events.includes(''), 'the refusal message is cleared')
 }
 
 console.log('Booth socket lifecycle checks passed')

@@ -310,7 +310,8 @@ function handleServerMessage(data) {
       joinMonitoringFeed()
     }
     render()
-    showError('')
+    // A refusal that still applies keeps its explanation next to the badge.
+    if (!state.publishRefused) showError('')
   } else if (type === 'booth:publish-ticket') {
     settlePublishTicket(data)
   } else if (type === 'booth:state') {
@@ -652,13 +653,7 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
     })
   }
 
-  // A refusal stands for this grant to publish. Losing the active slot or a
-  // Mission Control lock ends the grant, and the next one may publish again.
-  if (state.publishRefused && (state.activeInterpreterId !== state.participantId || !state.broadcastUnlocked)) {
-    state.publishRefused = false
-    // The refusal message belonged to the grant that just ended.
-    showError('')
-  }
+  clearEndedPublishRefusal()
 
   if (!skipAutoStart) startPublishingIfAllowed()
 
@@ -1427,6 +1422,21 @@ function handlePublishChange({ status, attempt, error }) {
   }
   renderMicControls()
   renderLiveBadge()
+}
+
+/**
+ * A refusal stands for this grant to publish. Losing the active slot or a
+ * Mission Control lock ends the grant, and the next one may publish again.
+ */
+function clearEndedPublishRefusal() {
+  if (!state.publishRefused) return
+  if (state.activeInterpreterId === state.participantId && state.broadcastUnlocked) return
+  state.publishRefused = false
+  // The refused publisher is already stopped; stopping it again only returns its
+  // status to idle, so the badge stops saying "Ingest refused".
+  publisher.stop().catch(() => {})
+  // The refusal message belonged to the grant that just ended.
+  showError('')
 }
 
 async function startTranscription() {
