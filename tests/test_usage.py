@@ -675,6 +675,23 @@ def test_an_unknown_provider_is_counted_as_the_local_whisper_that_runs(meter):
     assert counts(meter) == {("transcription", "local", "small", "en", 4): 3.0}
 
 
+@pytest.mark.parametrize(
+    ("saved_model", "streamed"),
+    [
+        ("gpt-4o-realtime-preview", "gpt-live-transcribe"),
+        ("gpt-live-transcribe", "gpt-live-transcribe"),
+        ("whisper-1", "whisper-1"),
+    ],
+)
+def test_openai_audio_is_counted_under_the_model_that_streams_it(meter, saved_model, streamed):
+    """A booth may still have a retired realtime model saved; OpenAI is sent its replacement."""
+    session = transcription_worker.TranscriptionWorkerSession(
+        "conf", "en", "conf-4-en", AsyncMock(), "openai", saved_model, ProviderConfig(api_key=None), room_id=4
+    )
+    session._count_audio(3.0)
+    assert counts(meter) == {("transcription", "openai", streamed, "en", 4): 3.0}
+
+
 # ── Translation ───────────────────────────────────────────────────────────────
 
 
