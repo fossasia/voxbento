@@ -4,8 +4,9 @@ Services call ``record`` where the work happens. It only adds to an in-memory co
 the current UTC hour; nothing on the live path touches the database. ``UsageMeter.flush``
 adds the counters to ``usage_records`` in one transaction every ``FLUSH_INTERVAL_SECS``,
 soon after a transcription worker stops, and at shutdown, so a crash loses at most one
-interval. A failed save is logged once per outage (``portal.outage_log``) and its counts
-are kept for the next save, up to ``MAX_PENDING_KEYS`` counters.
+interval while saves succeed. A failed save is logged once per outage (``portal.outage_log``)
+and its counts are kept for the next save, up to ``MAX_PENDING_KEYS`` counters; a crash during
+a database outage loses everything since the last save that worked.
 
 What is counted:
 
@@ -21,7 +22,8 @@ What is counted:
   needs no token), and AI translation channels (translated captions, and AI voice where the room
   has it) from the portal's own ``/ws/tts`` sockets. Interpreter and
   Mission Control players add ``MONITOR_QUERY`` to their WHEP URL, so staff monitoring is
-  not counted as listening.
+  not counted as listening. This is best effort: WHEP reads need no token, so the mark is
+  not secret and a listener who adds it leaves out only their own listening.
 """
 
 from __future__ import annotations
