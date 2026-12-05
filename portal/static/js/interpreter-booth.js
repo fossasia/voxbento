@@ -1,5 +1,6 @@
 import { createBackoff, finalCloseMessage } from './booth-reconnect.js'
 import { micIsActive, watchMicTracks } from './mic-activity.js'
+import { createCoughKey, isCoughShortcut, isTypingTarget, micTrackEnabled } from './cough-key.js'
 
 const portal = document.getElementById('interpreter-portal')
 
@@ -72,6 +73,7 @@ const elements = {
   chatForm: document.getElementById('chat-form'),
   chatInput: document.getElementById('chat-input'),
   toggleMic: document.getElementById('toggle-mic'),
+  coughBtn: document.getElementById('cough-btn'),
   handoverBtn: document.getElementById('handover-btn'),
   handoverLabel: document.getElementById('handover-label'),
   handoverAnnouncer: document.getElementById('handover-announcer'),
@@ -111,6 +113,42 @@ let micAudioCtx = null
 let micAnalyser = null
 let loopbackRecorder = null
 let loopbackAudio = null
+
+// ── Cough key (#1395) ─────────────────────────────────────────────────────────
+
+/** Keys that hold the Cough button once it has focus. */
+const BUTTON_KEYS = ['Space', 'Enter', 'NumpadEnter']
+
+/** Only the live active interpreter with the microphone on has anything to cough over. */
+function canCough() {
+  return Boolean(
+    state.joined &&
+    state.participantId &&
+    state.activeInterpreterId === state.participantId &&
+    state.broadcastUnlocked &&
+    !state.micMuted &&
+    !state.micDeviceMuted,
+  )
+}
+
+const coughKey = createCoughKey({
+  canCough,
+  onChange: () => {
+    syncMicTracks()
+    renderMicControls()
+  },
+})
+
+/** The one place the booth turns its microphone track on or off. */
+function syncMicTracks() {
+  if (!state.micStream) return
+  const enabled = micTrackEnabled({
+    micMuted: state.micMuted,
+    coughHeld: coughKey.isHeld(),
+    relayingOut: state.relayingOut,
+  })
+  state.micStream.getAudioTracks().forEach((track) => { track.enabled = enabled })
+}
 
 
 boot().catch((error) => {
@@ -200,7 +238,8 @@ function connectWebSocket() {
       if (finalMessage) {
         state.stopReconnecting = true
         state.micMuted = true
-        state.micStream?.getAudioTracks().forEach((track) => { track.enabled = false })
+        coughKey.releaseAll()
+        syncMicTracks()
         stopLiveIngest().catch((error) => console.warn('Could not finish stopping revoked booth audio:', error))
         setBadge(elements.connectionStatus, 'Disconnected', 'danger')
         showError(finalMessage)
@@ -342,6 +381,8 @@ function bindEventHandlers() {
     await toggleMicMute()
   })
 
+  bindCoughButton()
+
   if (elements.relayDeviceSelect && elements.relayAudio) {
     elements.relayDeviceSelect.addEventListener('change', async () => {
       try {
@@ -423,12 +464,15 @@ function bindEventHandlers() {
   }
 
   document.addEventListener('keydown', (event) => {
+    if (isTypingTarget(document.activeElement)) return
     if (event.code !== 'Space') return
-    const tag = document.activeElement?.tagName?.toLowerCase()
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') return
     event.preventDefault()
+    // Holding Space must not flip the microphone on and off with every key repeat.
+    if (event.repeat) return
     toggleMicMute().catch(() => {})
   })
+
+  bindCoughShortcuts()
 
   elements.preflightRetry.addEventListener('click', () => {
     runPreflightChecks().catch((error) => {
@@ -564,11 +608,12 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
   if (state.participantId && state.activeInterpreterId !== state.participantId) {
     if (!state.micMuted) {
       state.micMuted = true
-      if (state.micStream) {
-        state.micStream.getAudioTracks().forEach((t) => { t.enabled = false })
-      }
+      syncMicTracks()
     }
   }
+  // A cough held through a handover ends with it. The track follows micMuted, so letting go
+  // never turns a muted microphone back on.
+  if (!canCough()) coughKey.releaseAll()
 
   const lostActivePublisher =
     state.ingestConnected &&
@@ -601,14 +646,10 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
 
   if (lostPublishingRights) {
     state.relayingOut = true
-    if (state.micStream) {
-      state.micStream.getAudioTracks().forEach((t) => { t.enabled = false })
-    }
+    syncMicTracks()
     stopLiveIngest().catch(() => {}).then(() => {
       state.relayingOut = false
-      if (state.micStream) {
-        state.micStream.getAudioTracks().forEach((t) => { t.enabled = !state.micMuted })
-      }
+      syncMicTracks()
     })
   }
 
@@ -630,9 +671,7 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
     state.ingestStarting = true
     if (state.micMuted) {
       state.micMuted = false
-      if (state.micStream) {
-        state.micStream.getAudioTracks().forEach((t) => { t.enabled = true })
-      }
+      syncMicTracks()
       renderMicControls()
     }
     attemptRelayStart(0)
@@ -956,6 +995,8 @@ async function openMicStream() {
       autoGainControl: true,
     },
   })
+  // A new stream starts with its tracks on: follow Mute and the cough key from the start.
+  syncMicTracks()
   watchMicDevice(state.micStream)
   startMicMeter(state.micStream)
   return state.micStream
@@ -975,6 +1016,8 @@ function watchMicDevice(stream) {
   micWatcher?.stop()
   micWatcher = watchMicTracks(stream, (deviceMuted) => {
     state.micDeviceMuted = deviceMuted
+    // The device muting itself ends a cough, like the Mute button does.
+    if (!canCough()) coughKey.releaseAll()
     renderMicControls()
     // Before the stream is published nobody sees a speaking state, so there is nothing to correct.
     // After a handoff the server refuses mic_active from a participant who is no longer active.
@@ -984,6 +1027,8 @@ function watchMicDevice(stream) {
     }
   })
   state.micDeviceMuted = micWatcher.deviceMuted()
+  // A new stream that opens device-muted ends a cough held from before it.
+  if (!canCough()) coughKey.releaseAll()
 }
 
 async function startMicTest() {
@@ -1168,17 +1213,84 @@ function stopLoopbackTest() {
   elements.loopbackProgressRow.classList.add('hidden')
 }
 
+/**
+ * Hold C to cough. A release can be missed when it happens somewhere the page doesn't hear it:
+ * in another window, or inside the floor monitor iframe. Losing focus to either ends the cough.
+ */
+function bindCoughShortcuts(doc = document, win = window) {
+  doc.addEventListener('keydown', (event) => {
+    if (!isCoughShortcut(event) || isTypingTarget(doc.activeElement)) return
+    event.preventDefault()
+    if (!event.repeat) coughKey.press('key')
+  })
+  // Released wherever focus went meanwhile, so the microphone can't stay cut off.
+  doc.addEventListener('keyup', (event) => {
+    if (event.code === 'KeyC') coughKey.release('key')
+  })
+  win.addEventListener('blur', () => coughKey.releaseAll())
+  doc.addEventListener('visibilitychange', () => {
+    if (doc.hidden) coughKey.releaseAll()
+  })
+  // Focus moving into the monitor iframe doesn't always blur the window, and its key events
+  // stay inside the frame.
+  doc.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (doc.activeElement?.tagName === 'IFRAME') coughKey.releaseAll()
+    }, 0)
+  })
+}
+
+/** Hold the Cough button with a mouse, pen or finger, or with Space / Enter once it has focus. */
+function bindCoughButton() {
+  const button = elements.coughBtn
+  if (!button) return
+
+  button.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    if (!coughKey.press(`pointer:${event.pointerId}`)) return
+    // Touch screens capture the pointer to the button, so sliding off would never fire
+    // pointerleave. Releasing the capture lets it fire.
+    if (button.hasPointerCapture?.(event.pointerId)) button.releasePointerCapture(event.pointerId)
+  })
+  // Letting go, a cancelled touch or sliding off the button all end the cough.
+  const releasePointer = (event) => coughKey.release(`pointer:${event.pointerId}`)
+  button.addEventListener('pointerup', releasePointer)
+  button.addEventListener('pointercancel', releasePointer)
+  button.addEventListener('pointerleave', releasePointer)
+
+  // Space and Enter hold the focused button instead of toggling Mute.
+  const isButtonKey = (event) => BUTTON_KEYS.includes(event.code)
+  button.addEventListener('keydown', (event) => {
+    if (!isButtonKey(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (!event.repeat) coughKey.press(`button-key:${event.code}`)
+  })
+  button.addEventListener('keyup', (event) => {
+    if (!isButtonKey(event)) return
+    event.preventDefault()
+    coughKey.release(`button-key:${event.code}`)
+  })
+  // Space and Enter are held separately, so letting go of one keeps the other's cough.
+  button.addEventListener('blur', () => {
+    for (const code of BUTTON_KEYS) coughKey.release(`button-key:${code}`)
+  })
+  // Long-pressing on a touch screen would otherwise open the context menu and cancel the hold.
+  button.addEventListener('contextmenu', (event) => event.preventDefault())
+}
+
 async function toggleMicMute() {
   // Flip state and update UI immediately for instant visual feedback.
   state.micMuted = !state.micMuted
+  // Pressing Mute ends a cough, so letting go of C later can't turn the microphone back on.
+  coughKey.releaseAll()
   renderMicControls()
   // Then acquire the mic stream if not yet open (may take a moment).
   if (!state.micStream) {
     await ensureMicStream()
   }
-  state.micStream.getAudioTracks().forEach((track) => {
-    track.enabled = !state.micMuted
-  })
+  syncMicTracks()
   if (state.joined && state.participantId) {
     wsSend({
       type: 'booth:update-state',
@@ -1261,9 +1373,7 @@ async function startLiveIngest() {
   }
   try {
     await ensureMicStream()
-    if (state.micStream) {
-      state.micStream.getAudioTracks().forEach((t) => { t.enabled = !state.micMuted })
-    }
+    syncMicTracks()
     if (state.peerConnection) {
       state.peerConnection.close()
       state.peerConnection = null
@@ -1372,9 +1482,7 @@ function attemptRelayStart(attempt) {
     if (state.ingestConnected) { state.ingestStarting = false; return }
     try {
       await ensureMicStream()
-      if (state.micStream) {
-        state.micStream.getAudioTracks().forEach((t) => { t.enabled = !state.micMuted })
-      }
+      syncMicTracks()
       if (state.peerConnection) {
         state.peerConnection.close()
         state.peerConnection = null
@@ -1475,6 +1583,7 @@ function renderRoleControls() {
 
   if (elements.handoverBtn) elements.handoverBtn.style.display = canGo ? '' : 'none'
   if (elements.toggleMic) elements.toggleMic.style.display = canGo ? '' : 'none'
+  if (elements.coughBtn) elements.coughBtn.style.display = canGo ? '' : 'none'
 }
 
 function renderParticipants() {
@@ -1580,13 +1689,16 @@ function renderMicControls() {
     state.ingestConnected ? 'Ingest connected' : 'Ingest disconnected',
     state.ingestConnected ? 'success' : 'warning',
   )
+  const coughing = coughKey.isHeld()
   elements.micState.textContent = state.micMuted
     ? 'Muted'
-    : state.micDeviceMuted
-      ? 'Muted by your device'
-      : state.micStream
-        ? 'Ready'
-        : 'Inactive'
+    : coughing
+      ? 'Cough – muted'
+      : state.micDeviceMuted
+        ? 'Muted by your device'
+        : state.micStream
+          ? 'Ready'
+          : 'Inactive'
 
   const micOnIcon = elements.toggleMic.querySelector('.ctrl-icon--mic-on')
   const micOffIcon = elements.toggleMic.querySelector('.ctrl-icon--mic-off')
@@ -1601,6 +1713,18 @@ function renderMicControls() {
   elements.toggleMic.disabled = !isActive
   if (!state.broadcastUnlocked) {
     elements.toggleMic.setAttribute('title', 'Broadcast locked by Coordinator (Local test only)')
+  }
+
+  if (elements.coughBtn) {
+    elements.coughBtn.disabled = !canCough()
+    elements.coughBtn.classList.toggle('pressed', coughing)
+    elements.coughBtn.setAttribute('aria-pressed', String(coughing))
+    elements.coughBtn.setAttribute(
+      'title',
+      !state.broadcastUnlocked
+        ? 'Broadcast locked by Coordinator'
+        : state.micMuted ? 'Unmute to use the cough key' : 'Hold to cut your microphone (hold C)',
+    )
   }
   elements.micDeviceSelect.disabled = state.ingestConnected
 
