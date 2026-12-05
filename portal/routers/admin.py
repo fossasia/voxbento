@@ -1757,8 +1757,68 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "vocabulary_warnings": request.query_params.get("vocab_warnings"),
             "vocabulary_languages": request.query_params.get("vocab_languages"),
             "memberships": memberships,
+            "widget_key": room.widget_key or "",
+            "widget_base_url": f"{settings.public_base_url.rstrip('/')}/widget/{event.slug}/{room.id}",
+            "widget_script_url": f"{settings.public_base_url.rstrip('/')}/static/js/widget.js",
+            "widget_channels": [
+                {"key": ch.code, "label": f"{ch.name} · {ch.source}"}
+                for ch in overlay_channels([room], db_booths)
+                if ch.code.lower()
+                in (
+                    {"floor"}
+                    | {b.language_code.lower() for b in db_booths}
+                    | (
+                        {lang.language_code.lower() for lang in room.translation_languages if lang.enabled}
+                        if room.floor_translation_enabled
+                        else set()
+                    )
+                )
+            ],
             **admin_flags,
         },
+    )
+
+
+@router.post(
+    "/admin/events/{event_id}/rooms/{room_id}/widget/enable",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_enable_room_widget(request: Request, event_id: int, room_id: int):
+    """Enable the room's website widget, or rotate its key when rotate=1."""
+    form = await request.form()
+    booth_id_raw = str(form.get("booth_id", "")).strip()
+    rotate = str(form.get("rotate", "")).strip() == "1"
+    async with get_session() as session:
+        room = await room_in_event(session, event_id, room_id)
+        new_key = secrets.token_urlsafe(24)
+        if rotate:
+            room.widget_key = new_key
+            await session.flush()
+        else:
+            await session.execute(
+                update(Room).where(Room.id == room.id, Room.widget_key.is_(None)).values(widget_key=new_key)
+            )
+            await session.refresh(room)
+    if booth_id_raw.isdigit():
+        target = f"/events/{event_id}/rooms/{room_id}/booths/{int(booth_id_raw)}/"
+    else:
+        target = f"/events/{event_id}/rooms/{room_id}/#widget"
+    return safe_redirect(url=management_url(request, target), status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post(
+    "/admin/events/{event_id}/rooms/{room_id}/widget/disable",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_disable_room_widget(request: Request, event_id: int, room_id: int):
+    """Disable the room's website widget by clearing its key."""
+    async with get_session() as session:
+        room = await room_in_event(session, event_id, room_id)
+        room.widget_key = None
+        await session.flush()
+    return safe_redirect(
+        url=management_url(request, f"/events/{event_id}/rooms/{room_id}/#widget"),
+        status_code=status.HTTP_303_SEE_OTHER,
     )
 
 
@@ -2690,6 +2750,9 @@ async def admin_booth_detail(request: Request, event_id: int, room_id: int, boot
             "membership_map": membership_map,
             "translation_languages_dataset": translation_languages_dataset,
             "enabled_translation_language_codes": enabled_translation_language_codes,
+            "widget_key": room.widget_key or "",
+            "booth_widget_url": f"{settings.public_base_url.rstrip('/')}/widget/{event.slug}/{db_booth.room_id}/{db_booth.language_code.lower()}",
+            "widget_script_url": f"{settings.public_base_url.rstrip('/')}/static/js/widget.js",
             **admin_flags,
         },
     )

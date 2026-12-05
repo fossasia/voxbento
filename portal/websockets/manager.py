@@ -16,7 +16,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 
 import portal.webhooks.worker as _wh_worker
-from portal.auth import WSAuthError, can_perform_role
+from portal.auth import EmbedTokenExpiredError, WSAuthError, can_perform_role
 from portal.booth_identity import booth_id_to_mediamtx_path, parse_booth_id
 from portal.booth_publish import (
     TICKET_TTL_SECS,
@@ -691,10 +691,11 @@ class TTSConnectionManager:
                 if ws not in self._rooms.get(key, set()):
                     return
                 await ws.send_bytes(frame)
-            except WSAuthError:
+            except WSAuthError as exc:
                 self.remove(ws, room_id, language_code, booth_id)
+                close_code = 4001 if isinstance(exc, EmbedTokenExpiredError) else WS_CLOSE_REVOKED
                 try:
-                    await asyncio.wait_for(ws.close(code=WS_CLOSE_REVOKED), timeout=2.0)
+                    await asyncio.wait_for(ws.close(code=close_code), timeout=2.0)
                 except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
                     pass
             except SQLAlchemyError:

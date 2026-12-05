@@ -227,10 +227,11 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
     is_anonymous = not bool(token)
 
     booth_event: str | None = None
+    booth_room: int | None = None
     try:
         from portal.booth_identity import parse_booth_id
 
-        booth_event, _, _ = parse_booth_id(booth_id)
+        booth_event, booth_room, _ = parse_booth_id(booth_id)
     except ValueError:
         if "/" in booth_id:
             booth_event = booth_id.split("/")[0]
@@ -245,7 +246,10 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
                 if await resolve_session_user(payload) is None:
                     reject_code = 4001
             elif is_listener_token(payload):
+                token_room = payload.get("room_id")
                 if not payload.get("event_slug") or booth_event != payload["event_slug"]:
+                    reject_code = 4003
+                elif token_room is not None and (booth_room is None or str(token_room) != str(booth_room)):
                     reject_code = 4003
             elif not payload.get("event_slug") or not await resolve_booth_role(payload, booth_id):
                 reject_code = 4003
@@ -342,7 +346,7 @@ async def _authorize_tts(
 
     import jwt
 
-    from portal.auth import WSAuthError, decode_token, get_booth_sessions, resolve_booth_role
+    from portal.auth import EmbedTokenExpiredError, WSAuthError, decode_token, get_booth_sessions, resolve_booth_role
     from portal.booth_identity import parse_booth_id, validate_language_code
     from portal.config import settings
     from portal.database import get_event_by_slug, get_session
@@ -366,8 +370,21 @@ async def _authorize_tts(
     if token:
         try:
             payload = decode_token(token)
-        except jwt.InvalidTokenError:
-            raise WSAuthError("Invalid token.")
+        except jwt.ExpiredSignatureError as exc:
+            try:
+                unverified = jwt.decode(
+                    token,
+                    settings.effective_jwt_secret,
+                    algorithms=["HS256"],
+                    options={"verify_exp": False},
+                )
+            except jwt.InvalidTokenError:
+                unverified = {}
+            if unverified.get("purpose") == "embed":
+                raise EmbedTokenExpiredError("Embed token has expired.") from exc
+            raise WSAuthError("Token has expired.") from exc
+        except jwt.InvalidTokenError as exc:
+            raise WSAuthError("Invalid token.") from exc
 
         if payload.get("user"):
             user = await resolve_session_user(payload)
@@ -380,6 +397,9 @@ async def _authorize_tts(
         if is_listener_token(payload):
             if not token_event or token_event != event_slug:
                 raise WSAuthError("Listener token event_slug does not match.")
+            token_room = payload.get("room_id")
+            if token_room is not None and str(token_room) != str(actual_room):
+                raise WSAuthError("Listener token room_id does not match.")
             return
 
         token_lang = payload.get("language_code", "")
@@ -433,6 +453,9 @@ async def _authorize_tts(
         if is_listener_token(payload):
             if not token_event or token_event != event_slug:
                 raise WSAuthError("Listener token event_slug does not match.")
+            token_room = payload.get("room_id")
+            if token_room is not None and str(token_room) != str(actual_room):
+                raise WSAuthError("Listener token room_id does not match.")
             return
 
         token_lang = payload.get("language_code", "")
@@ -485,9 +508,18 @@ async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_i
         # Accept before closing: a close before accept() becomes an HTTP 403 and
         # browsers only report 1006, so the listener could not tell a refusal
         # (stop) from a dropped connection (reconnect). Nothing is registered or sent.
-        # A throttled join code clears on its own, so it gets 1008 (retry) as on /ws/captions.
+        # Throttled join codes get 1008 (retry), expired embed tokens get 4001, and
+        # other refusals get 4003.
+        from portal.auth import EmbedTokenExpiredError
+
         await websocket.accept()
-        await websocket.close(code=1008 if isinstance(exc.__cause__, JoinCodeThrottled) else 4003)
+        if isinstance(exc.__cause__, JoinCodeThrottled):
+            close_code = 1008
+        elif isinstance(exc, EmbedTokenExpiredError):
+            close_code = 4001
+        else:
+            close_code = 4003
+        await websocket.close(code=close_code)
         return
     except SQLAlchemyError:
         _log.exception("TTS authorization database lookup failed")

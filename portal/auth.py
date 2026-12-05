@@ -162,17 +162,19 @@ def create_listener_token(*, event_slug: str) -> str:
     return jwt.encode(payload, settings.effective_jwt_secret, algorithm="HS256")
 
 
-def create_embed_token(*, event_slug: str) -> str:
+def create_embed_token(*, event_slug: str, room_id: int | None = None) -> str:
     """Create a short-lived JWT for embed iframe access.
 
     Identical claim shape to create_listener_token (kind='listener', event_slug)
     so it passes both the embed route's claim checks and the /ws/captions
     WebSocket auth's booth_id.startswith(event_slug + '-') check.
+    When ``room_id`` is provided, /embed, /ws/captions, and /ws/tts enforce
+    that the target channel belongs to that room.
     Uses a shorter expiry (embed_token_expiry_seconds, default 30 min) because
     the token is visible in the iframe src= attribute in the third party's HTML.
     """
     now = datetime.now(timezone.utc)
-    payload = {
+    payload: dict[str, object] = {
         "sub": str(uuid.uuid4()),
         "kind": LISTENER_TOKEN_KIND,
         "purpose": "embed",
@@ -180,6 +182,8 @@ def create_embed_token(*, event_slug: str) -> str:
         "iat": now,
         "exp": now + timedelta(seconds=settings.embed_token_expiry_seconds),
     }
+    if room_id is not None:
+        payload["room_id"] = room_id
     return jwt.encode(payload, settings.effective_jwt_secret, algorithm="HS256")
 
 
@@ -189,6 +193,12 @@ def decode_token(token: str) -> dict:
 
 class WSAuthError(Exception):
     """Raised when WebSocket authentication fails."""
+
+    pass
+
+
+class EmbedTokenExpiredError(WSAuthError):
+    """Raised when a short-lived embed WebSocket token has expired."""
 
     pass
 
