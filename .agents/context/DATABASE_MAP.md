@@ -45,6 +45,7 @@ users (1)
 | `gemini_api_key` | Text nullable | Fernet-encrypted |
 | `anthropic_api_key` | Text nullable | Fernet-encrypted |
 | `groq_api_key` | Text nullable | Fernet-encrypted |
+| `google_translate_api_key` | Text nullable | Fernet-encrypted |
 | `created_at` | DateTime(tz) | UTC |
 
 Cascade: deletes rooms + booths when event is deleted.
@@ -343,6 +344,7 @@ Tracks which languages the translation worker should generate for a given room o
 | 051 | `051_keep_transcripts_on_booth_delete.py` | `transcript_segments.booth_id` FK becomes `ON DELETE SET NULL`, so removing a booth keeps its transcript (#1364) |
 | 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
 | 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
+| 054 | `054_add_google_translate_api_key.py` | `events.google_translate_api_key` (Fernet-encrypted, #1202) |
 | 054 | `054_add_usage_records.py` | `usage_records` table: hourly usage per event, room, service, provider, model and language (#1166) |
 
 Run migrations: `uv run alembic upgrade head`
