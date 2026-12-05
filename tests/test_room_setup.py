@@ -1096,6 +1096,8 @@ async def test_room_page_uses_the_setup_words_and_offers_only_usable_services(ad
     for words in ("Room audio", "AI settings", "How will VoxBento hear this room?", "Glossary", "Female voice 2"):
         assert words in html
     assert 'delivery-tag--ai_text">AI captions<' in html
+    # The AI settings panel is not held to the narrow room-panel width (#1444).
+    assert 'class="room-panel room-panel--wide rs" id="room-panel-ai"' in html
     for jargon in ("TTS", "Direct Push", "LLM", "Floor Audio", "Floor source", "AI text"):
         assert jargon not in html, jargon
     # Only services the event can use are offered.
