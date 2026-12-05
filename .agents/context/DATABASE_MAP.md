@@ -196,7 +196,7 @@ Limited API v1 transcript exports materialize the matching rows and text at the 
 The snapshot stores its event, room, language, target language, and one-hour expiry.
 Items store the ordered segment ID, text, and creation time. An opaque cursor carries the snapshot ID
 and next position. Later pages read these items, so rows committed after the first page cannot alter
-that export. A snapshot is capped at 10,000 rows and 8 million text characters. Expired snapshots
+that export. A snapshot is capped at 10,000 rows and 8 million text bytes. Expired snapshots
 are removed in batches by a periodic task; event and room deletion cascade to their snapshots.
 The snapshot table indexes its expiry, event ID, and room ID.
 

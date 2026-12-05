@@ -1306,7 +1306,21 @@ async def test_export_rejects_snapshot_over_size_limit(real_db, monkeypatch, row
     real_db.add_all(TranscriptSegment(room_id=room.id, language_code="en", text=value) for value in ("ab", "cd", "ef"))
     await real_db.flush()
     monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_ROWS", row_cap)
-    monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_TEXT_LENGTH", text_cap)
+    monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_TEXT_BYTES", text_cap)
+
+    with pytest.raises(api_v1.HTTPException) as exc_info:
+        await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+    assert exc_info.value.status_code == 413
+
+
+@pytest.mark.anyio
+async def test_export_size_limit_counts_text_after_nul(real_db, monkeypatch):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="NUL snapshot")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    real_db.add(TranscriptSegment(room_id=room.id, language_code="en", text="a\x00bc"))
+    await real_db.flush()
+    monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_TEXT_BYTES", 3)
 
     with pytest.raises(api_v1.HTTPException) as exc_info:
         await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())

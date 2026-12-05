@@ -45,7 +45,7 @@ The tables below list every REST and WebSocket endpoint exposed by the Voxbento 
 
 When `limit` is used, the first transcript export page freezes the matching rows for one hour. Follow `next_cursor` (or the `X-Next-Cursor` header for VTT/SRT) unchanged to read the remaining pages. Rows saved after the first page appear in a new export, not in that snapshot. Time filters supplied on later pages further filter the frozen rows; they cannot add rows outside the original snapshot. Older timestamp/ID cursors remain accepted without snapshot guarantees.
 
-A snapshot supports up to 10,000 matching rows and 8 million characters of transcript text. Larger requests return HTTP 413. Starting too many new limited exports can return HTTP 429; following an existing `next_cursor` does not use this allowance. Expired snapshots are removed in the background.
+A snapshot supports up to 10,000 matching rows and 8 million bytes of transcript text. Larger requests return HTTP 413. Starting too many new limited exports can return HTTP 429; following an existing `next_cursor` does not use this allowance. Expired snapshots are removed in the background.
 
 ### WebSocket Endpoints
 

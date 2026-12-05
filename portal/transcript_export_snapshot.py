@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, func, insert, literal, or_, select
+from sqlalchemy import LargeBinary, and_, cast, delete, func, insert, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -20,12 +20,16 @@ from portal.models import (
 
 SNAPSHOT_LIFETIME = timedelta(hours=1)
 MAX_SNAPSHOT_ROWS = 10_000
-MAX_SNAPSHOT_TEXT_LENGTH = 8_000_000
+MAX_SNAPSHOT_TEXT_BYTES = 8_000_000
 SNAPSHOT_CLEANUP_BATCH = 100
 
 
 class SnapshotTooLargeError(ValueError):
     pass
+
+
+def _text_byte_length(column: ColumnElement[str], *, sqlite: bool) -> ColumnElement[int]:
+    return func.length(cast(column, LargeBinary)) if sqlite else func.octet_length(column)
 
 
 @dataclass(frozen=True)
@@ -83,9 +87,12 @@ async def create_snapshot(
         )
 
     bounded = matching.limit(MAX_SNAPSHOT_ROWS + 1).subquery()
-    size_query = select(func.count(), func.coalesce(func.sum(func.length(bounded.c.text)), 0)).select_from(bounded)
+    sqlite = db.get_bind().dialect.name == "sqlite"
+    size_query = select(
+        func.count(), func.coalesce(func.sum(_text_byte_length(bounded.c.text, sqlite=sqlite)), 0)
+    ).select_from(bounded)
     row_count, text_length = (await db.execute(size_query)).one()
-    if row_count > MAX_SNAPSHOT_ROWS or text_length > MAX_SNAPSHOT_TEXT_LENGTH:
+    if row_count > MAX_SNAPSHOT_ROWS or text_length > MAX_SNAPSHOT_TEXT_BYTES:
         raise SnapshotTooLargeError("Transcript export snapshot exceeds the supported size")
 
     snapshot_id = uuid4().hex
@@ -115,10 +122,10 @@ async def create_snapshot(
         )
     )
     inserted_size = select(
-        func.count(), func.coalesce(func.sum(func.length(TranscriptExportSnapshotItem.text)), 0)
+        func.count(), func.coalesce(func.sum(_text_byte_length(TranscriptExportSnapshotItem.text, sqlite=sqlite)), 0)
     ).where(TranscriptExportSnapshotItem.snapshot_id == snapshot_id)
     row_count, text_length = (await db.execute(inserted_size)).one()
-    if row_count > MAX_SNAPSHOT_ROWS or text_length > MAX_SNAPSHOT_TEXT_LENGTH:
+    if row_count > MAX_SNAPSHOT_ROWS or text_length > MAX_SNAPSHOT_TEXT_BYTES:
         raise SnapshotTooLargeError("Transcript export snapshot exceeds the supported size")
     return snapshot_id
 
