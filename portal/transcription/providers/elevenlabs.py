@@ -25,10 +25,9 @@ logger = logging.getLogger(__name__)
 
 # Allow delayed finals after audio EOF without retaining a session indefinitely.
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 3.0
-
 REALTIME_URL = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
-# The realtime API answers invalid_request instead of session_started past 100 keyterms or
-# 1,000 characters in total (counted per code point).
+
+
 MAX_KEYTERMS = 100
 MAX_KEYTERM_CHARS = 1000
 # Keyterms travel in the URL, and a request line over about 8 KB is refused with HTTP 400.
@@ -49,14 +48,24 @@ def fit_keyterms(terms: Sequence[str]) -> list[str]:
     return fit_speech_terms(terms, max_terms=MAX_KEYTERMS, budget=MAX_KEYTERM_CHARS, cost=keyterm_cost)
 
 
-def build_realtime_url(model: str, language_code: str, keyterms: Sequence[str] = ()) -> str:
-    params = [
-        ("model_id", model),
-        ("language_code", language_code),
-        ("audio_format", "pcm_16000"),
-        ("commit_strategy", "vad"),
-    ]
+def build_realtime_url(
+    model: str,
+    language_code: str | None,
+    keyterms: Sequence[str] = (),
+) -> str:
+    params: list[tuple[str, str]] = [("model_id", model)]
+
+    if language_code and language_code != "floor":
+        params.append(("language_code", language_code))
+
+    params.extend(
+        [
+            ("audio_format", "pcm_16000"),
+            ("commit_strategy", "vad"),
+        ]
+    )
     params.extend(("keyterms", term) for term in keyterms)
+
     return f"{REALTIME_URL}?{urlencode(params)}"
 
 
@@ -130,6 +139,7 @@ class ElevenLabsProvider(TranscriptionProvider):
         keyterms = fit_keyterms(config.keyterms) if config.keyterms else await load_keyterms(room_id)
         if keyterms:
             logger.info("[%s] ElevenLabs listening for %d glossary terms", booth_id, len(keyterms))
+
         url = build_realtime_url(model_variant, language_code, keyterms)
         headers = {"xi-api-key": api_key}
 
