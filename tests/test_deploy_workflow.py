@@ -70,8 +70,9 @@ if [ "$FAIL_STAGE" = "$stage" ]; then exit 42; fi
         executable.chmod(0o755)
     workflow = yaml.safe_load(WORKFLOW.read_text())
     script = workflow["jobs"]["deploy"]["steps"][1]["with"]["script"]
-    assert "cd /home/ubuntu/voxbento" in script
-    script = script.replace("cd /home/ubuntu/voxbento", f"cd {shlex.quote(str(live))}")
+    old_cd = 'cd "${VOXBENTO_DIR:-$HOME/voxbento}"'
+    assert old_cd in script
+    script = script.replace(old_cd, f"cd {shlex.quote(str(live))}")
     env = {
         "HOME": str(tmp_path),
         "PATH": f"{binaries}:{os.environ['PATH']}",
@@ -174,3 +175,18 @@ def test_portal_uses_image_code_and_keeps_persistent_data() -> None:
     assert portal["volumes"] == ["portal-data:/data", "supertonic-cache:/root/.cache"]
     assert portal["env_file"] == [{"path": ".env", "required": False}]
     assert ".env" in (ROOT / ".dockerignore").read_text().splitlines()
+
+
+def test_mediamtx_public_hosts_come_from_env_not_a_hardcoded_ip() -> None:
+    compose = (ROOT / "docker-compose.yml").read_text()
+    assert "MTX_WEBRTCADDITIONALHOSTS" in compose
+    assert "${MEDIAMTX_PUBLIC_HOSTS:-${JVB_ADVERTISE_IPS:-127.0.0.1}}" in compose
+    mediamtx = (ROOT / "mediamtx.yml").read_text()
+    assert "100.56.6.172" not in mediamtx
+
+
+def test_deploy_uses_home_directory_and_prunes_only_this_project() -> None:
+    script = yaml.safe_load(WORKFLOW.read_text())["jobs"]["deploy"]["steps"][1]["with"]["script"]
+    assert "/home/ubuntu" not in script
+    assert 'cd "${VOXBENTO_DIR:-$HOME/voxbento}"' in script
+    assert "docker image prune -f --filter label=com.docker.compose.project=voxbento" in script

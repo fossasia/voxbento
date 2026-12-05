@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 from websockets.exceptions import InvalidStatus
 
+from portal.transcription.aggregator import CaptionAggregator, RunningTranscript
 from portal.transcription.providers.base import (
     BoothTranscriptionState,
     ProviderConfig,
@@ -116,8 +117,6 @@ class ElevenLabsProvider(TranscriptionProvider):
     ) -> None:
         import websockets
 
-        from portal.transcription.aggregator import CaptionAggregator
-
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
         api_key = config.get_key()
         if not api_key:
@@ -143,6 +142,8 @@ class ElevenLabsProvider(TranscriptionProvider):
 
                 async with websockets.connect(url, additional_headers=headers) as ws:
                     consecutive_errors = 0
+                    # Partial transcripts are the whole segment so far (see RunningTranscript).
+                    running = RunningTranscript(aggregator, booth_id)
 
                     # Wait for session initialization before sending audio
                     init_msg = await ws.recv()
@@ -193,15 +194,9 @@ class ElevenLabsProvider(TranscriptionProvider):
                                     message_type == "committed_transcript"
                                     or message_type == "committed_transcript_with_timestamps"
                                 ):
-                                    text = data.get("text", "").strip()
-                                    if text:
-                                        await aggregator.handle_final(booth_id, text)
-                                    else:
-                                        await aggregator.handle_clear(booth_id)
+                                    await running.final(data.get("text", ""))
                                 elif message_type == "partial_transcript":
-                                    text = data.get("text", "").strip()
-                                    if text:
-                                        await aggregator.handle_partial(booth_id, text)
+                                    await running.interim(data.get("text", ""))
                                 elif message_type and "error" in message_type:
                                     logger.error(f"[{booth_id}] ElevenLabs Realtime Error: {data}")
                         except Exception as e:
