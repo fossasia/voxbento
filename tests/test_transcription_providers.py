@@ -936,6 +936,18 @@ async def test_unspaced_text_that_grows_onto_a_number_after_the_cut_is_kept(monk
 
 
 @pytest.mark.anyio
+async def test_punctuation_a_final_adds_to_the_cut_token_is_not_a_caption_of_its_own(monkeypatch):
+    """The cut caption is already out, so a full stop the final puts on its last token would go out alone."""
+    steps = [("今日は", 0.0, False), ("今日は良い天気ですね", 16.0, False), ("今日は良い天気ですね。", 17.0, True)]
+    assert await _running_finals(monkeypatch, steps) == ["今日は良い天気ですね"]
+    words = " ".join(f"w{i}" for i in range(50))
+    assert await _running_finals(monkeypatch, [(words, 0.0, False), (words + ".", 1.0, True)]) == [words]
+    # Thai vowel and tone marks are not punctuation: what grew onto the cut token is still text.
+    steps = [("ส", 0.0, False), ("สว", 16.0, False), ("สวัสดี", 17.0, True)]
+    assert await _running_finals(monkeypatch, steps) == ["สว", "ัสดี"]
+
+
+@pytest.mark.anyio
 async def test_a_word_that_grows_after_the_cut_is_not_split(monkeypatch):
     """In a spaced language the published word is kept whole, as before: no "d" caption from "Goo" to "Good"."""
     steps = [("Goo", 0.0, False), ("Goo", 16.0, False), ("Good morning", 17.0, False), ("Good morning.", 18.0, True)]

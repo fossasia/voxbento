@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
@@ -77,7 +78,10 @@ class RunningTranscript:
         # Without spaces the cut can fall inside one token, so what grew onto it is new text.
         sent, now = self.published[-1], words[len(self.published) - 1]
         if len(now) > len(sent) and now.startswith(sent) and _UNSPACED.search(now):
-            return [now[len(sent) :], *new]
+            grown = now[len(sent) :]
+            # Punctuation alone, like the "。" a final adds, would be a caption of its own.
+            if not all(unicodedata.category(char).startswith("P") for char in grown):
+                return [grown, *new]
         return new
 
     async def interim(self, transcript: str) -> None:
