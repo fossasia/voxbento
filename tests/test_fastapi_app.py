@@ -62,12 +62,13 @@ def setup_db(monkeypatch):
     anyio.run(dispose)
 
 
-def test_snapshot_cleanup_retries_database_errors():
+@pytest.mark.parametrize("error", [SQLAlchemyError("database busy"), ConnectionRefusedError("database offline")])
+def test_snapshot_cleanup_retries_database_errors(error):
     with (
         patch("fastapi_app.asyncio.sleep", new=AsyncMock(side_effect=[None, None, asyncio.CancelledError])),
         patch(
             "fastapi_app.cleanup_expired_snapshots",
-            new=AsyncMock(side_effect=[SQLAlchemyError("database busy"), None]),
+            new=AsyncMock(side_effect=[error, None]),
         ) as cleanup,
         patch("fastapi_app.logging.exception") as log_error,
     ):
@@ -85,6 +86,19 @@ def test_snapshot_cleanup_propagates_programming_errors():
     ):
         with pytest.raises(ValueError, match="invalid state"):
             asyncio.run(fastapi_app._snapshot_cleanup_loop())
+
+
+def test_snapshot_cleanup_logs_programming_failure(caplog):
+    async def run():
+        with patch("fastapi_app.cleanup_expired_snapshots", new=AsyncMock(side_effect=ValueError("invalid state"))):
+            task = asyncio.create_task(fastapi_app._snapshot_cleanup_loop(interval_seconds=0), name="snapshot-cleanup")
+            fastapi_app.track_task(task)
+            await asyncio.wait([task])
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert "Background task snapshot-cleanup failed" in caplog.text
+    assert "ValueError: invalid state" in caplog.text
 
 
 def _interpreter_cookie(event_slug: str = "test-event", language_code: str = "en") -> dict:

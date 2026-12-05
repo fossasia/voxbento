@@ -50,6 +50,7 @@ from portal.routers.translation_models import router as translation_models_route
 from portal.routers.webhooks import router as webhooks_router
 from portal.routers.youtube import router as youtube_router
 from portal.security_headers import SecurityHeadersMiddleware, apply_security_headers, forwarded_https
+from portal.tasks import track_task
 from portal.transcript_export_snapshot import cleanup_expired_snapshots
 from portal.websockets.handlers import router as ws_router
 from portal.workspace_routing import WorkspaceRoutingMiddleware
@@ -80,7 +81,7 @@ async def _snapshot_cleanup_loop(interval_seconds: float = 60.0) -> None:
         try:
             async with get_session() as db:
                 await cleanup_expired_snapshots(db)
-        except SQLAlchemyError:
+        except (SQLAlchemyError, OSError):
             logging.exception("Transcript export snapshot cleanup failed")
 
 
@@ -123,7 +124,8 @@ async def lifespan(app: FastAPI):
     webhook_task = asyncio.create_task(_webhook_worker_mod.webhook_worker_loop())
     notification_task = asyncio.create_task(_notifications_mod.notification_worker_loop())
     rate_limit_cleanup_task = asyncio.create_task(_rate_limit_cleanup_loop())
-    snapshot_cleanup_task = asyncio.create_task(_snapshot_cleanup_loop())
+    snapshot_cleanup_task = asyncio.create_task(_snapshot_cleanup_loop(), name="transcript-snapshot-cleanup")
+    track_task(snapshot_cleanup_task)
     ingest_task = asyncio.create_task(program_ingest.reconcile_loop()) if settings.program_ingest_enabled else None
     meeting_task = asyncio.create_task(meeting_source.reconcile_loop())
     attendance_task = asyncio.create_task(booths.attendance.run())
