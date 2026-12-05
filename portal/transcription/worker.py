@@ -115,14 +115,18 @@ class TranscriptionWorkerSession:
                 logger.error(f"[{self.booth_id}][{self.session_id}] Task ended with exception: {e}")
 
     def _count_audio(self, seconds: float) -> None:
-        # The provider and model that actually run: an unknown name falls back to local Whisper,
-        # and OpenAI streams a retired realtime model with its replacement.
+        # The provider and model that actually run: an unknown name falls back to local Whisper, OpenAI
+        # streams a retired realtime model with its replacement, ElevenLabs only streams its realtime
+        # model, and NVIDIA runs the function set for the server, not the booth's model setting.
         provider = self.provider_name if self.provider_name in PROVIDERS else "local"
-        model = (
-            RETIRED_OPENAI_REALTIME_MODELS.get(self.model_size, self.model_size)
-            if provider == "openai"
-            else self.model_size
-        )
+        if provider == "openai":
+            model = RETIRED_OPENAI_REALTIME_MODELS.get(self.model_size, self.model_size)
+        elif provider == "elevenlabs":
+            model = "scribe_v2_realtime"
+        elif provider == "nvidia":
+            model = settings.nvidia_function_id or ""
+        else:
+            model = self.model_size
         usage.record(
             usage.TRANSCRIPTION,
             seconds,

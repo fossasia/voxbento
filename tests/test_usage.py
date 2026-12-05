@@ -679,20 +679,26 @@ def test_an_unknown_provider_is_counted_as_the_local_whisper_that_runs(meter):
 
 
 @pytest.mark.parametrize(
-    ("saved_model", "streamed"),
+    ("provider", "saved_model", "streamed"),
     [
-        ("gpt-4o-realtime-preview", "gpt-live-transcribe"),
-        ("gpt-live-transcribe", "gpt-live-transcribe"),
-        ("whisper-1", "whisper-1"),
+        ("openai", "gpt-4o-realtime-preview", "gpt-live-transcribe"),
+        ("openai", "gpt-live-transcribe", "gpt-live-transcribe"),
+        ("openai", "whisper-1", "whisper-1"),
+        ("elevenlabs", "scribe_v2", "scribe_v2_realtime"),
+        ("elevenlabs", "scribe_v2_realtime", "scribe_v2_realtime"),
+        ("nvidia", "parakeet-ctc", "fn-parakeet"),
+        ("nvidia", "parakeet-rnnt", "fn-parakeet"),
     ],
 )
-def test_openai_audio_is_counted_under_the_model_that_streams_it(meter, saved_model, streamed):
-    """A booth may still have a retired realtime model saved; OpenAI is sent its replacement."""
+def test_audio_is_counted_under_the_model_that_streams_it(meter, monkeypatch, provider, saved_model, streamed):
+    """A booth's saved model is not always what streams: a retired OpenAI model is replaced, ElevenLabs
+    only streams its realtime model, and NVIDIA runs the server's function whatever the booth has saved."""
+    monkeypatch.setattr(transcription_worker.settings, "nvidia_function_id", "fn-parakeet")
     session = transcription_worker.TranscriptionWorkerSession(
-        "conf", "en", "conf-4-en", AsyncMock(), "openai", saved_model, ProviderConfig(api_key=None), room_id=4
+        "conf", "en", "conf-4-en", AsyncMock(), provider, saved_model, ProviderConfig(api_key=None), room_id=4
     )
     session._count_audio(3.0)
-    assert counts(meter) == {("transcription", "openai", streamed, "en", 4): 3.0}
+    assert counts(meter) == {("transcription", provider, streamed, "en", 4): 3.0}
 
 
 # ── Translation ───────────────────────────────────────────────────────────────
