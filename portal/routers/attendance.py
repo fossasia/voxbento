@@ -22,6 +22,9 @@ from portal.attendance import (
     rows_for_event,
     summarize,
 )
+from portal.attendance import (
+    csv_text as _csv_text,
+)
 from portal.auth import get_access_flags, require_event_owner
 from portal.database import get_session, list_booths_for_event, list_rooms_for_event
 from portal.globals import booths
@@ -31,13 +34,6 @@ from portal.routers.admin import templates
 
 router = APIRouter()
 templates.env.filters["duration"] = format_duration
-
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-
-
-def _csv_text(value: str) -> str:
-    """Prefix a leading formula character so spreadsheets treat the cell as text."""
-    return "'" + value if value.lstrip().startswith(_CSV_FORMULA_PREFIXES) else value
 
 
 @dataclass

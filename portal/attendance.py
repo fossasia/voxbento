@@ -462,3 +462,11 @@ def format_duration(seconds: int | float) -> str:
     if minutes < 60:
         return f"{minutes}m"
     return f"{minutes // 60}h {minutes % 60:02d}m"
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_text(value: str) -> str:
+    """Prefix a leading formula character so spreadsheets treat the cell as text."""
+    return "'" + value if value.lstrip().startswith(_CSV_FORMULA_PREFIXES) else value
