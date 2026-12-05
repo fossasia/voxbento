@@ -475,7 +475,11 @@ class TestOAuthMultiOrganizer:
             session.expunge_all()
             await session.commit()
 
+        from portal.auth import create_user_token
+
+        owner_token = create_user_token(user_id=setup_oauth_clients["user"].id, email="test@example.com")
         async with _client() as c:
+            c.cookies.set("user_token", owner_token)
             # 1. Unambiguous by-eventyay URL for eventyay_room_id="10" (which is Room B)
             res1 = await c.get(f"/workspace/events/by-slug/{event.slug}/rooms/by-eventyay/10")
             assert res1.status_code == 303
@@ -490,6 +494,34 @@ class TestOAuthMultiOrganizer:
             res3 = await c.get(f"/workspace/events/by-slug/{event.slug}/rooms/10?by=id")
             assert res3.status_code == 303
             assert f"/workspace/events/{event.id}/rooms/10/" in res3.headers["location"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("who", ["signed_out", "unrelated_user"])
+    async def test_room_by_slug_redirect_hides_events_from_outsiders(self, setup_oauth_clients, who):
+        """Outsiders get the same 403 for a real and a made-up event, and never see an event or room id."""
+        from portal.auth import create_user_token
+        from portal.database import get_session
+        from portal.models import Room
+
+        event = setup_oauth_clients["event"]
+        async with get_session() as session:
+            session.add(Room(id=10, event_id=event.id, display_name="Room A", eventyay_room_id="20"))
+            await session.commit()
+
+        async with _client() as c:
+            if who == "unrelated_user":
+                stranger = setup_oauth_clients["unrelated_user"]
+                c.cookies.set("user_token", create_user_token(user_id=stranger.id, email="unrelated@example.com"))
+            for path in (
+                f"/workspace/events/by-slug/{event.slug}/rooms/10",
+                f"/admin/events/by-slug/{event.slug}/rooms/by-eventyay/20",
+                f"/workspace/events/by-slug/{event.display_name}/rooms/10",
+                "/workspace/events/by-slug/no-such-event/rooms/10",
+            ):
+                res = await c.get(path)
+                assert res.status_code == 403, path
+                assert "location" not in res.headers
+                assert res.json()["detail"] in ("Sign-in required.", "You don't have access to this event.")
 
 
 # ── Clicking Allow gives no role; the token exchange does (fix for #740) ──
