@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from portal import youtube_captions
+from portal import usage, youtube_captions
 from portal.config import settings
 from portal.database import get_session
 from portal.models import DBBooth, Event, Room, TranscriptTranslation
@@ -14,6 +14,7 @@ from portal.transcription.timing import segment_timing, timing_metadata
 from portal.translations.constants import OPENAI_COMPATIBLE_ENDPOINTS, TranslationProviderEnum
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine
 from portal.translations.keys import get_translation_api_key
+from portal.translations.model_languages import unsupported_languages
 from portal.translations.providers import local as local_provider
 from portal.translations.providers.anthropic import AnthropicProvider
 from portal.translations.providers.base import ProviderEngine
@@ -266,6 +267,24 @@ async def _broadcast_source_language(
         # language code needs it offered under that code too.
         timing = segment_timing.get()
         youtube_captions.offer(room_id, language_code, text, timing.source_received_at_ms if timing else None)
+
+
+def _count_translation(
+    event_id: int, room_id: int, provider: str, model: str, language_codes: Sequence[str], text: str
+) -> None:
+    """Characters the engine was asked to translate, once per target language (#1166)."""
+    if provider not in ENGINES:
+        return  # nothing was called
+    for code in language_codes:
+        usage.record(
+            usage.TRANSLATION,
+            len(text),
+            event_id=event_id,
+            room_id=room_id,
+            provider=provider,
+            model=model,
+            language_code=code,
+        )
 
 
 class TranslationWorker:
@@ -618,6 +637,7 @@ class TranslationWorker:
                         source_lang_name,
                         room,
                         vocabulary_entries,
+                        event_id=event.id,
                     )
 
             if nobody_listens:
@@ -869,6 +889,19 @@ class TranslationWorker:
                         if not call.done():
                             call.cancel()
                             job.keep_slot_until(call)
+                    # Timed out, every target the model can translate was sent. Otherwise a target
+                    # whose cell is None failed.
+                    if rows is None:
+                        skipped = set(
+                            unsupported_languages(resolved.provider, resolved.model, [t.code for t in targets])
+                        )
+                        cells = [None if target.code in skipped else "" for target in targets]
+                    else:
+                        cells = rows[0] if rows else []
+                    sent = [target.code for target, cell in zip(targets, cells) if cell is not None]
+                    _count_translation(
+                        resolved.event.id, resolved.room.id, resolved.provider, resolved.model, sent, text
+                    )
             if timeout is None:
                 await asyncio.gather(*(notify_target(target, downloading=True) for target in targets))
                 return
@@ -958,8 +991,13 @@ class TranslationWorker:
         source_lang_name: str,
         room: Room,
         vocabulary_entries: list,
+        *,
+        event_id: int,
     ) -> str | None:
-        """Run the engine call within the job's slot and its timeout; None when it timed out."""
+        """Run the engine call within the job's slot and its timeout, and count what the engine was given.
+
+        None when it timed out or failed.
+        """
         call = asyncio.ensure_future(
             self._call_llm(
                 provider,
@@ -976,9 +1014,11 @@ class TranslationWorker:
             )
         )
         try:
-            return await asyncio.wait_for(asyncio.shield(call), timeout=timeout_val)
+            translated = await asyncio.wait_for(asyncio.shield(call), timeout=timeout_val)
         except asyncio.TimeoutError:
             logger.error(f"[{booth_id_str}] Translation LLM timed out after {timeout_val}s for {lang_code}.")
+            # The engine already had the text, so a hosted provider bills it.
+            _count_translation(event_id, room.id, provider, model, [lang_code], text)
             return None
         finally:
             if not call.done():
@@ -986,6 +1026,10 @@ class TranslationWorker:
                 # thread that cannot be stopped, and the next call must not start beside it.
                 call.cancel()
                 job.keep_slot_until(call)
+        # None is a failed call (an error, no key, a model no longer offered). Empty text still ran.
+        if translated is not None:
+            _count_translation(event_id, room.id, provider, model, [lang_code], text)
+        return translated
 
     async def _drop_while_downloading(
         self, room_id: int, lang_code: str, booth_id_str: str, model: str, uuid_segment_id: str, seq: int, text: str
