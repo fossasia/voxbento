@@ -315,15 +315,26 @@ class OneTokenPerCharacter:
         return SimpleNamespace(ids=list(range(len(text))))
 
 
+def segment(text: str, compression_ratio: float = 1.2, avg_logprob: float = -0.3, no_speech_prob: float = 0.01):
+    return SimpleNamespace(
+        text=text,
+        words=None,
+        compression_ratio=compression_ratio,
+        avg_logprob=avg_logprob,
+        no_speech_prob=no_speech_prob,
+    )
+
+
 class FakeModel:
-    def __init__(self, max_length: int = 448):
+    def __init__(self, max_length: int = 448, results: list[list] | None = None):
         self.calls: list[dict] = []
         self.max_length = max_length
         self.hf_tokenizer = OneTokenPerCharacter()
+        self.results = results or []
 
     def transcribe(self, audio, **kwargs):
         self.calls.append(kwargs)
-        return [], None
+        return iter(self.results.pop(0) if self.results else []), None
 
 
 @pytest.fixture(autouse=True)
@@ -389,6 +400,50 @@ def test_without_terms_whisper_is_called_exactly_as_before(monkeypatch):
         "condition_on_previous_text": False,
         "initial_prompt": None,
     }
+
+
+def test_the_glossary_gets_one_pass_without_temperature_fallback(monkeypatch):
+    model = FakeModel(results=[[segment("Welcome to MediaMTX")]])
+    monkeypatch.setattr("portal.transcription.providers.local.get_model", lambda _size: model)
+
+    text = LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, ("MediaMTX",))
+
+    assert text == "Welcome to MediaMTX"
+    assert len(model.calls) == 1
+    assert model.calls[0]["temperature"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        segment("流媒体服务器1, 流媒体服务器1, 流媒体服务器1, 流媒体服务器1", compression_ratio=3.1),
+        segment("Media MTX words", avg_logprob=-1.4),
+    ],
+    ids=["looping on the terms", "low confidence"],
+)
+def test_a_chunk_whisper_rejects_with_the_glossary_is_transcribed_without_it(monkeypatch, caplog, rejected):
+    # A long non-Latin glossary can make Whisper repeat the hotwords. Its temperature fallback then
+    # retried the loop, stalling one chunk for 20 s or more (#1164); now the chunk is redone without terms.
+    model = FakeModel(results=[[segment("Welcome to"), rejected], [segment("Welcome to the streaming server")]])
+    monkeypatch.setattr("portal.transcription.providers.local.get_model", lambda _size: model)
+
+    with caplog.at_level("INFO", logger="portal.transcription.providers.local"):
+        text = LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, ("流媒体服务器1",))
+
+    assert text == "Welcome to the streaming server"
+    with_terms, without_terms = model.calls
+    assert with_terms["hotwords"] == "流媒体服务器1"
+    assert without_terms == run_inference(monkeypatch)  # exactly the call made with the glossary off
+    assert "transcribing it without them" in caplog.text
+
+
+def test_silence_with_the_glossary_is_not_transcribed_again(monkeypatch):
+    model = FakeModel(results=[[segment("", avg_logprob=-1.5, no_speech_prob=0.9)]])
+    monkeypatch.setattr("portal.transcription.providers.local.get_model", lambda _size: model)
+
+    LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, ("MediaMTX",))
+
+    assert len(model.calls) == 1
 
 
 @pytest.mark.anyio

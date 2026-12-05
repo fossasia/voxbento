@@ -126,6 +126,20 @@ def _hotwords(model_size: str, terms: tuple[str, ...]) -> str:
     return ", ".join(kept)
 
 
+COMPRESSION_RATIO_THRESHOLD = 2.4
+LOG_PROB_THRESHOLD = -1.0
+NO_SPEECH_THRESHOLD = 0.6
+
+
+def _needs_fallback(segment) -> bool:
+    """Whether faster-whisper would retry this segment at a higher temperature: its text repeats
+    itself (a loop) or has low confidence, unless it is silence (``generate_with_fallback``)."""
+    low_confidence = segment.avg_logprob < LOG_PROB_THRESHOLD
+    if low_confidence and segment.no_speech_prob > NO_SPEECH_THRESHOLD:
+        return False
+    return low_confidence or segment.compression_ratio > COMPRESSION_RATIO_THRESHOLD
+
+
 class LocalProvider(TranscriptionProvider):
     async def process_chunk(
         self,
@@ -176,24 +190,32 @@ class LocalProvider(TranscriptionProvider):
         overlap_seconds: float = 1.0,
     ) -> str:
         model = get_model(model_size)
-        options = {}
+        options = {
+            "beam_size": 5,
+            "vad_filter": True,
+            "language": language_code if language_code else None,
+            "word_timestamps": True,
+            "compression_ratio_threshold": COMPRESSION_RATIO_THRESHOLD,
+            "no_speech_threshold": NO_SPEECH_THRESHOLD,
+            "log_prob_threshold": LOG_PROB_THRESHOLD,
+            "condition_on_previous_text": False,
+            "initial_prompt": prompt,
+        }
+        segments = None
         hotwords = _hotwords(model_size, tuple(terms)) if terms else ""
         if hotwords:
-            # Biases decoding towards the event glossary's spellings (#1164); without terms the call is unchanged.
-            options["hotwords"] = hotwords
-        segments, _ = model.transcribe(
-            audio_data,
-            beam_size=5,
-            vad_filter=True,
-            language=language_code if language_code else None,
-            word_timestamps=True,
-            compression_ratio_threshold=2.4,
-            no_speech_threshold=0.6,
-            log_prob_threshold=-1.0,
-            condition_on_previous_text=False,
-            initial_prompt=prompt,
-            **options,
-        )
+            # Biases decoding towards the event glossary's spellings (#1164). Whisper can loop on the
+            # hotwords instead (a long non-Latin glossary repeats "流媒体服务器1, ..."), and its
+            # temperature fallback then retries the loop up to five more times, stalling the chunk
+            # for 20 s or more. So the glossary gets one pass at temperature 0, and a chunk Whisper
+            # rejects is transcribed again without it, as if the glossary were off.
+            segments = list(model.transcribe(audio_data, hotwords=hotwords, temperature=0.0, **options)[0])
+            if any(_needs_fallback(segment) for segment in segments):
+                logger.info("Whisper rejected the chunk with the glossary terms; transcribing it without them")
+                segments = None
+        if segments is None:
+            # Without terms the call is unchanged.
+            segments, _ = model.transcribe(audio_data, **options)
 
         valid_words = []
         for segment in segments:
