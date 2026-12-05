@@ -7,9 +7,9 @@ import { micIsActive, watchMicTracks } from '../portal/static/js/mic-activity.js
 import { createCoughKey, isCoughShortcut, isTypingTarget, micTrackEnabled } from '../portal/static/js/cough-key.js'
 
 const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', import.meta.url), 'utf8')
-  .replace(/^import .* from '\.\/booth-reconnect.js'\n/, '')
-  .replace(/^import .* from '\.\/mic-activity.js'\n/, '')
-  .replace(/^import .* from '\.\/cough-key.js'\n/m, '')
+  .replace(/^import .* from '\.\/booth-reconnect.js'\r?\n/, '')
+  .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
+  .replace(/^import .* from '\.\/cough-key.js'\r?\n/m, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
 const coughKeyModule = { createCoughKey, isCoughShortcut, isTypingTarget, micTrackEnabled }
