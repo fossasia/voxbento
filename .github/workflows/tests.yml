@@ -296,6 +296,7 @@ jobs:
           node --check portal/static/js/program-sender.js
           node --check portal/static/js/program-sender-source.js
           node --check portal/static/js/youtube-connect.js
+          node --check portal/static/js/youtube-source.js
           node --check portal/static/js/translation-fit.js
           node --check portal/static/js/modal-dialog.js
           node --check portal/static/js/developer.js
@@ -311,6 +312,7 @@ jobs:
           node --test tests/test_demo_modal.js
           node tests/test_listener_event.js
           node tests/test_whep_listener.js
+          node tests/test_mission_control_monitor.js
           node --test tests/test_whep_lifecycle.js
           node tests/test_subtitle_overlay.js
           node --test tests/test_overlay_connection.js
@@ -326,6 +328,7 @@ jobs:
           node tests/test_translation_fit.mjs
           node tests/test_program_sender_source.mjs
           node tests/test_youtube_connect.mjs
+          node tests/test_youtube_source.mjs
           node tests/test_live_demo_core.mjs
           node --test tests/test_modal_dialogs.mjs
           node --test tests/test_agent_attribution.mjs

@@ -14,6 +14,7 @@ os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi.websockets import WebSocketDisconnect
 
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
@@ -352,7 +353,7 @@ def test_interpreter_monitors_room_floor(source, mode, label):
     assert res.status_code == 200
     assert f"<option value='floor' selected>Room floor audio ({label})</option>" in res.text
     if mode == "whip":
-        assert "/conference/1/floor/whep'" in res.text
+        assert "/conference/1/floor/whep?monitor=1'" in res.text
     else:
         assert "/conference/1/floor/?muted=false'" in res.text
 
@@ -2104,6 +2105,16 @@ def test_interpreter_booth_by_identity_whip_whep_urls():
     assert "fossasia/1/fr/whep" in content
 
 
+def test_interpreter_booth_players_are_marked_as_staff_monitoring():
+    """Listening usage leaves out interpreters hearing their booth or the floor (#1166)."""
+    res = client.get("/interpreter/fossasia/1/fr", cookies=_interpreter_cookie("fossasia", "fr"))
+    assert res.status_code == 200, res.text
+    content = res.content.decode()
+    assert "data-whep-url='http://localhost:8889/fossasia/1/fr/whep?monitor=1'" in content
+    assert "data-url='http://localhost:8889/fossasia/1/floor/whep?monitor=1'" in content
+    assert "/whep'" not in content, "an unmarked player URL"
+
+
 def test_interpreter_booth_by_identity_no_role_returns_403():
     """Registered user without event membership gets 403 on the booth page."""
     # user_token without is_admin and no EventMembership in DB
@@ -3038,10 +3049,27 @@ def test_ws_captions_releases_reservation_on_cancellation(monkeypatch):
 
 def test_ws_tts_rejects_anonymous():
     """Anonymous connection to TTS websocket without auth is rejected."""
-    from fastapi.websockets import WebSocketDisconnect
+    with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+    assert exc_info.value.code == 4003
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+            _expect_refusal(ws)
+
+
+def test_ws_tts_auth_failure_closes_with_4003_not_1006():
+    """Auth failure must accept the handshake before closing with code 4003.
+
+    Verifies that ws_tts calls accept() before close() so that the connection
+    is accepted and closed with application code 4003 rather than failing at
+    the HTTP handshake level. Entering the websocket_connect context before
+    asserting on _expect_refusal(ws) ensures that a pre-accept handshake
+    rejection fails the test on context entry.
+    """
+    with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
             _expect_refusal(ws)
     assert exc_info.value.code == 4003
 
