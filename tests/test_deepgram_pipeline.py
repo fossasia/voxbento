@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from portal.config import settings
 from portal.database import get_session
 from portal.models import AIVocabularyEntry, DBBooth, Event, Room
 from portal.transcription.aggregator import CaptionAggregator
@@ -187,6 +189,46 @@ async def _run(process, broadcast) -> None:
     await stt.DeepgramProvider().run_stream(
         process, "en", "nova-3", stt.ProviderConfig("key"), broadcast, "conf-1-floor"
     )
+
+
+@pytest.mark.anyio
+async def test_streaming_reconnect_discards_interim_but_keeps_settled_words(monkeypatch):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+    aggregator = CaptionAggregator(AsyncMock(), room_id=1)
+    aggregator.partial_timing = AsyncMock(return_value={})
+    aggregator._allocate_floor_sequence = AsyncMock(return_value=(1, None))
+    aggregator.publish_final = AsyncMock()
+    monkeypatch.setattr(stt, "CaptionAggregator", lambda *args, **kwargs: aggregator)
+    monkeypatch.setattr(stt, "load_keyterms", AsyncMock(return_value=[]))
+    monkeypatch.setattr(stt, "RECONNECT_DELAY_SECONDS", 0)
+    process = _FakeProcess()
+    process.stdout.read = AsyncMock(side_effect=lambda _: asyncio.Event().wait())
+
+    # Use a genuinely blocked audio read so the socket failure owns reconnection.
+    async def read(_):
+        await asyncio.Event().wait()
+
+    process.stdout.read = read
+    attempts = 0
+
+    def connect(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _FakeListenSocket(
+                [
+                    _result("Settled words", is_final=True),
+                    _result("Send it to Paris"),
+                ],
+                dropped=True,
+            )
+        process.returncode = 0
+        raise OSError("connection ended")
+
+    monkeypatch.setattr(stt.websockets, "connect", connect)
+    await asyncio.wait_for(_run(process, aggregator.broadcast_callback), 1)
+    assert [call.args[1] for call in aggregator.publish_final.await_args_list] == ["Settled words"]
+    assert aggregator.broadcast_callback.await_args.args[1]["status"] == "clear"
 
 
 @pytest.mark.anyio

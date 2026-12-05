@@ -5,10 +5,23 @@ import logging
 import re
 import threading
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 import numpy as np
+from onnxruntime.capi.onnxruntime_pybind11_state import (
+    EngineError,
+    EPFail,
+    Fail,
+    InvalidArgument,
+    InvalidGraph,
+    InvalidProtobuf,
+    NoSuchFile,
+    NotImplemented,
+    RuntimeException,
+)
 
+from portal.config import settings
 from portal.tts.constants import (
     SUPERTONIC_DEFAULT_VOICE,
     SUPERTONIC_PRESET_VOICES,
@@ -16,6 +29,7 @@ from portal.tts.constants import (
     SUPERTONIC_VOICE_BY_LANG,
 )
 from portal.tts.providers.base import AudioCallback, TTSProvider
+from portal.tts.text_stream import spoken_phrases
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +113,6 @@ class SupertonicTTSProvider(TTSProvider):
                 if cls._tts is None:
                     from supertonic import TTS
 
-                    from portal.config import settings
-
                     threads = settings.supertonic_intra_op_threads or None
                     logger.info("[TTS] Initialising Supertonic engine (first use; may download model)...")
                     cls._tts = TTS(auto_download=True, intra_op_num_threads=threads)
@@ -127,6 +139,37 @@ class SupertonicTTSProvider(TTSProvider):
         on_audio: AudioCallback,
     ) -> None:
         resolved_voice = self._resolve_voice(voice, language_code)
+
+        if settings.streaming_interpretation_enabled:
+            async with aclosing(spoken_phrases(text_chunks)) as phrases:
+                async for phrase in phrases:
+                    try:
+                        audio = await asyncio.to_thread(
+                            self._synthesize_sync, phrase.strip(), language_code, resolved_voice
+                        )
+                    except (
+                        ArithmeticError,
+                        AssertionError,
+                        ImportError,
+                        LookupError,
+                        TypeError,
+                        EPFail,
+                        EngineError,
+                        Fail,
+                        InvalidArgument,
+                        InvalidGraph,
+                        InvalidProtobuf,
+                        NoSuchFile,
+                        NotImplemented,
+                        RuntimeException,
+                    ) as exc:
+                        # Normalize engine/model failures only. Iterator, callback
+                        # and cancellation errors retain their original semantics.
+                        raise RuntimeError("Supertonic phrase synthesis failed") from exc
+                    if not audio:
+                        raise RuntimeError("Supertonic returned no speech for a phrase")
+                    await on_audio(audio)
+            return
 
         async def synth_and_broadcast(sentence: str) -> None:
             if not sentence:
@@ -161,8 +204,6 @@ class SupertonicTTSProvider(TTSProvider):
 
         primary_lang = language_code.split("-")[0].lower()
         lang_tag = primary_lang if primary_lang in SUPERTONIC_SUPPORTED_LANGS else "na"
-
-        from portal.config import settings
 
         # ONNX session and the shared style cache are not thread-safe; serialise
         # cache population and inference under one lock.

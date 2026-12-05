@@ -119,139 +119,154 @@ class ElevenLabsProvider(TranscriptionProvider):
         from portal.transcription.aggregator import CaptionAggregator
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
-        api_key = config.get_key()
-        if not api_key:
-            logger.error("ElevenLabs API key missing")
-            return
+        try:
+            api_key = config.get_key()
+            if not api_key:
+                logger.error("ElevenLabs API key missing")
+                return
 
-        # ElevenLabs Realtime WebSocket only accepts scribe_v2_realtime per the API spec.
-        # Normalise any legacy "scribe_v2" value stored in the DB.
-        model_variant = "scribe_v2_realtime"
+            # ElevenLabs Realtime WebSocket only accepts scribe_v2_realtime per the API spec.
+            # Normalise any legacy "scribe_v2" value stored in the DB.
+            model_variant = "scribe_v2_realtime"
 
-        keyterms = fit_keyterms(config.keyterms) if config.keyterms else await load_keyterms(room_id)
-        if keyterms:
-            logger.info("[%s] ElevenLabs listening for %d glossary terms", booth_id, len(keyterms))
-        url = build_realtime_url(model_variant, language_code, keyterms)
-        headers = {"xi-api-key": api_key}
+            keyterms = fit_keyterms(config.keyterms) if config.keyterms else await load_keyterms(room_id)
+            if keyterms:
+                logger.info("[%s] ElevenLabs listening for %d glossary terms", booth_id, len(keyterms))
+            url = build_realtime_url(model_variant, language_code, keyterms)
+            headers = {"xi-api-key": api_key}
 
-        consecutive_errors = 0
-        while process.returncode is None:
-            try:
-                import base64
+            consecutive_errors = 0
+            while process.returncode is None:
+                if aggregator.streaming:
+                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False, confirmed_only=True)
+                try:
+                    import base64
 
-                import websockets
+                    import websockets
 
-                async with websockets.connect(url, additional_headers=headers) as ws:
-                    consecutive_errors = 0
+                    async with websockets.connect(url, additional_headers=headers) as ws:
+                        consecutive_errors = 0
 
-                    # Wait for session initialization before sending audio
-                    init_msg = await ws.recv()
-                    init_data = json.loads(init_msg)
-                    if init_data.get("message_type") != "session_started":
-                        if keyterms and init_data.get("message_type") == "invalid_request":
-                            # The terms are the likeliest cause (e.g. over a limit that changed), so try
-                            # once without them: captions without the glossary beat none.
-                            logger.warning(
-                                "[%s] ElevenLabs refused the session (%s); retrying without the glossary terms",
-                                booth_id,
-                                init_data.get("error"),
-                            )
-                            keyterms = []
-                            url = build_realtime_url(model_variant, language_code)
-                            continue
-                        logger.error(f"[{booth_id}] Expected ElevenLabs session_started, got: {init_data}")
-                        return
+                        # Wait for session initialization before sending audio
+                        init_msg = await ws.recv()
+                        init_data = json.loads(init_msg)
+                        if init_data.get("message_type") != "session_started":
+                            if keyterms and init_data.get("message_type") == "invalid_request":
+                                # The terms are the likeliest cause (e.g. over a limit that changed), so try
+                                # once without them: captions without the glossary beat none.
+                                logger.warning(
+                                    "[%s] ElevenLabs refused the session (%s); retrying without the glossary terms",
+                                    booth_id,
+                                    init_data.get("error"),
+                                )
+                                keyterms = []
+                                url = build_realtime_url(model_variant, language_code)
+                                continue
+                            logger.error(f"[{booth_id}] Expected ElevenLabs session_started, got: {init_data}")
+                            return
 
-                    async def sender():
-                        try:
-                            while True:
-                                try:
-                                    chunk = await process.stdout.readexactly(4096)
-                                except asyncio.IncompleteReadError as e:
-                                    chunk = e.partial
+                        async def sender():
+                            try:
+                                while True:
+                                    try:
+                                        chunk = await process.stdout.readexactly(4096)
+                                    except asyncio.IncompleteReadError as e:
+                                        chunk = e.partial
+                                        if not chunk:
+                                            return "EOF"
                                     if not chunk:
                                         return "EOF"
-                                if not chunk:
-                                    return "EOF"
-                                payload = {
-                                    "message_type": "input_audio_chunk",
-                                    "audio_base_64": base64.b64encode(chunk).decode("utf-8"),
-                                    "commit": False,
-                                    "sample_rate": 16000,
-                                }
-                                await ws.send(json.dumps(payload))
-                        except Exception as e:
-                            logger.error(f"[{booth_id}] ElevenLabs WS sender error: {e}")
-                            return "ERROR"
-
-                    async def receiver():
-                        try:
-                            async for msg in ws:
-                                data = json.loads(msg)
-                                message_type = data.get("message_type")
-                                if (
-                                    message_type == "committed_transcript"
-                                    or message_type == "committed_transcript_with_timestamps"
-                                ):
-                                    text = data.get("text", "").strip()
-                                    if text:
-                                        await aggregator.handle_final(booth_id, text)
-                                    else:
-                                        await aggregator.handle_clear(booth_id)
-                                elif message_type == "partial_transcript":
-                                    text = data.get("text", "").strip()
-                                    if text:
-                                        await aggregator.handle_partial(booth_id, text)
-                                elif message_type and "error" in message_type:
-                                    logger.error(f"[{booth_id}] ElevenLabs Realtime Error: {data}")
-                        except Exception as e:
-                            logger.error(f"[{booth_id}] ElevenLabs WS receiver error: {e}")
-                            return "ERROR"
-
-                    sender_task = asyncio.create_task(sender())
-                    receiver_task = asyncio.create_task(receiver())
-
-                    try:
-                        done, _ = await asyncio.wait([sender_task, receiver_task], return_when=asyncio.FIRST_COMPLETED)
-                        if sender_task in done and sender_task.result() == "EOF":
-                            # Commit does not close the socket. Keep receiving delayed finals
-                            # for a bounded interval, including replies to earlier VAD commits.
-                            await ws.send(
-                                json.dumps(
-                                    {
+                                    payload = {
                                         "message_type": "input_audio_chunk",
-                                        "audio_base_64": "",
-                                        "commit": True,
+                                        "audio_base_64": base64.b64encode(chunk).decode("utf-8"),
+                                        "commit": False,
                                         "sample_rate": 16000,
                                     }
-                                )
-                            )
-                            try:
-                                await asyncio.wait_for(receiver_task, FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
-                            except TimeoutError:
-                                logger.debug("[%s] Final transcript drain finished", booth_id)
-                            return
-                        if receiver_task in done:
-                            receiver_task.result()
-                        raise OSError("Speech WebSocket disconnected")
-                    finally:
-                        for task in (sender_task, receiver_task):
-                            if not task.done():
-                                task.cancel()
-                        await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+                                    await ws.send(json.dumps(payload))
+                            except Exception as e:
+                                logger.error(f"[{booth_id}] ElevenLabs WS sender error: {e}")
+                                return "ERROR"
 
-            except Exception as e:
-                if keyterms and isinstance(e, InvalidStatus) and e.response.status_code == 400:
-                    # A request line too long for the server is refused before the session starts.
-                    logger.warning(
-                        "[%s] ElevenLabs refused the glossary terms (HTTP 400); continuing without them", booth_id
-                    )
-                    keyterms = []
-                    url = build_realtime_url(model_variant, language_code)
-                    continue
-                consecutive_errors += 1
-                logger.error(f"[{booth_id}] ElevenLabs connection failed ({consecutive_errors}): {e}")
-                if consecutive_errors >= 5:
-                    logger.error(f"[{booth_id}] ElevenLabs Realtime connection repeatedly failed. Giving up.")
-                    break
-                await asyncio.sleep(2)
+                        async def receiver():
+                            try:
+                                async for msg in ws:
+                                    data = json.loads(msg)
+                                    message_type = data.get("message_type")
+                                    if (
+                                        message_type == "committed_transcript"
+                                        or message_type == "committed_transcript_with_timestamps"
+                                    ):
+                                        text = data.get("text", "").strip()
+                                        if text:
+                                            await aggregator.handle_final(booth_id, text)
+                                        else:
+                                            await aggregator.handle_clear(booth_id)
+                                    elif message_type == "partial_transcript":
+                                        text = data.get("text", "").strip()
+                                        if text:
+                                            await aggregator.handle_partial(booth_id, text)
+                                    elif message_type and "error" in message_type:
+                                        logger.error(f"[{booth_id}] ElevenLabs Realtime Error: {data}")
+                            except Exception as e:
+                                logger.error(f"[{booth_id}] ElevenLabs WS receiver error: {e}")
+                                return "ERROR"
+
+                        sender_task = asyncio.create_task(sender())
+                        receiver_task = asyncio.create_task(receiver())
+
+                        eof = False
+                        try:
+                            done, _ = await asyncio.wait(
+                                [sender_task, receiver_task], return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if sender_task in done and sender_task.result() == "EOF":
+                                eof = True
+                                # Commit does not close the socket. Keep receiving delayed finals
+                                # for a bounded interval, including replies to earlier VAD commits.
+                                try:
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "message_type": "input_audio_chunk",
+                                                "audio_base_64": "",
+                                                "commit": True,
+                                                "sample_rate": 16000,
+                                            }
+                                        )
+                                    )
+                                except (OSError, websockets.exceptions.WebSocketException):
+                                    logger.warning("[%s] ElevenLabs EOF commit failed; clearing its preview", booth_id)
+                                    return
+                                try:
+                                    await asyncio.wait_for(receiver_task, FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
+                                except TimeoutError:
+                                    logger.debug("[%s] Final transcript drain finished", booth_id)
+                                return
+                            if receiver_task in done:
+                                receiver_task.result()
+                            raise OSError("Speech WebSocket disconnected")
+                        finally:
+                            for task in (sender_task, receiver_task):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+                            if eof and aggregator.streaming:
+                                await aggregator.handle_clear(booth_id, broadcast_if_empty=False, confirmed_only=True)
+
+                except Exception as e:
+                    if keyterms and isinstance(e, InvalidStatus) and e.response.status_code == 400:
+                        # A request line too long for the server is refused before the session starts.
+                        logger.warning(
+                            "[%s] ElevenLabs refused the glossary terms (HTTP 400); continuing without them", booth_id
+                        )
+                        keyterms = []
+                        url = build_realtime_url(model_variant, language_code)
+                        continue
+                    consecutive_errors += 1
+                    logger.error(f"[{booth_id}] ElevenLabs connection failed ({consecutive_errors}): {e}")
+                    if consecutive_errors >= 5:
+                        logger.error(f"[{booth_id}] ElevenLabs Realtime connection repeatedly failed. Giving up.")
+                        break
+                    await asyncio.sleep(2)
+        finally:
+            await aggregator.close()

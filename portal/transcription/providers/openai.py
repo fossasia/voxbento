@@ -6,6 +6,7 @@ import logging
 
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 
+from portal.config import settings
 from portal.globals import get_http_client
 from portal.transcription.constants import RETIRED_OPENAI_REALTIME_MODELS
 from portal.transcription.providers.base import (
@@ -15,6 +16,7 @@ from portal.transcription.providers.base import (
     is_retryable_transcription_error,
     pcm_to_wav,
 )
+from portal.transcription.realtime_turns import RealtimeTurns
 
 logger = logging.getLogger(__name__)
 
@@ -85,129 +87,152 @@ class OpenAIProvider(TranscriptionProvider):
         from portal.transcription.aggregator import CaptionAggregator
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
-        model_variant = RETIRED_OPENAI_REALTIME_MODELS.get(model_variant, model_variant)
-        if model_variant in LANGUAGES_LIST_MODELS:
-            language = {"languages": [language_code]}
-        else:
-            language = {"language": language_code}
-        api_key = config.get_key()
-        if not api_key:
-            logger.error("OpenAI API key missing")
-            return
-        url = REALTIME_TRANSCRIPTION_URL
-        headers = {"Authorization": f"Bearer {api_key}"}
-        consecutive_errors = 0
-        while process.returncode is None:
-            try:
-                import base64
+        try:
+            model_variant = RETIRED_OPENAI_REALTIME_MODELS.get(model_variant, model_variant)
+            if model_variant in LANGUAGES_LIST_MODELS:
+                language = {"languages": [language_code]}
+            else:
+                language = {"language": language_code}
+            api_key = config.get_key()
+            if not api_key:
+                logger.error("OpenAI API key missing")
+                return
+            url = REALTIME_TRANSCRIPTION_URL
+            headers = {"Authorization": f"Bearer {api_key}"}
+            consecutive_errors = 0
+            while process.returncode is None:
+                if aggregator.streaming:
+                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
+                try:
+                    import base64
 
-                import numpy as np
-                import websockets
+                    import numpy as np
+                    import websockets
 
-                async with websockets.connect(url, additional_headers=headers) as ws:
-                    consecutive_errors = 0
-                    session_update = {
-                        "type": "session.update",
-                        "session": {
-                            "type": "transcription",
-                            "audio": {
-                                "input": {
-                                    "format": {"type": "audio/pcm", "rate": 24000},
-                                    "transcription": {"model": model_variant, **language},
-                                    # Commits come from the silence check below; the streaming
-                                    # transcription models reject server or semantic VAD.
-                                    "turn_detection": None,
-                                }
+                    async with websockets.connect(url, additional_headers=headers) as ws:
+                        consecutive_errors = 0
+                        session_update = {
+                            "type": "session.update",
+                            "session": {
+                                "type": "transcription",
+                                "audio": {
+                                    "input": {
+                                        "format": {"type": "audio/pcm", "rate": 24000},
+                                        "transcription": {"model": model_variant, **language},
+                                        # Commits come from the silence check below; the streaming
+                                        # transcription models reject server or semantic VAD.
+                                        "turn_detection": None,
+                                    }
+                                },
                             },
-                        },
-                    }
-                    await ws.send(json.dumps(session_update))
+                        }
+                        await ws.send(json.dumps(session_update))
 
-                    async def sender():
-                        try:
-                            silence_frames = 0
-                            while True:
-                                chunk = await process.stdout.read(4096)
-                                if not chunk:
-                                    return "EOF"
-                                audio_data = np.frombuffer(chunk, dtype=np.int16)
-                                rms = np.sqrt(np.mean(np.square(audio_data.astype(np.float32))))
-                                if rms < 500.0:
-                                    silence_frames += 1
-                                else:
-                                    silence_frames = 0
-                                payload = {
-                                    "type": "input_audio_buffer.append",
-                                    "audio": base64.b64encode(chunk).decode("utf-8"),
-                                }
-                                await ws.send(json.dumps(payload))
-                                if silence_frames == 12:
-                                    await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-                                    silence_frames = 0
-                        except Exception as e:
-                            logger.error(f"[{booth_id}] OpenAI WS sender error: {e}")
-                            return "ERROR"
-
-                    async def receiver():
-                        try:
-                            current_transcription = ""
-                            async for msg in ws:
-                                data = json.loads(msg)
-                                event_type = data.get("type")
-                                if event_type == "conversation.item.input_audio_transcription.completed":
-                                    transcript = data.get("transcript", "").strip()
-                                    if transcript:
-                                        await aggregator.handle_final(booth_id, transcript)
-                                    current_transcription = ""
-                                elif event_type == "conversation.item.input_audio_transcription.delta":
-                                    delta = data.get("delta", "")
-                                    if delta:
-                                        current_transcription += delta
-                                        await aggregator.handle_partial(
-                                            booth_id, current_transcription, finalize_on_limit=False
-                                        )
-                                elif event_type == "input_audio_buffer.speech_stopped":
-                                    if current_transcription:
-                                        await aggregator.handle_clear(booth_id)
-                                    current_transcription = ""
-                                elif event_type in ("error", "conversation.item.input_audio_transcription.failed"):
-                                    # A rejected session update otherwise looks like silence.
-                                    error = data.get("error") or {}
-                                    logger.warning(
-                                        "[%s] OpenAI realtime %s: %s", booth_id, event_type, error.get("message")
-                                    )
-                        except Exception as e:
-                            logger.error(f"[{booth_id}] OpenAI WS receiver error: {e}")
-                            return "ERROR"
-
-                    sender_task = asyncio.create_task(sender())
-                    receiver_task = asyncio.create_task(receiver())
-                    try:
-                        done, _ = await asyncio.wait([sender_task, receiver_task], return_when=asyncio.FIRST_COMPLETED)
-                        if sender_task in done and sender_task.result() == "EOF":
-                            # Commit does not close the socket. Keep receiving delayed finals
-                            # for a bounded interval, including replies to earlier VAD commits.
-                            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                        async def sender():
                             try:
-                                await asyncio.wait_for(receiver_task, FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
-                            except TimeoutError:
-                                logger.debug("[%s] Final transcript drain finished", booth_id)
-                            finally:
-                                await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
-                            return
-                        if receiver_task in done:
-                            receiver_task.result()
-                        raise OSError("Speech WebSocket disconnected")
-                    finally:
-                        for task in (sender_task, receiver_task):
-                            if not task.done():
-                                task.cancel()
-                        await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+                                silence_frames = 0
+                                pending_bytes = 0
+                                has_speech = False
+                                while True:
+                                    chunk = await process.stdout.read(4096)
+                                    if not chunk:
+                                        return "EOF"
+                                    audio_data = np.frombuffer(chunk, dtype=np.int16)
+                                    rms = np.sqrt(np.mean(np.square(audio_data.astype(np.float32))))
+                                    pending_bytes += len(chunk)
+                                    has_speech = has_speech or rms >= 500.0
+                                    silence_frames = silence_frames + 1 if rms < 500.0 else 0
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "type": "input_audio_buffer.append",
+                                                "audio": base64.b64encode(chunk).decode("utf-8"),
+                                            }
+                                        )
+                                    )
+                                    early_commit = (
+                                        aggregator.streaming
+                                        and has_speech
+                                        and pending_bytes
+                                        >= self.sample_rate * 2 * settings.streaming_caption_max_seconds
+                                    )
+                                    if silence_frames == 12 or early_commit:
+                                        await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                                        silence_frames = 0
+                                        pending_bytes = 0
+                                        has_speech = False
+                            except Exception as e:
+                                logger.error(f"[{booth_id}] OpenAI WS sender error: {e}")
+                                return "ERROR"
 
-            except Exception as e:
-                consecutive_errors += 1
-                logger.warning(f"[{booth_id}] OpenAI Realtime connection failed ({consecutive_errors}): {e}")
-                if consecutive_errors > 5:
-                    logger.error(f"[{booth_id}] OpenAI Realtime connection repeatedly failed. Giving up.")
-                    break
-                await asyncio.sleep(2)
+                        async def receiver():
+                            try:
+                                current_transcription = ""
+                                turns = RealtimeTurns(aggregator, booth_id)
+                                async for msg in ws:
+                                    data = json.loads(msg)
+                                    event_type = data.get("type")
+                                    if aggregator.streaming and event_type != "error":
+                                        await turns.feed(data)
+                                        continue
+                                    if event_type == "conversation.item.input_audio_transcription.completed":
+                                        transcript = data.get("transcript", "").strip()
+                                        if transcript:
+                                            await aggregator.handle_final(booth_id, transcript)
+                                        current_transcription = ""
+                                    elif event_type == "conversation.item.input_audio_transcription.delta":
+                                        delta = data.get("delta", "")
+                                        if delta:
+                                            current_transcription += delta
+                                            await aggregator.handle_partial(
+                                                booth_id, current_transcription, finalize_on_limit=False
+                                            )
+                                    elif event_type == "input_audio_buffer.speech_stopped":
+                                        if current_transcription:
+                                            await aggregator.handle_clear(booth_id)
+                                        current_transcription = ""
+                                    elif event_type in ("error", "conversation.item.input_audio_transcription.failed"):
+                                        # A rejected session update otherwise looks like silence.
+                                        error = data.get("error") or {}
+                                        logger.warning(
+                                            "[%s] OpenAI realtime %s: %s", booth_id, event_type, error.get("message")
+                                        )
+                            except Exception as e:
+                                logger.error(f"[{booth_id}] OpenAI WS receiver error: {e}")
+                                return "ERROR"
+
+                        sender_task = asyncio.create_task(sender())
+                        receiver_task = asyncio.create_task(receiver())
+                        try:
+                            done, _ = await asyncio.wait(
+                                [sender_task, receiver_task], return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if sender_task in done and sender_task.result() == "EOF":
+                                # Commit does not close the socket. Keep receiving delayed finals
+                                # for a bounded interval, including replies to earlier VAD commits.
+                                await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                                try:
+                                    await asyncio.wait_for(receiver_task, FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
+                                except TimeoutError:
+                                    logger.debug("[%s] Final transcript drain finished", booth_id)
+                                finally:
+                                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
+                                return
+                            if receiver_task in done:
+                                receiver_task.result()
+                            raise OSError("Speech WebSocket disconnected")
+                        finally:
+                            for task in (sender_task, receiver_task):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+
+                except Exception as e:
+                    consecutive_errors += 1
+                    logger.warning(f"[{booth_id}] OpenAI Realtime connection failed ({consecutive_errors}): {e}")
+                    if consecutive_errors > 5:
+                        logger.error(f"[{booth_id}] OpenAI Realtime connection repeatedly failed. Giving up.")
+                        break
+                    await asyncio.sleep(2)
+        finally:
+            await aggregator.close()

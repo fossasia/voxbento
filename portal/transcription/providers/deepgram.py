@@ -115,97 +115,113 @@ class DeepgramProvider(TranscriptionProvider):
         room_id: int | None = None,
     ) -> None:
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        try:
+            api_key = config.get_key()
+            if not api_key:
+                logger.error("[%s] Deepgram API key missing", booth_id)
+                return
 
-        api_key = config.get_key()
-        if not api_key:
-            logger.error("[%s] Deepgram API key missing", booth_id)
-            return
+            keyterms = list(config.keyterms) or await load_keyterms(room_id)
+            if keyterms:
+                logger.info("[%s] Deepgram %s listening for %d glossary terms", booth_id, model_variant, len(keyterms))
+            url = build_listen_url(model_variant, language_code, keyterms)
+            headers = {"Authorization": f"Token {api_key}"}
 
-        keyterms = list(config.keyterms) or await load_keyterms(room_id)
-        if keyterms:
-            logger.info("[%s] Deepgram %s listening for %d glossary terms", booth_id, model_variant, len(keyterms))
-        url = build_listen_url(model_variant, language_code, keyterms)
-        headers = {"Authorization": f"Token {api_key}"}
+            consecutive_errors = 0
+            while process.returncode is None:
+                if aggregator.streaming:
+                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False, confirmed_only=True)
+                try:
+                    async with websockets.connect(url, additional_headers=headers) as ws:
+                        consecutive_errors = 0
 
-        consecutive_errors = 0
-        while process.returncode is None:
-            try:
-                async with websockets.connect(url, additional_headers=headers) as ws:
-                    consecutive_errors = 0
+                        async def sender():
+                            try:
+                                while True:
+                                    try:
+                                        chunk = await asyncio.wait_for(process.stdout.read(4096), timeout=5.0)
+                                        if not chunk:
+                                            return "EOF"
+                                        await ws.send(chunk)
+                                    except asyncio.TimeoutError:
+                                        await ws.send(json.dumps({"type": "KeepAlive"}))
+                            except (OSError, websockets.exceptions.WebSocketException) as e:
+                                logger.error("[%s] Deepgram WS sender error: %s", booth_id, e)
+                                return "ERROR"
 
-                    async def sender():
+                        async def receiver():
+                            try:
+                                async for msg in ws:
+                                    try:
+                                        data = json.loads(msg)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    if isinstance(data, dict):
+                                        await handle_message(aggregator, booth_id, data)
+                            except websockets.exceptions.WebSocketException as e:
+                                logger.error("[%s] Deepgram WS receiver error: %s", booth_id, e)
+                                return "ERROR"
+
+                        sender_task = asyncio.create_task(sender())
+                        receiver_task = asyncio.create_task(receiver())
+
                         try:
-                            while True:
+                            done, pending = await asyncio.wait(
+                                [sender_task, receiver_task], return_when=asyncio.FIRST_COMPLETED
+                            )
+
+                            for task in done:
+                                # A caption or database failure must not vanish with its task; reconnect after it.
+                                if task.exception() is not None:
+                                    logger.error(
+                                        "[%s] Deepgram stream task failed", booth_id, exc_info=task.exception()
+                                    )
+
+                            if (
+                                sender_task in done
+                                and sender_task.exception() is None
+                                and sender_task.result() == "EOF"
+                            ):
                                 try:
-                                    chunk = await asyncio.wait_for(process.stdout.read(4096), timeout=5.0)
-                                    if not chunk:
-                                        return "EOF"
-                                    await ws.send(chunk)
-                                except asyncio.TimeoutError:
-                                    await ws.send(json.dumps({"type": "KeepAlive"}))
-                        except (OSError, websockets.exceptions.WebSocketException) as e:
-                            logger.error("[%s] Deepgram WS sender error: %s", booth_id, e)
-                            return "ERROR"
+                                    await ws.send(json.dumps({"type": "CloseStream"}))
+                                    await receiver_task
+                                except asyncio.CancelledError:
+                                    raise
+                                except websockets.exceptions.WebSocketException as e:
+                                    logger.warning("[%s] Deepgram receiver error at end of stream: %s", booth_id, e)
+                                # Whatever was still being said when the audio ended.
+                                await aggregator.handle_clear(booth_id, confirmed_only=True)
+                                for task in pending:
+                                    task.cancel()
+                                return  # Clean exit
 
-                    async def receiver():
-                        try:
-                            async for msg in ws:
-                                try:
-                                    data = json.loads(msg)
-                                except json.JSONDecodeError:
-                                    continue
-                                if isinstance(data, dict):
-                                    await handle_message(aggregator, booth_id, data)
-                        except websockets.exceptions.WebSocketException as e:
-                            logger.error("[%s] Deepgram WS receiver error: %s", booth_id, e)
-                            return "ERROR"
+                            for task in pending:
+                                task.cancel()
+                        finally:
+                            for task in (sender_task, receiver_task):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
 
-                    sender_task = asyncio.create_task(sender())
-                    receiver_task = asyncio.create_task(receiver())
+                except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as e:
+                    if keyterms and isinstance(e, InvalidStatus) and e.response.status_code == 400:
+                        # Deepgram counts keyterm tokens with its own tokenizer, so a glossary inside the
+                        # estimated budget can still be refused. Captions without the glossary beat none.
+                        logger.warning(
+                            "[%s] Deepgram refused the glossary terms (HTTP 400); continuing without them", booth_id
+                        )
+                        keyterms = []
+                        url = build_listen_url(model_variant, language_code)
+                        continue
+                    consecutive_errors += 1
+                    logger.error("[%s] Deepgram connection failed (%d): %s", booth_id, consecutive_errors, e)
+                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                        logger.error("[%s] Deepgram Realtime connection repeatedly failed. Giving up.", booth_id)
+                        break
+                    await asyncio.sleep(RECONNECT_DELAY_SECONDS)
 
-                    done, pending = await asyncio.wait(
-                        [sender_task, receiver_task], return_when=asyncio.FIRST_COMPLETED
-                    )
-
-                    for task in done:
-                        # A caption or database failure must not vanish with its task; reconnect after it.
-                        if task.exception() is not None:
-                            logger.error("[%s] Deepgram stream task failed", booth_id, exc_info=task.exception())
-
-                    if sender_task in done and sender_task.exception() is None and sender_task.result() == "EOF":
-                        try:
-                            await ws.send(json.dumps({"type": "CloseStream"}))
-                            await receiver_task
-                        except asyncio.CancelledError:
-                            raise
-                        except websockets.exceptions.WebSocketException as e:
-                            logger.warning("[%s] Deepgram receiver error at end of stream: %s", booth_id, e)
-                        # Whatever was still being said when the audio ended.
-                        await aggregator.handle_clear(booth_id)
-                        for task in pending:
-                            task.cancel()
-                        return  # Clean exit
-
-                    for task in pending:
-                        task.cancel()
-
-            except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as e:
-                if keyterms and isinstance(e, InvalidStatus) and e.response.status_code == 400:
-                    # Deepgram counts keyterm tokens with its own tokenizer, so a glossary inside the
-                    # estimated budget can still be refused. Captions without the glossary beat none.
-                    logger.warning(
-                        "[%s] Deepgram refused the glossary terms (HTTP 400); continuing without them", booth_id
-                    )
-                    keyterms = []
-                    url = build_listen_url(model_variant, language_code)
-                    continue
-                consecutive_errors += 1
-                logger.error("[%s] Deepgram connection failed (%d): %s", booth_id, consecutive_errors, e)
-                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                    logger.error("[%s] Deepgram Realtime connection repeatedly failed. Giving up.", booth_id)
-                    break
-                await asyncio.sleep(RECONNECT_DELAY_SECONDS)
-
-        # The stream ended without a clean end of audio (connection given up, ffmpeg gone): publish
-        # the settled words still waiting for the end of their sentence, so they are not lost.
-        await aggregator.handle_clear(booth_id)
+            # The stream ended without a clean end of audio (connection given up, ffmpeg gone): publish
+            # the settled words still waiting for the end of their sentence, so they are not lost.
+            await aggregator.handle_clear(booth_id, confirmed_only=True)
+        finally:
+            await aggregator.close()

@@ -5,11 +5,15 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 
 import websockets
+from websockets.exceptions import WebSocketException
 
+from portal.config import settings
 from portal.tts.constants import get_deepgram_voice_for_language
 from portal.tts.providers.base import AudioCallback, TTSProvider
+from portal.tts.text_stream import spoken_phrases
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +42,12 @@ class DeepgramTTSProvider(TTSProvider):
         voice: str,
         on_audio: AudioCallback,
     ) -> None:
+        if settings.streaming_interpretation_enabled:
+            try:
+                await self._speak_phrases(text_chunks, language_code, voice, on_audio)
+            except WebSocketException as exc:
+                raise RuntimeError("Deepgram speech socket failed") from exc
+            return
         # The room-level voice field is shared across providers; a value that is
         # not a Deepgram Aura model (e.g. a Supertonic preset like "M1") must be
         # ignored so Deepgram falls back to a valid language-mapped voice.
@@ -111,3 +121,70 @@ class DeepgramTTSProvider(TTSProvider):
 
         except (OSError, websockets.exceptions.WebSocketException) as e:
             logger.error("[TTS] Error in Deepgram TTS stream for lang %s: %s", language_code, e)
+
+    async def _speak_phrases(
+        self, chunks: AsyncIterator[str], language_code: str, voice: str, on_audio: AudioCallback
+    ) -> None:
+        """Flush bounded phrases, receiving audio concurrently with later LLM tokens."""
+        dg_voice = voice if voice.startswith("aura") else get_deepgram_voice_for_language(language_code)
+        url = f"wss://api.deepgram.com/v1/speak?model={dg_voice}&encoding=linear16&sample_rate=24000&container=none"
+        async with websockets.connect(url, additional_headers={"Authorization": f"Token {self.api_key}"}) as socket:
+            all_flushed = asyncio.Event()
+            all_flushed.set()
+            slots = asyncio.Semaphore(2)
+            pending_flushes = 0
+
+            async def receive() -> None:
+                nonlocal pending_flushes
+                async for message in socket:
+                    if isinstance(message, bytes):
+                        await on_audio(message)
+                    else:
+                        event = json.loads(message)
+                        if not isinstance(event, dict):
+                            continue
+                        if event.get("type") == "Flushed":
+                            if pending_flushes == 0:
+                                raise RuntimeError("Unexpected Deepgram flush acknowledgement")
+                            pending_flushes -= 1
+                            slots.release()
+                            if pending_flushes == 0:
+                                all_flushed.set()
+                        elif event.get("type") == "Error":
+                            raise RuntimeError("Deepgram rejected streamed speech")
+                raise OSError("Deepgram closed before speech completed")
+
+            receiver = asyncio.create_task(receive())
+
+            async def send_phrases() -> None:
+                nonlocal pending_flushes
+                flushes = 0
+                async with aclosing(spoken_phrases(chunks)) as phrases:
+                    async for phrase in phrases:
+                        # The v1 socket permits 20 flushes per minute. Bound each
+                        # segment to that many rather than flushing every tiny clause.
+                        if flushes == 19:
+                            phrase += "".join([tail async for tail in phrases])
+                        if receiver.done():
+                            await receiver
+                        # Keep at most two phrases in flight, so ingestion can overlap
+                        # synthesis without building an unbounded remote speech queue.
+                        await asyncio.wait_for(slots.acquire(), FLUSH_TIMEOUT_SECONDS)
+                        pending_flushes += 1
+                        all_flushed.clear()
+                        await socket.send(json.dumps({"type": "Speak", "text": phrase}))
+                        await socket.send(json.dumps({"type": "Flush"}))
+                        flushes += 1
+                await asyncio.wait_for(all_flushed.wait(), FLUSH_TIMEOUT_SECONDS)
+
+            sender = asyncio.create_task(send_phrases())
+            try:
+                done, _ = await asyncio.wait({receiver, sender}, return_when=asyncio.FIRST_COMPLETED)
+                if receiver in done:
+                    await receiver
+                await sender
+                await socket.send(json.dumps({"type": "Close"}))
+            finally:
+                receiver.cancel()
+                sender.cancel()
+                await asyncio.gather(receiver, sender, return_exceptions=True)

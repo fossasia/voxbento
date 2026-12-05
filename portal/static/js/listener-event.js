@@ -1,7 +1,8 @@
 import { createDeliveryQueue } from './program-delivery.js';
+import { createSpeechDeliveryQueue } from './streaming-delivery.js';
 
 const captionDelivery = createDeliveryQueue();
-const speechDelivery = createDeliveryQueue();
+const speechDelivery = createSpeechDeliveryQueue();
 
 var captionsContainer = document.getElementById("captions-container");
 var toggleCaptionsBtn = document.getElementById("toggle-captions-btn");
@@ -302,6 +303,7 @@ var lastBroadcastUnlocked = null; // last broadcast_unlocked seen for the select
 var segmentStore = Object.create(null);
 var expectedSeq = null;
 var firstQueuedSeq = null;
+var queueHasScheduledSpeech = false;
 var isSegmentPlaying = false;
 var fallbackQueueTimer = null;
 var seqWaitTimer = null;
@@ -338,6 +340,7 @@ function stopCurrentStream() {
   }
   segmentStore = Object.create(null);
   expectedSeq = null;
+  queueHasScheduledSpeech = false;
   isSegmentPlaying = false;
   if (audioScheduler) {
     audioScheduler.reset();
@@ -365,6 +368,7 @@ function stopCurrentStream() {
 
 function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
   speechDelivery.reset();
+  resetSegmentQueue();
   stopTtsWs();
   if (!audioCtx) {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -401,13 +405,14 @@ function openTtsWs(roomId, langCode, boothId) {
     "/" +
     langCode +
     "/" +
-    boothId;
+    boothId + (isTtsAudioActive() ? "?streaming=1" : "");
   var ws = new WebSocket(wsUrl);
   ttsWs = ws;
   ws.binaryType = "arraybuffer";
   updateTapToListen();
 
   ws.onmessage = function (event) {
+    if (ttsWs !== ws) return;
     // Reset on data rather than on open: a refused socket opens before it closes.
     ttsRetryDelayMs = 1000;
     if (event.data instanceof ArrayBuffer) {
@@ -421,23 +426,37 @@ function openTtsWs(roomId, langCode, boothId) {
         }
         var seq = frame.header.seq;
         if (!seq) return;
+        var streaming = Number.isInteger(frame.header.audio_chunk_index);
 
         // The queue starts at the first segment this feed sends. Translations can
         // finish out of order, so an earlier one goes first until one is scheduled.
         if (
           expectedSeq === null ||
           expectedSeq === undefined ||
-          (seq < expectedSeq && expectedSeq === firstQueuedSeq && !isSegmentPlaying)
+          (seq < expectedSeq && expectedSeq === firstQueuedSeq && !isSegmentPlaying && !queueHasScheduledSpeech)
         ) {
           expectedSeq = firstQueuedSeq = seq;
         }
-        if (seq < expectedSeq) return; // Late stage-2 audio must not replay an expired segment.
+        if (seq < expectedSeq) {
+          // Speech can fail before translation finishes. Keep a later completed
+          // translation in its existing history row without reviving the audio.
+          if (streaming && frame.header.audio_final && frame.header.translation &&
+              document.getElementById('segment-seq-' + seq)) {
+            renderItem({type: 'translation', status: 'final', text: frame.header.translation,
+              language_code: langCode, segment_id: 'seq-' + seq});
+          }
+          return;
+        }
 
-        segmentStore[seq] = {
+        var previous = segmentStore[seq];
+        if (!streaming && previous?.streaming && frame.header.audio_pending === true && !frame.audioBytes.byteLength) {
+          return; // A delayed initial text frame must not reset a stream already being played.
+        }
+        var segment = streaming && previous ? previous : {
           seq: seq,
           caption: frame.header.caption || "",
           translation: frame.header.translation || "",
-          error: frame.header.error || (frame.header.audio_pending === false && !frame.audioBytes.byteLength ? 'no_audio' : null),
+          error: frame.header.error || (!streaming && frame.header.audio_pending === false && !frame.audioBytes.byteLength ? 'no_audio' : null),
           // The translator ran and had nothing to say, or the segment was skipped so the language could
           // catch up with the speaker ("stale"): the segment is finished, with nothing to show.
           empty:
@@ -446,14 +465,38 @@ function openTtsWs(roomId, langCode, boothId) {
           audioBuffer: null,
           receivedAt: segmentStore[seq]?.receivedAt || Date.now(),
         };
+        if (streaming) {
+          if (!segment.streaming) {
+            segment.streaming = true;
+            segment.audioBuffers = [];
+            segment.lastChunkIndex = -1;
+          }
+          var hasPcm = frame.audioBytes.byteLength > 0;
+          if (hasPcm && (segment.audioFinal || frame.header.audio_chunk_index <= segment.lastChunkIndex)) return;
+          segment.caption = frame.header.caption || segment.caption;
+          segment.translation = frame.header.translation || segment.translation;
+          segment.error = segment.error || frame.header.error || null;
+          segment.audioFinal = segment.audioFinal || frame.header.audio_final === true;
+          if (hasPcm || frame.header.audio_final === true) {
+            if (frame.header.audio_chunk_index !== segment.lastChunkIndex + 1) {
+              segment.error = 'tts_error';
+              segment.audioFinal = true;
+              console.error('Missing streamed speech chunk for sequence', seq);
+            }
+            if (hasPcm) segment.lastChunkIndex = frame.header.audio_chunk_index;
+          }
+          segment.empty = segment.audioFinal && !segment.translation && (!segment.error || segment.error === 'stale');
+        }
+        segmentStore[seq] = segment;
 
-        if (frame.header.translation) {
+        if (frame.header.translation && seq === expectedSeq &&
+            document.getElementById("segment-seq-" + seq)) {
           renderItem({type: 'translation', status: 'final', text: frame.header.translation,
             language_code: langCode, segment_id: 'seq-' + seq});
         }
 
         if (
-          !frame.header.error &&
+          !segment.error &&
           frame.audioBytes &&
           frame.audioBytes.byteLength > 0
         ) {
@@ -471,7 +514,9 @@ function openTtsWs(roomId, langCode, boothId) {
           var audioBuffer = audioCtx.createBuffer(1, float32.length, 24000);
           audioBuffer.copyToChannel(float32, 0);
 
-          segmentStore[seq].audioBuffer = audioBuffer;
+          segment.audioReceived = true;
+          if (streaming) segment.audioBuffers.push(audioBuffer);
+          else segment.audioBuffer = audioBuffer;
         }
 
         // Overflow protection: max depth 5
@@ -541,6 +586,7 @@ function resetSegmentQueue() {
   }
   segmentStore = Object.create(null);
   expectedSeq = null;
+  queueHasScheduledSpeech = false;
   isSegmentPlaying = false;
 }
 
@@ -789,12 +835,35 @@ function pumpSegmentQueue() {
   }
 
   // 3. Play audio or timeout
-  var isTtsActive =
-    ttsSyncEnabled &&
-    Boolean(translationLangSelect.value) &&
-    mode !== "original";
+  var isTtsActive = isTtsAudioActive();
 
   if (isTtsActive && !nextSeg.error && audioCtx) {
+    if (nextSeg.streaming && audioScheduler) {
+      try {
+        while (nextSeg.audioBuffers.length) {
+          audioScheduler.scheduleBuffer(nextSeg.audioBuffers.shift());
+          queueHasScheduledSpeech = true;
+        }
+      } catch (error) {
+        console.error('Streamed audio playback failed for sequence', expectedSeq, error);
+        nextSeg.error = 'playback_error';
+        finishSegmentWithDelay(nextSeg, expectedSeq);
+        return;
+      }
+      isSegmentPlaying = false;
+      if (nextSeg.audioFinal) {
+        delete segmentStore[expectedSeq];
+        expectedSeq++;
+        fallbackQueueTimer = setTimeout(pumpSegmentQueue, 0);
+      } else if (!seqWaitTimer) {
+        seqWaitTimer = setTimeout(function () {
+          seqWaitTimer = null;
+          if (segmentStore[expectedSeq]) segmentStore[expectedSeq].error = 'tts_timeout';
+          pumpSegmentQueue();
+        }, Math.max(0, 65000 - (Date.now() - nextSeg.receivedAt)));
+      }
+      return;
+    }
     if (nextSeg.audioBuffer) {
       try {
         // Use the AudioScheduler for jitter-buffered, gapless playback.
@@ -826,7 +895,8 @@ function pumpSegmentQueue() {
           source.start(0);
         }
       } catch (e) {
-        console.error("Audio playback error:", e);
+        console.error("Audio playback failed for sequence", expectedSeq, e);
+        nextSeg.error = "playback_error";
         finishSegmentWithDelay(nextSeg, expectedSeq);
       }
     } else {
@@ -854,8 +924,11 @@ function finishSegmentWithDelay(seg, seqId) {
   var isTranslationActive =
     Boolean(translationLangSelect.value) && mode !== "original";
 
-  if (!isTranslationActive || seg.empty) {
-    // Nothing to read or hear (no translation wanted, or an empty one): advance immediately.
+  var speechFailed =
+    ["tts_error", "tts_timeout", "tts_unavailable", "no_audio", "playback_error"].includes(seg.error) ||
+    (Boolean(seg.error) && seg.audioReceived);
+  if (!isTranslationActive || seg.empty || (isTtsAudioActive() && speechFailed)) {
+    // Failed AI speech must not hold up the next sentence; its text stays in history.
     isSegmentPlaying = false;
     delete segmentStore[seqId];
     expectedSeq++;
@@ -1121,6 +1194,7 @@ translationLangSelect.addEventListener("change", function () {
   // Completely clear segment store and reset expected sequence
   segmentStore = {};
   expectedSeq = null;
+  queueHasScheduledSpeech = false;
 
   console.log(
     "Language switched to:",
@@ -1253,18 +1327,23 @@ languageSelect.addEventListener("change", function () {
   applyTtsOverlay();
 });
 
+// A saved preference is not proof that the selected source/language supplies AI voice.
+function isTtsAudioActive() {
+  var selectedOpt = languageSelect.options[languageSelect.selectedIndex];
+  var targetOpt = translationLangSelect.options[translationLangSelect.selectedIndex];
+  var roomId = roomSelect.value;
+  var room = roomsData.find((entry) => entry.id.toString() === roomId.toString());
+  var mode = captionModeSelect ? captionModeSelect.value : "original";
+  return Boolean(
+    ttsSyncEnabled && selectedOpt && selectedOpt.dataset.languageCode === "floor" &&
+    room && room.floor_tts_enabled && translationLangSelect.value &&
+    targetOpt && targetOpt.dataset.voice !== "0" && mode !== "original"
+  );
+}
+
 function applyTtsOverlay() {
   var selectedOpt = languageSelect.options[languageSelect.selectedIndex];
-  var languageCode = selectedOpt ? selectedOpt.dataset.languageCode : null;
   var roomId = parseInt(roomSelect.value, 10);
-  var rData = roomsData.find((r) => r.id.toString() === roomId.toString());
-  var targetOpt =
-    translationLangSelect.options[translationLangSelect.selectedIndex];
-  var canSyncTts =
-    languageCode === "floor" &&
-    rData &&
-    rData.floor_tts_enabled &&
-    !(targetOpt && targetOpt.dataset.voice === "0");
   var targetLangValue = translationLangSelect.value;
   var boothObjId = selectedOpt ? selectedOpt.dataset.boothObjId : null;
   var boothId = selectedOpt ? selectedOpt.dataset.boothId : null;
@@ -1280,7 +1359,7 @@ function applyTtsOverlay() {
   // We need the TTS stream if we want synchronized TTS audio OR if we want translation text
   var mode = captionModeSelect ? captionModeSelect.value : "original";
   var wantsTranslationText = Boolean(targetLangValue) && mode !== "original";
-  var wantsTtsAudio = ttsSyncEnabled && Boolean(targetLangValue) && canSyncTts;
+  var wantsTtsAudio = isTtsAudioActive();
 
   if (wantsTranslationText || wantsTtsAudio) {
     startTtsWs(roomId, targetLangValue, boothId, selectedAudioDelayMs);

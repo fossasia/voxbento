@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
-from typing import Any, NotRequired, TypedDict
+from collections.abc import AsyncIterator, Sequence
+from typing import Any, NotRequired, TypedDict, Unpack
 
 import httpx
 
 from portal.config import settings
+from portal.globals import get_http_client
 from portal.translations.constants import OPENAI_COMPATIBLE_ENDPOINTS, TranslationProviderEnum
+from portal.translations.engine import TranslationEngineError
 from portal.translations.prompts import build_interpretation_messages
-from portal.translations.providers.base import TranslationProvider
+from portal.translations.providers.base import TranslationProvider, TranslationRequest
+from portal.translations.stream_http import stream_text
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +51,44 @@ def strip_reasoning(content: object) -> str | None:
     return answer.strip() or None
 
 
+class ReasoningFilter:
+    """Suppress explicitly tagged thoughts even when tags span SSE events.
+
+    Unmarked thinking cannot safely be streamed. Self-hosted operators must leave
+    streaming disabled for templates which omit the opening tag.
+    """
+
+    def __init__(self) -> None:
+        self.pending = ""
+        self.thinking = False
+
+    def push(self, text: str) -> str:
+        self.pending += text
+        output = []
+        while self.pending:
+            marker = "</think>" if self.thinking else "<think>"
+            match = re.search(re.escape(marker), self.pending, re.IGNORECASE)
+            if match is not None:
+                if not self.thinking:
+                    output.append(self.pending[: match.start()])
+                self.pending = self.pending[match.end() :]
+                self.thinking = not self.thinking
+                continue
+            held = max((n for n in range(1, len(marker)) if self.pending[-n:].lower() == marker[:n]), default=0)
+            complete = self.pending[:-held] if held else self.pending
+            self.pending = self.pending[-held:] if held else ""
+            if not self.thinking:
+                output.append(complete)
+            break
+        return "".join(output)
+
+    def finish(self) -> str:
+        if self.thinking:
+            raise TranslationEngineError("Translation stopped inside a reasoning block")
+        tail, self.pending = self.pending, ""
+        return tail
+
+
 class ChatRequest(TypedDict):
     model: str
     messages: list[dict[str, str]]
@@ -55,6 +96,47 @@ class ChatRequest(TypedDict):
 
 
 class OpenAIProvider(TranslationProvider):
+    async def translate_stream(self, **kwargs: Unpack[TranslationRequest]) -> AsyncIterator[str]:
+        provider_name = kwargs["provider_name"]
+        self_hosted = provider_name == TranslationProviderEnum.SELF_HOSTED.value
+        if self_hosted and not settings.self_hosted_llm_streaming:
+            # Unmarked reasoning cannot be distinguished from speech incrementally.
+            async for text in super().translate_stream(**kwargs):
+                yield text
+            return
+        endpoint = (
+            self_hosted_endpoint(kwargs["model"]) if self_hosted else OPENAI_COMPATIBLE_ENDPOINTS.get(provider_name)
+        )
+        if not endpoint or (not self_hosted and not kwargs["api_key"]):
+            raise TranslationEngineError("Translation provider is not configured")
+        messages = build_interpretation_messages(
+            source_language_name=kwargs["source_lang_name"],
+            target_language_name=kwargs["target_lang_name"],
+            text=kwargs["text"],
+            persona=kwargs.get("persona"),
+            style=kwargs.get("style"),
+            vocabulary_entries=kwargs.get("vocabulary_entries", ()),
+            previous_source=kwargs.get("previous_source", ""),
+            source_lookahead=kwargs.get("source_lookahead", ""),
+        )
+        reasoning = ReasoningFilter()
+        async for text in stream_text(
+            get_http_client(),
+            endpoint,
+            headers={"Authorization": f"Bearer {kwargs['api_key']}"} if kwargs["api_key"] else {},
+            payload={
+                "model": kwargs["model"],
+                "messages": messages,
+                "stream": True,
+                **({"max_tokens": SELF_HOSTED_MAX_TOKENS} if self_hosted else {}),
+            },
+            protocol="openai",
+        ):
+            if speech := reasoning.push(text):
+                yield speech
+        if speech := reasoning.finish():
+            yield speech
+
     async def translate(
         self,
         provider_name: str,
@@ -67,6 +149,8 @@ class OpenAIProvider(TranslationProvider):
         persona: str | None = None,
         style: str | None = None,
         vocabulary_entries: Sequence[Any] = (),
+        previous_source: str = "",
+        source_lookahead: str = "",
     ) -> str | None:
         self_hosted = provider_name == TranslationProviderEnum.SELF_HOSTED.value
         if self_hosted:
@@ -89,6 +173,8 @@ class OpenAIProvider(TranslationProvider):
             persona=persona,
             style=style,
             vocabulary_entries=vocabulary_entries,
+            previous_source=previous_source,
+            source_lookahead=source_lookahead,
         )
         timeout = httpx.Timeout(10.0)
 

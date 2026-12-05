@@ -278,7 +278,8 @@ listenerData.textContent = JSON.stringify({
       whep_url: 'http://mtx/floor2/whep',
       audio_delay_ms: 0,
       translation_enabled: true,
-      translation_languages: [{ code: 'fr', name: 'French', tts_enabled: true }],
+      translation_languages: [{ code: 'fr', name: 'French', tts_enabled: true },
+        { code: 'de', name: 'German', tts_enabled: false }],
     },
   ],
 });
@@ -620,7 +621,8 @@ async function run() {
   ttsToggle.checked = true;
   ttsToggle.dispatchEvent(new Event('change'));
   choose(document.getElementById('translation-lang-select'), 'fr');
-  assert(Boolean(ttsSocket()) && ttsSocket().url.endsWith('/ws/tts/2/fr/demo-2-floor'), 'French speech opens the room TTS feed');
+  assert(Boolean(ttsSocket()) && new URL(ttsSocket().url).pathname.endsWith('/ws/tts/2/fr/demo-2-floor'), 'French speech opens the room TTS feed');
+  assert(new URL(ttsSocket().url).searchParams.get('streaming') === '1', 'the listener advertises chunked speech support');
 
   // Before the restart: sentence 1 plays; sentence 2's audio is still being synthesized.
   for (const stage of ['caption', 'text', 'audio']) sendFloorSegment(1, 'before-1', 'Before 1', 'Avant 1', stage);
@@ -743,6 +745,240 @@ async function run() {
   await waitFor(() => timeline.length >= 2);
   assert(order() === '[31,32]', 'the feed plays its first two sentences in order, got ' + order());
   assert(gapless(), 'back to back');
+
+  console.log('\n── AI voice continues after a failed segment (#415) ──');
+
+  useFakeTimers();
+  try {
+    for (const error of ['tts_error', 'tts_timeout', 'tts_unavailable', null]) {
+      timeline = [];
+      historyBox.innerHTML = '';
+      choose(translationLangSelect, 'fr');
+      const outcome = error || 'no_audio';
+      const caption = 'Failed sentence: ' + outcome;
+      const translated = 'Phrase indisponible: ' + outcome;
+      sendFloorSegment(1, 'failed-' + outcome, caption, translated, 'text');
+      for (const stage of ['text', 'audio']) sendFloorSegment(2, 'ready-' + outcome, 'Next ' + outcome, 'Suite ' + outcome, stage);
+      assert(order() === '[]', outcome + ': ready speech waits while the preceding segment is still pending');
+
+      ttsSocket().onmessage({
+        data: bundleFrame({ seq: 1, segment_id: 'failed-' + outcome, caption,
+          translation: translated, error, audio_pending: false }),
+      });
+      assert(order() === '[2]', outcome + ': ready speech is scheduled without a caption-reading pause, got ' + order());
+      const failedRow = document.getElementById('segment-seq-1');
+      assert(failedRow && failedRow.querySelector('.caption-src-text').textContent.includes(caption), outcome + ': its own history row keeps its caption');
+      assert(failedRow && failedRow.querySelector('.translation-text').textContent.includes(translated), outcome + ': its own history row keeps its translation');
+      const beforeLateAudio = order();
+      sendFloorSegment(1, 'failed-' + outcome, caption, translated, 'audio');
+      assert(order() === beforeLateAudio, outcome + ': late audio from the failed sentence is not replayed');
+    }
+
+    // A generic translation/pipeline failure is not proof that synthesis was attempted.
+    for (const error of ['pipeline_failed', 'unrecognized_error']) {
+      timeline = [];
+      historyBox.innerHTML = '';
+      choose(translationLangSelect, 'fr');
+      ttsSocket().onmessage({data: bundleFrame({seq: 1, caption: 'Translation failure ' + error,
+        translation: '', error, audio_pending: false})});
+      sendFloorSegment(2, 'after-' + error, 'After ' + error, 'Suite ' + error, 'audio');
+      assert(order() === '[]', error + ': a generic error keeps the caption-reading delay');
+      assert(!historyBox.textContent.includes('Suite ' + error), error + ': the successor translation also waits for reading');
+      runTimers(2500);
+      assert(order() === '[2]', error + ': ready speech follows after the reading delay');
+    }
+
+    // A saved voice preference must not make an AI-text-only language act like AI voice.
+    for (const error of ['tts_error', 'pipeline_failed', null]) {
+      timeline = [];
+      historyBox.innerHTML = '';
+      choose(translationLangSelect, 'de');
+      const outcome = error || 'text_only';
+      assert(ttsToggle.checked, outcome + ': the saved voice toggle is still enabled');
+      assert(new URL(ttsSocket().url).searchParams.get('streaming') !== '1', outcome + ': text-only languages do not request streaming speech');
+      assert(document.getElementById('audio-player').muted === false, outcome + ': original audio stays unmuted');
+      ttsSocket().onmessage({data: bundleFrame({seq: 1, caption: 'Read first ' + outcome,
+        translation: 'Erster Satz ' + outcome, error, audio_pending: false})});
+      ttsSocket().onmessage({data: bundleFrame({seq: 2, caption: 'Read second ' + outcome,
+        translation: 'Zweiter Satz ' + outcome, error: null, audio_pending: false})});
+      assert(!historyBox.textContent.includes('Read second ' + outcome), outcome + ': an unsupported voice language retains reading time');
+      assert(!historyBox.textContent.includes('Zweiter Satz ' + outcome), outcome + ': its successor translation waits too');
+      runTimers(2500);
+      assert(historyBox.textContent.includes('Read second ' + outcome), outcome + ': its next caption appears after reading');
+      assert(order() === '[]', outcome + ': caption-only delivery never schedules speech');
+    }
+    choose(translationLangSelect, 'fr');
+
+    // Both scheduler errors and fallback AudioBufferSourceNode.start errors are terminal.
+    const timelineScheduler = window.AudioScheduler;
+    for (const path of ['scheduler', 'fallback']) {
+      timeline = [];
+      historyBox.innerHTML = '';
+      let attempted = [];
+      window.AudioScheduler = {
+        create: () => path === 'fallback' ? null : {
+          scheduleBuffer(buffer) {
+            const seq = buffer.length / 10;
+            attempted.push(seq);
+            if (seq === 1) throw new Error('intentional scheduler failure');
+          },
+          reset() {},
+        },
+      };
+      FakeAudioContext.prototype.createBufferSource = function () {
+        return {
+          connect() {}, stop() {},
+          start() {
+            const seq = this.buffer.length / 10;
+            attempted.push(seq);
+            if (seq === 1) throw new Error('intentional source.start failure');
+          },
+        };
+      };
+      choose(translationLangSelect, 'fr');
+      sendFloorSegment(1, path + '-failed', 'Playback failed ' + path, 'Lecture échouée ' + path, 'audio');
+      sendFloorSegment(2, path + '-ready', 'Ready after ' + path, 'Prêt après ' + path, 'audio');
+      assert(JSON.stringify(attempted) === '[1,2]', path + ': playback failure releases ready speech immediately');
+      assert(pendingTimers(2500) === 0, path + ': playback failure adds no reading pause');
+      const failedRow = document.getElementById('segment-seq-1');
+      assert(failedRow && failedRow.textContent.includes('Playback failed ' + path), path + ': the failed playback caption remains');
+      sendFloorSegment(1, path + '-failed', 'Playback failed ' + path, 'Lecture échouée ' + path, 'audio');
+      assert(JSON.stringify(attempted) === '[1,2]', path + ': late failed playback is not retried');
+    }
+    delete FakeAudioContext.prototype.createBufferSource;
+    window.AudioScheduler = timelineScheduler;
+    choose(translationLangSelect, 'fr');
+
+    timeline = [];
+    choose(translationLangSelect, 'fr');
+    for (const seq of [1, 2]) {
+      ttsSocket().onmessage({
+        data: bundleFrame({ seq, segment_id: 'unavailable-' + seq, caption: 'Unavailable ' + seq,
+          translation: 'Indisponible.', error: 'tts_unavailable', audio_pending: false }),
+      });
+    }
+    sendFloorSegment(3, 'ready-3', 'Available', 'Disponible.', 'audio');
+    assert(order() === '[3]', 'consecutive synthesis failures do not accumulate reading pauses');
+
+    timeline = [];
+    choose(translationLangSelect, 'fr');
+    sendFloorSegment(1, 'pending-1', 'Pending', 'En attente.', 'text');
+    sendFloorSegment(2, 'ready-2', 'Ready', 'Prête.', 'audio');
+    assert(order() === '[]', 'a segment still awaiting audio is not skipped');
+    sendFloorSegment(1, 'pending-1', 'Pending', 'En attente.', 'audio');
+    runTimers(30);
+    assert(order() === '[1,2]', 'pending audio that succeeds still plays in sentence order');
+    assert(gapless(), 'successful recovery keeps the scheduled audio contiguous');
+
+    // Caption-only listeners keep their reading time even when voice synthesis failed.
+    ttsToggle.checked = false;
+    ttsToggle.dispatchEvent(new Event('change'));
+    choose(translationLangSelect, 'fr');
+    assert(new URL(ttsSocket().url).searchParams.get('streaming') !== '1', 'text-only listeners retain atomic translation delivery');
+    ttsSocket().onmessage({
+      data: bundleFrame({ seq: 1, segment_id: 'reading-1', caption: 'Reading control first',
+        translation: 'Première phrase.', error: 'tts_error', audio_pending: false }),
+    });
+    ttsSocket().onmessage({
+      data: bundleFrame({ seq: 2, segment_id: 'reading-2', caption: 'Reading control second',
+        translation: 'Deuxième phrase.', error: null, audio_pending: false }),
+    });
+    assert(!historyBox.textContent.includes('Reading control second'), 'text-only mode holds the next caption for reading');
+    assert(!historyBox.textContent.includes('Deuxième phrase.'), 'text-only mode holds the next translation for reading');
+    runTimers(2500);
+    assert(historyBox.textContent.includes('Reading control second'), 'text-only mode advances after the normal reading delay');
+  } finally {
+    choose(translationLangSelect, 'fr');
+    fakeTimers.clear();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    ttsToggle.checked = true;
+    ttsToggle.dispatchEvent(new Event('change'));
+  }
+
+  console.log('\n── Streaming translated speech (#415) ──');
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  const streamFrame = (seq, index, final, audio = false, error = null) => {
+    ttsSocket().onmessage({data: ttsFrame({
+      seq, segment_id: 'stream-' + seq, caption: 'Source ' + seq,
+      translation: 'Traduction ' + seq, error,
+      audio_pending: !final, audio_chunk_index: index, audio_final: final,
+    }, audio)});
+  };
+  streamFrame(1, 0, false);
+  streamFrame(1, 0, false, true);
+  assert(order() === '[1]', 'the first PCM chunk schedules before synthesis finishes');
+  sendFloorSegment(1, 'stream-1', 'Source 1', 'Traduction 1', 'text');
+  assert(order() === '[1]', 'a delayed initial text frame does not reset an active PCM stream');
+  streamFrame(2, 0, false, true);
+  streamFrame(2, 1, true);
+  streamFrame(2, 0, false, true);
+  streamFrame(2, 1, false);
+  assert(order() === '[1]', 'a completed successor waits for the active speech stream');
+  streamFrame(1, 0, false, true);
+  assert(order() === '[1]', 'a duplicate audio chunk does not repeat speech');
+  streamFrame(1, 1, false, true);
+  assert(order() === '[1,1]', 'later chunks append without waiting for the final marker');
+  streamFrame(1, 2, true);
+  await waitFor(() => timeline.length >= 3);
+  assert(order() === '[1,1,2]', 'finalization releases the next sentence in order');
+  assert(gapless(), 'chunks and consecutive sentences share a sample-accurate timeline');
+  streamFrame(1, 3, false, true);
+  assert(order() === '[1,1,2]', 'late chunks from finished speech do not replay');
+
+  streamFrame(3, 0, false, true);
+  streamFrame(4, 0, false, true);
+  streamFrame(4, 1, true);
+  streamFrame(3, 1, true, false, 'pipeline_failed');
+  await waitFor(() => timeline.length >= 5);
+  assert(order() === '[1,1,2,3,4]', 'a pipeline failure after PCM releases ready speech without a reading pause');
+  assert(historyBox.textContent.includes('Traduction 3'), 'failed streamed speech retains its translation');
+  ttsSocket().onmessage({data: ttsFrame({seq: 3, audio_chunk_index: 1, audio_final: true,
+    translation: 'Completed translation after failed speech', error: 'tts_error'}, false)});
+  assert(historyBox.textContent.includes('Completed translation after failed speech'), 'translation can finish after its failed voice was skipped');
+  assert(order() === '[1,1,2,3,4]', 'a completed caption update never replays failed speech');
+
+  for (const missing of ['first', 'last']) {
+    timeline = [];
+    choose(translationLangSelect, 'fr');
+    streamFrame(1, missing === 'first' ? 1 : 0, false, true);
+    streamFrame(2, 0, false, true);
+    streamFrame(2, 1, true);
+    streamFrame(1, 2, true);
+    await waitFor(() => timeline.some(item => item.seq === 2));
+    assert(order() === (missing === 'first' ? '[2]' : '[1,2]'), 'missing ' + missing + ' PCM recovers without playing incomplete speech as success');
+    assert(historyBox.textContent.includes('Source 1'), 'a missing PCM frame keeps the source caption');
+  }
+
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  streamFrame(1, 0, false, true);
+  streamFrame(2, 1, false, true);
+  streamFrame(2, 2, false, true);
+  streamFrame(2, 3, true);
+  streamFrame(3, 0, false, true);
+  streamFrame(3, 1, true);
+  streamFrame(1, 1, true);
+  await waitFor(() => timeline.length >= 2);
+  assert(order() === '[1,3]', 'later PCM and a final marker cannot clear an earlier missing-chunk failure');
+
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  ttsSocket().onmessage({data: ttsFrame({seq: 1, caption: 'Empty streamed translation',
+    translation: '', error: null, audio_pending: false, audio_chunk_index: 0, audio_final: true}, false)});
+  streamFrame(2, 0, false, true);
+  streamFrame(2, 1, true);
+  await waitFor(() => timeline.length >= 1);
+  assert(order() === '[2]', 'an empty successful stream advances without a generic no-audio reading pause');
+
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  streamFrame(5, 0, false, true);
+  const oldStreamSocket = ttsSocket();
+  choose(translationLangSelect, 'fr');
+  oldStreamSocket.onmessage({data: ttsFrame({seq: 5, audio_chunk_index: 1, audio_final: false}, true)});
+  assert(timeline.length === 1, 'an obsolete socket must not schedule audio after a channel reset');
   window.AudioScheduler = stubScheduler;
 
   console.log('\n── Empty translations (#1184) ──');

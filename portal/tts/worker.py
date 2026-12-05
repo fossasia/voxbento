@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from portal.crypto import decrypt_val
 from portal.database import get_session
 from portal.models import Event, Room
-from portal.tts.providers.base import TTSProviderEnum, get_tts_provider
+from portal.tts.providers.base import AudioCallback, TTSProviderEnum, get_tts_provider
 
 logger = logging.getLogger(__name__)
 
@@ -104,3 +104,16 @@ async def synthesize(room_id: int, text: str, language_code: str) -> bytes | Non
     )
 
     return b"".join(chunks)
+
+
+async def synthesize_stream(
+    room_id: int, text_chunks: AsyncIterator[str], language_code: str, on_audio: AudioCallback
+) -> bool:
+    """Forward each provider PCM chunk immediately; False means speech isn't configured."""
+    cfg = await _load_config_cached(room_id)
+    if not cfg or language_code not in cfg["voice_languages"]:
+        return False
+    await cfg["tts_provider"].synthesize_stream(
+        text_chunks=text_chunks, language_code=language_code, voice=cfg["voice"], on_audio=on_audio
+    )
+    return True

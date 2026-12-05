@@ -11,6 +11,7 @@ from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
+from portal.config import settings
 from portal.database import get_session
 from portal.models import Event
 from portal.transcription.constants import ProviderEnum
@@ -103,7 +104,8 @@ class TranscriptionProvider:
         from portal.transcription.aggregator import CaptionAggregator
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
-        chunk_size_bytes = self.sample_rate * 2 * 3  # 3 seconds
+        chunk_seconds = min(3.0, settings.streaming_caption_max_seconds) if aggregator.streaming else 3.0
+        chunk_size_bytes = int(self.sample_rate * chunk_seconds) * 2
         queue = asyncio.Queue(maxsize=2)
         booth_state = BoothTranscriptionState(booth_id=booth_id)
 
@@ -196,14 +198,19 @@ class TranscriptionProvider:
         reader = asyncio.create_task(audio_reader_task())
         inference = asyncio.create_task(inference_task())
 
-        done, _ = await asyncio.wait([reader, inference], return_when=asyncio.FIRST_COMPLETED)
-        if reader in done and not inference.done():
-            # The audio ended. The reader queued its end marker last, so let the chunks still
-            # waiting be transcribed instead of dropping the last few seconds of speech.
-            await inference
-
-        reader.cancel()
-        inference.cancel()
+        try:
+            done, _ = await asyncio.wait([reader, inference], return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if reader in done and not inference.done():
+                await inference
+            if aggregator.streaming:
+                await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
+        finally:
+            reader.cancel()
+            inference.cancel()
+            await asyncio.gather(reader, inference, return_exceptions=True)
+            await aggregator.close()
 
 
 @dataclass(frozen=True)

@@ -80,7 +80,9 @@ Jitsi Meet Floor Conference
 | `portal/transcription/__init__.py` | Re-exports public API; holds `shared_http_client` (AsyncClient) |
 | `portal/transcription/constants.py` | `ProviderEnum`, `ALLOWED_MODELS` dict |
 | `portal/transcription/worker.py` | `transcription_worker`, `start_transcription_worker`, `stop_transcription_worker`; `active_workers`/`active_processes` dicts |
-| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState` — partial/final merging, forced finalization |
+| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState` — partial/final merging, forced finalization; opt-in stable-prefix commits, deadlines anchored to buffered text, immutable rolling source windows; shutdown joins active handlers and deadlines; Deepgram/ElevenLabs reconnects discard unconfirmed tails while flushing settled text |
+| `portal/transcription/stable_prefix.py` | Bounded agreement/holdback ledger for revisable STT hypotheses; maps committed boundaries through source edits without replay |
+| `portal/transcription/realtime_turns.py` | Orders OpenAI transcript items by committed-audio predecessor IDs before releasing partials/finals |
 | `portal/transcription/providers/base.py` | `TranscriptionProvider` ABC, `ProviderConfig`, `BoothTranscriptionState`, `pcm_to_wav`, `get_api_key` |
 | `portal/transcription/providers/local.py` | `LocalProvider` — faster-whisper CPU; model cache + LRU eviction |
 | `portal/transcription/providers/openai.py` | `OpenAIProvider` — whisper-1 (REST) + gpt-4o-realtime (WebSocket) |
@@ -90,13 +92,17 @@ Jitsi Meet Floor Conference
 | `portal/transcription/providers/elevenlabs.py` | `ElevenLabsProvider` — scribe_v2_realtime WebSocket; glossary source terms (`load_glossary_terms` with ElevenLabs' 100-term / 1,000-character limits, read once per stream, honours `floor_ai_vocabulary_enabled`) sent as repeated `keyterms`; reconnects without them if refused |
 | `portal/translations/worker.py` | `TranslationWorker`: per-language translation dispatch (or one multi-target batch for capable registered models), timeouts and delivery; `ENGINES` maps each provider to its `TranslationEngine`; `scheduler_for` gives each local model, the self-hosted server and each event on a hosted provider one shared `TranslationScheduler` |
 | `portal/translations/scheduler.py` | `TranslationScheduler`: at most `max_concurrency` engine calls in flight; rooms take turns, then languages, and a room below its fair share of slots goes first; per-language limits (2 running, 15 admitted in all, waiting or running). Batched worker segments use one shared source-stream channel (same 2-running/15-admitted bounds) rather than one queue entry per language.; listeners are rechecked on engine admission and stale jobs obey the configured lag budget. The live demo's local translations use it too |
-| `portal/translations/engine.py` | `TranslationEngine` interface (`translate_batch`, `translate_text`), `Language`, `TranslationContext`, `EngineKind`; the worker calls engines only through it |
+| `portal/translations/engine.py` | `TranslationEngine` interface (`translate_batch`, `translate_text`, append-only `translate_stream`), `Language`, `TranslationContext` (persona/style/glossary and rolling source fields), `EngineKind`; batch-only engines emit one completed streaming result |
+| `portal/translations/stream_http.py` | Hosted translation SSE framing and text-only deltas for OpenAI-compatible, Anthropic and Gemini APIs; completion markers required, no retry after output |
+| `portal/translations/rolling_context.py` | Immutable bounded previous-source/lookahead snapshot passed via task context to LLM prompts |
+| `portal/translations/streaming.py` | Opt-in translation/TTS concurrency, coalesced unread text bounded by the segment character cap, independent text/PCM delivery and legacy atomic fallback; engine admission stays in the worker and is not held by downstream delivery waits |
 | `portal/translations/providers/` | Backends: `LocalProvider` (NLLB-200, MADLAD-400 and M2M100 through CTranslate2, an engine itself) and the prompt-based cloud providers, wrapped by `ProviderEngine` in `base.py` |
 | `portal/translations/constants.py` | Translation providers and the hosted models offered for each; the self-hosted list comes from the registry |
 | `portal/translations/registry.py` | `TranslationModel`: one entry per self-hosted model (engine kind, pinned Hugging Face repo and revision, ISO 639-1 to model language codes, memory, capabilities, licence, and how the languages are tagged: NLLB-style language tokens or a MADLAD `<2xx>` target tag), tokenizer type when the repository names none; `get_translation_model()` |
 | `portal/translations/prompts.py` | Contextual prompt construction incorporating room AI persona and style instructions |
 | `portal/translations/vocabulary.py` | AI interpretation vocabulary & glossary resolution, CSV import/export, and matching |
-| `portal/tts/worker.py` | `TTSWorker`, buffers punctuation, chunks text, routes to a TTS provider, pushes raw PCM binary to `tts_manager` |
+| `portal/tts/worker.py` | `synthesize` collects an atomic result; `synthesize_stream` forwards provider PCM chunks through a callback |
+| `portal/tts/text_stream.py` | Bounded spoken phrases from append-only text, with punctuation, word/character limits and a deadline that does not cancel provider token reads |
 | `portal/tts/providers/` | `TTSProvider` ABC + factory; `DeepgramTTSProvider` (Aura WebSocket), `ElevenLabsTTSProvider` (Eleven v4 Turbo → v4 over `/v1/text-to-dialogue/stream`, `pcm_24000`) and `SupertonicTTSProvider` (in-process ONNX, 44.1k→24k resample) |
 | `portal/tts/constants.py` | `DEEPGRAM_VOICE_MAPPING` (language→Aura voice) plus Supertonic preset voices, language map, and supported languages; `ELEVENLABS_DEFAULT_VOICE_ID` and `ELEVENLABS_SUPPORTED_LANGS` (Eleven v4, Thai included) |
 
@@ -160,7 +166,7 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 
 | Method | Input | Behavior |
 |---|---|---|
-| `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Force-finalizes if ≥50 words or ≥15 seconds in same utterance |
+| `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Legacy mode force-finalizes at ≥50 words/≥15 seconds; opt-in mode commits agreed prefixes with lookahead and a deadline |
 | `handle_final(booth_id, text)` | completed utterance | Broadcasts `{type:"caption", status:"final", text}`; resets state |
 | `handle_chunk(booth_id, text)` | Whisper text chunk | Appends to buffer; splits on sentence boundary (`[.?!]+`); broadcasts `final` for each sentence, `partial` for remainder |
 | `handle_clear(booth_id)` | silence/endpoint | Broadcasts `{type:"caption", status:"clear"}` |

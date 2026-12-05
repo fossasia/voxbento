@@ -197,6 +197,22 @@ Built-in models marked as multi-target capable translate all active target langu
 Transcription, Translation, and TTS workers are isolated from the main audio path. If an API provider lags, fails, or drops chunks, the core interpretation audio remains perfectly stable and unaffected.
 :::
 
+Operators can opt in to incremental AI delivery with
+`STREAMING_INTERPRETATION_ENABLED=true`. Matching STT hypotheses commit stable
+prefixes while retaining revisable lookahead; settled batch-recognition text uses
+bounded clause, word and real deadline limits. Translation tasks receive a bounded
+rolling source window, then hosted translators emit text deltas to phrase-based
+TTS. PCM reaches the listener before STT finalization and complete synthesis.
+Sequence numbers, chunk indices and a terminal marker preserve speech order on
+the existing audio scheduler. Older tabs still receive atomic audio bundles.
+Local machine translators emit one result per short source commit. Self-hosted
+chat can stream when explicitly configured for speech-only or tagged-reasoning
+content; ambiguous unmarked reasoning retains the completed-result filter.
+Already spoken recognition errors cannot be retracted, and provider inference
+speed still determines the available cadence. See the
+[streaming guide](https://github.com/fossasia/voxbento/blob/dev/docs/streaming-interpretation.md)
+for settings, compatibility and validation limits.
+
 ## Booth Identity
 
 Every booth in Voxbento is uniquely identified by three coordinates:

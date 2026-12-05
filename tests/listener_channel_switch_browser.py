@@ -402,7 +402,15 @@ class Feeds:
         await listener_manager.broadcast(self.ch.booth(code), message)
 
     async def translation(
-        self, code: str, target: str, text: str, seq: int, *, delay_ms: int = 0, speech_frames: int = 0
+        self,
+        code: str,
+        target: str,
+        text: str,
+        seq: int,
+        *,
+        delay_ms: int = 0,
+        speech_frames: int = 0,
+        error: str | None = None,
     ) -> None:
         """Send a TTS bundle; ``speech_frames`` of silent 24 kHz PCM make it a spoken segment."""
         token = segment_timing.set(SegmentTiming(int(time.time() * 1000), delay_ms) if delay_ms else None)
@@ -415,6 +423,7 @@ class Feeds:
                 segment_id=uuid.uuid4().hex,
                 seq=seq,
                 translation=text,
+                error=error,
                 audio_pending=False,
             )
         finally:
@@ -480,6 +489,36 @@ class Feeds:
         assert not leaked, f"old channel feed reached the page: {leaked}"
         repeated = [text for text in fresh if lines.count(text) != 1]
         assert not repeated, f"live feed shown more than once: {repeated}"
+
+
+async def enable_voice_recovery(page: Page, ch: Channels) -> None:
+    """Re-enable AI voice after returning from a booth and await the new socket."""
+    toggle = page.locator("#tts-sync-toggle")
+    if not await toggle.is_checked():
+        await page.locator('label[for="tts-sync-toggle"]').click()
+    await expect(toggle).to_be_checked()
+    path = f"/ws/tts/{ch.room_id}/fr/{ch.booth('floor')}"
+    await page.wait_for_function(
+        "path => window.__probe.sockets.some(socket => new URL(socket.url).pathname === path && socket.readyState === 1)",
+        arg=path,
+    )
+    await until(lambda: ch.server_tts_sockets() == {ch.tts_key("floor", "fr"): 1}, "French AI voice subscription")
+
+
+async def expect_voice_recovery(page: Page, feeds: Feeds) -> float:
+    """Ready AI speech bypasses a failed segment, while its captions remain readable."""
+    failed_seq = feeds.next_seq("floor")
+    started = time.monotonic()
+    await feeds.caption("floor", "A sentence whose voice failed", failed_seq)
+    await feeds.translation("floor", "fr", "Voix indisponible.", failed_seq, error="tts_error")
+    recovered_frames = 48000
+    await feeds.translation("floor", "fr", "La suite.", feeds.next_seq("floor"), speech_frames=recovered_frames)
+    await until(
+        lambda: speech_playing(page, recovered_frames), "ready speech skips a failed voice segment", timeout=1.5
+    )
+    await expect(page.locator("#caption-history")).to_contain_text("A sentence whose voice failed")
+    await expect(page.locator("#caption-history")).to_contain_text("Voix indisponible.")
+    return time.monotonic() - started
 
 
 async def seed(run: int) -> tuple[Channels, int]:
@@ -600,6 +639,17 @@ async def rehearse(browser, origin: str, run: int, artifacts: Path | None) -> No
         await choose(page, "Target Language", "German")
         await expect_only_channel(page, media, ch, "es", "de")
         await shot("2-spanish")
+
+        # A completed TTS failure must not impose the caption-reading delay on ready speech.
+        await choose(page, "Source Audio", SOURCES["floor"])
+        await choose(page, "Target Language", "French")
+        await expect_only_channel(page, media, ch, "floor", "fr")
+        await enable_voice_recovery(page, ch)
+        await expect_voice_recovery(page, feeds)
+        await shot("2b-voice-recovered")
+        await choose(page, "Source Audio", "Spanish")
+        await choose(page, "Target Language", "German")
+        await expect_only_channel(page, media, ch, "es", "de")
 
         # Leaving a channel whose WHEP is failing stops its back-off loop.
         media.offline.add(ch.whep("floor"))

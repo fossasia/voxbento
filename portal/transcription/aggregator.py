@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import wraps
+from typing import Concatenate, ParamSpec
 from weakref import WeakValueDictionary
 
 from sqlalchemy import select, update
@@ -12,14 +16,39 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from portal import youtube_captions
 from portal.booth_identity import parse_booth_id
+from portal.config import settings
 from portal.database import get_session
 from portal.models import DBBooth, Event, Room
 from portal.tasks import track_task
+from portal.transcription.stable_prefix import StablePrefixBuffer, recognition_units
 from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
+from portal.translations.rolling_context import MAX_CONTEXT_CHARS, MAX_LOOKAHEAD_CHARS, SourceWindow, source_window
 
 logger = logging.getLogger(__name__)
 _floor_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _booth_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+P = ParamSpec("P")
+
+
+def caption_handler(
+    method: Callable[Concatenate[CaptionAggregator, P], Awaitable[None]],
+) -> Callable[Concatenate[CaptionAggregator, P], Awaitable[None]]:
+    """Let shutdown join handlers, including those still waiting for a caption lock."""
+
+    @wraps(method)
+    async def handle(self: CaptionAggregator, *args: P.args, **kwargs: P.kwargs) -> None:
+        if self._closed:
+            return
+        task = asyncio.current_task()
+        self._handlers[task] = self._handlers.get(task, 0) + 1
+        try:
+            await method(self, *args, **kwargs)
+        finally:
+            self._handlers[task] -= 1
+            if not self._handlers[task]:
+                del self._handlers[task]
+
+    return handle
 
 
 def floor_caption_lock(room_id: int) -> asyncio.Lock:
@@ -45,6 +74,7 @@ class CaptionState:
     booth_id: str
     current_utterance: str = ""
     utterance_start_time: float = 0.0
+    buffered_since: float | None = None
     current_word_count: int = 0
     segment_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
@@ -56,15 +86,174 @@ class CaptionAggregator:
         self.room_id = room_id
         self.states: dict[str, CaptionState] = {}
         self._seq_counter = 0
+        self._hypotheses: dict[str, StablePrefixBuffer] = {}
+        self._stream_locks: dict[str, asyncio.Lock] = {}
+        self._stream_timers: dict[str, asyncio.Task] = {}
+        self._source_history: dict[str, str] = {}
+        self._closed = False
+        self._handlers: dict[asyncio.Task, int] = {}
+        self._deadline_tasks: set[asyncio.Task] = set()
+        self._close_task: asyncio.Task | None = None
+
+    @property
+    def streaming(self) -> bool:
+        return self.room_id is not None and settings.streaming_interpretation_enabled and not self._closed
+
+    def _stream_lock(self, booth_id: str) -> asyncio.Lock:
+        return self._stream_locks.setdefault(booth_id, asyncio.Lock())
+
+    def _cancel_timer(self, booth_id: str) -> None:
+        task = self._stream_timers.pop(booth_id, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    async def close(self) -> None:
+        """Stop and join caption handlers; providers drain authoritative finals first."""
+        if self._close_task is None:
+            self._closed = True
+            tasks = (set(self._handlers) | self._deadline_tasks) - {asyncio.current_task()}
+            self._stream_timers.clear()
+            for task in tasks:
+                task.cancel()
+
+            async def finish() -> None:
+                await asyncio.gather(*tasks, return_exceptions=True)
+                self._hypotheses.clear()
+
+            self._close_task = asyncio.create_task(finish())
+        await asyncio.shield(self._close_task)
+
+    def _schedule_deadline(self, booth_id: str) -> None:
+        if self._closed:
+            return
+        state = self._get_state(booth_id)
+        hypothesis = self._hypotheses.get(booth_id)
+        if not state.current_utterance and not (hypothesis and hypothesis.available):
+            self._cancel_timer(booth_id)
+            return
+        if booth_id in self._stream_timers:
+            return
+        starts = [
+            start
+            for start in (state.buffered_since, hypothesis.pending_since if hypothesis else None)
+            if start is not None
+        ]
+        deadline = min(starts, default=time.monotonic()) + settings.streaming_caption_max_seconds
+
+        async def flush() -> None:
+            try:
+                await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+                async with self._stream_lock(booth_id):
+                    if self._closed:
+                        return
+                    await self._commit_hypothesis(booth_id, force=True)
+                    await self._emit_stream_buffer(booth_id, force=True)
+                    await self._preview_hypothesis(booth_id)
+            finally:
+                if self._stream_timers.get(booth_id) is asyncio.current_task():
+                    self._stream_timers.pop(booth_id, None)
+
+        task = asyncio.create_task(flush(), name=f"caption-deadline-{booth_id}")
+        self._stream_timers[booth_id] = task
+        self._deadline_tasks.add(task)
+        task.add_done_callback(self._deadline_tasks.discard)
+        track_task(task)
+
+    async def _preview_hypothesis(self, booth_id: str) -> None:
+        state = self._get_state(booth_id)
+        hypothesis = self._hypotheses.get(booth_id)
+        pending = hypothesis.remaining if hypothesis else ""
+        preview = " ".join(part for part in (state.current_utterance, pending) if part)
+        if preview:
+            await self.broadcast_callback(
+                booth_id,
+                {
+                    "type": "caption",
+                    "status": "partial",
+                    "text": preview,
+                    "segment_id": state.segment_id,
+                    **await self.partial_timing(booth_id),
+                },
+            )
+
+    async def _commit_hypothesis(self, booth_id: str, *, force: bool = False) -> None:
+        hypothesis = self._hypotheses.get(booth_id)
+        if hypothesis is None:
+            return
+        while commit := hypothesis.pop(force=force):
+            state = self._get_state(booth_id)
+            if state.buffered_since is None:
+                state.buffered_since = time.monotonic()
+            state.current_utterance = " ".join(part for part in (state.current_utterance, commit.text) if part)
+            await self._emit_stream_buffer(booth_id, force=True, lookahead=commit.lookahead)
+
+    async def _handle_hypothesis(self, booth_id: str, text: str) -> None:
+        async with self._stream_lock(booth_id):
+            if self._closed:
+                return
+            state = self._get_state(booth_id)
+            if not state.utterance_start_time:
+                state.utterance_start_time = time.time()
+            hypothesis = self._hypotheses.setdefault(
+                booth_id,
+                StablePrefixBuffer(
+                    holdback=settings.streaming_caption_holdback_words,
+                    minimum=min(settings.streaming_caption_min_words, settings.streaming_caption_max_words),
+                    maximum=settings.streaming_caption_max_words,
+                ),
+            )
+            revisions = hypothesis.revisions
+            hypothesis.observe(text, time.monotonic())
+            if hypothesis.revisions != revisions:
+                logger.info(
+                    "[%s] Recognition revised an already committed source prefix; keeping speech monotonic.", booth_id
+                )
+            await self._commit_hypothesis(booth_id)
+            await self._preview_hypothesis(booth_id)
+            self._schedule_deadline(booth_id)
+
+    async def _emit_stream_buffer(self, booth_id: str, *, force: bool, lookahead: str = "") -> None:
+        state = self._get_state(booth_id)
+        while state.current_utterance and not self._closed:
+            text = state.current_utterance
+            boundary = re.search(r"[。！？]|[.!?,，;；:：](?:\s+|$)", text)
+            words = list(recognition_units(text))
+            end = boundary.end() if boundary else None
+            if len(words) >= settings.streaming_caption_max_words:
+                maximum = settings.streaming_caption_max_words
+                word_end = words[maximum - 1].end()
+                if end is None or (len(words) > maximum and end > words[maximum].start()):
+                    end = word_end
+            if force or (
+                state.buffered_since is not None
+                and time.monotonic() - state.buffered_since >= settings.streaming_caption_max_seconds
+            ):
+                end = end if end is not None else len(text)
+            if end is None:
+                state.current_word_count = len(words)
+                return
+            remainder = text[end:].strip()
+            context_tail = " ".join(part for part in (remainder, lookahead) if part)
+            buffered_since = state.buffered_since
+            await self._commit_final(booth_id, text[:end], lookahead=context_tail)
+            if self.states.get(booth_id) is not state:
+                return
+            state.current_utterance = remainder
+            state.utterance_start_time = time.time() if remainder else 0.0
+            state.buffered_since = buffered_since if remainder else None
 
     def _get_state(self, booth_id: str) -> CaptionState:
         if booth_id not in self.states:
             self.states[booth_id] = CaptionState(booth_id=booth_id)
         return self.states[booth_id]
 
+    @caption_handler
     async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True):
         """Broadcast live partial text, finalizing utterances that exceed the size/time limits."""
-        if not text.strip():
+        if self._closed or not text.strip():
+            return
+        if self.streaming:
+            await self._handle_hypothesis(booth_id, text)
             return
 
         state = self._get_state(booth_id)
@@ -76,9 +265,7 @@ class CaptionAggregator:
         state.current_word_count = len(text.split())
 
         # Check forced finalization rules (15s or 50 words)
-        if finalize_on_limit and (
-            state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0
-        ):
+        if finalize_on_limit and (state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0):
             logger.info(f"[{booth_id}] Forced utterance finalization triggered (words: {state.current_word_count})")
             await self.handle_final(booth_id, text)
             return
@@ -113,24 +300,53 @@ class CaptionAggregator:
             logger.debug("[%s] Partial-caption timing unavailable during database failure.", booth_id, exc_info=True)
         return {}
 
+    @caption_handler
     async def handle_interim(self, booth_id: str, text: str):
         """Show words still being recognised after the ones already settled, without keeping them.
 
         Used by streaming providers that settle audio in chunks (Deepgram): the next interim
         result replaces this one, and only settled chunks reach ``handle_chunk``.
         """
-        if not text.strip():
+        if self._closed or not text.strip():
+            return
+        if self.streaming:
+            await self._handle_hypothesis(booth_id, text)
             return
         state = self._get_state(booth_id)
         preview = f"{state.current_utterance} {text.strip()}".strip()
         await self.broadcast_callback(
-            booth_id, {"type": "caption", "status": "partial", "text": preview,
-                       "segment_id": state.segment_id, **await self.partial_timing(booth_id)}
+            booth_id,
+            {
+                "type": "caption",
+                "status": "partial",
+                "text": preview,
+                "segment_id": state.segment_id,
+                **await self.partial_timing(booth_id),
+            },
         )
 
+    @caption_handler
     async def handle_chunk(self, booth_id: str, text: str):
         """Used by Local Whisper and Deepgram. Appends finalized chunks and splits on punctuation."""
-        if not text.strip():
+        if self._closed or not text.strip():
+            return
+        if self.streaming:
+            async with self._stream_lock(booth_id):
+                if self._closed:
+                    return
+                self._cancel_timer(booth_id)
+                hypothesis = self._hypotheses.pop(booth_id, None)
+                tail = hypothesis.finish(text) if hypothesis else text.strip()
+                state = self._get_state(booth_id)
+                if tail:
+                    if state.buffered_since is None:
+                        state.buffered_since = time.monotonic()
+                    if not state.utterance_start_time:
+                        state.utterance_start_time = time.time()
+                    state.current_utterance = " ".join(part for part in (state.current_utterance, tail) if part)
+                    await self._emit_stream_buffer(booth_id, force=False)
+                await self._preview_hypothesis(booth_id)
+                self._schedule_deadline(booth_id)
             return
 
         state = self._get_state(booth_id)
@@ -142,8 +358,6 @@ class CaptionAggregator:
             state.current_utterance += " " + text.strip()
         else:
             state.current_utterance = text.strip()
-
-        import re
 
         has_finalized = False
 
@@ -191,19 +405,43 @@ class CaptionAggregator:
             # ensuring the frontend's partial box is cleared out.
             await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
 
+    @caption_handler
     async def handle_final(self, booth_id: str, text: str):
+        if self._closed:
+            return
+        if self.streaming:
+            async with self._stream_lock(booth_id):
+                if self._closed:
+                    return
+                self._cancel_timer(booth_id)
+                hypothesis = self._hypotheses.pop(booth_id, None)
+                tail = hypothesis.finish(text) if hypothesis else text.strip()
+                state = self._get_state(booth_id)
+                if tail:
+                    state.current_utterance = " ".join(part for part in (state.current_utterance, tail) if part)
+                await self._emit_stream_buffer(booth_id, force=True)
+                await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
+            return
+        await self._commit_final(booth_id, text)
+
+    @caption_handler
+    async def _commit_final(self, booth_id: str, text: str, *, lookahead: str = "") -> None:
         """Publish final room captions in allocation order across concurrent aggregators."""
+        if self._closed:
+            return
         if self.room_id is None:
-            await self._finalize(booth_id, text, stream=None)
+            await self._finalize(booth_id, text, stream=None, lookahead=lookahead)
         elif booth_id.endswith("-floor"):
             async with floor_caption_lock(self.room_id):
-                await self._finalize(booth_id, text, stream="floor")
+                await self._finalize(booth_id, text, stream="floor", lookahead=lookahead)
         else:
             async with booth_caption_lock(booth_id):
-                await self._finalize(booth_id, text, stream="booth")
+                await self._finalize(booth_id, text, stream="booth", lookahead=lookahead)
 
-    async def _finalize(self, booth_id: str, text: str, *, stream: str | None):
+    async def _finalize(self, booth_id: str, text: str, *, stream: str | None, lookahead: str = ""):
         """Finalize one utterance, dropping deleted floors/booths and degrading DB outages to text."""
+        if self._closed:
+            return
         state = self._get_state(booth_id)
         final_text = text.strip() or state.current_utterance
 
@@ -231,15 +469,29 @@ class CaptionAggregator:
             if allocation is None:
                 self.states[booth_id] = CaptionState(booth_id=booth_id)
                 return
+        if self._closed:
+            return
         seq, timing = allocation
         context_token = segment_timing.set(timing)
+        window_token = source_window.set(
+            SourceWindow(self._source_history.get(booth_id, ""), lookahead[:MAX_LOOKAHEAD_CHARS])
+            if self.streaming
+            else None
+        )
 
         try:
             await self.publish_final(booth_id, final_text, segment_id, seq)
         finally:
             segment_timing.reset(context_token)
+            source_window.reset(window_token)
+        if self.streaming:
+            previous = self._source_history.get(booth_id, "")
+            self._source_history[booth_id] = " ".join(part for part in (previous, final_text) if part)[
+                -MAX_CONTEXT_CHARS:
+            ]
         state.current_utterance = ""
         state.utterance_start_time = 0.0
+        state.buffered_since = None
         state.current_word_count = 0
         state.segment_id = str(uuid.uuid4())
 
@@ -327,8 +579,26 @@ class CaptionAggregator:
 
             track_task(asyncio.create_task(_save_and_translate()))
 
-    async def handle_clear(self, booth_id: str, *, broadcast_if_empty: bool = True):
+    @caption_handler
+    async def handle_clear(self, booth_id: str, *, broadcast_if_empty: bool = True, confirmed_only: bool = False):
         """Called when silence is explicitly detected or a turn ends."""
+        if self._closed:
+            return
+        if self.streaming:
+            async with self._stream_lock(booth_id):
+                if self._closed:
+                    return
+                self._cancel_timer(booth_id)
+                hypothesis = self._hypotheses.pop(booth_id, None)
+                state = self._get_state(booth_id)
+                tail = hypothesis.finish() if hypothesis and not confirmed_only else ""
+                if tail:
+                    state.current_utterance = " ".join(part for part in (state.current_utterance, tail) if part)
+                had_text = bool(state.current_utterance)
+                await self._emit_stream_buffer(booth_id, force=True)
+                if not self._closed and (had_text or hypothesis or broadcast_if_empty):
+                    await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
+            return
         state = self._get_state(booth_id)
         if state.current_utterance:
             # If we have a pending partial, finalize it instead of losing it.

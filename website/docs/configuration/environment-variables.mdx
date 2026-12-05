@@ -147,6 +147,12 @@ These variables control external encoder ingest and YouTube RTMPS forwarding.
 | `LIBRETRANSLATE_BASE_URL` | _(empty)_ | Base URL of your own [LibreTranslate](https://libretranslate.com) server, for example `http://localhost:5000`, without `/translate`. Must be `http` or `https` with a valid port and no credentials, query string or fragment. Only the server sets it; rooms can't. When configured, LibreTranslate appears as a translation service in room and booth settings. |
 | `LIBRETRANSLATE_API_KEY` | _(empty)_ | Optional API key, for a LibreTranslate instance started with `--api-keys`. A self-hosted instance without API keys leaves it blank. |
 | `TRANSLATION_MAX_LAG_SECONDS` | `4` | Most seconds a segment may wait for the translation engine to start. A segment that would wait longer is skipped for that language, so listeners catch up with the speaker instead of falling further behind. `0` never skips. |
+| `STREAMING_INTERPRETATION_ENABLED` | `false` | Opt in to stable STT prefixes with rolling context, translation token streams and incremental PCM delivery. Validate translation quality and provider limits before enabling it. See the [streaming guide](https://github.com/fossasia/voxbento/blob/dev/docs/streaming-interpretation.md). |
+| `STREAMING_CAPTION_MIN_WORDS` | `4` | Matching recognition units needed for a normal early commit; 1–12, capped by the configured maximum. |
+| `STREAMING_CAPTION_HOLDBACK_WORDS` | `2` | Recognition units retained as revisable lookahead; 1–8. |
+| `SELF_HOSTED_LLM_STREAMING` | `false` | Enable incremental self-hosted chat only when its content excludes unmarked reasoning. Explicit thought blocks and separate reasoning fields are suppressed. |
+| `STREAMING_CAPTION_MAX_WORDS` | `12` | Maximum recognition units in an early source commit; 4–50. Matching hypotheses retain a configurable uncommitted tail. |
+| `STREAMING_CAPTION_MAX_SECONDS` | `2` | Deadline for available stable/settled source text, batch audio chunk cap and realtime OpenAI audio commit interval; 0.25–15 seconds. This does not bound recognition latency. |
 | `MEETING_ANALYSIS_OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama (or OpenAI-compatible) server used for meeting reports when an event chooses the Local service. |
 | `MEETING_ANALYSIS_OLLAMA_NUM_CTX` | `32768` | Context window, in tokens, requested from Ollama for meeting reports. |
 | `MEETING_ANALYSIS_AUTO_MIN_LINES` | `20` | Events with automatic meeting reports get one only for a session with at least this many transcript lines, so a sound check leaves no report. |
