@@ -37,7 +37,9 @@ def invalidate_token_revocation_cache(token_str: str | None = None) -> None:
         _REVOKED_TOKEN_CACHE.pop(str(token_str), None)
 
 
-async def is_invite_token_revoked(token_str: str, ttl: float = 5.0) -> bool:
+async def is_invite_token_revoked(
+    token_str: str, ttl: float = 5.0, *, raise_on_error: bool = False
+) -> bool:
     """Check if an invite token is revoked in the database with a short TTL cache."""
     import asyncio
     import time
@@ -65,6 +67,8 @@ async def is_invite_token_revoked(token_str: str, ttl: float = 5.0) -> bool:
             logger.exception(
                 "Error checking token revocation for public_id %s after retry; failing closed", key
             )
+            if raise_on_error:
+                raise
             # Fail closed on database errors without poisoning the cache
             return True
     return True
@@ -877,7 +881,13 @@ def _ws_scope_error(booth_id: str, payload: dict, credential: str) -> str | None
 
 
 async def _ws_reject(websocket: WebSocket, code: int, message: str) -> NoReturn:
-    """Close *websocket* with *code* and refuse the connection with *message*."""
+    """Close *websocket* with *code* and refuse the connection with *message*.
+
+    Accept first: a close before ``accept()`` becomes an HTTP 403 handshake
+    failure, which browsers report as 1006, so the client could not tell a
+    refused session from a dropped connection and would keep retrying.
+    """
+    await websocket.accept()
     await websocket.close(code=code)
     raise WSAuthError(message)
 

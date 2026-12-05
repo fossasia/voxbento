@@ -317,7 +317,7 @@ if (root && form) {
       const li = document.createElement('li');
       li.textContent = liveCodes.has(code)
         ? `The ${nameOf(code)} booth is live right now, so it will be kept. Remove it after the session.`
-        : `The ${nameOf(code)} booth will be removed, with its invite links and assigned interpreters.`;
+        : `The ${nameOf(code)} booth will be removed, with its invite links and assigned interpreters. Its recorded transcript is kept.`;
       warnings.append(li);
     });
     warnings.hidden = warnings.childElementCount === 0;
