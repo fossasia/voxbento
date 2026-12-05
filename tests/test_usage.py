@@ -244,9 +244,21 @@ async def test_another_events_room_is_not_counted_for_this_event(event_setup, me
     where = {"event_slug": "conf", "provider": usage.AI_TRANSLATION, "language_code": "de"}
     meter.record(usage.LISTENING, 30, room_id=foreign.id, **where)  # this event's link, another event's room
     meter.record(usage.LISTENING, 20, room_id=event_setup["room"], **where)
-    meter.record(usage.LISTENING, 10, room_id=4321, **where)  # a room deleted since still counts
-    assert await meter.flush() == 2
-    assert sorted((row[1], row[7]) for row in await saved()) == [(event_setup["room"], 20.0), (4321, 10.0)]
+    meter.record(usage.LISTENING, 10, room_id=4321, **where)  # a room id that no room has, made up in the URL
+    assert await meter.flush() == 1
+    assert [(row[1], row[7]) for row in await saved()] == [(event_setup["room"], 20.0)]
+
+
+@pytest.mark.anyio
+async def test_saved_usage_of_a_room_stays_after_the_room_is_deleted(event_setup, meter):
+    where = {"event_slug": "conf", "room_id": event_setup["side"], "provider": usage.WEBRTC, "language_code": "de"}
+    meter.record(usage.LISTENING, 30, **where)
+    assert await meter.flush() == 1
+    async with get_session() as session:
+        await session.execute(delete(Room).where(Room.id == event_setup["side"]))
+    meter.record(usage.LISTENING, 5, **where)  # counted after the room went: no room to report it under
+    assert await meter.flush() == 0
+    assert [(row[1], row[7]) for row in await saved()] == [(event_setup["side"], 30.0)]
 
 
 @pytest.mark.anyio

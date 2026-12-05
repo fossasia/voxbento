@@ -243,7 +243,8 @@ async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
         events = (await session.execute(found)).all()
         existing = {event_id for event_id, _ in events}
         by_slug = {slug: event_id for event_id, slug in events}
-        # A listener's AI translation URL names its room; one of another event's rooms is not this event's usage.
+        # A listener's AI translation URL names its room, which may be another event's or no room at all.
+        # Only this event's rooms count; saved rows keep a room that is deleted later.
         room_ids = {key.room_id for key in batch if key.room_id is not None}
         room_events = (
             dict((await session.execute(select(Room.id, Room.event_id).where(Room.id.in_(room_ids)))).all())
@@ -256,7 +257,7 @@ async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
             event_id = key.event_id if key.event_id in existing else by_slug.get(key.event_slug)
             if event_id is None:
                 continue  # the event was deleted; nothing to report under
-            if room_events.get(key.room_id, event_id) != event_id:
+            if key.room_id is not None and room_events.get(key.room_id) != event_id:
                 continue
             row = (event_id, key.room_id, key.service, key.provider, key.model, key.language_code, key.period_start)
             rows[row] = rows.get(row, 0.0) + amount
