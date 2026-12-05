@@ -118,7 +118,8 @@ class NVIDIAProvider(TranscriptionProvider):
                                 if not result.alternatives:
                                     continue
                                 transcript = result.alternatives[0].transcript.strip()
-                                if not transcript:
+                                # An empty final still ends the segment, so the next one counts its words from zero.
+                                if not transcript and not result.is_final:
                                     continue
 
                                 publish = running.final if result.is_final else running.interim
@@ -151,10 +152,12 @@ class NVIDIAProvider(TranscriptionProvider):
                             break
                 finally:
                     stop_event.set()
-                    # Publish what this stream recognised before it returns or the next one starts.
-                    with pending_lock:
-                        unpublished = list(pending)
-                    await asyncio.gather(*map(asyncio.wrap_future, unpublished), return_exceptions=True)
+                    # Publish what this stream recognised before it returns or the next one starts. A stop
+                    # doesn't wait for it: a listener that stopped reading would hold the booth's stop up.
+                    if not asyncio.current_task().cancelling():
+                        with pending_lock:
+                            unpublished = list(pending)
+                        await asyncio.gather(*map(asyncio.wrap_future, unpublished), return_exceptions=True)
 
             except Exception as e:
                 consecutive_errors += 1

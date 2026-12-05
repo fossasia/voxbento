@@ -790,6 +790,50 @@ async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monke
 
 
 @pytest.mark.anyio
+async def test_an_empty_nvidia_final_ends_the_segment(monkeypatch):
+    """After a cut, an empty final must reset the count, or the next segment's words are taken as already sent."""
+    words = " ".join(f"w{i}" for i in range(50))
+    results = [(words, False), ("", True), ("next words", False), ("next words.", True)]
+    _, captions = await _run_nvidia(monkeypatch, results)
+    assert _finals(captions) == [words, "next words."]
+
+
+@pytest.mark.anyio
+async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch):
+    """A caption stuck on a listener that stopped reading must not hold the booth's stop up."""
+    client = _riva(bytearray(), [])
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        alternative = SimpleNamespace(transcript="first.")
+        yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+        for _ in audio_chunks:
+            pass
+
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    sending = asyncio.Event()
+
+    async def broadcast(booth_id, message):
+        sending.set()
+        await asyncio.Event().wait()  # never delivered
+
+    pipe = AudioPipe()
+    pipe.write(b"\0" * 4096 * 20)
+    run = asyncio.create_task(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None)
+    )
+    try:
+        await asyncio.wait_for(sending.wait(), 5)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 2)
+    finally:
+        pipe.close()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("slow", [False, True])
 async def test_a_long_nvidia_utterance_is_split_once_not_repeated(monkeypatch, slow):
     """Riva's interim text is the whole utterance so far; each word is published once."""
@@ -905,7 +949,7 @@ async def test_a_stalled_nvidia_stream_publishes_its_captions_before_the_next_on
     run = asyncio.create_task(
         NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None)
     )
-    assert await asyncio.wait_for(asyncio.to_thread(handed_over.wait), 5)
+    assert await asyncio.wait_for(asyncio.to_thread(handed_over.wait, 5), 6)
     pipe.write(b"\0" * 4096 * 110)
     pipe.close()
     await asyncio.wait_for(run, 5)
