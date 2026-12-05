@@ -116,12 +116,13 @@ let loopbackAudio = null
 
 // ── Cough key (#1395) ─────────────────────────────────────────────────────────
 
-/** Only the active interpreter with the microphone on has anything to cough over. */
+/** Only the live active interpreter with the microphone on has anything to cough over. */
 function canCough() {
   return Boolean(
     state.joined &&
     state.participantId &&
     state.activeInterpreterId === state.participantId &&
+    state.broadcastUnlocked &&
     !state.micMuted,
   )
 }
@@ -460,11 +461,6 @@ function bindEventHandlers() {
 
   document.addEventListener('keydown', (event) => {
     if (isTypingTarget(document.activeElement)) return
-    if (isCoughShortcut(event)) {
-      event.preventDefault()
-      if (!event.repeat) coughKey.press('key')
-      return
-    }
     if (event.code !== 'Space') return
     event.preventDefault()
     // Holding Space must not flip the microphone on and off with every key repeat.
@@ -472,16 +468,7 @@ function bindEventHandlers() {
     toggleMicMute().catch(() => {})
   })
 
-  // Released wherever focus went meanwhile, so the microphone can't stay cut off.
-  document.addEventListener('keyup', (event) => {
-    if (event.code === 'KeyC') coughKey.release('key')
-  })
-
-  // A key or pointer released outside the window never reaches the page: let go of the cough.
-  window.addEventListener('blur', () => coughKey.releaseAll())
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) coughKey.releaseAll()
-  })
+  bindCoughShortcuts()
 
   elements.preflightRetry.addEventListener('click', () => {
     runPreflightChecks().catch((error) => {
@@ -1218,6 +1205,33 @@ function stopLoopbackTest() {
   elements.loopbackProgressRow.classList.add('hidden')
 }
 
+/**
+ * Hold C to cough. A release can be missed when it happens somewhere the page doesn't hear it:
+ * in another window, or inside the floor monitor iframe. Losing focus to either ends the cough.
+ */
+function bindCoughShortcuts(doc = document, win = window) {
+  doc.addEventListener('keydown', (event) => {
+    if (!isCoughShortcut(event) || isTypingTarget(doc.activeElement)) return
+    event.preventDefault()
+    if (!event.repeat) coughKey.press('key')
+  })
+  // Released wherever focus went meanwhile, so the microphone can't stay cut off.
+  doc.addEventListener('keyup', (event) => {
+    if (event.code === 'KeyC') coughKey.release('key')
+  })
+  win.addEventListener('blur', () => coughKey.releaseAll())
+  doc.addEventListener('visibilitychange', () => {
+    if (doc.hidden) coughKey.releaseAll()
+  })
+  // Focus moving into the monitor iframe doesn't always blur the window, and its key events
+  // stay inside the frame.
+  doc.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (doc.activeElement?.tagName === 'IFRAME') coughKey.releaseAll()
+    }, 0)
+  })
+}
+
 /** Hold the Cough button with a mouse, pen or finger, or with Space / Enter once it has focus. */
 function bindCoughButton() {
   const button = elements.coughBtn
@@ -1226,14 +1240,13 @@ function bindCoughButton() {
   button.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return
     event.preventDefault()
-    if (!coughKey.press(`pointer:${event.pointerId}`)) return
-    // The release reaches the button even if the pointer slides off it.
-    button.setPointerCapture?.(event.pointerId)
+    coughKey.press(`pointer:${event.pointerId}`)
   })
+  // Letting go, a cancelled touch or sliding off the button all end the cough.
   const releasePointer = (event) => coughKey.release(`pointer:${event.pointerId}`)
   button.addEventListener('pointerup', releasePointer)
   button.addEventListener('pointercancel', releasePointer)
-  button.addEventListener('lostpointercapture', releasePointer)
+  button.addEventListener('pointerleave', releasePointer)
 
   // Space and Enter hold the focused button instead of toggling Mute.
   const isButtonKey = (event) => event.code === 'Space' || event.code === 'Enter' || event.code === 'NumpadEnter'
@@ -1694,7 +1707,9 @@ function renderMicControls() {
     elements.coughBtn.setAttribute('aria-pressed', String(coughing))
     elements.coughBtn.setAttribute(
       'title',
-      state.micMuted ? 'Unmute to use the cough key' : 'Hold to cut your microphone (hold C)',
+      !state.broadcastUnlocked
+        ? 'Broadcast locked by Coordinator'
+        : state.micMuted ? 'Unmute to use the cough key' : 'Hold to cut your microphone (hold C)',
     )
   }
   elements.micDeviceSelect.disabled = state.ingestConnected
