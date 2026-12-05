@@ -116,7 +116,7 @@ async def synthesize(room_id: int, text: str, language_code: str) -> bytes | Non
             event_id=cfg.get("event_id"),
             room_id=room_id,
             provider=cfg.get("provider_name", ""),
-            model=voice,
+            model=tts_provider.voice_for(voice, language_code),
             language_code=language_code,
         )
     return b"".join(chunks)

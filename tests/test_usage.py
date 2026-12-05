@@ -41,6 +41,10 @@ from portal.translations import worker as translation_worker
 from portal.translations.engine import EngineKind, TranslationEngine
 from portal.translations.worker import TranslationWorker, _ResolvedTranslation
 from portal.tts import worker as tts_worker
+from portal.tts.constants import get_deepgram_voice_for_language
+from portal.tts.providers.base import TTSProvider
+from portal.tts.providers.deepgram import DeepgramTTSProvider
+from portal.tts.providers.elevenlabs import ElevenLabsTTSProvider
 from portal.websockets.manager import TTSConnectionManager
 from portal.workspace_routing import workspace_to_admin_path
 
@@ -323,21 +327,23 @@ async def test_shutdown_retries_a_failed_save(event_setup, meter, monkeypatch, c
 
 
 @pytest.mark.anyio
-async def test_shutdown_during_a_slow_save_saves_that_batch(event_setup, meter, monkeypatch):
-    """The app stops while a save waits on a slow database: the batch goes to the shutdown save."""
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_shutdown_during_a_save_saves_that_batch_once(event_setup, meter, monkeypatch, save_fails):
+    """The app stops while a save is under way: it finishes, so the batch is neither lost nor saved twice."""
     real_save = usage.save_usage
     started = asyncio.Event()
-    calls = 0
 
-    async def slow_first(batch, now):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+    async def save_then_wait(batch, now):
+        if save_fails and not started.is_set():
             started.set()
-            await asyncio.Future()
-        return await real_save(batch, now)
+            await asyncio.sleep(0.05)
+            raise OperationalError("SELECT 1", {}, Exception("database is locked"))
+        written = await real_save(batch, now)
+        started.set()
+        await asyncio.sleep(0.05)  # committed; the reply is still on its way
+        return written
 
-    monkeypatch.setattr(usage, "save_usage", slow_first)
+    monkeypatch.setattr(usage, "save_usage", save_then_wait)
     task = asyncio.create_task(meter.run(interval=0.01))
     meter.record(usage.TRANSCRIPTION, 10, event_slug="conf")
     await started.wait()
@@ -355,10 +361,10 @@ async def test_the_loop_saves_every_interval(event_setup, meter):
             if await saved():
                 break
             await asyncio.sleep(0.01)
+        assert [row[7] for row in await saved()] == [10.0], "saved by the loop, not the shutdown save"
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    assert [row[7] for row in await saved()] == [10.0]
 
 
 @pytest.mark.anyio
@@ -489,9 +495,17 @@ async def test_a_transcription_worker_counts_the_audio_its_provider_reads(meter,
         nonlocal spawned
         spawned += 1
         # First run: 2 s of 16 kHz audio, then the stream ends. Later retries get nothing.
-        size = 64000 if spawned == 1 else 0
+        # It stays up a moment after writing: a reader that starts after the exit reads nothing.
+        size, linger = (64000, 1) if spawned == 1 else (0, 0)
         self.process = await asyncio.create_subprocess_exec(
-            "head", "-c", str(size), "/dev/zero", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            "sh",
+            "-c",
+            'head -c "$1" /dev/zero; sleep "$2"',
+            "sh",
+            str(size),
+            str(linger),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
         return self.process
 
@@ -765,7 +779,7 @@ async def test_a_translation_cancelled_while_the_engine_has_it_is_counted(transl
 # ── AI voice ──────────────────────────────────────────────────────────────────
 
 
-class _Voice:
+class _Voice(TTSProvider):
     def __init__(self, audio: bytes):
         self.audio = audio
 
@@ -797,7 +811,7 @@ async def test_ai_voice_counts_seconds_of_audio_made(meter, monkeypatch):
     assert meter.pending() == {}
 
 
-class _BrokenVoice:
+class _BrokenVoice(TTSProvider):
     async def synthesize_stream(self, text_chunks, language_code, voice, on_audio):
         await on_audio(b"\0" * 48000)
         raise RuntimeError("stream closed")
@@ -816,6 +830,26 @@ async def test_ai_voice_made_before_a_stream_error_is_counted(meter, monkeypatch
     with pytest.raises(RuntimeError, match="stream closed"):
         await tts_worker.synthesize(7, "Hallo", "de")
     assert counts(meter) == {("speech", "elevenlabs", "v1", "de", 7): 1.0}
+
+
+@pytest.mark.anyio
+async def test_ai_voice_is_counted_under_the_voice_the_provider_speaks_with(meter, monkeypatch):
+    """The room's voice field is shared: Deepgram swaps a Supertonic preset for its own voice, ElevenLabs uses its id."""
+    for provider in (DeepgramTTSProvider("key"), ElevenLabsTTSProvider("key", voice_id="v9")):
+        monkeypatch.setattr(provider, "synthesize_stream", _Voice(b"\0" * 48000).synthesize_stream)
+        config = {
+            "tts_provider": provider,
+            "provider_name": "x",
+            "event_id": 5,
+            "voice": "M1",
+            "voice_languages": {"en"},
+        }
+        monkeypatch.setattr(tts_worker, "_load_config_cached", AsyncMock(return_value=config))
+        await tts_worker.synthesize(7, "Hello", "en")
+    assert counts(meter) == {
+        ("speech", "x", get_deepgram_voice_for_language("en"), "en", 7): 1.0,
+        ("speech", "x", "v9", "en", 7): 1.0,
+    }
 
 
 @pytest.mark.anyio
@@ -875,6 +909,7 @@ def test_only_listeners_on_booth_channels_are_counted():
     assert [usage.listener_session(item) for item in not_listeners] == [None] * len(not_listeners)
     assert usage.listener_session(_session(query="monitor=0")) is not None
     assert usage.listener_session(_session(query="monitoring=1")) is not None
+    assert usage.listener_session(_session(query=123)) is not None, "a malformed query is no monitor mark"
 
 
 def _whep(session_id: str, created: datetime, path: str = "conf/4/de") -> dict:
@@ -924,6 +959,17 @@ async def test_listening_time_is_credited_between_samples(sampler, clock, meter)
         key for key in meter.pending() if key.service == usage.LISTENERS
     }
     assert key.event_slug == "conf"
+
+
+@pytest.mark.anyio
+async def test_a_session_listed_twice_in_one_sample_is_credited_once(sampler, clock, meter):
+    """MediaMTX pages its list with separate requests, so a session can show up on two pages."""
+    sampler, live = sampler
+    session = _whep("a", T0 + timedelta(seconds=4))
+    live.extend([session, session])
+    clock.advance(10)
+    await sampler.sample()
+    assert listening(meter) == {("listening", "webrtc", "de", 4): 6.0, ("listeners", "webrtc", "de", 4): 1}
 
 
 @pytest.mark.anyio

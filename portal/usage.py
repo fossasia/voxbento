@@ -169,11 +169,15 @@ class UsageMeter:
             return 0
         # Swapped before the save awaits: counts recorded while it runs go to the next one.
         batch, self._pending = self._pending, {}
+        save = asyncio.ensure_future(save_usage(batch, self.clock()))
         try:
-            written = await save_usage(batch, self.clock())
+            written = await asyncio.shield(save)
         except asyncio.CancelledError:
-            # Shutdown while the save waited: the batch goes to the shutdown save, not away.
-            self._put_back(batch)
+            # Shutdown while a save runs: let it finish, as its commit may already be done.
+            # Only a save that failed goes back for the shutdown save, so none is saved twice.
+            await asyncio.gather(save, return_exceptions=True)
+            if save.cancelled() or save.exception() is not None:
+                self._put_back(batch)
             raise
         except (SQLAlchemyError, OSError):
             self._outage.failed()
@@ -385,7 +389,8 @@ def listener_session(item: object) -> tuple[str, datetime, _Channel] | None:
     """A WHEP session from the MediaMTX list, if it is a listener playing a booth channel."""
     if not isinstance(item, dict) or item.get("state") != "read" or item.get("peerConnectionEstablished") is not True:
         return None
-    if is_monitor(item.get("query") or ""):
+    query = item.get("query")
+    if isinstance(query, str) and is_monitor(query):
         return None
     match = _CHANNEL_PATH.fullmatch(str(item.get("path") or ""))
     created = _parse_time(item.get("created"))
@@ -457,6 +462,8 @@ class ListeningSampler:
     ) -> dict[object, datetime]:
         seen: dict[object, datetime] = {}
         for ident, connected_at, channel in sessions:
+            if ident in seen:
+                continue  # listed twice: MediaMTX pages its list with separate requests
             where = {
                 "event_slug": channel.event_slug,
                 "room_id": channel.room_id,
