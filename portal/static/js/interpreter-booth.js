@@ -116,6 +116,9 @@ let loopbackAudio = null
 
 // ── Cough key (#1395) ─────────────────────────────────────────────────────────
 
+/** Keys that hold the Cough button once it has focus. */
+const BUTTON_KEYS = ['Space', 'Enter', 'NumpadEnter']
+
 /** Only the live active interpreter with the microphone on has anything to cough over. */
 function canCough() {
   return Boolean(
@@ -123,7 +126,8 @@ function canCough() {
     state.participantId &&
     state.activeInterpreterId === state.participantId &&
     state.broadcastUnlocked &&
-    !state.micMuted,
+    !state.micMuted &&
+    !state.micDeviceMuted,
   )
 }
 
@@ -1012,6 +1016,8 @@ function watchMicDevice(stream) {
   micWatcher?.stop()
   micWatcher = watchMicTracks(stream, (deviceMuted) => {
     state.micDeviceMuted = deviceMuted
+    // The device muting itself ends a cough, like the Mute button does.
+    if (!canCough()) coughKey.releaseAll()
     renderMicControls()
     // Before the stream is published nobody sees a speaking state, so there is nothing to correct.
     // After a handoff the server refuses mic_active from a participant who is no longer active.
@@ -1240,7 +1246,10 @@ function bindCoughButton() {
   button.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return
     event.preventDefault()
-    coughKey.press(`pointer:${event.pointerId}`)
+    if (!coughKey.press(`pointer:${event.pointerId}`)) return
+    // Touch screens capture the pointer to the button, so sliding off would never fire
+    // pointerleave. Releasing the capture lets it fire.
+    if (button.hasPointerCapture?.(event.pointerId)) button.releasePointerCapture(event.pointerId)
   })
   // Letting go, a cancelled touch or sliding off the button all end the cough.
   const releasePointer = (event) => coughKey.release(`pointer:${event.pointerId}`)
@@ -1249,19 +1258,22 @@ function bindCoughButton() {
   button.addEventListener('pointerleave', releasePointer)
 
   // Space and Enter hold the focused button instead of toggling Mute.
-  const isButtonKey = (event) => event.code === 'Space' || event.code === 'Enter' || event.code === 'NumpadEnter'
+  const isButtonKey = (event) => BUTTON_KEYS.includes(event.code)
   button.addEventListener('keydown', (event) => {
     if (!isButtonKey(event)) return
     event.preventDefault()
     event.stopPropagation()
-    if (!event.repeat) coughKey.press('button-key')
+    if (!event.repeat) coughKey.press(`button-key:${event.code}`)
   })
   button.addEventListener('keyup', (event) => {
     if (!isButtonKey(event)) return
     event.preventDefault()
-    coughKey.release('button-key')
+    coughKey.release(`button-key:${event.code}`)
   })
-  button.addEventListener('blur', () => coughKey.release('button-key'))
+  // Space and Enter are held separately, so letting go of one keeps the other's cough.
+  button.addEventListener('blur', () => {
+    for (const code of BUTTON_KEYS) coughKey.release(`button-key:${code}`)
+  })
   // Long-pressing on a touch screen would otherwise open the context menu and cancel the hold.
   button.addEventListener('contextmenu', (event) => event.preventDefault())
 }

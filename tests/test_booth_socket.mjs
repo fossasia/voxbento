@@ -332,6 +332,53 @@ for (let attempt = 0; attempt < 3; attempt++) {
   }
 
   {
+    // A touch is captured to the button; the capture is let go so sliding off still ends the cough.
+    const { track, button } = await liveBooth()
+    const captured = new Set([7])
+    button.hasPointerCapture = (id) => captured.has(id)
+    button.releasePointerCapture = (id) => captured.delete(id)
+    button.fire('pointerdown', { button: 0, pointerId: 7 })
+    assert.equal(captured.has(7), false, 'the touch is no longer captured to the button')
+    button.fire('pointerleave', { pointerId: 7 })
+    assert.equal(track.enabled, true)
+  }
+
+  {
+    // Space and Enter on the focused button are held separately.
+    const { track, button } = await liveBooth()
+    button.fire('keydown', { code: 'Space' })
+    button.fire('keydown', { code: 'Enter' })
+    button.fire('keyup', { code: 'Space' })
+    assert.equal(track.enabled, false, 'Enter still holds the cough after Space is let go')
+    button.fire('keyup', { code: 'Enter' })
+    assert.equal(track.enabled, true)
+    button.fire('keydown', { code: 'Space' })
+    button.fire('keydown', { code: 'Enter' })
+    button.fire('blur')
+    assert.equal(track.enabled, true, 'leaving the button lets go of both keys')
+  }
+
+  {
+    // A microphone muted on the device has nothing to cough over, and muting it mid-cough ends it.
+    const { booth, keyC } = await liveBooth()
+    const listeners = []
+    const device = {
+      enabled: true, muted: false, readyState: 'live',
+      addEventListener: (_, fn) => listeners.push(fn), removeEventListener() {},
+    }
+    booth.state.micStream = { getAudioTracks: () => [device] }
+    booth.watchMicDevice(booth.state.micStream)
+    keyC('keydown')
+    assert.equal(device.enabled, false)
+    device.muted = true
+    listeners.forEach((fn) => fn())
+    assert.equal(booth.coughKey.isHeld(), false, 'a device mute ends the cough')
+    keyC('keyup')
+    keyC('keydown')
+    assert.equal(booth.coughKey.isHeld(), false, 'the cough key does nothing while the device is muted')
+  }
+
+  {
     const { track, keyC, button } = await liveBooth()
     keyC('keydown')
     button.fire('pointerdown', { button: 0, pointerId: 1 })
