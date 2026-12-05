@@ -1,16 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import json
+import logging
+import sys
+import threading
+import time
+import weakref
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
 import httpx
 import numpy as np
 import pytest
+import websockets
 
 import portal.globals as pg
+from portal.live_demo import AudioPipe
+from portal.transcription import aggregator as aggregator_module
+from portal.transcription.aggregator import CaptionAggregator
+from portal.transcription.providers import elevenlabs
 from portal.transcription.providers.base import ProviderConfig, TranscriptionProvider, pcm_to_wav
 from portal.transcription.providers.local import LocalProvider
+from portal.transcription.providers.nvidia import NVIDIAProvider
 
 
 def _atlas_response(status: int, body: object) -> httpx.Response:
@@ -709,6 +723,453 @@ async def test_chunks_still_queued_when_the_audio_ends_are_transcribed():
     process = EndedProcess(b"\0" * (three_seconds * 2 + 1000))
     await SlowProvider().run_stream(process, "en", "m", ProviderConfig(None), broadcast, "b")
     assert any("words 1000." in text for text in captions), captions
+
+
+def _riva(received: bytearray, results: list[tuple[str, bool]]):
+    """nvidia-riva-client's surface: ``ASRService`` has offline_recognize and streaming_response_generator."""
+
+    class ASRService:
+        def __init__(self, auth):
+            pass
+
+        def offline_recognize(self, audio, config):
+            raise AssertionError("streaming is expected")
+
+        def streaming_response_generator(self, audio_chunks, streaming_config):
+            for chunk in audio_chunks:
+                received.extend(chunk)
+            for transcript, is_final in results:
+                alternative = SimpleNamespace(transcript=transcript)
+                yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=is_final)])
+
+    def anything(*args, **kwargs):
+        return SimpleNamespace()
+
+    return SimpleNamespace(
+        Auth=anything,
+        ASRService=ASRService,
+        RecognitionConfig=anything,
+        StreamingRecognitionConfig=anything,
+        AudioEncoding=SimpleNamespace(LINEAR_PCM=1),
+    )
+
+
+async def _run_nvidia(
+    monkeypatch, results: list[tuple[str, bool]], *, slow: bool = False, fail: bool = False
+) -> tuple[bytearray, list]:
+    received = bytearray()
+    client = _riva(received, results)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    pipe = AudioPipe()
+    pipe.write(b"\x10\x27" * 16000)
+    pipe.close()
+    captions = []
+
+    async def broadcast(booth_id, message):
+        if slow and message.get("status") == "final":
+            await asyncio.sleep(0.02)  # a final takes a while to publish (database, delivery)
+        if fail and message.get("status") == "final":
+            raise RuntimeError("delivery failed")
+        captions.append(message)
+
+    await asyncio.wait_for(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None), 5
+    )
+    return received, captions
+
+
+def _finals(captions: list) -> list[str]:
+    return [c["text"] for c in captions if c.get("status") == "final"]
+
+
+@pytest.mark.anyio
+async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monkeypatch):
+    received, captions = await _run_nvidia(monkeypatch, [("Good morning", False), ("Good morning everyone.", True)])
+    assert len(received) == 32000, "the audio reached Riva"
+    assert _finals(captions) == ["Good morning everyone."]
+
+
+@pytest.mark.anyio
+async def test_an_empty_nvidia_final_ends_the_segment(monkeypatch):
+    """After a cut, an empty final must reset the count, or the next segment's words are taken as already sent."""
+    words = " ".join(f"w{i}" for i in range(50))
+    results = [(words, False), ("", False), ("", True), ("next words", False), ("next words.", True)]
+    _, captions = await _run_nvidia(monkeypatch, results)
+    assert _finals(captions) == [words, "next words."]
+
+
+@pytest.mark.anyio
+async def test_a_result_from_a_replaced_nvidia_stream_is_not_published(monkeypatch):
+    """A stalled stream's thread can still send a result after its stream was replaced; it must not come out late."""
+    client = _riva(bytearray(), [])
+    streams = []
+    replaced = threading.Event()
+
+    class Stalled:
+        """A result the thread is still reading when its stream is replaced: past the stop check, not handed over."""
+
+        is_final = True
+
+        @property
+        def alternatives(self):
+            replaced.wait(5)
+            return [SimpleNamespace(transcript="late.")]
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        streams.append(self)
+        if len(streams) == 1:
+            # Reads no audio, so the queue fills and the stream is replaced.
+            yield SimpleNamespace(results=[Stalled()])
+            return
+        replaced.set()
+        for _ in audio_chunks:
+            pass
+        alternative = SimpleNamespace(transcript="second.")
+        yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    pipe = AudioPipe()
+    pipe.write(b"\0" * 4096 * 110)
+    pipe.close()
+    await asyncio.wait_for(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None), 5
+    )
+    await asyncio.sleep(0.1)  # time for a late result to come out, if it could
+    assert len(streams) == 2
+    assert _finals(captions) == ["second."]
+
+
+@pytest.mark.anyio
+async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch):
+    """A caption stuck on a listener that stopped reading must not hold the booth's stop up."""
+    client = _riva(bytearray(), [])
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        alternative = SimpleNamespace(transcript="first.")
+        yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+        for _ in audio_chunks:
+            pass
+
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    sending = asyncio.Event()
+
+    async def broadcast(booth_id, message):
+        sending.set()
+        await asyncio.Event().wait()  # never delivered
+
+    pipe = AudioPipe()
+    pipe.write(b"\0" * 4096 * 20)
+    run = asyncio.create_task(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None)
+    )
+    try:
+        await asyncio.wait_for(sending.wait(), 5)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 2)
+    finally:
+        pipe.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("slow", [False, True])
+async def test_a_long_nvidia_utterance_is_split_once_not_repeated(monkeypatch, slow):
+    """Riva's interim text is the whole utterance so far; each word is published once."""
+    words = [f"w{i}" for i in range(120)]
+    interims = [(" ".join(words[:count]), False) for count in range(5, 121, 5)]
+    _, captions = await _run_nvidia(monkeypatch, [*interims, (" ".join(words) + ".", True)], slow=slow)
+    finals = _finals(captions)
+    assert " ".join(finals).split() == [*words[:-1], words[-1] + "."], finals
+    assert [len(final.split()) for final in finals] == [50, 50, 20]
+
+
+@pytest.mark.anyio
+async def test_a_final_with_nothing_new_clears_the_live_line(monkeypatch):
+    words = [f"w{i}" for i in range(50)]
+    _, captions = await _run_nvidia(monkeypatch, [(" ".join(words), False), (" ".join(words), True)])
+    assert _finals(captions) == [" ".join(words)]
+    assert captions[-1] == {"type": "caption", "status": "clear", "text": ""}
+
+
+@pytest.mark.anyio
+async def test_every_nvidia_caption_is_published_before_run_stream_returns(monkeypatch):
+    """Riva results are handed over from a thread; none may still be pending once the stream has ended."""
+    words = [f"w{i}" for i in range(60)]
+    results = [(" ".join(words[:50]), False), (" ".join(words) + ".", True)]
+    _, captions = await _run_nvidia(monkeypatch, results, slow=True)
+    assert _finals(captions) == [" ".join(words[:50]), " ".join(words[50:]) + "."]
+
+
+@pytest.mark.anyio
+async def test_a_failed_nvidia_caption_is_logged(monkeypatch, caplog):
+    with caplog.at_level(logging.ERROR, logger="portal.transcription.providers.nvidia"):
+        _, captions = await _run_nvidia(monkeypatch, [("Good morning.", True)], fail=True)
+    assert _finals(captions) == []
+    assert "[b] NVIDIA caption failed: delivery failed" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_a_long_nvidia_stream_does_not_keep_its_published_captions(monkeypatch):
+    """A booth can stay on one Riva stream for hours: captions already published are not held until it ends."""
+    handed_over = []
+    submit = asyncio.run_coroutine_threadsafe
+
+    def tracked(coro, loop):
+        future = submit(coro, loop)
+        handed_over.append(weakref.ref(future))
+        return future
+
+    def still_held() -> int:
+        while any(ref() is not None and not ref().done() for ref in handed_over):
+            time.sleep(0.01)
+        gc.collect()
+        return sum(ref() is not None for ref in handed_over)
+
+    held = []
+    client = _riva(bytearray(), [])
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        for _ in audio_chunks:
+            pass
+        for count in range(500):
+            alternative = SimpleNamespace(transcript=f"word {count}")
+            yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=False)])
+        held.append(still_held())
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", tracked)
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    pipe = AudioPipe()
+    pipe.write(b"\x10\x27" * 16000)
+    pipe.close()
+    await asyncio.wait_for(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None), 5
+    )
+    assert len(captions) == 500
+    assert held[0] <= 1, held
+
+
+@pytest.mark.anyio
+async def test_a_stalled_nvidia_stream_publishes_its_captions_before_the_next_one_starts(monkeypatch):
+    """A stream that stops reading audio is replaced once its queue fills; its last caption still comes first."""
+    handed_over = threading.Event()
+    client = _riva(bytearray(), [])
+    streams = []
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        streams.append(self)
+        alternative = SimpleNamespace(transcript="first." if len(streams) == 1 else "second.")
+        yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+        handed_over.set()
+        if len(streams) > 1:
+            for _ in audio_chunks:
+                pass
+
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    captions = []
+
+    async def broadcast(booth_id, message):
+        if message.get("text") == "first.":
+            await asyncio.sleep(0.2)
+        captions.append(message)
+
+    pipe = AudioPipe()
+    run = asyncio.create_task(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None)
+    )
+    assert await asyncio.wait_for(asyncio.to_thread(handed_over.wait, 5), 6)
+    pipe.write(b"\0" * 4096 * 110)
+    pipe.close()
+    await asyncio.wait_for(run, 5)
+    assert len(streams) == 2
+    assert _finals(captions) == ["first.", "second."]
+
+
+@pytest.mark.anyio
+async def test_handle_partial_says_whether_the_limits_made_it_final():
+    async def broadcast(*args):
+        pass
+
+    aggregator = CaptionAggregator(broadcast)
+    assert await aggregator.handle_partial("b", "") is False
+    assert await aggregator.handle_partial("b", "a few words") is False
+    assert await aggregator.handle_partial("b", " ".join(["word"] * 50)) is True
+    assert await aggregator.handle_partial("b", " ".join(["word"] * 50), finalize_on_limit=False) is False
+
+
+class _ScribeSocket:
+    """An ElevenLabs realtime session that replays ``messages`` once the audio has been sent."""
+
+    def __init__(self, messages: list[dict]):
+        self.messages = [json.dumps(message) for message in messages]
+        self.committed = asyncio.Event()
+
+    def connect(self, url, **kwargs):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def recv(self):
+        return json.dumps({"message_type": "session_started"})
+
+    async def send(self, raw):
+        if json.loads(raw).get("commit"):
+            self.committed.set()
+
+    def __aiter__(self):
+        return self._replay()
+
+    async def _replay(self):
+        await self.committed.wait()
+        for message in self.messages:
+            yield message
+        await asyncio.Future()
+
+
+async def _run_elevenlabs(monkeypatch, messages: list[dict], *, slow: bool = False) -> list:
+    async def no_terms(room_id):
+        return []
+
+    monkeypatch.setattr(websockets, "connect", _ScribeSocket(messages).connect)
+    monkeypatch.setattr(elevenlabs, "load_keyterms", no_terms)
+    monkeypatch.setattr(elevenlabs, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 1.0)
+    pipe = AudioPipe()
+    pipe.write(b"\x10\x27" * 16000)
+    pipe.close()
+    captions = []
+
+    async def broadcast(booth_id, message):
+        if slow and message.get("status") == "final":
+            await asyncio.sleep(0.02)
+        captions.append(message)
+
+    await asyncio.wait_for(
+        elevenlabs.ElevenLabsProvider().run_stream(
+            pipe, "en", "scribe_v2_realtime", ProviderConfig("key"), broadcast, "b", None
+        ),
+        5,
+    )
+    return captions
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("slow", [False, True])
+async def test_a_long_elevenlabs_segment_is_split_once_not_repeated(monkeypatch, slow):
+    """Scribe's partial transcript is the whole segment so far, and the commit repeats all of it."""
+    words = [f"w{i}" for i in range(120)]
+    partials = [{"message_type": "partial_transcript", "text": " ".join(words[:count])} for count in range(5, 121, 5)]
+    commit = {"message_type": "committed_transcript", "text": " ".join(words) + "."}
+    finals = _finals(await _run_elevenlabs(monkeypatch, [*partials, commit], slow=slow))
+    assert " ".join(finals).split() == [*words[:-1], words[-1] + "."], finals
+    assert [len(final.split()) for final in finals] == [50, 50, 20]
+
+
+@pytest.mark.anyio
+async def test_a_short_elevenlabs_segment_is_published_as_committed(monkeypatch):
+    messages = [
+        {"message_type": "partial_transcript", "text": "Good"},
+        {"message_type": "partial_transcript", "text": ""},
+        {"message_type": "committed_transcript", "text": "Good morning."},
+        {"message_type": "committed_transcript", "text": ""},
+    ]
+    captions = await _run_elevenlabs(monkeypatch, messages)
+    assert _finals(captions) == ["Good morning."]
+    assert captions[-1] == {"type": "caption", "status": "clear", "text": ""}
+
+
+async def _running_finals(monkeypatch, steps: list[tuple[str, float, bool]]) -> list[str]:
+    """Feed whole-segment-so-far results through RunningTranscript at the given times."""
+
+    clock = [0.0]
+    monkeypatch.setattr(aggregator_module.time, "time", lambda: clock[0])
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    running = aggregator_module.RunningTranscript(aggregator_module.CaptionAggregator(broadcast), "b")
+    for text, at, final in steps:
+        clock[0] = at
+        await (running.final(text) if final else running.interim(text))
+    return _finals(captions)
+
+
+@pytest.mark.anyio
+async def test_a_long_segment_without_spaces_keeps_the_text_after_the_cut(monkeypatch):
+    """Japanese, Chinese and Thai don't put spaces between words, so the cut can fall inside one token."""
+    steps = [("今日は", 0.0, False), ("今日は良い天気", 16.0, False), ("今日は良い天気ですね", 17.0, False)]
+    finals = await _running_finals(monkeypatch, [*steps, ("今日は良い天気ですね。", 18.0, True)])
+    assert finals == ["今日は良い天気", "ですね。"]
+
+
+@pytest.mark.anyio
+async def test_unspaced_text_that_grows_onto_a_number_after_the_cut_is_kept(monkeypatch):
+    """The cut token can end in a digit or Latin letter, and the text that grows onto it is still new."""
+    steps = [("今日は", 0.0, False), ("今日は2026", 16.0, False), ("今日は2026年です", 17.0, False)]
+    finals = await _running_finals(monkeypatch, [*steps, ("今日は2026年です。", 18.0, True)])
+    assert finals == ["今日は2026", "年です。"]
+    steps = [("今日は", 0.0, False), ("今日はAB", 16.0, False)]
+    assert await _running_finals(monkeypatch, [*steps, ("今日はABC", 18.0, True)]) == ["今日はAB", "C"]
+
+
+@pytest.mark.anyio
+async def test_punctuation_a_final_adds_to_the_cut_token_is_not_a_caption_of_its_own(monkeypatch):
+    """The cut caption is already out, so a full stop the final puts on its last token would go out alone."""
+    steps = [("今日は", 0.0, False), ("今日は良い天気ですね", 16.0, False), ("今日は良い天気ですね。", 17.0, True)]
+    assert await _running_finals(monkeypatch, steps) == ["今日は良い天気ですね"]
+    words = " ".join(f"w{i}" for i in range(50))
+    assert await _running_finals(monkeypatch, [(words, 0.0, False), (words + ".", 1.0, True)]) == [words]
+    # Thai vowel and tone marks are not punctuation: what grew onto the cut token is still text.
+    steps = [("ส", 0.0, False), ("สว", 16.0, False), ("สวัสดี", 17.0, True)]
+    assert await _running_finals(monkeypatch, steps) == ["สว", "ัสดี"]
+
+
+@pytest.mark.anyio
+async def test_a_word_that_grows_after_the_cut_is_not_split(monkeypatch):
+    """In a spaced language the published word is kept whole, as before: no "d" caption from "Goo" to "Good"."""
+    steps = [("Goo", 0.0, False), ("Goo", 16.0, False), ("Good morning", 17.0, False), ("Good morning.", 18.0, True)]
+    assert await _running_finals(monkeypatch, steps) == ["Goo", "morning."]
+
+
+@pytest.mark.anyio
+async def test_interim_words_the_final_drops_after_the_cut_are_not_published(monkeypatch):
+    """Riva can revise interim words. Once the limit published a prefix, the final decides what follows it."""
+    words = " ".join(f"w{i}" for i in range(50))
+    steps = [(words, 0.0, False), (words + " phantom", 1.0, False), (words, 2.0, True)]
+    assert await _running_finals(monkeypatch, steps) == [words]
+    steps = [(words, 0.0, False), (words + " phantom", 1.0, False), (words + ".", 2.0, True)]
+    assert await _running_finals(monkeypatch, steps) == [words]
+    # An empty final says nothing about them, so the pending words are still published, as on dev.
+    steps = [(words, 0.0, False), (words + " more", 1.0, False), ("", 2.0, True)]
+    assert await _running_finals(monkeypatch, steps) == [words, "more"]
+    assert await _running_finals(monkeypatch, [("Good", 0.0, False), ("", 1.0, True)]) == ["Good"]
 
 
 @pytest.mark.parametrize(
