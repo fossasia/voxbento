@@ -22,6 +22,7 @@
   >
 
   <!-- External Stylesheet -->
+  <link rel="stylesheet" href="{{ url_for('static', path='css/tokens.css') }}?v={{ js_version }}" />
   <link rel="stylesheet" href="{{ url_for('static', path='css/embed.css') }}?v={{ js_version }}" />
 
   {% if custom_css_url %}
@@ -33,19 +34,21 @@
     /* ── CSS variables — all values are server-sanitised ─────────────────── */
     :root {
       --primary:  #{{ primary_color }};
-      --font:     '{{ font_family }}', Inter, system-ui, sans-serif;
+      --font:     '{{ font_family }}', var(--vb-font);
       {% if theme == "dark" %}
-      --bg:       #0d0f10;
-      --surface:  #1a1d21;
-      --border:   #2a2d32;
-      --text:     #f1f5f9;
-      --muted:    #94a3b8;
+      --bg:        #0d0f10;
+      --surface:   #1a1d21;
+      --surface-2: #14171a;
+      --border:    #2a2d32;
+      --text:      #f1f5f9;
+      --muted:     #94a3b8;
       {% else %}
-      --bg:       #f8f9fa;
-      --surface:  #ffffff;
-      --border:   #e2e8f0;
-      --text:     #0d0f10;
-      --muted:    #64748b;
+      --bg:        var(--vb-color-bg);
+      --surface:   var(--vb-color-surface);
+      --surface-2: var(--vb-color-surface-2);
+      --border:    var(--vb-color-border);
+      --text:      var(--vb-color-text);
+      --muted:     var(--vb-color-muted);
       {% endif %}
     }
   </style>
@@ -61,7 +64,7 @@
       <span id="status-text">Connecting&hellip;</span>
     </div>
 
-    <button class="play-btn" id="play-btn" disabled>
+    <button class="play-btn" id="play-btn" {% if audio_mode == 'none' %}hidden{% endif %} disabled>
       &#9654;&nbsp; Play Audio
     </button>
 
@@ -80,22 +83,26 @@
   </div>
 
   <script src="/static/js/whep-listener.js?v={{ js_version }}"></script>
+  <script src="/static/js/tts-parser.js?v={{ js_version }}"></script>
+  <script src="/static/js/audio-scheduler.js?v={{ js_version }}"></script>
 
   <script type="application/json" id="embed-config">
     {
       "whep_url": {{ whep_url | tojson }},
       "caption_url": {{ caption_url | tojson }},
+      "tts_url": {{ tts_url | tojson }},
+      "audio_mode": {{ audio_mode | tojson }},
       "captions_enabled": {{ captions_enabled | tojson }},
       "token": {{ token | tojson }},
       "audio_delay_ms": {{ audio_delay_ms | tojson }},
-      "source_lang_code": "{{ language_code }}",
+      "source_lang_code": "{{ language_code | lower }}",
       "target_lang_code": "{{ target_lang_code }}",
       "headless": {{ headless | tojson }},
       "target_origin": {{ postmessage_target_origin | tojson }},
       "allowed_origins": {{ allowed_origins_list | tojson }}
     }
   </script>
-  <script src="/static/js/embed-player.js?v={{ js_version }}"></script>
+  <script type="module" src="/static/js/embed-player.js?v={{ js_version }}"></script>
   {% include "_auth_sync.html" %}
 
 </body>
