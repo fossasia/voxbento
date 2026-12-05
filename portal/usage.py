@@ -469,6 +469,8 @@ class ListeningSampler:
     started_at: datetime = field(init=False)
     _webrtc: dict[object, datetime] = field(default_factory=dict)
     _voice: dict[object, datetime] = field(default_factory=dict)
+    # WHEP sessions missing from the last sample.
+    _missed: set[object] = field(default_factory=set)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
@@ -510,7 +512,12 @@ class ListeningSampler:
             return
         self._outage.recovered()
         sessions = [session for item in items if (session := listener_session(item)) is not None]
-        self._webrtc = self._credit(self._webrtc, sessions, now)
+        listed = self._credit(self._webrtc, sessions, now)
+        # Pages are separate requests, so a session can slip past one sample when others leave. It keeps
+        # its mark for one sample, or coming back would credit it from when it connected a second time.
+        missed = {ident: since for ident, since in self._webrtc.items() if ident not in listed}
+        self._webrtc = listed | {ident: since for ident, since in missed.items() if ident not in self._missed}
+        self._missed = set(missed)
 
     async def run(self, interval: float = LISTENING_SAMPLE_SECS) -> None:
         while True:

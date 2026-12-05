@@ -1038,6 +1038,29 @@ async def test_a_session_listed_twice_in_one_sample_is_credited_once(sampler, cl
 
 
 @pytest.mark.anyio
+async def test_a_session_missing_from_one_sample_is_not_credited_twice(sampler, clock, meter):
+    """Pages are separate requests: when others leave, a session can move onto a page already read."""
+    sampler, live = sampler
+    session = _whep("a", T0 + timedelta(seconds=4))
+    live.append(session)
+    clock.advance(10)
+    await sampler.sample()
+    clock.advance(15)
+    live.clear()
+    await sampler.sample()  # missed this time
+    clock.advance(15)
+    live.append(session)
+    await sampler.sample()
+    assert listening(meter) == {("listening", "webrtc", "de", 4): 36.0, ("listeners", "webrtc", "de", 4): 1}
+
+    live.clear()
+    for _ in range(2):  # gone for two samples: it ended, and is forgotten
+        clock.advance(15)
+        await sampler.sample()
+    assert sampler._webrtc == {}
+
+
+@pytest.mark.anyio
 async def test_a_failed_sample_is_logged_once_and_the_gap_is_credited_after(sampler, clock, meter, caplog):
     sampler, live = sampler
     live.append(_whep("a", T0))
