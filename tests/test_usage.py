@@ -1440,6 +1440,9 @@ async def test_only_the_event_owner_and_admins_see_usage(event_setup, meter):
         )
     assert anonymous.status_code in (302, 303, 401, 403)
     assert admin.status_code == 200
+    # The coordinator gets the event page itself, with the tiles they may use, just not Usage.
+    assert coordinator_event_page.status_code == 200
+    assert f"/events/{e}/setup/rooms" in coordinator_event_page.text
     assert "/usage/" not in coordinator_event_page.text
 
 
