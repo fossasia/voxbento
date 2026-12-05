@@ -3426,6 +3426,8 @@ class TestBoothCRUD:
         async with _client() as c:
             page = await c.get(f"/interpreter/{event.slug}/{room.id}/en", cookies=session_cookie)
         assert resolve_relay_attr(page.text) != "", "relay was never configured, so nothing is proven"
+        # Interpreters listening to the relay booth are not listeners (#1166).
+        assert resolve_relay_attr(page.text).endswith("/whep?monitor=1")
 
         async with _client() as c:
             resp = await c.post(
