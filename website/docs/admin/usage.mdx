@@ -1,0 +1,39 @@
+---
+title: "Usage per Event — Voxbento"
+sidebarTitle: "Usage"
+description: "See how much transcription, translation, AI voice and listening each room of your event used, by provider, and export it as CSV."
+---
+
+The **Usage** page shows how much your event used: minutes of transcription, characters translated,
+minutes of AI voice, and how long listeners were connected. Use it to explain provider bills, size the
+server for your next event, and compare providers.
+
+Open it from your event page: **Usage** in the quick actions. Only event owners and Admins can see it.
+
+## What you see
+
+- **Totals** for the chosen dates: transcription, characters translated, AI voice, listening time and
+  listener connections.
+- **One row per room and service**, with the provider, the model (or voice) and the language.
+
+Pick **From** and **To** dates to see part of the event. Dates are UTC days, the same days providers bill
+by. **Download CSV** exports the same dates with one row per UTC day, room, service, provider, model and
+language; time is in minutes.
+
+## How usage is counted
+
+- **Transcription** is the length of the audio read for captions, per booth (or the floor), provider and
+  model. It includes audio the engine skipped when it fell too far behind.
+- **Translation** is the characters of each caption sent to the translation engine, once for each
+  language. A caption the engine never got (nobody was listening to that language, the engine was too far
+  behind, or the model was still downloading) is not counted, and neither is a call that failed. A call
+  that timed out is counted, because the engine already had the text.
+- **AI voice** is the length of the speech made, per provider and voice.
+- **Listening** is how long listeners were connected to a channel: the audio stream of an interpreter or
+  the floor, or an AI translation channel (translated captions, and AI voice where the room has it). It is
+  checked every 15 seconds, so each connection can be up to 15 seconds short, and a closed tab can keep
+  counting for about half a minute until the audio server notices it is gone. Interpreters hearing the floor or a colleague, and Mission Control listening in, are not counted.
+- **Listener connections** counts each time a listener connected. Someone who reconnects is counted again.
+
+Voxbento saves usage about once a minute, and the page also shows what has not been saved yet. If the
+server stops suddenly, at most the last minute is lost.

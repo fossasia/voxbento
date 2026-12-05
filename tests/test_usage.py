@@ -1023,3 +1023,195 @@ def test_tts_sockets_remember_what_they_listen_to_and_since_when():
     assert abs((datetime.now(tz=timezone.utc) - since).total_seconds()) < 5
     manager.remove(ws, 4, "de", "conf-4-floor")
     assert [entry[0] for entry in manager.subscriptions()] == [other]
+
+
+# ── Page and CSV ──────────────────────────────────────────────────────────────
+
+
+def client():
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+def cookies(user_id, email):
+    return {"user_token": create_user_token(user_id=user_id, email=email)}
+
+
+async def _seed(event_setup):
+    """Two days of saved usage, plus counters from this hour not saved yet."""
+    e, room, side = event_setup["event"], event_setup["room"], event_setup["side"]
+    day1 = datetime(2026, 11, 10, 9, tzinfo=timezone.utc)
+    day2 = datetime(2026, 11, 11, 23, tzinfo=timezone.utc)
+    rows = [
+        (room, "transcription", "local", "tiny", "floor", "seconds", 1800.0, day1),
+        (room, "transcription", "local", "tiny", "floor", "seconds", 1200.0, day2),
+        (room, "translation", "local", "nllb-200-distilled-600M", "de", "characters", 12345.0, day1),
+        (side, "speech", "deepgram", "aura-2-thalia-en", "en", "seconds", 90.0, day2),
+        (9999, "listening", "webrtc", "", "de", "seconds", 600.0, day2),
+        (room, "listeners", "webrtc", "", "de", "connections", 3.0, day1),
+    ]
+    async with get_session() as session:
+        for room_id, service, provider, model, code, unit, quantity, start in rows:
+            session.add(
+                UsageRecord(
+                    event_id=e,
+                    room_id=room_id,
+                    service=service,
+                    provider=provider,
+                    model=model,
+                    language_code=code,
+                    unit=unit,
+                    quantity=quantity,
+                    period_start=start,
+                    updated_at=start,
+                )
+            )
+        session.add(
+            UsageRecord(
+                event_id=event_setup["other"],
+                room_id=None,
+                service="transcription",
+                provider="x",
+                model="",
+                language_code="",
+                unit="seconds",
+                quantity=999999.0,
+                period_start=day1,
+                updated_at=day1,
+            )
+        )
+
+
+@pytest.mark.anyio
+async def test_owner_sees_saved_and_unsaved_usage_per_room_and_provider(event_setup, meter, clock):
+    await _seed(event_setup)
+    clock.now = datetime(2026, 11, 11, 23, 30, tzinfo=timezone.utc)
+    meter.record(
+        usage.TRANSCRIPTION,
+        600,
+        event_slug="conf",
+        room_id=event_setup["room"],
+        provider="local",
+        model="tiny",
+        language_code="floor",
+    )
+    meter.record(usage.LISTENING, 60, event_slug="other", room_id=1, provider=usage.WEBRTC)
+    owner = cookies(event_setup["owner"], "owner@example.com")
+    async with client() as http:
+        page = await http.get(f"/workspace/events/{event_setup['event']}/usage/", cookies=owner)
+        export = await http.get(f"/workspace/events/{event_setup['event']}/usage/export", cookies=owner)
+        event_page = await http.get(f"/workspace/events/{event_setup['event']}/", cookies=owner)
+
+    assert page.status_code == 200
+    assert page.headers["cache-control"] == "no-store"
+    text = page.text
+    assert "1h 00m" in text, "30 + 20 saved minutes and 10 not saved yet"
+    assert "12,345" in text
+    assert "1m" in text  # 90 s of AI voice
+    assert "10m" in text  # listening in a room deleted since
+    assert "Deleted room" in text and "Main hall" in text and "Audio stream" in text
+    assert "Floor" in text and "German" in text
+    assert "999999" not in text and "16666" not in text, "another event's usage stays out"
+    assert "Download CSV" in text
+
+    assert export.status_code == 200
+    assert export.headers["content-type"].startswith("text/csv")
+    assert 'filename="conf-usage.csv"' in export.headers["content-disposition"]
+    lines = export.text.lstrip("\ufeff").splitlines()
+    assert lines[0] == "Date (UTC),Room,Service,Provider,Model,Language,Amount,Unit"
+    assert "2026-11-10,Main hall,Transcription,local,tiny,Floor,30.00,minutes" in lines
+    assert "2026-11-11,Main hall,Transcription,local,tiny,Floor,30.00,minutes" in lines, "20 saved + 10 not saved"
+    assert "2026-11-10,Main hall,Translation,local,nllb-200-distilled-600M,German,12345,characters" in lines
+    assert "2026-11-10,Main hall,Listener connections,Audio stream,,German,3,connections" in lines
+    assert "2026-11-11,'=SUM(A1:A9),AI voice,deepgram,aura-2-thalia-en,English,1.50,minutes" in lines
+    assert "2026-11-11,Deleted room,Listening,Audio stream,,German,10.00,minutes" in lines
+    assert len(lines) == 7
+
+    assert f"/workspace/events/{event_setup['event']}/usage/" in event_page.text
+
+
+@pytest.mark.anyio
+async def test_dates_narrow_the_page_and_the_csv(event_setup, meter):
+    await _seed(event_setup)
+    # Not saved yet, on the first day (the meter's clock): left out when that day is not chosen.
+    meter.record(usage.SPEECH, 30, event_id=event_setup["event"], room_id=event_setup["room"], language_code="de")
+    owner = cookies(event_setup["owner"], "owner@example.com")
+    base = f"/workspace/events/{event_setup['event']}/usage/"
+    async with client() as http:
+        one_day = await http.get(f"{base}export?start=2026-11-11&end=2026-11-11", cookies=owner)
+        swapped = await http.get(f"{base}export?start=2026-11-11&end=2026-11-10", cookies=owner)
+        open_end = await http.get(f"{base}export?start=2026-11-11", cookies=owner)
+        bad = await http.get(f"{base}export?start=11/10/2026&end=never", cookies=owner)
+        far = await http.get(f"{base}export?start=0001-01-01&end=9999-12-31", cookies=owner)
+        page = await http.get(f"{base}?start=2026-11-11", cookies=owner)
+        both = await http.get(f"{base}?start=2026-11-10&end=2026-11-10", cookies=owner)
+        empty = await http.get(f"{base}?start=2027-01-01&end=2027-01-31", cookies=owner)
+
+    def days(response):
+        return {line.split(",")[0] for line in response.text.lstrip("\ufeff").splitlines()[1:]}
+
+    assert days(one_day) == {"2026-11-11"}
+    assert 'filename="conf-usage-2026-11-11-2026-11-11.csv"' in one_day.headers["content-disposition"]
+    assert days(swapped) == {"2026-11-10", "2026-11-11"}
+    assert days(open_end) == {"2026-11-11"}
+    assert days(bad) == {"2026-11-10", "2026-11-11"}, "unreadable dates are ignored"
+    assert far.status_code == 200 and days(far) == {"2026-11-10", "2026-11-11"}, "the widest dates still work"
+    assert "value='2026-11-11'" in page.text and "12,345" not in page.text and "All dates" in page.text
+    assert "30s" not in page.text, "unsaved usage from another day stays out"
+    assert "30s" in both.text and "12,345" in both.text
+    assert f"{base}export?start=2026-11-10&amp;end=2026-11-10" in both.text, "the CSV keeps the chosen dates"
+    assert "Nothing used on these dates" in empty.text and "Download CSV" not in empty.text
+
+
+@pytest.mark.anyio
+async def test_empty_usage_explains_what_will_appear(event_setup, meter):
+    owner = cookies(event_setup["owner"], "owner@example.com")
+    async with client() as http:
+        page = await http.get(f"/workspace/events/{event_setup['event']}/usage/", cookies=owner)
+    assert page.status_code == 200
+    assert "Nothing used yet" in page.text
+    assert "Download CSV" not in page.text
+
+
+@pytest.mark.anyio
+async def test_only_the_event_owner_and_admins_see_usage(event_setup, meter):
+    e = event_setup["event"]
+    async with client() as http:
+        for who, email in (("coord", "coord@example.com"), ("stranger", "stranger@example.com")):
+            for path in ("usage/", "usage/export"):
+                response = await http.get(f"/admin/events/{e}/{path}", cookies=cookies(event_setup[who], email))
+                assert response.status_code in (302, 303, 403), (who, path)
+        anonymous = await http.get(f"/admin/events/{e}/usage/export")
+        admin = await http.get(f"/admin/events/{e}/usage/", cookies=cookies(event_setup["admin"], "admin@example.com"))
+        coordinator_event_page = await http.get(
+            f"/admin/events/{e}/", cookies=cookies(event_setup["coord"], "coord@example.com")
+        )
+    assert anonymous.status_code in (302, 303, 401, 403)
+    assert admin.status_code == 200
+    assert "/usage/" not in coordinator_event_page.text
+
+
+@pytest.mark.anyio
+async def test_a_deleted_event_has_no_usage_page(event_setup, meter):
+    async with get_session() as session:
+        event = await session.get(Event, event_setup["event"])
+        event.deleted_at = datetime.now(tz=timezone.utc)
+    async with client() as http:
+        response = await http.get(
+            f"/admin/events/{event_setup['event']}/usage/", cookies=cookies(event_setup["admin"], "admin@example.com")
+        )
+    assert response.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_deleting_an_event_deletes_its_usage(event_setup, meter):
+    meter.record(usage.SPEECH, 3, event_id=event_setup["event"])
+    await meter.flush()
+    async with get_session() as session:
+        await session.execute(delete(Event).where(Event.id == event_setup["event"]))
+    assert await saved() == []
+
+
+def test_workspace_paths_map_to_usage_handlers():
+    assert workspace_to_admin_path("/workspace/events/4/usage/") == "/admin/events/4/usage/"
+    assert workspace_to_admin_path("/workspace/events/4/usage/export") == "/admin/events/4/usage/export"
+    assert workspace_to_admin_path("/workspace/events/4/usage/other") is None
