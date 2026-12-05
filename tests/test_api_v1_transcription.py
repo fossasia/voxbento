@@ -486,6 +486,50 @@ async def test_export_subtitle_cues_do_not_overlap(event):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("export_format", "separator"), [("vtt", "."), ("srt", ",")])
+async def test_export_subtitle_cues_keep_positive_duration_after_rounding(event, export_format, separator):
+    """Two segments can land in the same millisecond of a subtitle export."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    start = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(id=1, text="First", language_code="en", created_at=start),
+        SimpleNamespace(id=2, text="Second", language_code="en", created_at=start + timedelta(microseconds=100)),
+    ]
+    db = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", format=export_format, db=db, token=object())
+    body = response.body.decode("utf-8")
+    assert f"00:00:00{separator}000 --> 00:00:00{separator}001\nFirst" in body
+    assert f"00:00:00{separator}000 --> 00:00:05{separator}000\nSecond" in body
+
+
+@pytest.mark.anyio
+async def test_export_subtitle_cues_same_rounded_ms_and_hour_rollover(event):
+    """Segments >500us apart that round to the same ms keep >=1ms duration, and hour rollovers format cleanly."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    start = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(id=1, text="Origin", language_code="en", created_at=start),
+        SimpleNamespace(id=2, text="Mid", language_code="en", created_at=start + timedelta(microseconds=600)),
+        SimpleNamespace(id=3, text="Same ms", language_code="en", created_at=start + timedelta(microseconds=1400)),
+        SimpleNamespace(
+            id=4,
+            text="Rollover",
+            language_code="en",
+            created_at=start + timedelta(seconds=3599, microseconds=999900),
+        ),
+    ]
+    db = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", format="vtt", db=db, token=object())
+    body = response.body.decode("utf-8")
+    assert "1\n00:00:00.000 --> 00:00:00.001\nOrigin\n" in body
+    assert "2\n00:00:00.001 --> 00:00:00.002\nMid\n" in body
+    assert "3\n00:00:00.001 --> 00:00:05.001\nSame ms\n" in body
+    assert "4\n01:00:00.000 --> 01:00:05.000\nRollover\n" in body
+
+
+@pytest.mark.anyio
 async def test_export_accept_header_content_negotiation(event):
     """Test content negotiation via Accept header."""
     booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
