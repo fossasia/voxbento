@@ -17,7 +17,7 @@ import pytest
 import websockets
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from fastapi_app import app
 from portal import usage
@@ -247,6 +247,31 @@ async def test_another_events_room_is_not_counted_for_this_event(event_setup, me
     meter.record(usage.LISTENING, 10, room_id=4321, **where)  # a room deleted since still counts
     assert await meter.flush() == 2
     assert sorted((row[1], row[7]) for row in await saved()) == [(event_setup["room"], 20.0), (4321, 10.0)]
+
+
+@pytest.mark.anyio
+async def test_usage_without_a_room_has_one_row_per_bucket(event_setup):
+    """Two NULL room ids are never equal in a unique index, so roomless rows need their own."""
+    row = {
+        "event_id": event_setup["event"],
+        "room_id": None,
+        "service": usage.SPEECH,
+        "provider": "",
+        "model": "",
+        "language_code": "",
+        "unit": "seconds",
+        "quantity": 1.0,
+        "period_start": HOUR,
+        "updated_at": HOUR,
+    }
+    async with get_session() as session:
+        session.add(UsageRecord(**row))
+    with pytest.raises(IntegrityError):
+        async with get_session() as session:
+            session.add(UsageRecord(**row))
+    async with get_session() as session:
+        session.add(UsageRecord(**{**row, "room_id": event_setup["room"]}))
+    assert len(await saved()) == 2
 
 
 @pytest.mark.anyio

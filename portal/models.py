@@ -796,6 +796,19 @@ class UsageRecord(Base):
             "language_code",
             unique=True,
         ),
+        # The index above never matches two NULL room ids, so usage without a room gets its own.
+        Index(
+            "uq_usage_records_bucket_no_room",
+            "event_id",
+            "period_start",
+            "service",
+            "provider",
+            "model",
+            "language_code",
+            unique=True,
+            sqlite_where=sa.text("room_id IS NULL"),
+            postgresql_where=sa.text("room_id IS NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
