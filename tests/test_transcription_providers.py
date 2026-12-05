@@ -793,9 +793,58 @@ async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monke
 async def test_an_empty_nvidia_final_ends_the_segment(monkeypatch):
     """After a cut, an empty final must reset the count, or the next segment's words are taken as already sent."""
     words = " ".join(f"w{i}" for i in range(50))
-    results = [(words, False), ("", True), ("next words", False), ("next words.", True)]
+    results = [(words, False), ("", False), ("", True), ("next words", False), ("next words.", True)]
     _, captions = await _run_nvidia(monkeypatch, results)
     assert _finals(captions) == [words, "next words."]
+
+
+@pytest.mark.anyio
+async def test_a_result_from_a_replaced_nvidia_stream_is_not_published(monkeypatch):
+    """A stalled stream's thread can still send a result after its stream was replaced; it must not come out late."""
+    client = _riva(bytearray(), [])
+    streams = []
+    replaced = threading.Event()
+
+    class Stalled:
+        """A result the thread is still reading when its stream is replaced: past the stop check, not handed over."""
+
+        is_final = True
+
+        @property
+        def alternatives(self):
+            replaced.wait(5)
+            return [SimpleNamespace(transcript="late.")]
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        streams.append(self)
+        if len(streams) == 1:
+            # Reads no audio, so the queue fills and the stream is replaced.
+            yield SimpleNamespace(results=[Stalled()])
+            return
+        replaced.set()
+        for _ in audio_chunks:
+            pass
+        alternative = SimpleNamespace(transcript="second.")
+        yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    pipe = AudioPipe()
+    pipe.write(b"\0" * 4096 * 110)
+    pipe.close()
+    await asyncio.wait_for(
+        NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b", None), 5
+    )
+    await asyncio.sleep(0.1)  # time for a late result to come out, if it could
+    assert len(streams) == 2
+    assert _finals(captions) == ["second."]
 
 
 @pytest.mark.anyio

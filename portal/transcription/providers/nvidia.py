@@ -77,11 +77,13 @@ class NVIDIAProvider(TranscriptionProvider):
                 # Each connection is a new recognition stream, counting its words from zero.
                 running = RunningTranscript(aggregator, booth_id)
                 # Captions handed over from the recognition thread and not yet published. The thread adds
-                # to it while the loop removes from it, hence the lock.
+                # to it while the loop removes from it, hence the lock. Once the stream ends nothing more is
+                # handed over, so a late result can't come out after the next stream's captions.
                 pending = set()
                 pending_lock = threading.Lock()
+                ended = threading.Event()
 
-                def hand_over(future, pending=pending, pending_lock=pending_lock):
+                def hand_over(publish, transcript, pending=pending, pending_lock=pending_lock, ended=ended):
                     def published(done):
                         with pending_lock:
                             pending.discard(done)
@@ -89,6 +91,9 @@ class NVIDIAProvider(TranscriptionProvider):
                             logger.error(f"[{booth_id}] NVIDIA caption failed: {done.exception()}")
 
                     with pending_lock:
+                        if ended.is_set():
+                            return
+                        future = asyncio.run_coroutine_threadsafe(publish(transcript), loop)
                         pending.add(future)
                     future.add_done_callback(published)
 
@@ -123,7 +128,7 @@ class NVIDIAProvider(TranscriptionProvider):
                                     continue
 
                                 publish = running.final if result.is_final else running.interim
-                                hand_over(asyncio.run_coroutine_threadsafe(publish(transcript), loop))
+                                hand_over(publish, transcript)
                     except Exception as e:
                         logger.error(f"[{booth_id}] NVIDIA streaming error: {e}")
 
@@ -154,9 +159,10 @@ class NVIDIAProvider(TranscriptionProvider):
                     stop_event.set()
                     # Publish what this stream recognised before it returns or the next one starts. A stop
                     # doesn't wait for it: a listener that stopped reading would hold the booth's stop up.
+                    with pending_lock:
+                        ended.set()
+                        unpublished = list(pending)
                     if not asyncio.current_task().cancelling():
-                        with pending_lock:
-                            unpublished = list(pending)
                         await asyncio.gather(*map(asyncio.wrap_future, unpublished), return_exceptions=True)
 
             except Exception as e:
