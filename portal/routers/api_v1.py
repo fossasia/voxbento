@@ -1560,6 +1560,10 @@ async def export_transcript(
         snapshot_rows, has_more = await read_snapshot_page(
             db, snapshot_cursor, parsed_limit, after_at=after_dt, before_at=before_dt, after_id=parsed_after_id
         )
+        if not snapshot_rows:
+            current_snapshot = await get_snapshot(db, snapshot_cursor)
+            if current_snapshot is None or normalize_utc(current_snapshot.expires_at) <= utc_now():
+                raise HTTPException(status_code=410, detail="Export cursor expired; start a new export")
         items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at) for row in snapshot_rows]
         next_cursor = SnapshotCursor(snapshot.id, snapshot_rows[-1].position).encode() if has_more else None
     elif new_snapshot_requested:

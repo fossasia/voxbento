@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import portal.routers.api_v1 as api_v1
@@ -1348,6 +1348,31 @@ async def test_expired_snapshots_are_cleaned_without_another_export(real_db, mon
 
     assert await real_db.scalar(select(func.count()).select_from(TranscriptExportSnapshot)) == 0
     assert await real_db.scalar(select(func.count()).select_from(TranscriptExportSnapshotItem)) == 0
+
+
+@pytest.mark.anyio
+async def test_export_continuation_returns_410_if_cleanup_removes_snapshot_after_validation(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Expiring snapshot")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    real_db.add_all(TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}") for n in (1, 2))
+    await real_db.flush()
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+    cursor = parse_snapshot_cursor(first["next_cursor"])
+
+    async def remove_snapshot_before_page_read(db, *_args, **_kwargs):
+        await db.execute(
+            delete(TranscriptExportSnapshotItem).where(TranscriptExportSnapshotItem.snapshot_id == cursor.snapshot_id)
+        )
+        await db.execute(delete(TranscriptExportSnapshot).where(TranscriptExportSnapshot.id == cursor.snapshot_id))
+        return [], False
+
+    with patch.object(api_v1, "read_snapshot_page", side_effect=remove_snapshot_before_page_read):
+        with pytest.raises(api_v1.HTTPException) as exc_info:
+            await api_v1.export_transcript(
+                EVENT_SLUG, room.id, "en", cursor=first["next_cursor"], limit=1, db=real_db, token=object()
+            )
+    assert exc_info.value.status_code == 410
 
 
 @pytest.mark.anyio
