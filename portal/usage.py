@@ -4,8 +4,9 @@ Services call ``record`` where the work happens. It only adds to an in-memory co
 the current UTC hour; nothing on the live path touches the database. ``UsageMeter.flush``
 adds the counters to ``usage_records`` in one transaction every ``FLUSH_INTERVAL_SECS``,
 soon after a transcription worker stops, and at shutdown, so a crash loses at most one
-interval. A failed save is logged once per outage (``portal.outage_log``) and its counts
-are kept for the next save, up to ``MAX_PENDING_KEYS`` counters.
+interval while saves succeed. A failed save is logged once per outage (``portal.outage_log``)
+and its counts are kept for the next save, up to ``MAX_PENDING_KEYS`` counters; a crash during
+a database outage loses everything since the last save that worked.
 
 What is counted:
 
@@ -21,7 +22,8 @@ What is counted:
   needs no token), and AI translation channels (translated captions, and AI voice where the room
   has it) from the portal's own ``/ws/tts`` sockets. Interpreter and
   Mission Control players add ``MONITOR_QUERY`` to their WHEP URL, so staff monitoring is
-  not counted as listening.
+  not counted as listening. This is best effort: WHEP reads need no token, so the mark is
+  not secret and a listener who adds it leaves out only their own listening.
 """
 
 from __future__ import annotations
@@ -30,7 +32,8 @@ import asyncio
 import logging
 import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -116,6 +119,8 @@ class UsageMeter:
     _pending: dict[UsageKey, float] = field(default_factory=dict)
     # Made by ``run``, on the loop that waits on it.
     _wake: asyncio.Event | None = None
+    # Held from taking a batch out of ``_pending`` until its save has ended.
+    _saving: asyncio.Lock = field(default_factory=asyncio.Lock)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_flush_failed"))
     _full: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_counters_full"))
 
@@ -158,32 +163,45 @@ class UsageMeter:
             self._wake.set()
 
     def pending(self) -> dict[UsageKey, float]:
-        """Counters not saved yet, for reports that must not lag a minute behind."""
+        """Counters not saved yet, for reports that must not lag a minute behind.
+
+        Read it with the saved rows inside ``settled()``, or a batch being saved is in neither.
+        """
         return dict(self._pending)
+
+    @asynccontextmanager
+    async def settled(self) -> AsyncIterator[None]:
+        """Hold off saves while a report reads the saved rows and ``pending()``.
+
+        Waits for a save under way to end, so each count is in exactly one of the two.
+        """
+        async with self._saving:
+            yield
 
     # ── Persistence (background) ──────────────────────────────────────────────
 
     async def flush(self) -> int:
         """Add the counters to the database. Returns how many rows were written."""
-        if not self._pending:
-            return 0
-        # Swapped before the save awaits: counts recorded while it runs go to the next one.
-        batch, self._pending = self._pending, {}
-        save = asyncio.ensure_future(save_usage(batch, self.clock()))
-        try:
-            written = await asyncio.shield(save)
-        except asyncio.CancelledError:
-            # Shutdown while a save runs: let it finish, as its commit may already be done.
-            # Only a save that failed goes back for the shutdown save, so none is saved twice.
-            await asyncio.gather(save, return_exceptions=True)
-            if save.cancelled() or save.exception() is not None:
+        async with self._saving:
+            if not self._pending:
+                return 0
+            # Swapped before the save awaits: counts recorded while it runs go to the next one.
+            batch, self._pending = self._pending, {}
+            save = asyncio.ensure_future(save_usage(batch, self.clock()))
+            try:
+                written = await asyncio.shield(save)
+            except asyncio.CancelledError:
+                # Shutdown while a save runs: let it finish, as its commit may already be done.
+                # Only a save that failed goes back for the shutdown save, so none is saved twice.
+                await asyncio.gather(save, return_exceptions=True)
+                if save.cancelled() or save.exception() is not None:
+                    self._put_back(batch)
+                raise
+            except (SQLAlchemyError, OSError):
+                self._outage.failed()
+                logger.debug("Usage flush failed", exc_info=True)
                 self._put_back(batch)
-            raise
-        except (SQLAlchemyError, OSError):
-            self._outage.failed()
-            logger.debug("Usage flush failed", exc_info=True)
-            self._put_back(batch)
-            return 0
+                return 0
         self._outage.recovered()
         self._full.recovered()
         return written
@@ -227,7 +245,8 @@ async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
         events = (await session.execute(found)).all()
         existing = {event_id for event_id, _ in events}
         by_slug = {slug: event_id for event_id, slug in events}
-        # A listener's AI translation URL names its room; one of another event's rooms is not this event's usage.
+        # A listener's AI translation URL names its room, which may be another event's or no room at all.
+        # Only this event's rooms count; saved rows keep a room that is deleted later.
         room_ids = {key.room_id for key in batch if key.room_id is not None}
         room_events = (
             dict((await session.execute(select(Room.id, Room.event_id).where(Room.id.in_(room_ids)))).all())
@@ -240,7 +259,7 @@ async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
             event_id = key.event_id if key.event_id in existing else by_slug.get(key.event_slug)
             if event_id is None:
                 continue  # the event was deleted; nothing to report under
-            if room_events.get(key.room_id, event_id) != event_id:
+            if key.room_id is not None and room_events.get(key.room_id) != event_id:
                 continue
             row = (event_id, key.room_id, key.service, key.provider, key.model, key.language_code, key.period_start)
             rows[row] = rows.get(row, 0.0) + amount
@@ -452,6 +471,8 @@ class ListeningSampler:
     started_at: datetime = field(init=False)
     _webrtc: dict[object, datetime] = field(default_factory=dict)
     _voice: dict[object, datetime] = field(default_factory=dict)
+    # WHEP sessions missing from the last sample.
+    _missed: set[object] = field(default_factory=set)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
@@ -493,7 +514,12 @@ class ListeningSampler:
             return
         self._outage.recovered()
         sessions = [session for item in items if (session := listener_session(item)) is not None]
-        self._webrtc = self._credit(self._webrtc, sessions, now)
+        listed = self._credit(self._webrtc, sessions, now)
+        # Pages are separate requests, so a session can slip past one sample when others leave. It keeps
+        # its mark for one sample, or coming back would credit it from when it connected a second time.
+        missed = {ident: since for ident, since in self._webrtc.items() if ident not in listed}
+        self._webrtc = listed | {ident: since for ident, since in missed.items() if ident not in self._missed}
+        self._missed = set(missed)
 
     async def run(self, interval: float = LISTENING_SAMPLE_SECS) -> None:
         while True:

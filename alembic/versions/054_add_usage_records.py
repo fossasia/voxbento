@@ -40,8 +40,18 @@ def upgrade() -> None:
         ["event_id", "period_start", "room_id", "service", "provider", "model", "language_code"],
         unique=True,
     )
+    # The index above never matches two NULL room ids, so usage without a room gets its own.
+    op.create_index(
+        "uq_usage_records_bucket_no_room",
+        "usage_records",
+        ["event_id", "period_start", "service", "provider", "model", "language_code"],
+        unique=True,
+        sqlite_where=sa.text("room_id IS NULL"),
+        postgresql_where=sa.text("room_id IS NULL"),
+    )
 
 
 def downgrade() -> None:
+    op.drop_index("uq_usage_records_bucket_no_room", table_name="usage_records")
     op.drop_index("uq_usage_records_bucket", table_name="usage_records")
     op.drop_table("usage_records")

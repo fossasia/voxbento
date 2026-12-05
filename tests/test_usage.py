@@ -17,7 +17,7 @@ import pytest
 import websockets
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from fastapi_app import app
 from portal import usage
@@ -244,9 +244,46 @@ async def test_another_events_room_is_not_counted_for_this_event(event_setup, me
     where = {"event_slug": "conf", "provider": usage.AI_TRANSLATION, "language_code": "de"}
     meter.record(usage.LISTENING, 30, room_id=foreign.id, **where)  # this event's link, another event's room
     meter.record(usage.LISTENING, 20, room_id=event_setup["room"], **where)
-    meter.record(usage.LISTENING, 10, room_id=4321, **where)  # a room deleted since still counts
-    assert await meter.flush() == 2
-    assert sorted((row[1], row[7]) for row in await saved()) == [(event_setup["room"], 20.0), (4321, 10.0)]
+    meter.record(usage.LISTENING, 10, room_id=4321, **where)  # a room id that no room has, made up in the URL
+    assert await meter.flush() == 1
+    assert [(row[1], row[7]) for row in await saved()] == [(event_setup["room"], 20.0)]
+
+
+@pytest.mark.anyio
+async def test_saved_usage_of_a_room_stays_after_the_room_is_deleted(event_setup, meter):
+    where = {"event_slug": "conf", "room_id": event_setup["side"], "provider": usage.WEBRTC, "language_code": "de"}
+    meter.record(usage.LISTENING, 30, **where)
+    assert await meter.flush() == 1
+    async with get_session() as session:
+        await session.execute(delete(Room).where(Room.id == event_setup["side"]))
+    meter.record(usage.LISTENING, 5, **where)  # counted after the room went: no room to report it under
+    assert await meter.flush() == 0
+    assert [(row[1], row[7]) for row in await saved()] == [(event_setup["side"], 30.0)]
+
+
+@pytest.mark.anyio
+async def test_usage_without_a_room_has_one_row_per_bucket(event_setup):
+    """Two NULL room ids are never equal in a unique index, so roomless rows need their own."""
+    row = {
+        "event_id": event_setup["event"],
+        "room_id": None,
+        "service": usage.SPEECH,
+        "provider": "",
+        "model": "",
+        "language_code": "",
+        "unit": "seconds",
+        "quantity": 1.0,
+        "period_start": HOUR,
+        "updated_at": HOUR,
+    }
+    async with get_session() as session:
+        session.add(UsageRecord(**row))
+    with pytest.raises(IntegrityError):
+        async with get_session() as session:
+            session.add(UsageRecord(**row))
+    async with get_session() as session:
+        session.add(UsageRecord(**{**row, "room_id": event_setup["room"]}))
+    assert len(await saved()) == 2
 
 
 @pytest.mark.anyio
@@ -346,10 +383,40 @@ async def test_shutdown_during_a_save_saves_that_batch_once(event_setup, meter, 
     monkeypatch.setattr(usage, "save_usage", save_then_wait)
     task = asyncio.create_task(meter.run(interval=0.01))
     meter.record(usage.TRANSCRIPTION, 10, event_slug="conf")
-    await started.wait()
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     assert [row[7] for row in await saved()] == [10.0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_a_report_counts_a_batch_being_saved_exactly_once(event_setup, meter, monkeypatch, save_fails):
+    """While a save runs its batch is out of memory and not committed yet; a report waits for it."""
+    real_save = usage.save_usage
+    started = asyncio.Event()
+
+    async def slow_save(batch, now):
+        started.set()
+        await asyncio.sleep(0.05)
+        if save_fails:
+            raise OperationalError("insert", {}, Exception("database is locked"))
+        return await real_save(batch, now)
+
+    monkeypatch.setattr(usage, "save_usage", slow_save)
+    meter.record(usage.TRANSCRIPTION, 10, event_slug="conf")
+    flush = asyncio.create_task(meter.flush())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        async with meter.settled():
+            stored = sum(row[7] for row in await saved())
+            unsaved = sum(meter.pending().values())
+    finally:
+        await flush
+    assert stored + unsaved == 10.0
+    assert (stored, unsaved) == ((0.0, 10.0) if save_fails else (10.0, 0.0))
 
 
 @pytest.mark.anyio
@@ -495,17 +562,18 @@ async def test_a_transcription_worker_counts_the_audio_its_provider_reads(meter,
         nonlocal spawned
         spawned += 1
         # First run: 2 s of 16 kHz audio, then the stream ends. Later retries get nothing.
-        # It stays up a moment after writing: a reader that starts after the exit reads nothing.
-        size, linger = (64000, 1) if spawned == 1 else (0, 0)
+        # It closes its output but stays up until the worker stops it: a reader that checks
+        # the exit code before its first read would find the process gone and read nothing.
+        size = 64000 if spawned == 1 else 0
         self.process = await asyncio.create_subprocess_exec(
             "sh",
             "-c",
-            'head -c "$1" /dev/zero; sleep "$2"',
+            'head -c "$1" /dev/zero; exec sleep 30 >&-',
             "sh",
             str(size),
-            str(linger),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,  # as ffmpeg is started, so stopping the worker ends it
         )
         return self.process
 
@@ -608,6 +676,23 @@ def test_an_unknown_provider_is_counted_as_the_local_whisper_that_runs(meter):
     )
     session._count_audio(3.0)
     assert counts(meter) == {("transcription", "local", "small", "en", 4): 3.0}
+
+
+@pytest.mark.parametrize(
+    ("saved_model", "streamed"),
+    [
+        ("gpt-4o-realtime-preview", "gpt-live-transcribe"),
+        ("gpt-live-transcribe", "gpt-live-transcribe"),
+        ("whisper-1", "whisper-1"),
+    ],
+)
+def test_openai_audio_is_counted_under_the_model_that_streams_it(meter, saved_model, streamed):
+    """A booth may still have a retired realtime model saved; OpenAI is sent its replacement."""
+    session = transcription_worker.TranscriptionWorkerSession(
+        "conf", "en", "conf-4-en", AsyncMock(), "openai", saved_model, ProviderConfig(api_key=None), room_id=4
+    )
+    session._count_audio(3.0)
+    assert counts(meter) == {("transcription", "openai", streamed, "en", 4): 3.0}
 
 
 # ── Translation ───────────────────────────────────────────────────────────────
@@ -774,6 +859,52 @@ async def test_a_translation_cancelled_while_the_engine_has_it_is_counted(transl
     with pytest.raises(asyncio.CancelledError):
         await task
     assert counts(usage.meter) == {("translation", "openai", "gpt-x", "de", 7): 12}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("outcome", ["answered", "failed", "raised"])
+async def test_a_translation_cancelled_after_its_call_ended_is_counted_by_its_result(
+    translation_env, monkeypatch, batch, outcome
+):
+    """The call has already ended when the booth stops: what it returned decides what is counted."""
+    worker, engine, event, room = translation_env
+    monkeypatch.setattr(translation_worker, "_inference_timeout", lambda *args: 10.0)
+    task: asyncio.Task | None = None
+
+    def end_call(answer: object) -> object:
+        # The cancel runs before the worker resumes, so it lands once the call is done.
+        asyncio.get_running_loop().call_soon(task.cancel)
+        if outcome == "raised":
+            raise RuntimeError("provider error")
+        return answer if outcome == "answered" else None
+
+    if batch:
+
+        async def translate_batch(source, targets, texts, context, *, model, api_key=None):
+            # French fails even when the call answers.
+            return [[None if target.code == "fr" else end_call("x") for target in targets] for _ in texts]
+
+        monkeypatch.setattr(engine, "translate_batch", translate_batch)
+        langs = [SimpleNamespace(language_code=code, language_name=code) for code in ("en", "de", "fr")]
+        job = _ResolvedTranslation(event, room, "openai", "gpt-x", "key", langs, "en", "English")
+        targets = [
+            translation_worker._BatchTarget("de", "German", "conf-7-de", True),
+            translation_worker._BatchTarget("fr", "French", "conf-7-fr", True),
+        ]
+        call = worker._translate_batch_and_broadcast(job, targets, 1, "Guten Morgen", "conf-7-floor", "u", 1)
+    else:
+
+        async def call_llm(*args, **kwargs):
+            return end_call("Hallo")
+
+        monkeypatch.setattr(worker, "_call_llm", call_llm)
+        call = _translate(worker, event, room)
+    task = asyncio.create_task(call)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    expected = {("translation", "openai", "gpt-x", "de", 7): 12} if outcome == "answered" else {}
+    assert counts(usage.meter) == expected
 
 
 # ── AI voice ──────────────────────────────────────────────────────────────────
@@ -970,6 +1101,29 @@ async def test_a_session_listed_twice_in_one_sample_is_credited_once(sampler, cl
     clock.advance(10)
     await sampler.sample()
     assert listening(meter) == {("listening", "webrtc", "de", 4): 6.0, ("listeners", "webrtc", "de", 4): 1}
+
+
+@pytest.mark.anyio
+async def test_a_session_missing_from_one_sample_is_not_credited_twice(sampler, clock, meter):
+    """Pages are separate requests: when others leave, a session can move onto a page already read."""
+    sampler, live = sampler
+    session = _whep("a", T0 + timedelta(seconds=4))
+    live.append(session)
+    clock.advance(10)
+    await sampler.sample()
+    clock.advance(15)
+    live.clear()
+    await sampler.sample()  # missed this time
+    clock.advance(15)
+    live.append(session)
+    await sampler.sample()
+    assert listening(meter) == {("listening", "webrtc", "de", 4): 36.0, ("listeners", "webrtc", "de", 4): 1}
+
+    live.clear()
+    for _ in range(2):  # gone for two samples: it ended, and is forgotten
+        clock.advance(15)
+        await sampler.sample()
+    assert sampler._webrtc == {}
 
 
 @pytest.mark.anyio

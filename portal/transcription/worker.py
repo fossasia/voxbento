@@ -9,6 +9,7 @@ from typing import Dict
 import portal.webhooks.worker as _wh_worker
 from portal import usage
 from portal.config import settings
+from portal.transcription.constants import RETIRED_OPENAI_REALTIME_MODELS
 from portal.transcription.process import FfmpegProcess
 from portal.transcription.providers.atlascloud import AtlasCloudProvider
 from portal.transcription.providers.base import ProviderConfig
@@ -114,14 +115,21 @@ class TranscriptionWorkerSession:
                 logger.error(f"[{self.booth_id}][{self.session_id}] Task ended with exception: {e}")
 
     def _count_audio(self, seconds: float) -> None:
+        # The provider and model that actually run: an unknown name falls back to local Whisper,
+        # and OpenAI streams a retired realtime model with its replacement.
+        provider = self.provider_name if self.provider_name in PROVIDERS else "local"
+        model = (
+            RETIRED_OPENAI_REALTIME_MODELS.get(self.model_size, self.model_size)
+            if provider == "openai"
+            else self.model_size
+        )
         usage.record(
             usage.TRANSCRIPTION,
             seconds,
             event_slug=self.event_slug,
             room_id=self.room_id,
-            # The provider that actually runs: an unknown name falls back to local Whisper.
-            provider=self.provider_name if self.provider_name in PROVIDERS else "local",
-            model=self.model_size,
+            provider=provider,
+            model=model,
             language_code=self.language_code,
         )
 

@@ -249,6 +249,8 @@ live path: each flush adds to the row for its hour. `usage_metrics` (API key eve
 | `updated_at` | DateTime(tz) | Last flush that added to the row |
 
 Unique index `uq_usage_records_bucket` on `(event_id, period_start, room_id, service, provider, model, language_code)`.
+Unique partial index `uq_usage_records_bucket_no_room` on the same columns without `room_id`, where `room_id IS NULL`, so
+roomless usage also gets one row per bucket.
 
 ---
 
