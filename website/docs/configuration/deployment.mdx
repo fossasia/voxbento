@@ -144,6 +144,12 @@ If `mediamtx_ok` is `false`, the portal is running but MediaMTX is not reachable
 Database migrations run automatically on container startup. You do not need to run any migration commands manually when using Docker Compose.
 :::
 
+## Public IP for WebRTC media
+
+MediaMTX advertises the server's public IP to browsers for UDP port 8189. Set
+`JVB_ADVERTISE_IPS` in `.env` to that IP; MediaMTX uses it too. To advertise different
+hosts, set `MEDIAMTX_PUBLIC_HOSTS` (comma-separated). No IP is hardcoded in `mediamtx.yml`.
+
 ## Deployment preflight
 
 The production GitHub Actions workflow builds candidate images in a temporary Git
@@ -153,7 +159,9 @@ secret is missing or unsafe, the deployment stops and the existing stack remains
 running. Old images are retained until the replacement portal passes `/healthz`,
 then dangling images are pruned. The temporary worktree is removed on exit.
 Compose always uses the `voxbento` project name to retain existing volumes and
-networks. The portal runs source and dependencies from its image, with `.env`
+networks. Only this project's images are pruned, so other Docker projects on the
+host are untouched. The deployment directory is `$HOME/voxbento`; set `VOXBENTO_DIR`
+in the workflow environment to use another path. The portal runs source and dependencies from its image, with `.env`
 loaded as container environment variables; rebuild the image to apply code changes.
 
 Caddy imports optional, host-owned route snippets from
