@@ -62,6 +62,17 @@ async def _seed():
         client = OAuthClient(developer_account_id=dev_account.id, client_id="sync-client", name="Sync")
         s.add(client)
         await s.flush()
+        from tests.oauth_helpers import ensure_consent_grant
+
+        scopes = [
+            "rooms:write",
+            "booths:read",
+            "booths:write",
+            "sessions:manage",
+            "transcripts:read",
+            "listeners:provision",
+        ]
+        await ensure_consent_grant(s, client_id=client.id, user_id=user.id, event_id=event.id, scopes=scopes)
         s.add(
             OAuthToken(
                 client_id=client.id,
@@ -564,6 +575,11 @@ async def test_integrity_error_concurrent_creation_retry_path(tmp_path: Path):
             client = OAuthClient(developer_account_id=dev_account.id, client_id="sync-client", name="Sync")
             s.add(client)
             await s.flush()
+            from tests.oauth_helpers import ensure_consent_grant
+
+            await ensure_consent_grant(
+                s, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["rooms:write"]
+            )
             s.add(
                 OAuthToken(
                     client_id=client.id,

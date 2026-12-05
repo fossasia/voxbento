@@ -44,6 +44,11 @@ async def access():
         )
         session.add(client)
         await session.flush()
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["events:read", "events:write"]
+        )
         membership = EventMembership(user_id=user.id, event_id=event.id, role=EVENT_OWNER)
         session.add_all(
             [

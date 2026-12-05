@@ -102,8 +102,17 @@ async def test_owners_get_every_scope_and_strangers_none(world):
 
 
 async def bearer(world, who, scopes):
+    from tests.oauth_helpers import ensure_consent_grant
+
     raw = f"token-{who}-{len(scopes)}"
     async with get_session() as s:
+        await ensure_consent_grant(
+            s,
+            client_id=world["client"],
+            user_id=world["people"][who],
+            event_id=world["event"],
+            scopes=scopes,
+        )
         s.add(
             OAuthToken(
                 client_id=world["client"],

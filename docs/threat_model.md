@@ -29,6 +29,11 @@ To mitigate these vulnerabilities, we have shifted from implicit trust to explic
    - Because the unauthorized and nonexistent cases are identical, endpoints resolve existence **before** RBAC (the ordering used throughout `portal/routers/api_v1.py`); no information is gained either way.
    - `POST /api/v1/events/` is the exception. It takes the slug in the body and creates the event when the slug is unused, so slug availability is already visible to any caller with `events:write`. An existing slug outside the token's scope returns `403` unless the active user currently owns that event.
 
+4. **Self-Service Consent Revocation (`/account`)**:
+   - Users can inspect active `OAuthConsentGrant`s and revoke any grant they own via `POST /account/connected-apps/{grant_id}/revoke`.
+   - Revocation atomically sets `OAuthConsentGrant.revoked_at`, revokes all `OAuthToken` rows and marks unused `OAuthAuthorizationCode` rows `used=True` for that `(client_id, user_id, event_id)`, and logs `consent.revoked` in `OAuthAuditLog`.
+   - `require_oauth_scope`, `_handle_authorization_code_grant`, and `_handle_refresh_token_grant` fail closed when `OAuthConsentGrant` is missing or `revoked_at IS NOT NULL`, and constrain refreshed/checked scopes to the current grant's `scopes`.
+
 ### Verification (Tests)
 These constraints are enforced and verified by our test suite in `tests/test_oauth_multi_organizer.py`:
 - `test_oauth_confidential_client_trust`: Confirms confidential clients can assume owner scopes for ownerless events.

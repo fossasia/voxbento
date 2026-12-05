@@ -563,6 +563,11 @@ async def api_event(setup_db):
         oauth_client = OAuthClient(developer_account_id=account.id, client_id="model-languages-client", name="API")
         s.add(oauth_client)
         await s.flush()
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            s, client_id=oauth_client.id, user_id=user.id, event_id=event.id, scopes=["rooms:write"]
+        )
         s.add(
             OAuthToken(
                 client_id=oauth_client.id,
