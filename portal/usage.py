@@ -30,7 +30,8 @@ import asyncio
 import logging
 import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -116,6 +117,8 @@ class UsageMeter:
     _pending: dict[UsageKey, float] = field(default_factory=dict)
     # Made by ``run``, on the loop that waits on it.
     _wake: asyncio.Event | None = None
+    # Held from taking a batch out of ``_pending`` until its save has ended.
+    _saving: asyncio.Lock = field(default_factory=asyncio.Lock)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_flush_failed"))
     _full: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_counters_full"))
 
@@ -158,32 +161,45 @@ class UsageMeter:
             self._wake.set()
 
     def pending(self) -> dict[UsageKey, float]:
-        """Counters not saved yet, for reports that must not lag a minute behind."""
+        """Counters not saved yet, for reports that must not lag a minute behind.
+
+        Read it with the saved rows inside ``settled()``, or a batch being saved is in neither.
+        """
         return dict(self._pending)
+
+    @asynccontextmanager
+    async def settled(self) -> AsyncIterator[None]:
+        """Hold off saves while a report reads the saved rows and ``pending()``.
+
+        Waits for a save under way to end, so each count is in exactly one of the two.
+        """
+        async with self._saving:
+            yield
 
     # ── Persistence (background) ──────────────────────────────────────────────
 
     async def flush(self) -> int:
         """Add the counters to the database. Returns how many rows were written."""
-        if not self._pending:
-            return 0
-        # Swapped before the save awaits: counts recorded while it runs go to the next one.
-        batch, self._pending = self._pending, {}
-        save = asyncio.ensure_future(save_usage(batch, self.clock()))
-        try:
-            written = await asyncio.shield(save)
-        except asyncio.CancelledError:
-            # Shutdown while a save runs: let it finish, as its commit may already be done.
-            # Only a save that failed goes back for the shutdown save, so none is saved twice.
-            await asyncio.gather(save, return_exceptions=True)
-            if save.cancelled() or save.exception() is not None:
+        async with self._saving:
+            if not self._pending:
+                return 0
+            # Swapped before the save awaits: counts recorded while it runs go to the next one.
+            batch, self._pending = self._pending, {}
+            save = asyncio.ensure_future(save_usage(batch, self.clock()))
+            try:
+                written = await asyncio.shield(save)
+            except asyncio.CancelledError:
+                # Shutdown while a save runs: let it finish, as its commit may already be done.
+                # Only a save that failed goes back for the shutdown save, so none is saved twice.
+                await asyncio.gather(save, return_exceptions=True)
+                if save.cancelled() or save.exception() is not None:
+                    self._put_back(batch)
+                raise
+            except (SQLAlchemyError, OSError):
+                self._outage.failed()
+                logger.debug("Usage flush failed", exc_info=True)
                 self._put_back(batch)
-            raise
-        except (SQLAlchemyError, OSError):
-            self._outage.failed()
-            logger.debug("Usage flush failed", exc_info=True)
-            self._put_back(batch)
-            return 0
+                return 0
         self._outage.recovered()
         self._full.recovered()
         return written

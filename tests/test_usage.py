@@ -353,6 +353,34 @@ async def test_shutdown_during_a_save_saves_that_batch_once(event_setup, meter, 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_a_report_counts_a_batch_being_saved_exactly_once(event_setup, meter, monkeypatch, save_fails):
+    """While a save runs its batch is out of memory and not committed yet; a report waits for it."""
+    real_save = usage.save_usage
+    started = asyncio.Event()
+
+    async def slow_save(batch, now):
+        started.set()
+        await asyncio.sleep(0.05)
+        if save_fails:
+            raise OperationalError("insert", {}, Exception("database is locked"))
+        return await real_save(batch, now)
+
+    monkeypatch.setattr(usage, "save_usage", slow_save)
+    meter.record(usage.TRANSCRIPTION, 10, event_slug="conf")
+    flush = asyncio.create_task(meter.flush())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        async with meter.settled():
+            stored = sum(row[7] for row in await saved())
+            unsaved = sum(meter.pending().values())
+    finally:
+        await flush
+    assert stored + unsaved == 10.0
+    assert (stored, unsaved) == ((0.0, 10.0) if save_fails else (10.0, 0.0))
+
+
+@pytest.mark.anyio
 async def test_the_loop_saves_every_interval(event_setup, meter):
     task = asyncio.create_task(meter.run(interval=0.01))
     meter.record(usage.TRANSCRIPTION, 10, event_slug="conf")
