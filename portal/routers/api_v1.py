@@ -1,20 +1,23 @@
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from portal.attendance import csv_text, local_day, rows_for_event, summarize
 from portal.auth import coordinates_room, load_membership_scope, require_oauth_scope
 from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_language_code
-from portal.booth_publish import stop_booth_publish, take_booth_publishers
 from portal.config import settings
 from portal.database import delete_room as delete_db_room
 from portal.database import get_db_session
@@ -23,6 +26,8 @@ from portal.models import (
     DBBooth,
     Event,
     EventMembership,
+    InterpreterAttendance,
+    InviteToken,
     OAuthAuditLog,
     OAuthClient,
     OAuthToken,
@@ -33,12 +38,12 @@ from portal.models import (
     User,
 )
 from portal.rate_limit import auth_rate_limiter
-from portal.roles import EVENT_OWNER
+from portal.roles import EVENT_OWNER, INTERPRETER
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
-from portal.websockets.revocation import revoke_booths_for_deleted_entity
+from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity
 
 logger = logging.getLogger(__name__)
 
@@ -492,9 +497,13 @@ async def delete_event(
             status_code=status.HTTP_409_CONFLICT, detail="Cannot delete event while active booths are running."
         )
 
-    for b in active_booths:
-        await booths.remove_booth(event_slug, b["room_id"], b["language_code"])
-
+    # A worker started from the booth row alone has no booth in memory, so read the rows too.
+    event_booth_keys = {(b["room_id"], b["language_code"]) for b in active_booths} | {
+        (room_id, code)
+        for room_id, code in await db.execute(
+            select(DBBooth.room_id, DBBooth.language_code).where(DBBooth.event_id == event.id)
+        )
+    }
     await revoke_booths_for_deleted_entity(db, level="event", target_id=event.id)
     event.deleted_at = datetime.now(timezone.utc)
 
@@ -506,7 +515,9 @@ async def delete_event(
         status_code=status.HTTP_204_NO_CONTENT,
     )
     db.add(audit)
-    await db.flush()
+    # Commit first, so a failed delete leaves the booths running.
+    await db.commit()
+    await end_deleted_booths((event_slug, room_id, code) for room_id, code in event_booth_keys)
     return None
 
 
@@ -759,9 +770,11 @@ async def _delete_removed_languages_and_booths(
     existing_booths: dict[str, DBBooth],
     existing_langs: dict[str, RoomTranslationLanguage],
     token: OAuthToken,
-) -> None:
-    """Delete unrequested booths and languages, enforcing active-session safety checks."""
-    from portal.booth_identity import make_booth_id
+) -> list[str]:
+    """Delete unrequested booths and languages, enforcing active-session safety checks.
+
+    Returns the removed language codes; the caller ends their sessions, media and transcription after the commit.
+    """
     from portal.globals import booths
 
     # Safe Delete Removed Booths & Languages
@@ -774,8 +787,6 @@ async def _delete_removed_languages_and_booths(
             detail=f"Cannot remove language '{live_code}' while it has an active session running.",
         )
     for code, b in removed_booths:
-        booth_id = make_booth_id(event.slug, room.id, code)
-        await stop_booth_publish(booth_id, take_booth_publishers(booth_id))
         await db.delete(b)
         db.add(
             OAuthAuditLog(
@@ -790,6 +801,8 @@ async def _delete_removed_languages_and_booths(
     for code, rl in existing_langs.items():
         if code not in requested_langs:
             await db.delete(rl)
+
+    return [code for code, _ in removed_booths]
 
 
 async def _create_missing_languages_and_booths(
@@ -841,20 +854,24 @@ async def _sync_target_languages_and_booths(
     eventyay_room_id: str,
     requested_langs: set[str],
     token: OAuthToken,
-) -> None:
-    """Reconcile requested target languages with the room's persisted booths and translation languages."""
+) -> list[str]:
+    """Reconcile requested target languages with the room's persisted booths and translation languages.
+
+    Returns the removed language codes.
+    """
     lang_res = await db.execute(select(RoomTranslationLanguage).where(RoomTranslationLanguage.room_id == room.id))
     existing_langs = {rl.language_code: rl for rl in lang_res.scalars().all()}
 
     booth_res = await db.execute(select(DBBooth).where(DBBooth.room_id == room.id))
     existing_booths = {b.language_code: b for b in booth_res.scalars().all()}
 
-    await _delete_removed_languages_and_booths(
+    removed_codes = await _delete_removed_languages_and_booths(
         db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
     )
     await _create_missing_languages_and_booths(
         db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
     )
+    return removed_codes
 
 
 async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int) -> list[dict[str, str]]:
@@ -896,9 +913,12 @@ async def upsert_room(
     payload_dict = payload.model_dump(exclude_unset=True)
     room, action, status_code_ret = await _create_or_update_base_room(db, event, eventyay_room_id, payload_dict)
 
+    removed_codes: list[str] = []
     if "target_languages" in payload_dict and payload_dict["target_languages"] is not None:
         requested_langs = set(payload_dict["target_languages"])
-        await _sync_target_languages_and_booths(db, event, room, eventyay_room_id, requested_langs, token)
+        removed_codes = await _sync_target_languages_and_booths(
+            db, event, room, eventyay_room_id, requested_langs, token
+        )
 
     # Audit Logging
     audit = OAuthAuditLog(
@@ -914,6 +934,10 @@ async def upsert_room(
 
     returned_booths = await _build_booths_response(db, event.slug, room.id)
 
+    # Commit first, so a failed update leaves the removed booths' sessions, media and transcription running.
+    await db.commit()
+    # A join before the commit can bring a removed booth back in memory, so clear it again.
+    await end_deleted_booths((event_slug, room.id, code) for code in removed_codes)
     return {"status": "success", "room_id": room.id, "booths": returned_booths}
 
 
@@ -945,9 +969,14 @@ async def delete_room(
             status_code=status.HTTP_409_CONFLICT, detail="Cannot delete room while active booths are running."
         )
 
-    for b in room_booths:
-        await booths.remove_booth(event_slug, b["room_id"], b["language_code"])
-
+    # Every booth in the room goes with it, including one another event placed there.
+    room_booth_keys = (
+        await db.execute(
+            select(Event.slug, DBBooth.language_code)
+            .join(Event, Event.id == DBBooth.event_id)
+            .where(DBBooth.room_id == room.id)
+        )
+    ).all()
     await revoke_booths_for_deleted_entity(db, level="room", target_id=room.id)
     await delete_db_room(db, room.id)
 
@@ -959,7 +988,10 @@ async def delete_room(
         status_code=status.HTTP_204_NO_CONTENT,
     )
     db.add(audit)
-    await db.flush()
+    await db.commit()
+    await end_deleted_booths(
+        (booth_event_slug, room.id, language_code) for booth_event_slug, language_code in room_booth_keys
+    )
     return None
 
 
@@ -1112,6 +1144,8 @@ async def delete_booth_endpoint(
 
     await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
     await delete_booth(db, booth.id)
+    await db.commit()
+    await end_deleted_booths([(event_slug, target_room_id, language_code)])
     return {"status": "deleted"}
 
 
@@ -1424,8 +1458,15 @@ async def export_transcript(
         )
     )
     booth = result.scalars().first()
+    # A removed booth's transcript is kept (#1364), so it can still be exported.
     if not booth:
-        raise HTTPException(status_code=404, detail="Booth not found")
+        kept = await db.execute(
+            select(TranscriptSegment.id)
+            .where(TranscriptSegment.room_id == target_room_id, TranscriptSegment.language_code == language_code)
+            .limit(1)
+        )
+        if language_code == "floor" or kept.scalars().first() is None:
+            raise HTTPException(status_code=404, detail="Booth not found")
 
     raw_after = after if isinstance(after, datetime) else (start_time if isinstance(start_time, datetime) else None)
     raw_before = before if isinstance(before, datetime) else (end_time if isinstance(end_time, datetime) else None)
@@ -1625,3 +1666,255 @@ async def update_event_api_keys(
 
     await db.commit()
     return {"status": "ok"}
+
+
+class AttendanceVisitItem(BaseModel):
+    id: str = Field(description="Unique visit UUID")
+    room_id: int | None = Field(default=None, description="Room ID if assigned to a room")
+    language_code: str = Field(description="Booth language code")
+    display_name: str = Field(description="Interpreter display name")
+    role: str = Field(description="Booth role")
+    user_id: int | None = Field(default=None, description="Associated user ID if authenticated")
+    invite_public_id: str | None = Field(default=None, description="Invite token public ID if joined via link")
+    joined_at: str = Field(description="ISO 8601 UTC timestamp when interpreter joined")
+    left_at: str | None = Field(default=None, description="ISO 8601 UTC timestamp when interpreter left, or None if live")
+    is_active: bool = Field(description="True if interpreter is currently present in the booth")
+    present_seconds: int = Field(description="Total seconds present in the booth")
+    interpreting_seconds: int = Field(description="Total on-air interpreting seconds")
+
+
+class AttendanceSummary(BaseModel):
+    total_visits: int = Field(description="Total visits matching filters")
+    unique_interpreters: int = Field(description="Count of distinct interpreters")
+    total_present_seconds: int = Field(
+        description="Total presence time in seconds across interpreters (overlapping visits per interpreter are counted once)"
+    )
+    total_interpreting_seconds: int = Field(
+        description="Total on-air interpreting seconds across interpreters"
+    )
+
+
+class AttendancePagination(BaseModel):
+    total: int = Field(description="Total visits matching filters")
+    limit: int = Field(description="Applied pagination limit")
+    offset: int = Field(description="Applied pagination offset")
+
+
+class AttendanceFilters(BaseModel):
+    day: str | None = Field(default=None, description="Applied day filter (YYYY-MM-DD)")
+    tz: str = Field(description="Applied IANA timezone name")
+    room_id: int | None = Field(default=None, description="Applied room filter")
+    language_code: str | None = Field(default=None, description="Applied language code filter")
+
+
+class EventAttendanceResponse(BaseModel):
+    event_slug: str = Field(description="Event identifier")
+    generated_at: str = Field(description="ISO 8601 UTC timestamp of report generation")
+    filters: AttendanceFilters = Field(description="Applied query filters")
+    summary: AttendanceSummary = Field(description="Aggregated attendance statistics")
+    pagination: AttendancePagination = Field(description="Pagination details")
+    visits: list[AttendanceVisitItem] = Field(description="List of visit records")
+
+
+@router.get(
+    "/events/{event_slug}/attendance",
+    response_model=EventAttendanceResponse,
+    responses={
+        200: {
+            "content": {
+                "application/json": {},
+                "text/csv": {
+                    "schema": {"type": "string"},
+                },
+            },
+            "description": "Attendance report in JSON or CSV format.",
+        }
+    },
+)
+async def get_event_attendance(
+    event_slug: str,
+    response: Response,
+    day: Annotated[date | None, Query(description="Filter visits starting on this date (YYYY-MM-DD)")] = None,
+    tz: Annotated[str | None, Query(max_length=64, description="IANA timezone name for day filtering (defaults to UTC)")] = None,
+    room_id: Annotated[int | None, Query(description="Filter visits for this room")] = None,
+    language_code: Annotated[str | None, Query(description="Filter visits for this language booth")] = None,
+    format: Annotated[str, Query(pattern="^(json|csv)$", description="Response format: 'json' (default) or 'csv'")] = "json",
+    limit: Annotated[int, Query(ge=1, le=500, description="Maximum number of visits to return in JSON format")] = 100,
+    offset: Annotated[int, Query(ge=0, description="Pagination offset in JSON format")] = 0,
+    db: AsyncSession = Depends(get_db_session),
+    token: OAuthToken = Depends(require_oauth_scope("events:read")),
+) -> EventAttendanceResponse | Response:
+    """Retrieve interpreter attendance and working duration metrics for an event.
+
+    Combines persisted attendance records from the database with live active visits
+    from the in-memory attendance tracker. Supports filtering by date, room, and language,
+    pagination, and CSV export.
+    """
+    if language_code:
+        language_code = _validate_lang(language_code)
+
+    event = await _get_event_for_request(db, event_slug, write_lock=False)
+    if not event:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    await _verify_token_rbac(db, token, event, lock_event=True)
+
+    target_tz: tzinfo = timezone.utc
+    if tz:
+        try:
+            target_tz = ZoneInfo(tz)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid IANA timezone: '{tz}'",
+            )
+
+    now = booths.attendance.clock()
+    live_visits = booths.attendance.live_visits(event.slug)
+
+    query = select(InterpreterAttendance).where(
+        InterpreterAttendance.event_id == event.id,
+        InterpreterAttendance.role == INTERPRETER,
+    )
+    if room_id is not None:
+        query = query.where(InterpreterAttendance.room_id == room_id)
+    if language_code:
+        query = query.where(InterpreterAttendance.language_code == language_code)
+    if day is not None:
+        try:
+            start_local = datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=target_tz)
+            end_local = start_local + timedelta(days=1)
+            start_utc = start_local.astimezone(timezone.utc)
+            end_utc = end_local.astimezone(timezone.utc)
+        except OverflowError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Date '{day.isoformat()}' is out of range for timezone '{tz or 'UTC'}'",
+            )
+        query = query.where(
+            InterpreterAttendance.joined_at >= start_utc,
+            InterpreterAttendance.joined_at < end_utc,
+        )
+    query = query.order_by(InterpreterAttendance.joined_at.asc(), InterpreterAttendance.id.asc())
+
+    result = await db.execute(query)
+    db_rows = list(result.scalars())
+    rows = rows_for_event(db_rows, live_visits, now)
+
+    filtered_rows = [
+        row
+        for row in rows
+        if row.role == INTERPRETER
+        and (day is None or local_day(row.joined_at, target_tz) == day)
+        and (room_id is None or row.room_id == room_id)
+        and (language_code is None or row.language_code == language_code)
+    ]
+
+    user_ids = frozenset(r.user_id for r in filtered_rows if r.user_id is not None)
+    users: dict[int, tuple[str, str]] = {}
+    if user_ids:
+        found = await db.execute(select(User.id, User.display_name, User.email).where(User.id.in_(user_ids)))
+        users = {uid: (name or email, email) for uid, name, email in found.all()}
+        for r in filtered_rows:
+            if r.user_id is not None and r.user_id not in users:
+                r.user_id = None
+
+    public_ids = frozenset(r.invite_public_id for r in filtered_rows if r.invite_public_id)
+    invite_labels: dict[str, str] = {}
+    if public_ids:
+        found = await db.execute(
+            select(InviteToken.public_id, InviteToken.label).where(InviteToken.public_id.in_(public_ids))
+        )
+        invite_labels = {pid: label for pid, label in found.all() if label}
+
+    people = summarize(filtered_rows, now, users=users, invite_labels=invite_labels)
+
+    if format == "csv":
+        output = io.StringIO()
+        writer = csv.writer(output, lineterminator="\n")
+        writer.writerow(
+            (
+                "Interpreter",
+                "Account or invite link",
+                "Room ID",
+                "Language",
+                "Joined (UTC)",
+                "Left (UTC)",
+                "Minutes in booth",
+                "Minutes interpreting",
+            )
+        )
+        for person in people:
+            for visit in sorted(person.visits, key=lambda v: (v.joined_at, v.room_id or 0, v.language_code)):
+                writer.writerow(
+                    (
+                        csv_text(person.name),
+                        csv_text(person.detail),
+                        str(visit.room_id) if visit.room_id is not None else "",
+                        visit.language_code,
+                        f"{visit.joined_at.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S}",
+                        f"{visit.left_at.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S}" if visit.left_at else "",
+                        f"{visit.present_seconds / 60:.1f}",
+                        f"{visit.interpreting_seconds / 60:.1f}",
+                    )
+                )
+        suffix = f"-{day.isoformat()}" if day else ""
+        filename = f"{event.slug}-attendance{suffix}.csv"
+        return Response(
+            content="\ufeff" + output.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+
+    summary = AttendanceSummary(
+        total_visits=len(filtered_rows),
+        unique_interpreters=len(people),
+        total_present_seconds=sum(p.present_seconds for p in people),
+        total_interpreting_seconds=sum(p.interpreting_seconds for p in people),
+    )
+
+    paginated_rows = filtered_rows[offset : offset + limit]
+    visits: list[AttendanceVisitItem] = []
+    for r in paginated_rows:
+        end = r.left_at or now
+        present = max(round((end - r.joined_at).total_seconds()), 0)
+        interpreting = min(round(r.interpreting_seconds), present)
+        visits.append(
+            AttendanceVisitItem(
+                id=r.id,
+                room_id=r.room_id,
+                language_code=r.language_code,
+                display_name=r.display_name,
+                role=r.role,
+                user_id=r.user_id,
+                invite_public_id=r.invite_public_id,
+                joined_at=_format_timestamp(r.joined_at),
+                left_at=_format_timestamp(r.left_at) if r.left_at else None,
+                is_active=r.left_at is None,
+                present_seconds=present,
+                interpreting_seconds=interpreting,
+            )
+        )
+
+    return EventAttendanceResponse(
+        event_slug=event.slug,
+        generated_at=_format_timestamp(now),
+        filters=AttendanceFilters(
+            day=day.isoformat() if day else None,
+            tz=tz if tz else "UTC",
+            room_id=room_id,
+            language_code=language_code,
+        ),
+        summary=summary,
+        pagination=AttendancePagination(
+            total=len(filtered_rows),
+            limit=limit,
+            offset=offset,
+        ),
+        visits=visits,
+    )
