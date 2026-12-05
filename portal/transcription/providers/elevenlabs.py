@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 from websockets.exceptions import InvalidStatus
 
+from portal.transcription.aggregator import CaptionAggregator, RunningTranscript
 from portal.transcription.providers.base import (
     BoothTranscriptionState,
     ProviderConfig,
@@ -115,8 +116,6 @@ class ElevenLabsProvider(TranscriptionProvider):
         room_id: int | None = None,
     ) -> None:
         import websockets
-
-        from portal.transcription.aggregator import CaptionAggregator, RunningTranscript
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
         api_key = config.get_key()

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 
+from portal.transcription.aggregator import CaptionAggregator, RunningTranscript
 from portal.transcription.providers.base import BoothTranscriptionState, ProviderConfig, TranscriptionProvider
 
 logger = logging.getLogger(__name__)
@@ -64,8 +65,6 @@ class NVIDIAProvider(TranscriptionProvider):
             max_alternatives=1,
             enable_automatic_punctuation=True,
         )
-
-        from portal.transcription.aggregator import CaptionAggregator, RunningTranscript
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
 

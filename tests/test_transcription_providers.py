@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
 import httpx
 import pytest
+import websockets
 
 import portal.globals as pg
+from portal.live_demo import AudioPipe
+from portal.transcription import aggregator as aggregator_module
+from portal.transcription.aggregator import CaptionAggregator
+from portal.transcription.providers import elevenlabs
 from portal.transcription.providers.base import ProviderConfig, TranscriptionProvider, pcm_to_wav
+from portal.transcription.providers.nvidia import NVIDIAProvider
 
 
 def _atlas_response(status: int, body: object) -> httpx.Response:
@@ -712,7 +720,6 @@ async def test_chunks_still_queued_when_the_audio_ends_are_transcribed():
 
 def _riva(received: bytearray, results: list[tuple[str, bool]]):
     """nvidia-riva-client's surface: ``ASRService`` has offline_recognize and streaming_response_generator."""
-    from types import SimpleNamespace
 
     class ASRService:
         def __init__(self, auth):
@@ -741,12 +748,6 @@ def _riva(received: bytearray, results: list[tuple[str, bool]]):
 
 
 async def _run_nvidia(monkeypatch, results: list[tuple[str, bool]], *, slow: bool = False) -> tuple[bytearray, list]:
-    import sys
-    from types import SimpleNamespace
-
-    from portal.live_demo import AudioPipe
-    from portal.transcription.providers.nvidia import NVIDIAProvider
-
     received = bytearray()
     client = _riva(received, results)
     monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
@@ -805,8 +806,6 @@ async def test_a_final_with_nothing_new_clears_the_live_line(monkeypatch):
 
 @pytest.mark.anyio
 async def test_handle_partial_says_whether_the_limits_made_it_final():
-    from portal.transcription.aggregator import CaptionAggregator
-
     async def broadcast(*args):
         pass
 
@@ -851,11 +850,6 @@ class _ScribeSocket:
 
 
 async def _run_elevenlabs(monkeypatch, messages: list[dict], *, slow: bool = False) -> list:
-    import websockets
-
-    from portal.live_demo import AudioPipe
-    from portal.transcription.providers import elevenlabs
-
     async def no_terms(room_id):
         return []
 
@@ -908,7 +902,6 @@ async def test_a_short_elevenlabs_segment_is_published_as_committed(monkeypatch)
 
 async def _running_finals(monkeypatch, steps: list[tuple[str, float, bool]]) -> list[str]:
     """Feed whole-segment-so-far results through RunningTranscript at the given times."""
-    from portal.transcription import aggregator as aggregator_module
 
     clock = [0.0]
     monkeypatch.setattr(aggregator_module.time, "time", lambda: clock[0])
