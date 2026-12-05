@@ -40,6 +40,8 @@ Uses OpenAI's speech transcription API. Requires an OpenAI API key stored in the
 
 `gpt-live-transcribe` uses OpenAI's [realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription) API and delivers very low-latency captions with live partial text. OpenAI shut down `gpt-4o-realtime-preview` and `gpt-4o-mini-realtime-preview` in May 2026: a booth that still has one saved shows it as "retired" and streams with `gpt-live-transcribe` until you choose another model.
 
+`whisper-1` also gets the event's glossary as its [prompt](https://developers.openai.com/api/docs/guides/speech-to-text#prompting), in the form `Glossary: Eventyay, VoxBento, MediaMTX.`: the source terms of every glossary entry for the event or room, highest priority first, as many as fit in 224 bytes (about 15 to 20 terms in Latin script, fewer in other scripts). Whisper's limit is 224 tokens, and a byte is never more than one token, so the prompt always fits, though a few terms that would fit in tokens can be left out. Whisper reads the prompt as words already said, so with it Whisper can finish a sentence the speaker didn't finish, drop speech, or copy the glossary into the caption. To keep only the spelling fixes, while the glossary is in use each chunk is transcribed twice, with and without the prompt, and the caption is the text without the prompt with only the glossary terms from the other one swapped in, spelled as in the glossary, where the words it heard look like the term. If the request without the prompt fails, the chunk has no caption, as it would without a glossary. Audio with no sound in it is skipped, because Whisper answers it with an invented line such as "Thank you for watching!". A chunk counts as silent when no 100 ms of it is louder than about -55 dBFS, well below a quiet microphone (around -45 dBFS). Speech even quieter than that, from a microphone that is far away or turned down, is skipped too. This doubles the OpenAI transcription cost and rate limit use in rooms that use the glossary, and the same goes for `gpt-4o-transcribe` and `gpt-4o-mini-transcribe`, which take the same path. The realtime models don't get the glossary yet. Turning off the room's glossary switch turns this off too, and glossary changes apply the next time captions start.
+
 :::tip
 For the lowest latency captions, use `gpt-live-transcribe` when budget allows.
 :::
@@ -91,7 +93,7 @@ Best suited for deployments that already operate NVIDIA GPU infrastructure.
 | Provider | Models | Notes |
 | --- | --- | --- |
 | Local (Whisper) | `tiny`, `base`, `small`, `medium`, `large-v2`, `large-v3` | Runs on-server, no API key needed |
-| OpenAI | `whisper-1`, `gpt-live-transcribe` | Requires OpenAI API key |
+| OpenAI | `whisper-1`, `gpt-live-transcribe` | Requires OpenAI API key; `whisper-1` uses the glossary |
 | Deepgram | `nova-3`, `nova-2` | Requires Deepgram API key, WebSocket streaming; both use the glossary |
 | ElevenLabs | `scribe_v2` | Requires ElevenLabs API key; uses the glossary |
 | NVIDIA Riva | `parakeet-rnnt`, `parakeet-ctc` | Requires NVIDIA API key and optional dependency |
