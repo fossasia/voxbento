@@ -92,7 +92,9 @@ class _EventUsage:
 
 
 async def _load(event_id: int, chosen: _Range) -> _EventUsage:
-    async with get_session() as session:
+    # A batch being saved is in neither the rows nor pending(), so read both between saves. The wait comes
+    # before the connection, as in a save, so a page waiting here never holds one the save needs.
+    async with usage.meter.settled(), get_session() as session:
         event = await session.get(Event, event_id)
         if event is None or event.deleted_at is not None:
             raise HTTPException(status_code=404, detail="Event not found.")
@@ -104,11 +106,13 @@ async def _load(event_id: int, chosen: _Range) -> _EventUsage:
             query = query.where(UsageRecord.period_start < upper)
         db_rows = list((await session.execute(query)).scalars())
         rooms = {room.id: room.display_name for room in await list_rooms_for_event(session, event_id, limit=None)}
+        pending = usage.meter.pending()
     lines = usage.lines_for_event(
         db_rows,
-        usage.meter.pending(),
+        pending,
         event_id=event.id,
         event_slug=event.slug,
+        room_ids=rooms.keys(),
         start=chosen.start,
         end=chosen.end,
     )

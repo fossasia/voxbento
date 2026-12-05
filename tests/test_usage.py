@@ -1317,6 +1317,8 @@ async def test_owner_sees_saved_and_unsaved_usage_per_room_and_provider(event_se
         language_code="floor",
     )
     meter.record(usage.LISTENING, 60, event_slug="other", room_id=1, provider=usage.WEBRTC)
+    # A room id no room of the event has: the save drops it, so the page leaves it out too.
+    meter.record(usage.LISTENING, 120, event_slug="conf", room_id=4321, provider=usage.WEBRTC, language_code="de")
     owner = cookies(event_setup["owner"], "owner@example.com")
     async with client() as http:
         page = await http.get(f"/workspace/events/{event_setup['event']}/usage/", cookies=owner)
@@ -1349,6 +1351,35 @@ async def test_owner_sees_saved_and_unsaved_usage_per_room_and_provider(event_se
     assert len(lines) == 7
 
     assert f"/workspace/events/{event_setup['event']}/usage/" in event_page.text
+
+
+@pytest.mark.anyio
+async def test_usage_being_saved_is_on_the_page_once(event_setup, meter, monkeypatch):
+    """A save takes the counters out of memory before it commits; the page waits for it to end."""
+    real_save = usage.save_usage
+    started = asyncio.Event()
+
+    async def slow_save(batch, now):
+        started.set()
+        await asyncio.sleep(0.5)
+        return await real_save(batch, now)
+
+    monkeypatch.setattr(usage, "save_usage", slow_save)
+    where = {"event_slug": "conf", "room_id": event_setup["room"], "provider": "local", "model": "tiny"}
+    meter.record(usage.TRANSCRIPTION, 600, language_code="floor", **where)
+    flush = asyncio.create_task(meter.flush())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        async with client() as http:
+            export = await http.get(
+                f"/workspace/events/{event_setup['event']}/usage/export",
+                cookies=cookies(event_setup["owner"], "owner@example.com"),
+            )
+    finally:
+        await flush
+    assert export.text.lstrip("\ufeff").splitlines()[1:] == [
+        "2026-11-10,Main hall,Transcription,local,tiny,Floor,10.00,minutes"
+    ]
 
 
 @pytest.mark.anyio

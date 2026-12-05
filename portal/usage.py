@@ -32,7 +32,7 @@ import asyncio
 import logging
 import math
 import re
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Container, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -561,10 +561,14 @@ def lines_for_event(
     *,
     event_id: int,
     event_slug: str,
+    room_ids: Container[int],
     start: date | None = None,
     end: date | None = None,
 ) -> list[UsageLine]:
-    """Saved rows plus the counters not saved yet, totalled per UTC day, within ``start``..``end``."""
+    """Saved rows plus the counters not saved yet, totalled per UTC day, within ``start``..``end``.
+
+    A counter for a room not in ``room_ids`` (the event's rooms) is left out, as ``save_usage`` drops it.
+    """
     totals: dict[tuple, float] = {}
 
     def add(period_start: datetime, room_id, service, provider, model, language_code, quantity) -> None:
@@ -578,6 +582,8 @@ def lines_for_event(
     for row in db_rows:
         add(row.period_start, row.room_id, row.service, row.provider, row.model, row.language_code, row.quantity)
     for key, amount in pending.items():
+        if key.room_id is not None and key.room_id not in room_ids:
+            continue
         if key.event_id == event_id or (key.event_slug is not None and key.event_slug == event_slug):
             add(key.period_start, key.room_id, key.service, key.provider, key.model, key.language_code, amount)
     ordered = sorted(totals.items(), key=lambda item: (item[0][0], *_order(*item[0][1:])))
