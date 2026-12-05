@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -1363,27 +1364,45 @@ async def test_owner_sees_saved_and_unsaved_usage_per_room_and_provider(event_se
 async def test_usage_being_saved_is_on_the_page_once(event_setup, meter, monkeypatch):
     """A save takes the counters out of memory before it commits; the page waits for it to end."""
     real_save = usage.save_usage
-    started = asyncio.Event()
+    started, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def slow_save(batch, now):
+    async def held_save(batch, now):
         started.set()
-        await asyncio.sleep(0.5)
+        await release.wait()
         return await real_save(batch, now)
 
-    monkeypatch.setattr(usage, "save_usage", slow_save)
+    real_settled = meter.settled
+
+    @contextlib.asynccontextmanager
+    async def watched_settled():
+        waiting.set()
+        async with real_settled():
+            yield
+
+    monkeypatch.setattr(usage, "save_usage", held_save)
+    monkeypatch.setattr(meter, "settled", watched_settled)
     where = {"event_slug": "conf", "room_id": event_setup["room"], "provider": "local", "model": "tiny"}
     meter.record(usage.TRANSCRIPTION, 600, language_code="floor", **where)
     flush = asyncio.create_task(meter.flush())
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         async with client() as http:
-            export = await http.get(
-                f"/workspace/events/{event_setup['event']}/usage/export",
-                cookies=cookies(event_setup["owner"], "owner@example.com"),
+            export = asyncio.create_task(
+                http.get(
+                    f"/workspace/events/{event_setup['event']}/usage/export",
+                    cookies=cookies(event_setup["owner"], "owner@example.com"),
+                )
             )
+            # The export reaches the wait while the save is still held, and can't finish until it ends.
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            await asyncio.sleep(0.05)
+            assert not export.done()
+            release.set()
+            response = await asyncio.wait_for(export, timeout=5)
     finally:
+        release.set()
         await flush
-    assert export.text.lstrip("\ufeff").splitlines()[1:] == [
+    assert response.text.lstrip("\ufeff").splitlines()[1:] == [
         "2026-11-10,Main hall,Transcription,local,tiny,Floor,10.00,minutes"
     ]
 
