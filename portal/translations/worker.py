@@ -901,8 +901,12 @@ class TranslationWorker:
                     except asyncio.TimeoutError:
                         logger.warning("Batch translation timed out for room %s", resolved.room.id)
                     except asyncio.CancelledError:
-                        # The booth stopped while the engine had the text: billed as when it times out.
-                        _count_batch_translation(resolved, targets, None, text)
+                        # The booth stopped while the engine had the text: billed as when it times out,
+                        # unless the call had already ended and its result says what ran.
+                        if not call.done():
+                            _count_batch_translation(resolved, targets, None, text)
+                        elif not call.cancelled() and call.exception() is None:
+                            _count_batch_translation(resolved, targets, call.result(), text)
                         raise
                     finally:
                         if not call.done():
@@ -1028,8 +1032,10 @@ class TranslationWorker:
             _count_translation(event_id, room.id, provider, model, [lang_code], text)
             return None
         except asyncio.CancelledError:
-            # The booth stopped while the engine had the text: billed as when it times out.
-            _count_translation(event_id, room.id, provider, model, [lang_code], text)
+            # The booth stopped while the engine had the text: billed as when it times out,
+            # unless the call had already ended and its result says whether it ran.
+            if not call.done() or (not call.cancelled() and call.exception() is None and call.result() is not None):
+                _count_translation(event_id, room.id, provider, model, [lang_code], text)
             raise
         finally:
             if not call.done():

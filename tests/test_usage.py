@@ -858,6 +858,52 @@ async def test_a_translation_cancelled_while_the_engine_has_it_is_counted(transl
     assert counts(usage.meter) == {("translation", "openai", "gpt-x", "de", 7): 12}
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("outcome", ["answered", "failed", "raised"])
+async def test_a_translation_cancelled_after_its_call_ended_is_counted_by_its_result(
+    translation_env, monkeypatch, batch, outcome
+):
+    """The call has already ended when the booth stops: what it returned decides what is counted."""
+    worker, engine, event, room = translation_env
+    monkeypatch.setattr(translation_worker, "_inference_timeout", lambda *args: 10.0)
+    task: asyncio.Task | None = None
+
+    def end_call(answer: object) -> object:
+        # The cancel runs before the worker resumes, so it lands once the call is done.
+        asyncio.get_running_loop().call_soon(task.cancel)
+        if outcome == "raised":
+            raise RuntimeError("provider error")
+        return answer if outcome == "answered" else None
+
+    if batch:
+
+        async def translate_batch(source, targets, texts, context, *, model, api_key=None):
+            # French fails even when the call answers.
+            return [[None if target.code == "fr" else end_call("x") for target in targets] for _ in texts]
+
+        monkeypatch.setattr(engine, "translate_batch", translate_batch)
+        langs = [SimpleNamespace(language_code=code, language_name=code) for code in ("en", "de", "fr")]
+        job = _ResolvedTranslation(event, room, "openai", "gpt-x", "key", langs, "en", "English")
+        targets = [
+            translation_worker._BatchTarget("de", "German", "conf-7-de", True),
+            translation_worker._BatchTarget("fr", "French", "conf-7-fr", True),
+        ]
+        call = worker._translate_batch_and_broadcast(job, targets, 1, "Guten Morgen", "conf-7-floor", "u", 1)
+    else:
+
+        async def call_llm(*args, **kwargs):
+            return end_call("Hallo")
+
+        monkeypatch.setattr(worker, "_call_llm", call_llm)
+        call = _translate(worker, event, room)
+    task = asyncio.create_task(call)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    expected = {("translation", "openai", "gpt-x", "de", 7): 12} if outcome == "answered" else {}
+    assert counts(usage.meter) == expected
+
+
 # ── AI voice ──────────────────────────────────────────────────────────────────
 
 
