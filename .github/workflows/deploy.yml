@@ -42,7 +42,7 @@ jobs:
             set -e
 
             echo "=== Deploying to production: $(date) ==="
-            cd /home/ubuntu/voxbento
+            cd "${VOXBENTO_DIR:-$HOME/voxbento}"
 
             # Validate in a separate checkout: the current portal may still bind
             # the live source directory until this deployment replaces it.
@@ -132,7 +132,7 @@ jobs:
             # Keep the previous images available until the replacement stack is
             # healthy. This preserves rollback options during a failed rollout.
             echo "--- cleaning up unused images ---"
-            docker image prune -f
+            docker image prune -f --filter label=com.docker.compose.project=voxbento
 
             # The rootless Jitsi layout uses new volumes. Remove the five
             # pre-rootless generated-config volumes once no container uses them.
