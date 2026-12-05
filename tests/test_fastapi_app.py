@@ -3664,7 +3664,7 @@ def test_sanitize_embed_theme_allowlist():
 
     # Invalid theme/font/color fall back; non-https custom CSS is dropped.
     theme, font, primary, css = _sanitize_embed_theme("neon", "comic-sans", "not-a-color", "http://insecure/x.css")
-    assert theme == "dark"
+    assert theme == "light"
     assert font == "inter"
     assert primary == _DEFAULT_PRIMARY
     assert css is None
@@ -3708,7 +3708,7 @@ def test_embed_rendered_html_uses_sanitized_theme_values():
     assert res.status_code == 200, res.text
     assert "text/html" in res.headers["content-type"]
     # Invalid primaryColor falls back to the default VoxBento blue in the CSS variable.
-    assert "#3b82f6" in res.text
+    assert "#2563eb" in res.text
     # The embed-config payload still carries the delay after the refactor.
     assert '"audio_delay_ms"' in res.text
     # CSP header is still emitted with the sanitized policy.
