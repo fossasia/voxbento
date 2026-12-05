@@ -34,19 +34,21 @@
     /* ── CSS variables — all values are server-sanitised ─────────────────── */
     :root {
       --primary:  #{{ primary_color }};
-      --font:     '{{ font_family }}', Inter, system-ui, sans-serif;
+      --font:     '{{ font_family }}', var(--vb-font);
       {% if theme == "dark" %}
-      --bg:       #0d0f10;
-      --surface:  #1a1d21;
-      --border:   #2a2d32;
-      --text:     #f1f5f9;
-      --muted:    #94a3b8;
+      --bg:        #0d0f10;
+      --surface:   #1a1d21;
+      --surface-2: #14171a;
+      --border:    #2a2d32;
+      --text:      #f1f5f9;
+      --muted:     #94a3b8;
       {% else %}
-      --bg:       #f8f9fa;
-      --surface:  #ffffff;
-      --border:   #e2e8f0;
-      --text:     #0d0f10;
-      --muted:    #64748b;
+      --bg:        var(--vb-color-bg);
+      --surface:   var(--vb-color-surface);
+      --surface-2: var(--vb-color-surface-2);
+      --border:    var(--vb-color-border);
+      --text:      var(--vb-color-text);
+      --muted:     var(--vb-color-muted);
       {% endif %}
     }
   </style>

@@ -40,7 +40,7 @@ from portal.utils import _ensure_mediamtx_path
 _ALLOWED_THEMES = {"dark", "light"}
 _ALLOWED_FONTS = {"inter", "roboto", "outfit"}
 _PRIMARY_COLOR_RE = re.compile(r"^[0-9a-fA-F]{3,6}$")
-_DEFAULT_PRIMARY = "3b82f6"  # VoxBento blue
+_DEFAULT_PRIMARY = "2563eb"  # VoxBento primary blue (--vb-color-primary)
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
 templates = Jinja2Templates(directory=str(_BASE_DIR / "templates"), context_processors=[asset_version_context])
@@ -354,7 +354,7 @@ def _sanitize_embed_theme(
     theme: str, font: str, primary_color: str, custom_css_url: str | None
 ) -> tuple[str, str, str, str | None]:
     """Sanitize embed theming params: theme, font, and color are allowlisted; custom CSS is accepted from arbitrary HTTPS URLs."""
-    safe_theme = theme if theme in _ALLOWED_THEMES else "dark"
+    safe_theme = theme if theme in _ALLOWED_THEMES else "light"
     safe_font = font if font in _ALLOWED_FONTS else "inter"
     safe_primary = primary_color if _PRIMARY_COLOR_RE.match(primary_color) else _DEFAULT_PRIMARY
 
@@ -506,7 +506,7 @@ async def embed_listener_legacy(
     event_slug: str,
     language_code: str,
     token: str = Query(""),
-    theme: str = Query("dark"),
+    theme: str = Query("light"),
     primary_color: str = Query(_DEFAULT_PRIMARY, alias="primaryColor"),
     font: str = Query("inter"),
     captions: bool = Query(False),
@@ -538,7 +538,7 @@ async def embed_listener_scoped(
     room_id: int,
     language_code: str,
     token: str = Query(""),
-    theme: str = Query("dark"),
+    theme: str = Query("light"),
     primary_color: str = Query(_DEFAULT_PRIMARY, alias="primaryColor"),
     font: str = Query("inter"),
     captions: bool = Query(False),
