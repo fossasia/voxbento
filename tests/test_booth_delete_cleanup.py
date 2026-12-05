@@ -24,6 +24,8 @@ from portal.routers import admin, api_v1
 from portal.routers.oauth import hash_token
 from portal.transcription.providers.base import ProviderConfig
 from portal.transcription.worker import TranscriptionWorkerSession, active_workers
+from portal.websockets import revocation
+from portal.websockets.manager import Session, manager
 
 # These tests are not about CSRF; their requests carry the token a real page would send.
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("auto_csrf")]
@@ -377,9 +379,9 @@ async def test_api_v1_room_delete_that_fails_leaves_its_booths_running(site, mon
 
 async def test_a_booth_still_leaves_memory_when_stopping_its_captions_fails(site, monkeypatch):
     ids = site["booth_ids"]
-    monkeypatch.setattr(admin, "stop_transcription_worker", AsyncMock(side_effect=RuntimeError("stop failed")))
+    monkeypatch.setattr(revocation, "stop_transcription_worker", AsyncMock(side_effect=RuntimeError("stop failed")))
     with pytest.raises(RuntimeError):
-        await admin._end_deleted_booths([("main", site["hall"], "es")])
+        await revocation.end_deleted_booths([("main", site["hall"], "es")])
     assert booths.get_booth_sync(ids["es"]) is None
 
 
@@ -421,8 +423,6 @@ async def test_api_v1_room_update_ends_the_booths_of_dropped_languages(site):
 
 
 async def test_api_v1_room_update_closes_the_sockets_of_dropped_languages(site, monkeypatch):
-    from portal.websockets import revocation
-
     closed = []
 
     async def close(booth_id):
@@ -437,8 +437,6 @@ async def test_api_v1_room_update_closes_the_sockets_of_dropped_languages(site, 
 
 
 async def test_api_v1_room_update_that_fails_to_commit_keeps_the_dropped_booths_connected(site, monkeypatch):
-    from portal.websockets import revocation
-
     closed = []
 
     async def close(booth_id):
@@ -488,7 +486,7 @@ async def test_api_v1_room_update_stops_captions_only_after_the_commit(site, mon
         order.append("stop")
 
     monkeypatch.setattr(AsyncSession, "commit", commit)
-    monkeypatch.setattr(api_v1, "stop_transcription_worker", stop)
+    monkeypatch.setattr(revocation, "stop_transcription_worker", stop)
     async with _client() as c:
         resp = await c.put("/api/v1/events/main/rooms/hall", json={"target_languages": ["fr"]}, headers=API_HEADERS)
     assert resp.status_code == 200
@@ -530,7 +528,7 @@ async def test_api_v1_delete_ends_the_booth_only_after_the_commit(site, monkeypa
         order.append("stop")
 
     monkeypatch.setattr(AsyncSession, "commit", commit)
-    monkeypatch.setattr(api_v1, "stop_transcription_worker", stop)
+    monkeypatch.setattr(revocation, "stop_transcription_worker", stop)
     async with _client() as c:
         resp = await c.delete(path, headers=API_HEADERS)
     assert resp.status_code in (200, 204)
@@ -547,8 +545,8 @@ async def test_a_booth_added_back_while_the_old_worker_stops_keeps_its_state(sit
             booth_id, "Bea", INTERPRETER, "es", channel, room_id=site["hall"], joined_by="session-new"
         )
 
-    monkeypatch.setattr(admin, "stop_transcription_worker", slow_stop)
-    await admin._end_deleted_booths([("main", site["hall"], "es")])
+    monkeypatch.setattr(revocation, "stop_transcription_worker", slow_stop)
+    await revocation.end_deleted_booths([("main", site["hall"], "es")])
     booth = booths.get_booth_sync(booth_id)
     assert booth is not None and not booth.chat_messages
 
@@ -561,7 +559,7 @@ async def test_api_v1_delete_clears_every_booth_before_a_stop_is_cut_short(site,
     async def cut_short(_booth_id):
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(api_v1, "stop_transcription_worker", cut_short)
+    monkeypatch.setattr(revocation, "stop_transcription_worker", cut_short)
     # The middleware turns the cancel into its own error; only what is left in memory matters here.
     with contextlib.suppress(BaseException):
         async with _client() as c:
@@ -572,8 +570,86 @@ async def test_api_v1_delete_clears_every_booth_before_a_stop_is_cut_short(site,
 
 async def test_admin_delete_clears_every_booth_before_a_stop_is_cut_short(site, monkeypatch):
     ids = site["booth_ids"]
-    monkeypatch.setattr(admin, "stop_transcription_worker", AsyncMock(side_effect=asyncio.CancelledError))
+    monkeypatch.setattr(revocation, "stop_transcription_worker", AsyncMock(side_effect=asyncio.CancelledError))
     with pytest.raises(asyncio.CancelledError):
-        await admin._end_deleted_booths([("main", site["hall"], "es"), ("main", site["hall"], "fr")])
+        await revocation.end_deleted_booths([("main", site["hall"], "es"), ("main", site["hall"], "fr")])
     for code in ("es", "fr"):
         assert booths.get_booth_sync(ids[code]) is None
+
+
+class _Socket:
+    """A booth socket still open in the portal: it can send ``booth:join`` until it is revoked."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def open_socket():
+    opened: list[_Socket] = []
+
+    def open_(booth_id: str) -> tuple[_Socket, Session]:
+        ws = _Socket()
+        session = Session(
+            booth_id=booth_id,
+            participant_id=None,
+            language=None,
+            channel_id=f"{booth_id}-audio",
+            granted_role=INTERPRETER,
+        )
+        manager.add(ws, session)
+        opened.append(ws)
+        return ws, session
+
+    yield open_
+    for ws in opened:
+        manager.remove(ws)
+
+
+async def test_api_v1_room_update_closes_a_dropped_booth_before_clearing_it(site, monkeypatch, open_socket):
+    """A join from a socket that is not closed yet would bring the cleared booth back in memory."""
+    booth_id = site["booth_ids"]["es"]
+    channel = make_mediamtx_path("main", site["hall"], "es")
+    _, session = open_socket(booth_id)
+    real_remove = booths.remove_booth
+
+    async def remove_then_join(event_slug, room_id, code):
+        await real_remove(event_slug, room_id, code)
+        # The handler drops every message a revoked session sends.
+        if not session.revoked:
+            await booths.join_participant(
+                booth_id, "Ben", INTERPRETER, "es", channel, room_id=site["hall"], joined_by="session-open"
+            )
+
+    monkeypatch.setattr(booths, "remove_booth", remove_then_join)
+    async with _client() as c:
+        resp = await c.put("/api/v1/events/main/rooms/hall", json={"target_languages": ["fr"]}, headers=API_HEADERS)
+    assert resp.status_code == 200, resp.text
+    assert session.revoked
+    assert booths.get_booth_sync(booth_id) is None
+
+
+@pytest.mark.parametrize(
+    "path", ["/api/v1/events/main/rooms/hall/booths/es", "/api/v1/events/main/rooms/hall", "/api/v1/events/main"]
+)
+async def test_api_v1_delete_closes_a_socket_opened_before_the_commit(site, monkeypatch, open_socket, path):
+    """The booth row is there until the commit, so a socket can connect after the revoke that runs before it."""
+    booth_id = site["booth_ids"]["es"]
+    sockets = []
+    real_commit = AsyncSession.commit
+
+    async def commit(self):
+        sockets.append(open_socket(booth_id))
+        await real_commit(self)
+
+    monkeypatch.setattr(AsyncSession, "commit", commit)
+    async with _client() as c:
+        resp = await c.delete(path, headers=API_HEADERS)
+    assert resp.status_code in (200, 204)
+    assert sockets
+    for ws, session in sockets:
+        assert ws.closed and session.revoked
+    assert booths.get_booth_sync(booth_id) is None

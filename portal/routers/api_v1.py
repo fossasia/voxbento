@@ -37,8 +37,7 @@ from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
-from portal.websockets.manager import manager
-from portal.websockets.revocation import revoke_booths_for_deleted_entity
+from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity
 
 logger = logging.getLogger(__name__)
 
@@ -512,10 +511,7 @@ async def delete_event(
     db.add(audit)
     # Commit first, so a failed delete leaves the booths running.
     await db.commit()
-    for room_id, code in event_booth_keys:
-        await booths.remove_booth(event_slug, room_id, code)
-    for room_id, code in event_booth_keys:
-        await stop_transcription_worker(make_booth_id(event_slug, room_id, code))
+    await end_deleted_booths((event_slug, room_id, code) for room_id, code in event_booth_keys)
     return None
 
 
@@ -935,12 +931,7 @@ async def upsert_room(
     # Commit first, so a failed update leaves the removed booths' sessions, media and transcription running.
     await db.commit()
     # A join before the commit can bring a removed booth back in memory, so clear it again.
-    for code in removed_codes:
-        await booths.remove_booth(event_slug, room.id, code)
-    for code in removed_codes:
-        await manager.close_booth_sessions(make_booth_id(event_slug, room.id, code))
-    for code in removed_codes:
-        await stop_transcription_worker(make_booth_id(event_slug, room.id, code))
+    await end_deleted_booths((event_slug, room.id, code) for code in removed_codes)
     return {"status": "success", "room_id": room.id, "booths": returned_booths}
 
 
@@ -992,10 +983,9 @@ async def delete_room(
     )
     db.add(audit)
     await db.commit()
-    for booth_event_slug, language_code in room_booth_keys:
-        await booths.remove_booth(booth_event_slug, room.id, language_code)
-    for booth_event_slug, language_code in room_booth_keys:
-        await stop_transcription_worker(make_booth_id(booth_event_slug, room.id, language_code))
+    await end_deleted_booths(
+        (booth_event_slug, room.id, language_code) for booth_event_slug, language_code in room_booth_keys
+    )
     return None
 
 
@@ -1149,8 +1139,7 @@ async def delete_booth_endpoint(
     await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
     await delete_booth(db, booth.id)
     await db.commit()
-    await booths.remove_booth(event_slug, target_room_id, language_code)
-    await stop_transcription_worker(make_booth_id(event_slug, target_room_id, language_code))
+    await end_deleted_booths([(event_slug, target_room_id, language_code)])
     return {"status": "deleted"}
 
 
