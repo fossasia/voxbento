@@ -169,7 +169,8 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 text is the whole segment so far (NVIDIA Riva, ElevenLabs): it passes on only the words not yet
 published, so a segment past the limits is split once instead of finalized again on every result.
 In scripts written without spaces (Japanese, Chinese, Thai) the text that grew onto the last
-published token is passed on too.
+published token is passed on too. After a cut a non-empty final decides what follows it: interim
+words it no longer has are dropped, not published.
 
 Final captions on a room's canonical floor feed allocate `seq` atomically from
 `Room.floor_caption_seq` for both Jitsi and program ingest. The counter survives

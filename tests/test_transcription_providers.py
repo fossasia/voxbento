@@ -940,3 +940,17 @@ async def test_a_word_that_grows_after_the_cut_is_not_split(monkeypatch):
     """In a spaced language the published word is kept whole, as before: no "d" caption from "Goo" to "Good"."""
     steps = [("Goo", 0.0, False), ("Goo", 16.0, False), ("Good morning", 17.0, False), ("Good morning.", 18.0, True)]
     assert await _running_finals(monkeypatch, steps) == ["Goo", "morning."]
+
+
+@pytest.mark.anyio
+async def test_interim_words_the_final_drops_after_the_cut_are_not_published(monkeypatch):
+    """Riva can revise interim words. Once the limit published a prefix, the final decides what follows it."""
+    words = " ".join(f"w{i}" for i in range(50))
+    steps = [(words, 0.0, False), (words + " phantom", 1.0, False), (words, 2.0, True)]
+    assert await _running_finals(monkeypatch, steps) == [words]
+    steps = [(words, 0.0, False), (words + " phantom", 1.0, False), (words + ".", 2.0, True)]
+    assert await _running_finals(monkeypatch, steps) == [words]
+    # An empty final says nothing about them, so the pending words are still published, as on dev.
+    steps = [(words, 0.0, False), (words + " more", 1.0, False), ("", 2.0, True)]
+    assert await _running_finals(monkeypatch, steps) == [words, "more"]
+    assert await _running_finals(monkeypatch, [("Good", 0.0, False), ("", 1.0, True)]) == ["Good"]

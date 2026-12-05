@@ -89,12 +89,17 @@ class RunningTranscript:
 
     async def final(self, transcript: str) -> None:
         async with self.lock:
-            new = self._unpublished(transcript.split())
-            self.published = []
+            words = transcript.split()
+            new = self._unpublished(words)
+            cut, self.published = bool(self.published), []
             if new:
                 await self.aggregator.handle_final(self.booth_id, " ".join(new))
-            else:
-                await self.aggregator.handle_clear(self.booth_id)
+                return
+            if cut and words:
+                # Interim words can be revised: after a cut the final decides what follows it,
+                # so words it dropped are not published from the pending partial.
+                self.aggregator.states.pop(self.booth_id, None)
+            await self.aggregator.handle_clear(self.booth_id)
 
 
 class CaptionAggregator:
