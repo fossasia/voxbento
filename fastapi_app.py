@@ -13,6 +13,7 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from unilimit.integrations.fastapi import RateLimitExceeded, setup
@@ -79,7 +80,7 @@ async def _snapshot_cleanup_loop(interval_seconds: float = 60.0) -> None:
         try:
             async with get_session() as db:
                 await cleanup_expired_snapshots(db)
-        except Exception:
+        except SQLAlchemyError:
             logging.exception("Transcript export snapshot cleanup failed")
 
 

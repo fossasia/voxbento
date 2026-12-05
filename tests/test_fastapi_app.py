@@ -15,7 +15,9 @@ os.environ["BOOTH_ACCESS_TOKEN"] = ""
 import pytest
 from fastapi.testclient import TestClient
 from fastapi.websockets import WebSocketDisconnect
+from sqlalchemy.exc import SQLAlchemyError
 
+import fastapi_app
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
 
@@ -58,6 +60,31 @@ def setup_db(monkeypatch):
     anyio.run(init_db)
     yield
     anyio.run(dispose)
+
+
+def test_snapshot_cleanup_retries_database_errors():
+    with (
+        patch("fastapi_app.asyncio.sleep", new=AsyncMock(side_effect=[None, None, asyncio.CancelledError])),
+        patch(
+            "fastapi_app.cleanup_expired_snapshots",
+            new=AsyncMock(side_effect=[SQLAlchemyError("database busy"), None]),
+        ) as cleanup,
+        patch("fastapi_app.logging.exception") as log_error,
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(fastapi_app._snapshot_cleanup_loop())
+
+    assert cleanup.await_count == 2
+    log_error.assert_called_once_with("Transcript export snapshot cleanup failed")
+
+
+def test_snapshot_cleanup_propagates_programming_errors():
+    with (
+        patch("fastapi_app.asyncio.sleep", new=AsyncMock()),
+        patch("fastapi_app.cleanup_expired_snapshots", new=AsyncMock(side_effect=ValueError("invalid state"))),
+    ):
+        with pytest.raises(ValueError, match="invalid state"):
+            asyncio.run(fastapi_app._snapshot_cleanup_loop())
 
 
 def _interpreter_cookie(event_slug: str = "test-event", language_code: str = "en") -> dict:
