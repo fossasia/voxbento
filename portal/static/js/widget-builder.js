@@ -63,7 +63,7 @@ export function initWidgetBuilder(rootId = 'widget-builder') {
       if (isFloating) {
         const pos = positionEl ? positionEl.value : 'bottom-right';
         const lbl = (labelEl && labelEl.value.trim()) || 'Live Audio & Captions';
-        const clr = (colorEl && colorEl.value) || '#3b82f6';
+        const clr = (colorEl && colorEl.value) || '#2563eb';
         codeOutput.value =
           `<script\n` +
           `  src="${escAttr(scriptSrc)}"\n` +

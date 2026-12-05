@@ -22,8 +22,8 @@
 
   var position = script.getAttribute('data-position') === 'bottom-left' ? 'bottom-left' : 'bottom-right';
   var label = script.getAttribute('data-label') || 'Live Audio & Captions';
-  var color = script.getAttribute('data-color') || '#3b82f6';
-  if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(color)) color = '#3b82f6';
+  var color = script.getAttribute('data-color') || '#2563eb';
+  if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(color)) color = '#2563eb';
   var width = parseInt(script.getAttribute('data-width') || '360', 10);
   var height = parseInt(script.getAttribute('data-height') || '320', 10);
   if (!Number.isFinite(width) || width < 260 || width > 640) width = 360;
@@ -35,8 +35,11 @@
   root.setAttribute('data-voxbento-widget-root', '1');
   root.style.cssText = 'position:fixed;bottom:20px;' + sideProp + ':20px;z-index:2147483000;font-family:Inter,system-ui,sans-serif;';
 
+  var isDark = iframeUrl.searchParams.get('theme') === 'dark';
+  var panelBg = isDark ? '#0d0f10' : '#ffffff';
+  var panelBorder = isDark ? '1px solid #2a2d32' : '1px solid #e2e7f0';
   var panel = document.createElement('div');
-  panel.style.cssText = 'display:none;margin-bottom:10px;width:' + width + 'px;max-width:calc(100vw - 32px);height:' + height + 'px;border-radius:12px;overflow:hidden;box-shadow:0 12px 32px rgba(0,0,0,0.28);background:#0d0f10;';
+  panel.style.cssText = 'display:none;margin-bottom:10px;width:' + width + 'px;max-width:calc(100vw - 32px);height:' + height + 'px;border-radius:12px;overflow:hidden;border:' + panelBorder + ';box-shadow:0 12px 32px rgba(16,24,40,0.12);background:' + panelBg + ';';
 
   var iframe = document.createElement('iframe');
   iframe.src = iframeUrl.toString();
