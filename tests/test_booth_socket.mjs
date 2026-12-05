@@ -379,6 +379,16 @@ for (let attempt = 0; attempt < 3; attempt++) {
   }
 
   {
+    // A new stream that opens already muted on the device ends a cough held from before it.
+    const silent = { enabled: true, muted: true, readyState: 'live', addEventListener() {}, removeEventListener() {} }
+    const { booth, keyC } = await liveBooth({ getUserMedia: async () => ({ getAudioTracks: () => [silent] }) })
+    keyC('keydown')
+    booth.state.micStream = null
+    await booth.ensureMicStream()
+    assert.equal(booth.coughKey.isHeld(), false, 'a device-muted new stream ends the cough')
+  }
+
+  {
     const { track, keyC, button } = await liveBooth()
     keyC('keydown')
     button.fire('pointerdown', { button: 0, pointerId: 1 })

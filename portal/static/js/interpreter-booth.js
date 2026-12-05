@@ -1027,6 +1027,8 @@ function watchMicDevice(stream) {
     }
   })
   state.micDeviceMuted = micWatcher.deviceMuted()
+  // A new stream that opens device-muted ends a cough held from before it.
+  if (!canCough()) coughKey.releaseAll()
 }
 
 async function startMicTest() {
