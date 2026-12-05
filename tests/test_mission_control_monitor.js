@@ -119,39 +119,49 @@ const document = {
   addEventListener() {},
 };
 
-const context = vm.createContext({
-  window,
-  document,
-  WebSocket: FakeWebSocket,
-  fetch: () => new Promise(() => {}),
-  setTimeout,
-  clearTimeout,
-  setInterval: () => 0,
-  console,
-  // Stand-ins for the module imports, which a classic script cannot load.
-  createBackoff: () => ({ next: () => 1000, reset() {} }),
-  finalCloseMessage: () => '',
-  confirmChange: async () => true,
+async function main() {
+  const { createBackoff, finalCloseMessage } = await import('../portal/static/js/booth-reconnect.js');
+
+  const context = vm.createContext({
+    window,
+    document,
+    WebSocket: FakeWebSocket,
+    createBackoff,
+    finalCloseMessage,
+    confirmChange: async () => true,
+    fetch: () => new Promise(() => {}),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    console,
+  });
+  const source = fs
+    .readFileSync(path.join(__dirname, '../portal/static/js/mission-control.js'), 'utf8')
+    .replace(/^import .* from '\.\/booth-reconnect\.js';\r?\n/m, '')
+    .replace(/^import .* from '\.\/confirm-dialog\.js';\r?\n/m, '');
+  vm.runInContext(source, context);
+
+  const slider = byId.get('mc-vol-conf-4-de');
+  assert(slider !== undefined, 'the booth card has a Listen in slider');
+
+  slider.fire('change', { target: { value: '60' } });
+  assert(started.length === 1, 'moving the slider up starts one player');
+  assert(
+    started[0] && started[0].whepUrl === 'https://media.example/conf/4/de/whep?monitor=1',
+    'the player is marked as staff monitoring: ' + (started[0] && started[0].whepUrl),
+  );
+
+  slider.fire('change', { target: { value: '30' } });
+  assert(started.length === 1, 'changing the volume keeps the same player');
+
+  slider.fire('change', { target: { value: '0' } });
+  assert(stopped === 1, 'moving the slider to zero stops the player');
+
+  console.log(`\nTests completed: ${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
 });
-const source = fs.readFileSync(path.join(__dirname, '../portal/static/js/mission-control.js'), 'utf8')
-  .replace(/^import .* from '\.\/[\w-]+\.js';?\r?\n/gm, '');
-vm.runInContext(source, context);
-
-const slider = byId.get('mc-vol-conf-4-de');
-assert(slider !== undefined, 'the booth card has a Listen in slider');
-
-slider.fire('change', { target: { value: '60' } });
-assert(started.length === 1, 'moving the slider up starts one player');
-assert(
-  started[0] && started[0].whepUrl === 'https://media.example/conf/4/de/whep?monitor=1',
-  'the player is marked as staff monitoring: ' + (started[0] && started[0].whepUrl),
-);
-
-slider.fire('change', { target: { value: '30' } });
-assert(started.length === 1, 'changing the volume keeps the same player');
-
-slider.fire('change', { target: { value: '0' } });
-assert(stopped === 1, 'moving the slider to zero stops the player');
-
-console.log(`\nTests completed: ${passed} passed, ${failed} failed`);
-process.exit(failed ? 1 : 0);
