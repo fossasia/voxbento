@@ -999,9 +999,14 @@ class OAuthAuditLog(Base):
 
 class WebhookSubscription(Base):
     __tablename__ = "webhook_subscriptions"
+    __table_args__ = (Index("ix_webhook_subs_dev_event_url", "developer_account_id", "event_id", "target_url"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     developer_account_id: Mapped[int] = mapped_column(ForeignKey("developer_accounts.id", ondelete="CASCADE"))
+    event_id: Mapped[int | None] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), nullable=True, index=True)
+    oauth_client_id: Mapped[int | None] = mapped_column(
+        ForeignKey("oauth_clients.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     target_url: Mapped[str] = mapped_column(String(2000))
     event_types: Mapped[list[str]] = mapped_column(sa.JSON, default=list)
     secret_key: Mapped[str] = mapped_column(String(64))
@@ -1010,6 +1015,8 @@ class WebhookSubscription(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     developer_account: Mapped[DeveloperAccount] = relationship()
+    event: Mapped[Event | None] = relationship()
+    oauth_client: Mapped[OAuthClient | None] = relationship()
 
     def __repr__(self) -> str:
         return f"<WebhookSubscription id={self.id} target_url={self.target_url!r} is_active={self.is_active}>"

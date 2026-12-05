@@ -112,8 +112,12 @@ async def render_dashboard(
         client_result = await db.execute(select(OAuthClient).where(OAuthClient.developer_account_id == account.id))
         clients = client_result.scalars().all()
 
+        from sqlalchemy.orm import selectinload
+
         webhook_result = await db.execute(
-            select(WebhookSubscription).where(WebhookSubscription.developer_account_id == account.id)
+            select(WebhookSubscription)
+            .options(selectinload(WebhookSubscription.event))
+            .where(WebhookSubscription.developer_account_id == account.id)
         )
         webhooks = webhook_result.scalars().all()
 

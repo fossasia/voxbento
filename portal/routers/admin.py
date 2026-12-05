@@ -4432,7 +4432,9 @@ async def admin_developer_reject(
 ):
     from datetime import datetime, timezone
 
-    from portal.models import DeveloperAccount
+    from sqlalchemy import update
+
+    from portal.models import DeveloperAccount, WebhookSubscription
 
     account = await db.get(DeveloperAccount, account_id)
     if not account:
@@ -4441,6 +4443,9 @@ async def admin_developer_reject(
     account.status = "rejected"
     account.reviewed_by = int(user["sub"])
     account.reviewed_at = datetime.now(timezone.utc)
+    await db.execute(
+        update(WebhookSubscription).where(WebhookSubscription.developer_account_id == account_id).values(is_active=False)
+    )
     await db.flush()
     account_user = await get_user_by_id(db, account.user_id)
     if account_user is None:

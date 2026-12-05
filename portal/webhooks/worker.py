@@ -11,11 +11,20 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from portal.booth_identity import parse_booth_id
 from portal.database import get_session
-from portal.models import OAuthAuditLog, WebhookDelivery, WebhookSubscription
+from portal.models import (
+    DeveloperAccount,
+    Event,
+    OAuthAuditLog,
+    OAuthClient,
+    User,
+    WebhookDelivery,
+    WebhookSubscription,
+)
 from portal.routers.webhooks import validate_ssrf
 from portal.webhooks.events import (
     SUPPORTED_EVENT_TYPES,
@@ -24,17 +33,81 @@ from portal.webhooks.events import (
 logger = logging.getLogger(__name__)
 
 
+async def _resolve_active_event_id(db, payload: dict) -> int | None:
+    """Resolve the active, non-deleted Event ID for a webhook payload, or None to fail closed."""
+    event_slug = payload.get("event_slug")
+    if not isinstance(event_slug, str) or not event_slug.strip():
+        booth_id = payload.get("booth_id")
+        if isinstance(booth_id, str) and booth_id.strip():
+            try:
+                event_slug, _, _ = parse_booth_id(booth_id)
+            except ValueError:
+                event_slug = None
+        else:
+            event_slug = None
+
+    if not event_slug:
+        logger.warning("Skipping webhook enqueue: unable to resolve event_slug from payload")
+        return None
+
+    return await db.scalar(select(Event.id).where(Event.slug == event_slug.strip().lower(), Event.deleted_at.is_(None)))
+
+
+async def _subscription_eligible(db, subscription_id: int) -> tuple[WebhookSubscription | None, str | None]:
+    """Verify at dispatch time that the subscription, event, developer account, owner user, and OAuth client remain authorized."""
+    row = (
+        await db.execute(
+            select(WebhookSubscription, DeveloperAccount, User, Event, OAuthClient)
+            .outerjoin(DeveloperAccount, WebhookSubscription.developer_account_id == DeveloperAccount.id)
+            .outerjoin(User, DeveloperAccount.user_id == User.id)
+            .outerjoin(Event, WebhookSubscription.event_id == Event.id)
+            .outerjoin(OAuthClient, WebhookSubscription.oauth_client_id == OAuthClient.id)
+            .where(WebhookSubscription.id == subscription_id)
+        )
+    ).first()
+    if row is None:
+        return None, "Subscription is inactive or deleted."
+    sub, dev_account, user, event, oauth_client = row
+    if not sub.is_active or sub.event_id is None:
+        return None, "Subscription is inactive or unscoped."
+    if event is None or event.deleted_at is not None:
+        return None, "Event is deleted or unavailable."
+    if dev_account is None or dev_account.status != "approved":
+        return None, "Developer account is not approved."
+    if user is None or not user.is_active:
+        return None, "Developer account owner is inactive."
+    if oauth_client is not None and oauth_client.status != "active":
+        return None, "OAuth client is not active."
+    return sub, None
+
+
 async def enqueue_webhook(event_type: str, payload: dict) -> None:
     """Helper to insert a new webhook delivery into the queue.
 
-    Validates that the event type is supported before looking up active
-    subscriptions and creating pending delivery records in the database.
+    Validates that the event type is supported and resolves an active event
+    before looking up event-scoped subscriptions for approved developers.
     """
     if event_type not in SUPPORTED_EVENT_TYPES:
         raise ValueError(f"Unknown webhook event type: {event_type!r}")
     try:
         async with get_session() as db:
-            result = await db.execute(select(WebhookSubscription).where(WebhookSubscription.is_active.is_(True)))
+            event_id = await _resolve_active_event_id(db, payload)
+            if event_id is None:
+                return
+
+            result = await db.execute(
+                select(WebhookSubscription)
+                .join(DeveloperAccount, WebhookSubscription.developer_account_id == DeveloperAccount.id)
+                .join(User, DeveloperAccount.user_id == User.id)
+                .outerjoin(OAuthClient, WebhookSubscription.oauth_client_id == OAuthClient.id)
+                .where(
+                    WebhookSubscription.is_active.is_(True),
+                    WebhookSubscription.event_id == event_id,
+                    DeveloperAccount.status == "approved",
+                    User.is_active.is_(True),
+                    or_(WebhookSubscription.oauth_client_id.is_(None), OAuthClient.status == "active"),
+                )
+            )
             subs = result.scalars().all()
 
             deliveries = []
@@ -90,12 +163,11 @@ async def post_to_vetted_ip(
 
 
 async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDelivery) -> None:
-    result = await db.execute(select(WebhookSubscription).where(WebhookSubscription.id == delivery.subscription_id))
-    sub = result.scalars().first()
+    sub, ineligible_reason = await _subscription_eligible(db, delivery.subscription_id)
 
-    if not sub or not sub.is_active:
+    if sub is None:
         delivery.status = "dead"
-        delivery.last_error = "Subscription is inactive or deleted."
+        delivery.last_error = ineligible_reason or "Subscription is inactive or deleted."
         return
 
     last_error = None

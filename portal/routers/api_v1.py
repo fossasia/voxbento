@@ -497,6 +497,11 @@ async def delete_event(
 
     await revoke_booths_for_deleted_entity(db, level="event", target_id=event.id)
     event.deleted_at = datetime.now(timezone.utc)
+    from portal.models import WebhookSubscription
+
+    await db.execute(
+        update(WebhookSubscription).where(WebhookSubscription.event_id == event.id).values(is_active=False)
+    )
 
     audit = OAuthAuditLog(
         token_id=token.id,
