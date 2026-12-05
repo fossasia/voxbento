@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from portal.attendance import csv_text, local_day, rows_for_event, summarize
 from portal.auth import coordinates_room, load_membership_scope, require_oauth_scope
 from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_language_code
-from portal.booth_publish import stop_booth_publish, take_booth_publishers
 from portal.config import settings
 from portal.database import delete_room as delete_db_room
 from portal.database import get_db_session
@@ -44,7 +43,7 @@ from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
-from portal.websockets.revocation import revoke_booths_for_deleted_entity
+from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity
 
 logger = logging.getLogger(__name__)
 
@@ -498,9 +497,13 @@ async def delete_event(
             status_code=status.HTTP_409_CONFLICT, detail="Cannot delete event while active booths are running."
         )
 
-    for b in active_booths:
-        await booths.remove_booth(event_slug, b["room_id"], b["language_code"])
-
+    # A worker started from the booth row alone has no booth in memory, so read the rows too.
+    event_booth_keys = {(b["room_id"], b["language_code"]) for b in active_booths} | {
+        (room_id, code)
+        for room_id, code in await db.execute(
+            select(DBBooth.room_id, DBBooth.language_code).where(DBBooth.event_id == event.id)
+        )
+    }
     await revoke_booths_for_deleted_entity(db, level="event", target_id=event.id)
     event.deleted_at = datetime.now(timezone.utc)
 
@@ -512,7 +515,9 @@ async def delete_event(
         status_code=status.HTTP_204_NO_CONTENT,
     )
     db.add(audit)
-    await db.flush()
+    # Commit first, so a failed delete leaves the booths running.
+    await db.commit()
+    await end_deleted_booths((event_slug, room_id, code) for room_id, code in event_booth_keys)
     return None
 
 
@@ -765,9 +770,11 @@ async def _delete_removed_languages_and_booths(
     existing_booths: dict[str, DBBooth],
     existing_langs: dict[str, RoomTranslationLanguage],
     token: OAuthToken,
-) -> None:
-    """Delete unrequested booths and languages, enforcing active-session safety checks."""
-    from portal.booth_identity import make_booth_id
+) -> list[str]:
+    """Delete unrequested booths and languages, enforcing active-session safety checks.
+
+    Returns the removed language codes; the caller ends their sessions, media and transcription after the commit.
+    """
     from portal.globals import booths
 
     # Safe Delete Removed Booths & Languages
@@ -780,8 +787,6 @@ async def _delete_removed_languages_and_booths(
             detail=f"Cannot remove language '{live_code}' while it has an active session running.",
         )
     for code, b in removed_booths:
-        booth_id = make_booth_id(event.slug, room.id, code)
-        await stop_booth_publish(booth_id, take_booth_publishers(booth_id))
         await db.delete(b)
         db.add(
             OAuthAuditLog(
@@ -796,6 +801,8 @@ async def _delete_removed_languages_and_booths(
     for code, rl in existing_langs.items():
         if code not in requested_langs:
             await db.delete(rl)
+
+    return [code for code, _ in removed_booths]
 
 
 async def _create_missing_languages_and_booths(
@@ -847,20 +854,24 @@ async def _sync_target_languages_and_booths(
     eventyay_room_id: str,
     requested_langs: set[str],
     token: OAuthToken,
-) -> None:
-    """Reconcile requested target languages with the room's persisted booths and translation languages."""
+) -> list[str]:
+    """Reconcile requested target languages with the room's persisted booths and translation languages.
+
+    Returns the removed language codes.
+    """
     lang_res = await db.execute(select(RoomTranslationLanguage).where(RoomTranslationLanguage.room_id == room.id))
     existing_langs = {rl.language_code: rl for rl in lang_res.scalars().all()}
 
     booth_res = await db.execute(select(DBBooth).where(DBBooth.room_id == room.id))
     existing_booths = {b.language_code: b for b in booth_res.scalars().all()}
 
-    await _delete_removed_languages_and_booths(
+    removed_codes = await _delete_removed_languages_and_booths(
         db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
     )
     await _create_missing_languages_and_booths(
         db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
     )
+    return removed_codes
 
 
 async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int) -> list[dict[str, str]]:
@@ -902,9 +913,12 @@ async def upsert_room(
     payload_dict = payload.model_dump(exclude_unset=True)
     room, action, status_code_ret = await _create_or_update_base_room(db, event, eventyay_room_id, payload_dict)
 
+    removed_codes: list[str] = []
     if "target_languages" in payload_dict and payload_dict["target_languages"] is not None:
         requested_langs = set(payload_dict["target_languages"])
-        await _sync_target_languages_and_booths(db, event, room, eventyay_room_id, requested_langs, token)
+        removed_codes = await _sync_target_languages_and_booths(
+            db, event, room, eventyay_room_id, requested_langs, token
+        )
 
     # Audit Logging
     audit = OAuthAuditLog(
@@ -920,6 +934,10 @@ async def upsert_room(
 
     returned_booths = await _build_booths_response(db, event.slug, room.id)
 
+    # Commit first, so a failed update leaves the removed booths' sessions, media and transcription running.
+    await db.commit()
+    # A join before the commit can bring a removed booth back in memory, so clear it again.
+    await end_deleted_booths((event_slug, room.id, code) for code in removed_codes)
     return {"status": "success", "room_id": room.id, "booths": returned_booths}
 
 
@@ -951,9 +969,14 @@ async def delete_room(
             status_code=status.HTTP_409_CONFLICT, detail="Cannot delete room while active booths are running."
         )
 
-    for b in room_booths:
-        await booths.remove_booth(event_slug, b["room_id"], b["language_code"])
-
+    # Every booth in the room goes with it, including one another event placed there.
+    room_booth_keys = (
+        await db.execute(
+            select(Event.slug, DBBooth.language_code)
+            .join(Event, Event.id == DBBooth.event_id)
+            .where(DBBooth.room_id == room.id)
+        )
+    ).all()
     await revoke_booths_for_deleted_entity(db, level="room", target_id=room.id)
     await delete_db_room(db, room.id)
 
@@ -965,7 +988,10 @@ async def delete_room(
         status_code=status.HTTP_204_NO_CONTENT,
     )
     db.add(audit)
-    await db.flush()
+    await db.commit()
+    await end_deleted_booths(
+        (booth_event_slug, room.id, language_code) for booth_event_slug, language_code in room_booth_keys
+    )
     return None
 
 
@@ -1118,6 +1144,8 @@ async def delete_booth_endpoint(
 
     await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
     await delete_booth(db, booth.id)
+    await db.commit()
+    await end_deleted_booths([(event_slug, target_room_id, language_code)])
     return {"status": "deleted"}
 
 
