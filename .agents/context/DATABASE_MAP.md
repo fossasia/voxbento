@@ -74,6 +74,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `floor_tts_provider` | String(20) | Default `'deepgram'`; TTS engine — `'deepgram'` (cloud) or `'supertonic'` (self-hosted ONNX) |
 | `floor_tts_voice` | String(50) | Default `'M1'`; Supertonic preset voice (M1–M5, F1–F5) |
 | `audio_delay_ms` | Integer | Default 0; optional listener-side WHEP playback delay for all sources in the room |
+| `auto_floor_enabled` | Boolean | Default on (migration 054); listeners on an interpreter channel hear the floor while that booth is off air (#1397) |
 | `created_at` | DateTime(tz) | UTC |
 
 ---
@@ -317,6 +318,7 @@ Tracks which languages the translation worker should generate for a given room o
 | 051 | `051_keep_transcripts_on_booth_delete.py` | `transcript_segments.booth_id` FK becomes `ON DELETE SET NULL`, so removing a booth keeps its transcript (#1364) |
 | 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
 | 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
+| 054 | `054_room_auto_floor.py` | `rooms.auto_floor_enabled` (#1397) |
 
 Run migrations: `uv run alembic upgrade head`
 
