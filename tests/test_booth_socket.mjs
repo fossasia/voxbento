@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { createBackoff, finalCloseMessage } from '../portal/static/js/booth-reconnect.js'
 import { micIsActive, watchMicTracks } from '../portal/static/js/mic-activity.js'
+import { PublishRefusedError } from '../portal/static/js/booth-publisher.js'
 
 const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', import.meta.url), 'utf8')
   .replace(/^import .* from '\.\/booth-reconnect.js'\r?\n/, '')
@@ -37,7 +38,7 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
   }
   const context = vm.createContext({
     console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
-    createBoothPublisher: () => publisher, PublishRefusedError: Error, WhipError: Error,
+    createBoothPublisher: () => publisher, PublishRefusedError, WhipError: Error,
     document: { getElementById: (id) => id === 'interpreter-portal'
       ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } } : null },
     localStorage: { getItem: () => null },
@@ -261,7 +262,11 @@ for (let attempt = 0; attempt < 3; attempt++) {
   // Open but not yet joined (booth:joined not received): asking now would be
   // refused by the server, so it fails as retryable without sending anything.
   const sentBeforeJoin = t.sockets[0].sent.length
-  await assert.rejects(t.requestPublishTicket(), /Not rejoined/, 'no ticket request before booth:joined')
+  await assert.rejects(
+    t.requestPublishTicket(),
+    (error) => /Not rejoined/.test(error.message) && !(error instanceof PublishRefusedError),
+    'no ticket request before booth:joined fails as retryable, not as a refusal',
+  )
   assert.equal(t.sockets[0].sent.length, sentBeforeJoin, 'nothing is sent before booth:joined')
   Object.assign(t.state, { joined: true, participantId: 'p1' })
   const first = t.requestPublishTicket()
