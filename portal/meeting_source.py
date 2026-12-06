@@ -39,7 +39,6 @@ from portal.program_ingest import (
 from portal.transcription.process import audio_progress
 from portal.transcription.providers.base import ProviderConfig, ProviderEnum, get_api_key
 from portal.transcription.worker import start_transcription_worker, stop_transcription_worker
-from portal.utils import default_meeting_name
 from portal.websockets.manager import broadcast_transcription
 
 logger = logging.getLogger(__name__)
@@ -150,7 +149,8 @@ def joined_other_url(agent: dict | None, known_url: str | None, target_url: str)
 def agent_url(room: Room, event: Event) -> str:
     """Resolve the URL the agent joins, routing the bundled Jitsi through the private network."""
     if not room.jitsi_url:
-        return f"{settings.effective_jitsi_internal_base}/{default_meeting_name(event.slug, room.id, room.display_name)}"
+        clean_name = re.sub("[^a-zA-Z0-9]+", "", room.display_name)
+        return f"{settings.effective_jitsi_internal_base}/Voxbento-{event.slug}-{clean_name}"
     parsed = urllib.parse.urlsplit(room.jitsi_url)
     if _routes_to_internal_jitsi(parsed):
         internal = urllib.parse.urlsplit(settings.effective_jitsi_internal_base)

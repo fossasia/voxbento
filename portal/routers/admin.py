@@ -212,7 +212,7 @@ from portal.user_admin import ERROR_MESSAGES as USER_ADMIN_ERRORS
 from portal.user_admin import FIELDS as USER_ACCESS_FIELDS
 from portal.user_admin import AccessChange, UserAdminError, delete_user_account, is_last_active_admin, set_user_access
 from portal.user_menu import resolve_user_menu, user_menu_context
-from portal.utils import _check_mediamtx, get_client_ip, safe_redirect, verify_same_origin
+from portal.utils import _check_mediamtx, _make_jitsi_url, get_client_ip, safe_redirect, verify_same_origin
 from portal.websockets.manager import broadcast_transcription, manager
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
 from portal.workspace_routing import management_template_context, management_url
@@ -1711,7 +1711,9 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
         mem_booth = booths.get_booth_sync(bid)
         is_live = mem_booth is not None and mem_booth.ingest_status == "connected"
         booth_statuses.append({"db": b, "booth_id": bid, "is_live": is_live})
-    fallback_jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
+    clean_name = re.sub("[^a-zA-Z0-9]+", "", room.display_name)
+    room_id_str = f"Voxbento-{event.slug}-{clean_name}"
+    fallback_jitsi_url = _make_jitsi_url(settings.effective_jitsi_base_url, room_id_str)
     async with get_session() as session:
         memberships = await list_memberships_for_room(session, room_id)
     kept_live = [

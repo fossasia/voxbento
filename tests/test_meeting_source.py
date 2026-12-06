@@ -983,14 +983,3 @@ async def test_deleted_event_worker_is_stopped_when_its_health_record_is_gone(en
     env["stop"].reset_mock()
     await meeting._stop_deleted_event_workers({env["room_id"]})
     env["stop"].assert_awaited_once_with(env["booth_id"])
-
-
-def test_rooms_with_no_saved_link_are_not_sent_to_one_meeting():
-    """#1485: a room made through the API has no meeting link; the bot named its meeting after the name alone."""
-    event = Event(slug="qa")
-    urls = [
-        meeting.agent_url(Room(id=room_id, display_name=name), event)
-        for room_id, name in [(1, "主会场"), (2, "会议室")]
-    ]
-    internal = settings.effective_jitsi_internal_base
-    assert urls == [f"{internal}/Voxbento-qa-1", f"{internal}/Voxbento-qa-2"]

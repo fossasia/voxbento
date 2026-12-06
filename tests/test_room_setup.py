@@ -28,6 +28,7 @@ from portal.database import (
     set_event_membership,
     set_room_membership,
 )
+from portal.meeting_source import validate_meeting_url
 from portal.models import Event, InviteToken, Room, RoomTranslationLanguage, User
 from portal.roles import EVENT_OWNER, ROOM_COORDINATOR
 from portal.room_setup import (
@@ -441,6 +442,14 @@ def test_the_default_meeting_is_named_after_the_event_what_is_left_of_the_rooms_
     base = settings.effective_jitsi_base_url.rstrip("/")
     assert room_setup.default_jitsi_url("qa", 7, "Main Hall") == f"{base}/Voxbento-qa-MainHall-7"
     assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa-8"
+
+
+def test_the_default_meeting_of_a_long_room_name_is_a_link_the_meeting_source_takes():
+    """A room name may be 200 characters and an event slug 64; a meeting link's last part may be 200."""
+    url = room_setup.default_jitsi_url("e" * 64, 123456, "Hall" * 50)
+    name = url.rsplit("/", 1)[1]
+    assert len(name) == 200 and name.endswith("-123456")
+    assert validate_meeting_url(url) == url
 
 
 @pytest.mark.anyio
