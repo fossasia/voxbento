@@ -51,6 +51,9 @@ def verify_join_code(client_ip: str, submitted: str | None, expected: str | None
     evicted, so a flood of new addresses cannot lock out other clients.
     Account authentication bypasses this budget.
     """
+    if submitted is None:
+        return False
+    submitted = submitted.strip().upper()
     if not submitted:
         return False
     now = time.monotonic()
@@ -60,7 +63,7 @@ def verify_join_code(client_ip: str, submitted: str | None, expected: str | None
     if count >= JOIN_CODE_RATE_LIMIT:
         raise JoinCodeThrottled(max(1, math.ceil(JOIN_CODE_RATE_WINDOW_SECONDS - (now - start))))
     # A correct code must not reset the budget, or a code for one event would refill guesses for another.
-    if expected and secrets.compare_digest(submitted.encode(), expected.encode()):
+    if expected and secrets.compare_digest(submitted.encode(), expected.strip().upper().encode()):
         return True
     if key not in _join_code_attempts and len(_join_code_attempts) >= MAX_CLIENTS:
         _join_code_attempts.popitem(last=False)

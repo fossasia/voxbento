@@ -184,6 +184,25 @@ async def test_shared_budget_across_http_and_websocket(channel):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("submitted", ["room42", "Room42", " ROOM42 ", "\troom42\n"])
+async def test_join_code_accepts_normalized_input(submitted):
+    assert join_code_limit.verify_join_code("client", submitted, "ROOM42")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("submitted", ["", "   ", "\t\n"])
+async def test_empty_join_code_does_not_consume_attempt(submitted):
+    assert not join_code_limit.verify_join_code("client", submitted, "ROOM42")
+    assert "client" not in join_code_limit._join_code_attempts
+
+
+@pytest.mark.anyio
+async def test_wrong_join_code_is_rejected():
+    assert not join_code_limit.verify_join_code("client", "WRONG42", "ROOM42")
+    assert join_code_limit._join_code_attempts["client"][0] == 1
+
+
+@pytest.mark.anyio
 async def test_budget_does_not_compare_blocked_guesses_and_bounds_storage(monkeypatch):
     for _ in range(10):
         assert not join_code_limit.verify_join_code("client", "bad", "correct")
