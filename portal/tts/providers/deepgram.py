@@ -34,6 +34,12 @@ class DeepgramTTSProvider(TTSProvider):
     def __init__(self, api_key: str):
         self.api_key = api_key
 
+    def voice_for(self, voice: str, language_code: str) -> str:
+        # The room-level voice field is shared across providers; a value that is
+        # not a Deepgram Aura model (e.g. a Supertonic preset like "M1") must be
+        # ignored so Deepgram falls back to a valid language-mapped voice.
+        return voice if voice.startswith("aura") else get_deepgram_voice_for_language(language_code)
+
     async def synthesize_stream(
         self,
         *,
@@ -48,10 +54,7 @@ class DeepgramTTSProvider(TTSProvider):
             except WebSocketException as exc:
                 raise RuntimeError("Deepgram speech socket failed") from exc
             return
-        # The room-level voice field is shared across providers; a value that is
-        # not a Deepgram Aura model (e.g. a Supertonic preset like "M1") must be
-        # ignored so Deepgram falls back to a valid language-mapped voice.
-        dg_voice = voice if voice.startswith("aura") else get_deepgram_voice_for_language(language_code)
+        dg_voice = self.voice_for(voice, language_code)
         # Using linear16 at 24000Hz. Can be adjusted based on requirements.
         dg_url = f"wss://api.deepgram.com/v1/speak?model={dg_voice}&encoding=linear16&sample_rate=24000&container=none"
 
@@ -126,7 +129,7 @@ class DeepgramTTSProvider(TTSProvider):
         self, chunks: AsyncIterator[str], language_code: str, voice: str, on_audio: AudioCallback
     ) -> None:
         """Flush bounded phrases, receiving audio concurrently with later LLM tokens."""
-        dg_voice = voice if voice.startswith("aura") else get_deepgram_voice_for_language(language_code)
+        dg_voice = self.voice_for(voice, language_code)
         url = f"wss://api.deepgram.com/v1/speak?model={dg_voice}&encoding=linear16&sample_rate=24000&container=none"
         async with websockets.connect(url, additional_headers={"Authorization": f"Token {self.api_key}"}) as socket:
             all_flushed = asyncio.Event()

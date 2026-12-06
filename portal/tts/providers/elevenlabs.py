@@ -41,6 +41,10 @@ class ElevenLabsTTSProvider(TTSProvider):
         self.api_key = api_key
         self.voice_id = voice_id
 
+    def voice_for(self, voice: str, language_code: str) -> str:
+        # ElevenLabs speaks with its own voice id; the room's voice field does not apply.
+        return self.voice_id
+
     async def synthesize_stream(
         self,
         *,

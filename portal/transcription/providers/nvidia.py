@@ -6,7 +6,7 @@ import queue
 import threading
 
 from portal.config import settings
-from portal.transcription.aggregator import CaptionAggregator
+from portal.transcription.aggregator import CaptionAggregator, RunningTranscript
 from portal.transcription.providers.base import BoothTranscriptionState, ProviderConfig, TranscriptionProvider
 
 logger = logging.getLogger(__name__)
@@ -78,15 +78,38 @@ class NVIDIAProvider(TranscriptionProvider):
         )
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+
         try:
             streaming_config = rc.StreamingRecognitionConfig(config=config_rc, interim_results=True)
 
             consecutive_errors = 0
             while process.returncode is None:
                 if aggregator.streaming:
-                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
+                    await aggregator.handle_clear(booth_id, broadcast_if_empty=False, confirmed_only=True)
                 try:
                     q = queue.Queue(maxsize=100)
+                    # Each connection is a new recognition stream, counting its words from zero.
+                    running = RunningTranscript(aggregator, booth_id)
+                    # Captions handed over from the recognition thread and not yet published. The thread adds
+                    # to it while the loop removes from it, hence the lock. Once the stream ends nothing more is
+                    # handed over, so a late result can't come out after the next stream's captions.
+                    pending = set()
+                    pending_lock = threading.Lock()
+                    ended = threading.Event()
+
+                    def hand_over(publish, transcript, pending=pending, pending_lock=pending_lock, ended=ended):
+                        def published(done):
+                            with pending_lock:
+                                pending.discard(done)
+                            if not done.cancelled() and done.exception() is not None:
+                                logger.error(f"[{booth_id}] NVIDIA caption failed: {done.exception()}")
+
+                        with pending_lock:
+                            if ended.is_set():
+                                return
+                            future = asyncio.run_coroutine_threadsafe(publish(transcript), loop)
+                            pending.add(future)
+                        future.add_done_callback(published)
 
                     stop_event = threading.Event()
 
@@ -102,9 +125,11 @@ class NVIDIAProvider(TranscriptionProvider):
 
                     loop = asyncio.get_running_loop()
 
-                    def run_riva_sync(stop_ev):
+                    def run_riva_sync(stop_ev, running, hand_over):
                         try:
-                            responses = asr_service.streaming_recognize(audio_generator(stop_ev), streaming_config)
+                            responses = asr_service.streaming_response_generator(
+                                audio_generator(stop_ev), streaming_config
+                            )
                             for response in responses:
                                 if stop_ev.is_set():
                                     break
@@ -114,31 +139,16 @@ class NVIDIAProvider(TranscriptionProvider):
                                     if not result.alternatives:
                                         continue
                                     transcript = result.alternatives[0].transcript.strip()
-                                    if not transcript:
+                                    # An empty final still ends the segment, so the next one counts its words from zero.
+                                    if not transcript and not result.is_final:
                                         continue
 
-                                    if result.is_final:
-                                        delivered = asyncio.run_coroutine_threadsafe(
-                                            aggregator.handle_final(booth_id, transcript), loop
-                                        )
-                                        try:
-                                            delivered.result(timeout=30)
-                                        except TimeoutError:
-                                            delivered.cancel()
-                                            raise
-                                    else:
-                                        delivered = asyncio.run_coroutine_threadsafe(
-                                            aggregator.handle_partial(booth_id, transcript), loop
-                                        )
-                                        try:
-                                            delivered.result(timeout=30)
-                                        except TimeoutError:
-                                            delivered.cancel()
-                                            raise
+                                    publish = running.final if result.is_final else running.interim
+                                    hand_over(publish, transcript)
                         except Exception as e:
                             logger.error(f"[{booth_id}] NVIDIA streaming error: {e}")
 
-                    thread_task = loop.run_in_executor(None, run_riva_sync, stop_event)
+                    thread_task = loop.run_in_executor(None, run_riva_sync, stop_event, running, hand_over)
 
                     try:
                         consecutive_errors = 0
@@ -161,6 +171,13 @@ class NVIDIAProvider(TranscriptionProvider):
                                 break
                     finally:
                         stop_event.set()
+                        # Publish what this stream recognised before it returns or the next one starts. A stop
+                        # doesn't wait for it: a listener that stopped reading would hold the booth's stop up.
+                        with pending_lock:
+                            ended.set()
+                            unpublished = list(pending)
+                        if not asyncio.current_task().cancelling():
+                            await asyncio.gather(*map(asyncio.wrap_future, unpublished), return_exceptions=True)
 
                 except Exception as e:
                     consecutive_errors += 1

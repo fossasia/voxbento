@@ -80,7 +80,7 @@ Jitsi Meet Floor Conference
 | `portal/transcription/__init__.py` | Re-exports public API; holds `shared_http_client` (AsyncClient) |
 | `portal/transcription/constants.py` | `ProviderEnum`, `ALLOWED_MODELS` dict |
 | `portal/transcription/worker.py` | `transcription_worker`, `start_transcription_worker`, `stop_transcription_worker`; `active_workers`/`active_processes` dicts |
-| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState` — partial/final merging, forced finalization; opt-in stable-prefix commits, deadlines anchored to buffered text, immutable rolling source windows; shutdown joins active handlers and deadlines; Deepgram/ElevenLabs reconnects discard unconfirmed tails while flushing settled text |
+| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState`, `RunningTranscript` (deduplicates cumulative legacy provider results) — partial/final merging, forced finalization; opt-in stable-prefix commits, deadlines anchored to buffered text, immutable rolling source windows; shutdown joins active handlers and deadlines; Deepgram/ElevenLabs reconnects discard unconfirmed tails while flushing settled text |
 | `portal/transcription/stable_prefix.py` | Bounded agreement/holdback ledger for revisable STT hypotheses; maps committed boundaries through source edits without replay |
 | `portal/transcription/realtime_turns.py` | Orders OpenAI transcript items by committed-audio predecessor IDs before releasing partials/finals |
 | `portal/transcription/providers/base.py` | `TranscriptionProvider` ABC, `ProviderConfig`, `BoothTranscriptionState`, `pcm_to_wav`, `get_api_key` |
@@ -166,10 +166,19 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 
 | Method | Input | Behavior |
 |---|---|---|
-| `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Legacy mode force-finalizes at ≥50 words/≥15 seconds; opt-in mode commits agreed prefixes with lookahead and a deadline |
+| `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Legacy mode force-finalizes at ≥50 words/≥15 seconds; opt-in mode commits agreed prefixes with lookahead and a deadline. Returns whether legacy limits force-finalized the text |
 | `handle_final(booth_id, text)` | completed utterance | Broadcasts `{type:"caption", status:"final", text}`; resets state |
 | `handle_chunk(booth_id, text)` | Whisper text chunk | Appends to buffer; splits on sentence boundary (`[.?!]+`); broadcasts `final` for each sentence, `partial` for remainder |
 | `handle_clear(booth_id)` | silence/endpoint | Broadcasts `{type:"caption", status:"clear"}` |
+
+`RunningTranscript` (same module) sits in front of the aggregator for providers whose interim
+text is the whole segment so far (NVIDIA Riva, ElevenLabs): it passes on only the words not yet
+published in legacy mode, so a segment past the limits is split once instead of finalized again on every result.
+Opt-in streaming forwards whole hypotheses to the stable-prefix ledger instead; the legacy word count does not trim them twice.
+In scripts written without spaces (Japanese, Chinese, Thai) the text that grew onto the last
+published token is passed on too, unless it is only punctuation, which would be a caption of its
+own. After a cut a non-empty final decides what follows it: interim words it no longer has are
+dropped, not published.
 
 Final captions on a room's canonical floor feed allocate `seq` atomically from
 `Room.floor_caption_seq` for both Jitsi and program ingest. The counter survives

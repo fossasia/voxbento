@@ -638,7 +638,7 @@ async def test_riva_callbacks_complete_in_order_before_stream_closes(monkeypatch
                 results=[SimpleNamespace(is_final=final, alternatives=[SimpleNamespace(transcript=text)])]
             )
 
-    client.ASRService = lambda auth: SimpleNamespace(streaming_recognize=responses)
+    client.ASRService = lambda auth: SimpleNamespace(streaming_response_generator=responses)
     parent = ModuleType("riva")
     parent.client = client
     monkeypatch.setitem(sys.modules, "riva", parent)
@@ -762,3 +762,15 @@ def test_combining_marks_never_split_stable_words_into_syllables(text):
     commit = buffer.pop()
     assert commit.text == " ".join(words[:-2])
     assert buffer.finish(text) == " ".join(words[-2:])
+
+
+@pytest.mark.anyio
+async def test_cumulative_provider_empty_final_discards_only_unconfirmed_preview(aggregate):
+    running = aggregator_module.RunningTranscript(aggregate, "room-1-floor")
+    await running.interim("unconfirmed words")
+    await running.final("")
+    aggregate.publish_final.assert_not_awaited()
+    assert aggregate.broadcast_callback.await_args.args[1]["status"] == "clear"
+    await running.final("A new confirmed sentence.")
+    assert aggregate.publish_final.await_args.args[1] == "A new confirmed sentence."
+    await aggregate.close()

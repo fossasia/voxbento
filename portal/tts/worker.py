@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 
+from portal import usage
 from portal.crypto import decrypt_val
 from portal.database import get_session
 from portal.models import Event, Room
@@ -12,6 +13,8 @@ from portal.tts.providers.base import AudioCallback, TTSProviderEnum, get_tts_pr
 logger = logging.getLogger(__name__)
 
 _config_cache: dict[int, tuple[float, dict | None]] = {}
+# Every provider produces 16-bit mono PCM at 24 kHz (see portal.tts.providers.base).
+PCM_BYTES_PER_SECOND = 24000 * 2
 _CONFIG_TTL_SECONDS = 300.0
 
 
@@ -77,6 +80,8 @@ async def _load_config(room_id: int) -> dict | None:
 
     return {
         "tts_provider": tts_provider,
+        "provider_name": tts_provider_name,
+        "event_id": event.id,
         "voice": tts_voice,
         "voice_languages": voice_languages,
     }
@@ -99,10 +104,21 @@ async def synthesize(room_id: int, text: str, language_code: str) -> bytes | Non
     async def _text_iterator() -> AsyncIterator[str]:
         yield text
 
-    await tts_provider.synthesize_stream(
-        text_chunks=_text_iterator(), language_code=language_code, voice=voice, on_audio=_on_audio
-    )
-
+    try:
+        await tts_provider.synthesize_stream(
+            text_chunks=_text_iterator(), language_code=language_code, voice=voice, on_audio=_on_audio
+        )
+    finally:
+        # Counted even when the stream fails part way: the provider already made that audio.
+        usage.record(
+            usage.SPEECH,
+            sum(len(chunk) for chunk in chunks) / PCM_BYTES_PER_SECOND,
+            event_id=cfg.get("event_id"),
+            room_id=room_id,
+            provider=cfg.get("provider_name", ""),
+            model=tts_provider.voice_for(voice, language_code),
+            language_code=language_code,
+        )
     return b"".join(chunks)
 
 
@@ -113,7 +129,27 @@ async def synthesize_stream(
     cfg = await _load_config_cached(room_id)
     if not cfg or language_code not in cfg["voice_languages"]:
         return False
-    await cfg["tts_provider"].synthesize_stream(
-        text_chunks=text_chunks, language_code=language_code, voice=cfg["voice"], on_audio=on_audio
-    )
+    provider = cfg["tts_provider"]
+    audio_bytes = 0
+
+    async def counted_audio(chunk: bytes) -> None:
+        nonlocal audio_bytes
+        # The provider made these bytes even if downstream delivery fails or is cancelled.
+        audio_bytes += len(chunk)
+        await on_audio(chunk)
+
+    try:
+        await provider.synthesize_stream(
+            text_chunks=text_chunks, language_code=language_code, voice=cfg["voice"], on_audio=counted_audio
+        )
+    finally:
+        usage.record(
+            usage.SPEECH,
+            audio_bytes / PCM_BYTES_PER_SECOND,
+            event_id=cfg.get("event_id"),
+            room_id=room_id,
+            provider=cfg.get("provider_name", ""),
+            model=provider.voice_for(cfg["voice"], language_code),
+            language_code=language_code,
+        )
     return True

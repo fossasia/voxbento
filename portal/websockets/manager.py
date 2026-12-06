@@ -25,7 +25,9 @@ from portal.booth_publish import (
     stop_booth_publish,
     take_booth_publishers,
     take_departed_publishers,
+    take_replaced_publishers,
 )
+from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
 from portal.globals import booths
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
@@ -614,6 +616,8 @@ class TTSConnectionManager:
         self._authorized_at: dict[WebSocket, float] = {}
         # Keeps a large audience from taking every pooled DB connection at once.
         self._authorization_slots = asyncio.Semaphore(max_concurrent_authorizations)
+        # What each socket listens to and since when, for listening time (#1166).
+        self._subscribed: dict[WebSocket, tuple[int, str, str, datetime]] = {}
 
     def _get_key(self, room_id: int, language_code: str, booth_id: str) -> str:
         return f"{room_id}-{language_code}-{booth_id}"
@@ -632,6 +636,7 @@ class TTSConnectionManager:
         self._rooms.setdefault(key, set()).add(ws)
         if streaming:
             self._streaming_clients.add(ws)
+        self._subscribed[ws] = (room_id, language_code, booth_id, datetime.now(tz=timezone.utc))
         if authorize is not None:
             self._authorizers[ws] = authorize
 
@@ -639,6 +644,7 @@ class TTSConnectionManager:
         self._streaming_clients.discard(ws)
         self._authorizers.pop(ws, None)
         self._authorized_at.pop(ws, None)
+        self._subscribed.pop(ws, None)
         key = self._get_key(room_id, language_code, booth_id)
         room = self._rooms.get(key, set())
         room.discard(ws)
@@ -648,6 +654,10 @@ class TTSConnectionManager:
     def has_listeners(self, room_id: int, language_code: str, booth_id: str) -> bool:
         key = self._get_key(room_id, language_code, booth_id)
         return bool(self._rooms.get(key, set()))
+
+    def subscriptions(self) -> list[tuple[WebSocket, int, str, str, datetime]]:
+        """Every subscribed socket as ``(socket, room_id, language_code, booth_id, connected_at)``."""
+        return [(ws, *subscription) for ws, subscription in self._subscribed.items()]
 
     async def broadcast_bundle(
         self,
@@ -974,21 +984,69 @@ async def _handle_chat(ws: WebSocket, session: Session, data: dict) -> None:
 
 
 async def _handle_set_active(ws: WebSocket, session: Session, data: dict) -> None:
-    if not session.participant_id:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "Join the booth first."}))
-        return
+    """Choose who is live, from inside the booth or from Mission Control.
+
+    Mission Control watches without joining, so a socket that has not joined is
+    allowed when the role the server granted it can set active. An optional
+    ``expected_active_id`` (a participant ID, or null for nobody) refuses the
+    change if someone else changed who is live first.
+    """
     target_id = data.get("target_id")
-    if not target_id:
+    if not target_id or not isinstance(target_id, str):
         await ws.send_text(json.dumps({"type": "booth:error", "message": "Missing target_id."}))
         return
-    try:
-        state = await booths.set_active_interpreter(
-            session.booth_id, session.participant_id, target_id, session.language, session.channel_id
+    expected_active_id = data.get("expected_active_id", ANY_ACTIVE)
+    if (
+        expected_active_id is not ANY_ACTIVE
+        and expected_active_id is not None
+        and not isinstance(expected_active_id, str)
+    ):
+        await ws.send_text(
+            json.dumps({"type": "booth:error", "message": "expected_active_id must be a string or null."})
         )
+        return
+    try:
+        if session.participant_id:
+            state = await booths.set_active_interpreter(
+                session.booth_id,
+                session.participant_id,
+                target_id,
+                session.language,
+                session.channel_id,
+                expected_active_id,
+            )
+        else:
+            state = await booths.observer_set_active(
+                session.booth_id, session.granted_role, target_id, expected_active_id
+            )
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
+    # End the audio of whoever was taken off air, even if their socket is down.
+    replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
+    await end_publishers(replaced)
+    # Broadcast first, so a requester that drops now cannot keep the booth from
+    # hearing about the change. Then answer it directly: the broadcast skips
+    # sockets whose membership check fails, and it would wait with no reply.
     await broadcast_booth_state(session.booth_id, state)
+    await ws.send_text(json.dumps({"type": "booth:state", "state": state}))
+
+
+async def _handle_get_state(ws: WebSocket, session: Session, _data: dict) -> None:
+    """Send this socket the booth's current state.
+
+    Mission Control watches without joining, so it never gets ``booth:joined``;
+    it asks for this after (re)connecting so a change it missed while offline
+    does not leave it acting on an old view of who is live.
+    """
+    if session.granted_role not in ALL_ROLES:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "You can't view this booth."}))
+        return
+    # Never create the booth here: nobody has joined, so there is nothing to
+    # choose between, and a booth made now could keep a missing language.
+    state = await booths.get_booth(session.booth_id)
+    if state is not None:
+        await ws.send_text(json.dumps({"type": "booth:state", "state": state}))
 
 
 async def _handle_update_state(ws: WebSocket, session: Session, data: dict) -> None:
