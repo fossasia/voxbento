@@ -11,6 +11,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from portal.auth import is_cookie_secure, require_user
 from portal.config import settings
@@ -111,8 +112,6 @@ async def render_dashboard(
     if account and account.status == "approved":
         client_result = await db.execute(select(OAuthClient).where(OAuthClient.developer_account_id == account.id))
         clients = client_result.scalars().all()
-
-        from sqlalchemy.orm import selectinload
 
         webhook_result = await db.execute(
             select(WebhookSubscription)

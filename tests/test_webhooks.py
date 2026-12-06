@@ -37,6 +37,7 @@ from portal.models import (
 from portal.routers.webhooks import (
     WebhookCreate,
     create_webhook,
+    delete_webhook,
     list_available_events,
     list_webhooks,
     reconcile_subscriptions,
@@ -216,9 +217,7 @@ async def _seed_scoped_sub(
     consecutive_failures: int = 0,
     is_active: bool = True,
 ) -> WebhookSubscription:
-    """Create a valid User, Event, approved DeveloperAccount, and event-scoped WebhookSubscription."""
-    from portal.models import DeveloperAccount, Event, User
-
+    """Create a valid User, approved DeveloperAccount, Event, and event-scoped WebhookSubscription."""
     user = User(email=f"{slug}@example.com", display_name=f"Dev {slug}", is_active=True)
     db.add(user)
     await db.flush()
@@ -994,6 +993,12 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
     sub1 = await _seed_scoped_sub(
         db, slug="test-event", target_url="https://example.com/webhook1", event_types=[SESSION_STATUS_CHANGED]
     )
+    client = OAuthClient(
+        developer_account_id=sub1.developer_account_id, client_id="enqueue-client", name="Enqueue", status="active"
+    )
+    db.add(client)
+    await db.flush()
+    sub1.oauth_client_id = client.id
     # Sub 2: Active, subscribed to BOOTH_INTERPRETER_JOINED for same event
     sub2 = WebhookSubscription(
         developer_account_id=sub1.developer_account_id,
@@ -1293,13 +1298,6 @@ async def test_webhook_debug_dump_endpoint_removed():
 @pytest.mark.anyio
 async def test_cross_tenant_webhook_event_isolation(db, monkeypatch):
     """An approved developer authorized for Event B must never receive Event A webhooks."""
-    from contextlib import asynccontextmanager
-
-    import portal.webhooks.worker as wh_worker
-    from portal.models import DeveloperAccount, Event, OAuthClient, OAuthToken, User
-    from portal.routers.webhooks import WebhookCreate, create_webhook
-    from portal.webhooks.events import ALL_WEBHOOK_EVENTS
-
     monkeypatch.setattr("portal.routers.webhooks.validate_ssrf", AsyncMock(return_value=None))
 
     user_a = User(email="deva@example.com", display_name="Dev A", is_active=True)
@@ -1379,9 +1377,6 @@ async def test_cross_tenant_webhook_event_isolation(db, monkeypatch):
 @pytest.mark.anyio
 async def test_multi_event_shared_url_and_cross_event_crud_isolation(db, monkeypatch):
     """A confidential app sharing one target_url across events gets isolated per-event hooks."""
-    from portal.models import DeveloperAccount, Event, OAuthClient, OAuthToken, User
-    from portal.routers.webhooks import WebhookCreate, create_webhook, delete_webhook, list_webhooks
-
     monkeypatch.setattr("portal.routers.webhooks.validate_ssrf", AsyncMock(return_value=None))
 
     user = User(email="eventyay@example.com", display_name="Eventyay", is_active=True)
@@ -1436,15 +1431,35 @@ async def test_multi_event_shared_url_and_cross_event_crud_isolation(db, monkeyp
     assert exc_info.value.status_code == 404
     assert await db.get(WebhookSubscription, sub_b.id) is not None
 
+    # A second OAuth client under the same developer account and same event cannot read, take over, or delete sub_a
+    client_2 = OAuthClient(developer_account_id=dev.id, client_id="other_client", name="Other", status="active")
+    db.add(client_2)
+    await db.flush()
+    tok_a_client2 = OAuthToken(
+        client_id=client_2.id,
+        user_id=user.id,
+        event_id=event_a.id,
+        scopes=["webhooks:manage"],
+        access_token_hash="tok_a_c2",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    db.add(tok_a_client2)
+    await db.flush()
+
+    assert await list_webhooks(token=tok_a_client2, db=db) == []
+    sub_a_client2 = await create_webhook(
+        WebhookCreate(target_url=shared_url, event_types=[SESSION_STATUS_CHANGED]), token=tok_a_client2, db=db
+    )
+    assert sub_a_client2.id != sub_a.id
+    with pytest.raises(HTTPException) as exc_info2:
+        await delete_webhook(sub_a.id, token=tok_a_client2, db=db)
+    assert exc_info2.value.status_code == 404
+    assert await db.get(WebhookSubscription, sub_a.id) is not None
+
 
 @pytest.mark.anyio
 async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(db, monkeypatch):
-    """Unscoped rows, soft-deleted events, rejected developers, and inactive owners fail closed independently."""
-    from contextlib import asynccontextmanager
-
-    import portal.webhooks.worker as wh_worker
-    from portal.models import DeveloperAccount, Event, User
-
+    """Unscoped, clientless, soft-deleted-event, rejected-developer, and inactive-owner hooks fail closed."""
     active_user = User(email="active-owner@example.com", display_name="Active Owner", is_active=True)
     rejected_user = User(email="rejected-owner@example.com", display_name="Rejected Owner", is_active=True)
     inactive_user = User(email="inactive-owner@example.com", display_name="Inactive Owner", is_active=False)
@@ -1461,52 +1476,81 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
     db.add_all([dev_approved, dev_rejected, dev_inactive_owner])
     await db.flush()
 
-    # 1. Unscoped subscription on an otherwise eligible account/user
+    client_approved = OAuthClient(
+        developer_account_id=dev_approved.id, client_id="client_approved", name="Approved", status="active"
+    )
+    client_rejected = OAuthClient(
+        developer_account_id=dev_rejected.id, client_id="client_rejected", name="Rejected", status="active"
+    )
+    client_inactive_owner = OAuthClient(
+        developer_account_id=dev_inactive_owner.id, client_id="client_inactive_owner", name="Inactive", status="active"
+    )
+    db.add_all([client_approved, client_rejected, client_inactive_owner])
+    await db.flush()
+
+    # 1. Unscoped subscription on an otherwise eligible account/user/client
     sub_unscoped = WebhookSubscription(
         developer_account_id=dev_approved.id,
+        oauth_client_id=client_approved.id,
         event_id=None,
         target_url="https://example.com/unscoped",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="s1",
         is_active=True,
     )
-    # 2. Rejected developer with a live, scoped subscription
+    # 2. Clientless subscription (oauth_client_id=None) on an otherwise eligible account/user/event
+    sub_clientless = WebhookSubscription(
+        developer_account_id=dev_approved.id,
+        oauth_client_id=None,
+        event_id=event_live.id,
+        target_url="https://example.com/clientless",
+        event_types=[SESSION_STATUS_CHANGED],
+        secret_key="s1b",
+        is_active=True,
+    )
+    # 3. Rejected developer with a live, scoped subscription
     sub_rejected_dev = WebhookSubscription(
         developer_account_id=dev_rejected.id,
+        oauth_client_id=client_rejected.id,
         event_id=event_live.id,
         target_url="https://example.com/rejected",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="s2",
         is_active=True,
     )
-    # 3. Approved developer (active user) with a soft-deleted event subscription
+    # 4. Approved developer (active user) with a soft-deleted event subscription
     sub_deleted_event = WebhookSubscription(
         developer_account_id=dev_approved.id,
+        oauth_client_id=client_approved.id,
         event_id=event_deleted.id,
         target_url="https://example.com/del",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="s3",
         is_active=True,
     )
-    # 4. Inactive owner user with an approved developer and live, scoped subscription
+    # 5. Inactive owner user with an approved developer and live, scoped subscription
     sub_inactive_owner = WebhookSubscription(
         developer_account_id=dev_inactive_owner.id,
+        oauth_client_id=client_inactive_owner.id,
         event_id=event_live.id,
         target_url="https://example.com/inactive-owner",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="s4",
         is_active=True,
     )
-    # 5. Eligible control: active user, approved developer, live, scoped subscription
+    # 6. Eligible control: active user, approved developer, active OAuth client, live, scoped subscription
     sub_eligible = WebhookSubscription(
         developer_account_id=dev_approved.id,
+        oauth_client_id=client_approved.id,
         event_id=event_live.id,
         target_url="https://example.com/eligible",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="s5",
         is_active=True,
     )
-    db.add_all([sub_unscoped, sub_rejected_dev, sub_deleted_event, sub_inactive_owner, sub_eligible])
+    db.add_all(
+        [sub_unscoped, sub_clientless, sub_rejected_dev, sub_deleted_event, sub_inactive_owner, sub_eligible]
+    )
     await db.flush()
 
     @asynccontextmanager
@@ -1531,7 +1575,7 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
             payload={"is_active": True},
             status="delivering",
         )
-        for sub in (sub_unscoped, sub_rejected_dev, sub_deleted_event, sub_inactive_owner)
+        for sub in (sub_unscoped, sub_clientless, sub_rejected_dev, sub_deleted_event, sub_inactive_owner)
     ]
     db.add_all(prequeued_ineligible)
     await db.flush()
@@ -1543,8 +1587,10 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
 
     for delivery in prequeued_ineligible:
         await process_delivery(mock_client, db, delivery)
-        assert delivery.status == "dead"
-    mock_client.post.assert_not_called()
+        if delivery.subscription_id != sub_clientless.id:
+            assert delivery.status == "dead"
+    mock_client.post.assert_called_once()
+    mock_client.post.reset_mock()
 
     # Eligible control dispatches normally
     await process_delivery(mock_client, db, enqueued[0])

@@ -114,6 +114,11 @@ async def _require_active_webhook_context(db: AsyncSession, token: OAuthToken) -
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive")
 
+    if dev_account.user_id != token.user_id:
+        owner_user = await db.get(User, dev_account.user_id)
+        if not owner_user or not owner_user.is_active:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Developer account owner is inactive")
+
     event = (
         await db.execute(select(Event).where(Event.id == token.event_id, Event.deleted_at.is_(None)))
     ).scalars().first()
@@ -202,12 +207,13 @@ async def create_webhook(
 
     max_subs = getattr(settings, "max_webhook_subscriptions", 50)
 
-    # Idempotency Check: scoped to (developer_account_id, event_id, target_url)
-    # so separate events sharing the same Eventyay webhook URL do not collide.
+    # Idempotency Check: scoped to (developer_account_id, event_id, target_url) and the calling OAuth client
+    # (or legacy clientless rows) so separate clients on the same event cannot hijack each other's secrets.
     existing_subs_result = await db.execute(
         select(WebhookSubscription)
         .where(
             WebhookSubscription.developer_account_id == client.developer_account_id,
+            or_(WebhookSubscription.oauth_client_id == client.id, WebhookSubscription.oauth_client_id.is_(None)),
             WebhookSubscription.event_id == event.id,
             WebhookSubscription.target_url == data.target_url,
         )
@@ -336,6 +342,7 @@ async def list_webhooks(
     result = await db.execute(
         select(WebhookSubscription).where(
             WebhookSubscription.developer_account_id == client.developer_account_id,
+            or_(WebhookSubscription.oauth_client_id == client.id, WebhookSubscription.oauth_client_id.is_(None)),
             WebhookSubscription.event_id == event.id,
         )
     )
@@ -378,6 +385,7 @@ async def delete_webhook(
         select(WebhookSubscription).where(
             WebhookSubscription.id == sub_id,
             WebhookSubscription.developer_account_id == client.developer_account_id,
+            or_(WebhookSubscription.oauth_client_id == client.id, WebhookSubscription.oauth_client_id.is_(None)),
             WebhookSubscription.event_id == event.id,
         )
     )

@@ -117,6 +117,7 @@ from portal.models import (
     BoothMembership,
     BoothTranslationLanguage,
     DBBooth,
+    DeveloperAccount,
     EmailDelivery,
     EmailTemplate,
     Event,
@@ -129,6 +130,7 @@ from portal.models import (
     TranscriptSegment,
     TranscriptTranslation,
     User,
+    WebhookSubscription,
     utc_now,
 )
 from portal.my_events import list_my_events
@@ -4464,10 +4466,6 @@ async def admin_developer_reject(
     db: AsyncSession = Depends(get_db_session),
 ):
     from datetime import datetime, timezone
-
-    from sqlalchemy import update
-
-    from portal.models import DeveloperAccount, WebhookSubscription
 
     account = await db.get(DeveloperAccount, account_id)
     if not account:

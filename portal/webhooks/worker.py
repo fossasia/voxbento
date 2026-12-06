@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import or_, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from portal.booth_identity import parse_booth_id
@@ -76,8 +76,8 @@ async def _subscription_eligible(db, subscription_id: int) -> tuple[WebhookSubsc
         return None, "Developer account is not approved."
     if user is None or not user.is_active:
         return None, "Developer account owner is inactive."
-    if oauth_client is not None and oauth_client.status != "active":
-        return None, "OAuth client is not active."
+    if sub.oauth_client_id is not None and (oauth_client is None or oauth_client.status != "active"):
+        return None, "OAuth client is missing or inactive."
     return sub, None
 
 
@@ -99,13 +99,13 @@ async def enqueue_webhook(event_type: str, payload: dict) -> None:
                 select(WebhookSubscription)
                 .join(DeveloperAccount, WebhookSubscription.developer_account_id == DeveloperAccount.id)
                 .join(User, DeveloperAccount.user_id == User.id)
-                .outerjoin(OAuthClient, WebhookSubscription.oauth_client_id == OAuthClient.id)
+                .join(OAuthClient, WebhookSubscription.oauth_client_id == OAuthClient.id)
                 .where(
                     WebhookSubscription.is_active.is_(True),
                     WebhookSubscription.event_id == event_id,
                     DeveloperAccount.status == "approved",
                     User.is_active.is_(True),
-                    or_(WebhookSubscription.oauth_client_id.is_(None), OAuthClient.status == "active"),
+                    OAuthClient.status == "active",
                 )
             )
             subs = result.scalars().all()
