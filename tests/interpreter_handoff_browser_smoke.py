@@ -436,7 +436,8 @@ async def main() -> None:
                         "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
                         "Access-Control-Expose-Headers": "Location",
                     }
-                    if request.url.endswith("/whep"):  # the booth's monitoring feed; there is no media here
+                    # The booth's monitoring feed (sent as .../whep?monitor=1); there is no media here.
+                    if urlparse(request.url).path.endswith("/whep"):
                         await route.fulfill(status=404, headers=cors)
                         return
                     if request.method == "OPTIONS":  # CORS preflight
