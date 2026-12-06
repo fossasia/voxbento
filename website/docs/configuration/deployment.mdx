@@ -150,19 +150,109 @@ MediaMTX advertises the server's public IP to browsers for UDP port 8189. Set
 `JVB_ADVERTISE_IPS` in `.env` to that IP; MediaMTX uses it too. To advertise different
 hosts, set `MEDIAMTX_PUBLIC_HOSTS` (comma-separated). No IP is hardcoded in `mediamtx.yml`.
 
-## Deployment preflight
+## Production deploys
 
-The production GitHub Actions workflow builds candidate images in a temporary Git
-worktree and validates the server's current `.env` and candidate Caddy configuration
-before updating the live checkout or replacing any running container. If a required
-secret is missing or unsafe, the deployment stops and the existing stack remains
-running. Old images are retained until the replacement portal passes `/healthz`,
-then dangling images are pruned. The temporary worktree is removed on exit.
-Compose always uses the `voxbento` project name to retain existing volumes and
-networks. Only this project's images are pruned, so other Docker projects on the
-host are untouched. The deployment directory is `$HOME/voxbento`; set `VOXBENTO_DIR`
-in the workflow environment to use another path. The portal runs source and dependencies from its image, with `.env`
-loaded as container environment variables; rebuild the image to apply code changes.
+The **Deploy to Production** workflow (`.github/workflows/deploy.yml`) runs after CI
+passes on a push to `main`. GitHub Actions builds the `portal`, `floor-bot` and
+`program-relay` images and pushes them to GHCR as
+`ghcr.io/fossasia/voxbento-<service>:<commit>`, plus `:main` for the newest `main`.
+The server never builds. It pulls the images and runs `scripts/deploy.sh`:
+
+1. Refuses to start while booths are live, unless the run sets **force**.
+2. Pulls the three images for the commit and checks each one's
+   `org.opencontainers.image.revision` label matches it.
+3. In a temporary Git worktree of the commit: pulls the other images, checks the
+   server's `.env` (`validate_production_secrets`), checks the release knows the
+   database's Alembic revision, validates the Caddyfile, and refuses a deploy that would remove a running program
+   relay or close the RTMPS port (see `docs/program-relay.md`).
+4. Checks for live booths again, then copies the SQLite database to
+   `~/voxbento-deploy/backups/pre-deploy-<time>-<previous commit>.db`.
+5. Moves the live checkout to the commit, writes `VOXBENTO_TAG` and
+   `VOXBENTO_IMAGE_PREFIX` to `.env`, installs the Caddyfile, runs
+   `docker compose up -d --no-build --remove-orphans` and waits up to 90 seconds for
+   `/healthz` from the new portal image.
+6. If any of step 5 fails, it rolls back: the previous commit, `.env` values,
+   Caddyfile and images come back. If the failed release already migrated the
+   database, the portal is stopped and the backup from step 4 is restored first, so
+   anything written in that window is lost. The run fails either way.
+7. After a healthy deploy, it keeps the images of the last three releases, the last
+   ten pre-deploy backups and the last twenty run logs, and removes older ones.
+
+Nothing on the live stack changes before step 5, so a failure in steps 1 to 4 leaves
+production as it was. Compose always uses the `voxbento` project name, so volumes and
+networks carry over, and only this project's images are pruned.
+
+Each run's log stays on the server in `~/voxbento-deploy/runs/<run id>/deploy.log`.
+The deploy runs detached there: if the SSH connection drops, it still finishes, and
+the workflow fails with the connection error. Read the log before running it again;
+a second deploy refuses to start while the first holds `~/voxbento-deploy/lock`.
+
+### Deploy freeze
+
+A booth is live when Mission Control's Go Live is on or an interpreter holds the
+active slot (the `booth_live_state` table). While any booth is live, automatic deploys
+fail with the booth ids in the log. Deploy again after the session, or run the
+workflow by hand with **force**, which restarts the portal mid-session (booth recovery
+restores live booths, but listeners and interpreters reconnect).
+
+### Rolling back
+
+Run **Deploy to Production** from the Actions tab with **ref** set to an earlier
+commit SHA or tag on `main`. Its images already exist in GHCR, so nothing is rebuilt.
+The deploy refuses a commit older than the last database migration, because that code
+cannot start on the newer schema. To go back across a migration, restore a
+pre-deploy backup taken before it, with the portal stopped:
+
+```bash
+cd ~/voxbento
+docker compose stop portal
+docker compose run --rm --no-deps -T -v ~/voxbento-deploy/backups:/backup:ro portal \
+  .venv/bin/python - restore /backup/<backup file> < scripts/deploy_db.py
+```
+
+Then run the workflow with that older commit.
+
+### Setup
+
+The workflow needs a GitHub environment named `production` with these secrets:
+
+| Secret | Value |
+| --- | --- |
+| `PROD_HOST` | Server address |
+| `PROD_USER` | Deploy user, in the `docker` group, with passwordless sudo for the Caddy commands in `scripts/deploy.sh` |
+| `PROD_SSH_KEY` | Private key used only for deploys |
+| `PROD_SSH_KNOWN_HOSTS` | Output of `ssh-keyscan <server address>`, checked from a trusted network |
+
+GHCR packages start private. The deploy logs in for each run with the workflow's
+short-lived token, and stores no registry credentials on the server. The live
+checkout is left on a detached commit, so update it only with this workflow.
+The deployment directory is `$HOME/voxbento`; set the repository variable
+`VOXBENTO_DIR` to use another path.
+
+To prepare a fresh Ubuntu 22.04 or 24.04 server, copy `scripts/bootstrap-server.sh` to
+it and run:
+
+```bash
+sudo bash bootstrap-server.sh --deploy-key 'ssh-ed25519 AAAA... voxbento-deploy'
+```
+
+It installs Docker and Caddy from their official repositories, rotates container logs
+(10 MB × 3) and caps journald at 1 GB, adds a 4 GB swap file when there is no swap
+(`--swap`), and enables `ufw` with SSH, 80, 443 (TCP and UDP), 8189/udp and
+10000/udp open (`--rtmps` adds 1936). Docker publishes ports past plain `ufw` rules,
+so the script also installs the [ufw-docker](https://github.com/chaifeng/ufw-docker)
+rules: other ports Docker publishes, such as Jitsi's 8080 and 8443, stay reachable
+only from the server itself. Finally it creates the `deploy` user (`--user`) with the
+key, the sudo rule above, a checkout in `~/voxbento` and an `.env` with generated
+secrets. It never replaces an existing file, key or secret, and it is safe to run
+again. Fill in the rest of `.env`, then run the workflow.
+
+On the first image deploy to a server that used to build, the old locally built
+images stay for rollback. Once the new release is healthy, remove them with
+`docker image rm voxbento-portal voxbento-floor-bot voxbento-program-relay`.
+
+Locally, `docker compose up --build` builds the same images from your checkout and tags
+them `:local`; Compose never pulls them from GHCR.
 
 Caddy imports optional, host-owned route snippets from
 `/etc/caddy/voxbento-routes/*.caddy` inside the `voxbento.com` site. The candidate

@@ -191,7 +191,7 @@ Session secrets from the browser sender never authorize RTMPS. Tests: `tests/tes
 2. `portal/routers/program_ingest.py` — relay mode endpoints (`PUT/DELETE .../program-relay`)
 3. `program-relay/relay.py` — standalone media relay service pulling RTSP and pushing RTMPS
 4. `docker-compose.relay.yml` — deployment definition for `program-relay` service; selected by
-   `COMPOSE_FILE` in `.env` (written by `scripts/setup-youtube-relay.sh`), and `.github/workflows/deploy.yml`
-   refuses a deploy that would remove a running `program-relay`
+   `COMPOSE_FILE` in `.env` (written by `scripts/setup-youtube-relay.sh`), and `scripts/deploy.sh` (run by
+   `.github/workflows/deploy.yml`) refuses a deploy that would remove a running `program-relay`
 5. `portal/config.py` — relay configuration settings (`program_relay_*`)
 6. `docs/program-relay.md` — operational documentation and architecture notes

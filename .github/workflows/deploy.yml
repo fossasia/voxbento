@@ -1,5 +1,8 @@
 name: Deploy to Production
 
+# CI builds the images, the server only pulls them: see scripts/deploy.sh and
+# website/docs/configuration/deployment.mdx. A manual run deploys any commit on
+# main that already passed CI, so rolling back is a run with an older commit.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -8,8 +11,16 @@ on:
     branches:
       - main
 
-  # Manual trigger for rollbacks / forced re-deploy
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit SHA or tag on main to deploy. Empty deploys the latest main; an older one rolls back."
+        required: false
+        default: ""
+      force:
+        description: "Deploy even while booths are live"
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-production
@@ -19,138 +30,191 @@ permissions:
   contents: read
 
 jobs:
+  resolve:
+    # Pushes only: a pull request from a fork branch named main also runs CI "on main".
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
+    name: Resolve the commit
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      latest: ${{ steps.commit.outputs.latest }}
+      prefix: ${{ steps.commit.outputs.prefix }}
+    steps:
+      - name: Checkout main with history
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and check the commit
+        id: commit
+        env:
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_REF: ${{ inputs.ref }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          ref=${RUN_SHA:-${INPUT_REF:-origin/main}}
+          if ! sha=$(git rev-parse --verify --quiet --end-of-options "$ref^{commit}"); then
+            echo "::error::'$ref' is not a commit or tag in this repository"
+            exit 1
+          fi
+          # Only released code reaches production, also for rollbacks.
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::$sha is not on main"
+            exit 1
+          fi
+          latest=false
+          if [ "$sha" = "$(git rev-parse origin/main)" ]; then latest=true; fi
+          {
+            echo "sha=$sha"
+            echo "latest=$latest"
+            echo "prefix=ghcr.io/${OWNER,,}/voxbento"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deploying $sha (latest main: $latest)"
+
+  images:
+    needs: resolve
+    name: Image ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - service: portal
+            context: .
+          - service: floor-bot
+            context: ./floor-bot
+          - service: program-relay
+            context: ./program-relay
+    env:
+      IMAGE: ${{ needs.resolve.outputs.prefix }}-${{ matrix.service }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      LATEST: ${{ needs.resolve.outputs.latest }}
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Tags are per commit and never rebuilt, so a rollback deploys the exact image that ran before.
+      - name: Check for an existing image
+        id: existing
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$SHA" > /dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE:$SHA already exists"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout the commit
+        if: steps.existing.outputs.found == 'false'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Choose tags
+        id: tags
+        run: |
+          tags="$IMAGE:$SHA"
+          if [ "$LATEST" = true ]; then tags="$tags,$IMAGE:main"; fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        if: steps.existing.outputs.found == 'false'
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          # deploy.sh refuses an image whose revision label is not the commit it deploys.
+          labels: |
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,scope=${{ matrix.service }},mode=max,ignore-error=true
+
+      - name: Move the main tag
+        if: steps.existing.outputs.found == 'true' && env.LATEST == 'true'
+        run: docker buildx imagetools create --tag "$IMAGE:main" "$IMAGE:$SHA"
+
   deploy:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    needs: [resolve, images]
     name: SSH deploy → voxbento.com
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+      packages: read
 
     steps:
-      - name: Checkout (for reference — actual code pull happens on server)
+      # The deploy scripts come from this workflow's commit, so a rollback to an
+      # older release still runs the current deploy logic.
+      - name: Checkout deploy scripts
         uses: actions/checkout@v7.0.1
-
-      # ── SSH into the production server and pull latest code ──────────────
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v1.2.5
         with:
-          host: ${{ secrets.PROD_HOST }}
-          username: ${{ secrets.PROD_USER }}
-          key: ${{ secrets.PROD_SSH_KEY }}
-          port: 22
-          # Timeout: 5 minutes (alembic migrations + docker restart can take ~60s)
-          command_timeout: 5m
-          script: |
-            set -e
+          persist-credentials: false
 
-            echo "=== Deploying to production: $(date) ==="
-            cd "${VOXBENTO_DIR:-$HOME/voxbento}"
-
-            # Validate in a separate checkout: the current portal may still bind
-            # the live source directory until this deployment replaces it.
-            deployment_dir="$PWD"
-            test -z "$(git status --porcelain --untracked-files=no)"
-            git fetch origin main
-            candidate_commit=$(git rev-parse origin/main)
-            candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/voxbento-deploy.XXXXXX")
-            git worktree add --detach "$candidate_dir" "$candidate_commit"
-            trap 'git -C "$deployment_dir" worktree remove --force "$candidate_dir"' EXIT
-            cd "$candidate_dir"
-            umask 077
-            cp "$deployment_dir/.env" .env
-
-            # Keep image tags, networks and persistent volumes under the existing
-            # project name even when Compose runs in a temporary checkout.
-            compose() { docker compose --project-name voxbento "$@"; }
-            echo "--- building deployment images ---"
-            compose build
-
-            echo "--- validating production configuration ---"
-            compose run --rm --no-deps portal \
-              uv run python -c \
-              "from portal.config import settings; settings.validate_production_secrets()"
-
-            if [ -f Caddyfile ]; then
-              sudo caddy validate --config Caddyfile --adapter caddyfile
-            fi
-
-            # YouTube relay mode lives in docker-compose.relay.yml, selected by COMPOSE_FILE
-            # in .env. Never let a deploy without it remove a running relay (--remove-orphans).
-            relay_running=$(docker ps -q --filter label=com.docker.compose.project=voxbento \
-              --filter label=com.docker.compose.service=program-relay)
-            if [ -n "$relay_running" ] && ! compose config --services | grep -qx program-relay; then
-              echo "ERROR: program-relay is running but this deploy would remove it."
-              echo "Add COMPOSE_FILE=docker-compose.yml:docker-compose.relay.yml to .env"
-              echo "(or run scripts/setup-youtube-relay.sh), then re-run the deploy."
+      - name: Configure SSH
+        env:
+          PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+          PROD_SSH_KNOWN_HOSTS: ${{ secrets.PROD_SSH_KNOWN_HOSTS }}
+          PROD_HOST: ${{ secrets.PROD_HOST }}
+          PROD_USER: ${{ secrets.PROD_USER }}
+        run: |
+          for name in PROD_SSH_KEY PROD_SSH_KNOWN_HOSTS PROD_HOST PROD_USER; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Set the $name secret in the production environment"
               exit 1
             fi
-            # RTMPS-only ingest lives in docker-compose.rtmps.yml (the relay file also opens it).
-            # Never let a deploy without either file close a listening RTMPS port.
-            # `compose` is the project-scoped `docker compose` wrapper defined above.
-            rtmps_open=$(docker ps -q --filter label=com.docker.compose.project=voxbento \
-              --filter label=com.docker.compose.service=mediamtx --filter publish=1936)
-            if [ -n "$rtmps_open" ] && ! compose config | grep -q MTX_RTMPSADDRESS; then
-              echo "ERROR: MediaMTX accepts RTMPS on 1936 but this deploy would close it."
-              echo "Add docker-compose.rtmps.yml (or docker-compose.relay.yml) to COMPOSE_FILE in .env"
-              echo "(or run scripts/setup-youtube-relay.sh --ingest-only), then re-run the deploy."
-              exit 1
-            fi
+          done
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$PROD_SSH_KEY" > ~/.ssh/deploy_key; printf '%s\n' "$PROD_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts)
+          cat > ~/.ssh/config <<EOF
+          Host production
+            HostName $PROD_HOST
+            User $PROD_USER
+            Port 22
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+            ServerAliveCountMax 6
+          EOF
 
-            # Only advance the live checkout after all preflight checks pass.
-            cd "$deployment_dir"
-            git checkout main
-            git merge --ff-only "$candidate_commit"
-            if [ -f Caddyfile ]; then
-              # Rename on the same filesystem: Caddy must never read a partial copy.
-              sudo install -m 644 Caddyfile /etc/caddy/Caddyfile.next
-              sudo mv -f /etc/caddy/Caddyfile.next /etc/caddy/Caddyfile
-              sudo systemctl reload caddy
-              echo "Caddy config updated and reloaded"
-            fi
-
-            # ── Apply changes from docker-compose.yml ──────────────────────
-            # Images were built and validated above. 'up' recreates changed services,
-            # including the portal, so a second explicit restart is unnecessary.
-            echo "--- docker compose up -d ---"
-            compose up -d --no-build --remove-orphans
-
-            # ── Wait for portal health ──────────────────────────────────────
-            echo "--- waiting for portal health ---"
-            for i in $(seq 1 30); do
-              status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/healthz 2>/dev/null || echo "000")
-              echo "  attempt $i/30: HTTP $status"
-              if [ "$status" = "200" ]; then
-                echo "Portal is healthy!"
-                break
-              fi
-              if [ "$i" = "30" ]; then
-                echo "ERROR: Portal did not become healthy within 90s"
-                compose logs portal --tail=50
-                exit 1
-              fi
-              sleep 3
-            done
-
-            # Keep the previous images available until the replacement stack is
-            # healthy. This preserves rollback options during a failed rollout.
-            echo "--- cleaning up unused images ---"
-            docker image prune -f --filter label=com.docker.compose.project=voxbento
-
-            # The rootless Jitsi layout uses new volumes. Remove the five
-            # pre-rootless generated-config volumes once no container uses them.
-            echo "--- cleaning up legacy Jitsi volumes ---"
-            for legacy_jitsi_volume in \
-              voxbento_jitsi-web-config \
-              voxbento_jitsi-prosody-config \
-              voxbento_jitsi-prosody-plugins \
-              voxbento_jitsi-jicofo-config \
-              voxbento_jitsi-jvb-config; do
-              if docker volume inspect "$legacy_jitsi_volume" >/dev/null 2>&1; then
-                if docker volume rm "$legacy_jitsi_volume"; then
-                  echo "Removed $legacy_jitsi_volume"
-                else
-                  echo "WARNING: Could not remove $legacy_jitsi_volume; it may still be in use"
-                fi
-              fi
-            done
-
-            echo "=== Deploy complete: $(date) ==="
-            compose ps
+      - name: Deploy
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          PREFIX: ${{ needs.resolve.outputs.prefix }}
+          FORCE: ${{ inputs.force == true }}
+          GHCR_USER: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VOXBENTO_DIR: ${{ vars.VOXBENTO_DIR }}
+        run: |
+          run_dir="voxbento-deploy/runs/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          (umask 077; printf '%s' "$GHCR_TOKEN" > "$RUNNER_TEMP/ghcr-token")
+          # Remote commands are built on the runner on purpose: every value is a SHA, a checked name or %q-quoted.
+          # shellcheck disable=SC2029
+          tar -cf - -C scripts deploy.sh deploy_db.py -C "$RUNNER_TEMP" ghcr-token |
+            ssh production "mkdir -p '$run_dir' && chmod 700 '$run_dir' && tar -xf - -C '$run_dir'"
+          rm -f "$RUNNER_TEMP/ghcr-token"
+          vars=$(printf 'VOXBENTO_IMAGE_PREFIX=%q DEPLOY_FORCE=%q GHCR_USER=%q GHCR_TOKEN_FILE=ghcr-token' \
+            "$PREFIX" "$FORCE" "$GHCR_USER")
+          if [ -n "$VOXBENTO_DIR" ]; then vars="$vars $(printf 'VOXBENTO_DIR=%q' "$VOXBENTO_DIR")"; fi
+          # The deploy runs detached and logs to the run directory, so a dropped SSH
+          # connection cannot stop it half way. This step streams the log and its exit code.
+          # shellcheck disable=SC2029
+          ssh production "cd '$run_dir' && $vars nohup setsid bash deploy.sh $SHA > deploy.log 2>&1 < /dev/null &
+            pid=\$!; tail -n +1 -f --pid=\$pid deploy.log; wait \$pid"

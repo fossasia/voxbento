@@ -91,6 +91,15 @@ These variables configure how Voxbento talks to MediaMTX and other local Docker 
 | `MEETING_AGENT_NO_AUDIO_SECS` | `45` | Seconds a joined agent may go without delivering audio to MediaMTX before it is restarted. |
 | `JITSI_INTERNAL_BASE` | `https://jitsi-web:8443` in Compose | Internal HTTPS URL used by the floor bot. Jitsi `stable-11146` and newer listen on the unprivileged container port `8443`. |
 
+## Deployment Variables
+
+`scripts/deploy.sh` writes these to `.env` on the production server; see [Production deploys](./deployment.mdx#production-deploys). Leave them unset elsewhere.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `VOXBENTO_IMAGE_PREFIX` | `ghcr.io/fossasia/voxbento` | Image name prefix for the `portal`, `floor-bot` and `program-relay` services (`<prefix>-portal`). |
+| `VOXBENTO_TAG` | `local` | Image tag: the deployed commit SHA in production. `local` is built from the checkout by `docker compose up --build` and never pulled. |
+
 ## Program Stream Ingest & Relay Variables
 
 These variables control external encoder ingest and YouTube RTMPS forwarding.

@@ -48,6 +48,9 @@ services:
     build:
       context: ./program-relay
       dockerfile: Dockerfile
+    # Same image rules as the portal in docker-compose.yml.
+    image: "${VOXBENTO_IMAGE_PREFIX:-ghcr.io/fossasia/voxbento}-program-relay:${VOXBENTO_TAG:-local}"
+    pull_policy: never
     environment:
       RELAY_CONTROL_SECRET: "${PROGRAM_RELAY_CONTROL_SECRET:?set PROGRAM_RELAY_CONTROL_SECRET}"
       RELAY_SOURCE_BASE: "rtsp://mediamtx:8554"

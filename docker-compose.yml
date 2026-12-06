@@ -5,6 +5,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    # Production runs the image CI built for the deployed commit: scripts/deploy.sh pulls it
+    # and writes VOXBENTO_IMAGE_PREFIX and VOXBENTO_TAG to .env. Elsewhere the tag is "local",
+    # built from this checkout; Compose never pulls these images by itself.
+    image: "${VOXBENTO_IMAGE_PREFIX:-ghcr.io/fossasia/voxbento}-portal:${VOXBENTO_TAG:-local}"
+    pull_policy: never
     env_file:
       - path: .env
         required: false
@@ -70,6 +75,8 @@ services:
     build:
       context: ./floor-bot
       dockerfile: Dockerfile
+    image: "${VOXBENTO_IMAGE_PREFIX:-ghcr.io/fossasia/voxbento}-floor-bot:${VOXBENTO_TAG:-local}"
+    pull_policy: never
     environment:
       # Pass the docker-internal RTSP base
       MEDIAMTX_RTSP_BASE: "rtsp://mediamtx:8554"
