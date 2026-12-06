@@ -226,17 +226,18 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
                 if sub.consecutive_failures >= 5:
                     sub.is_active = False
 
-                    from portal.models import OAuthClient
-
-                    client_result = await db.execute(
-                        select(OAuthClient)
-                        .where(OAuthClient.developer_account_id == sub.developer_account_id)
-                        .order_by(OAuthClient.id)
-                    )
-                    dev_client = client_result.scalars().first()
+                    audit_client_id = sub.oauth_client_id
+                    if audit_client_id is None:
+                        client_result = await db.execute(
+                            select(OAuthClient.id)
+                            .where(OAuthClient.developer_account_id == sub.developer_account_id)
+                            .order_by(OAuthClient.id)
+                        )
+                        audit_client_id = client_result.scalars().first()
 
                     audit = OAuthAuditLog(
-                        client_id=dev_client.id if dev_client else None,
+                        client_id=audit_client_id,
+                        event_id=sub.event_id,
                         action="webhook.circuit_breaker_tripped",
                         request_path=f"/dispatch/{sub.id}",
                         status_code=500,

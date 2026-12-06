@@ -468,9 +468,12 @@ async def test_process_delivery_circuit_breaker(db):
 @pytest.mark.anyio
 async def test_process_delivery_circuit_breaker_with_multiple_clients(db):
     sub = await _seed_scoped_sub(db, slug="cb-multi", consecutive_failures=4)
-    client1 = OAuthClient(developer_account_id=sub.developer_account_id, client_id="client_1", name="C1")
-    client2 = OAuthClient(developer_account_id=sub.developer_account_id, client_id="client_2", name="C2")
-    db.add_all([client1, client2])
+    # Create a newer client for the same developer and assign it to the subscription,
+    # ensuring the audit identifies the subscription's client rather than the lowest-ID client.
+    client2 = OAuthClient(developer_account_id=sub.developer_account_id, client_id="client_2", name="C2", status="active")
+    db.add(client2)
+    await db.flush()
+    sub.oauth_client_id = client2.id
     await db.flush()
 
     delivery = WebhookDelivery(
@@ -492,7 +495,8 @@ async def test_process_delivery_circuit_breaker_with_multiple_clients(db):
     audits = audit_result.scalars().all()
     assert len(audits) == 1
     assert audits[0].action == "webhook.circuit_breaker_tripped"
-    assert audits[0].client_id == sub.oauth_client_id  # Verifies order_by(OAuthClient.id) selects the oldest client
+    assert audits[0].client_id == client2.id
+    assert audits[0].event_id == sub.event_id
 
 
 @pytest.mark.anyio
@@ -758,6 +762,8 @@ async def test_create_webhook_quota_limit(db, monkeypatch):
     # Add an active duplicate of https://example.com/wh/1:
     dup_sub = WebhookSubscription(
         developer_account_id=client.developer_account_id,
+        oauth_client_id=client.id,
+        event_id=event.id,
         target_url="https://example.com/wh/1",
         event_types=["session.status_changed"],
         secret_key="whsec_duplicate",
@@ -789,6 +795,10 @@ async def test_create_webhook_quota_limit(db, monkeypatch):
     )
     assert res_reactivated.target_url == "https://example.com/wh/1"
     assert res_reactivated.is_active is True
+    pruned_dup = (
+        await db.execute(select(WebhookSubscription).where(WebhookSubscription.secret_key == "whsec_duplicate"))
+    ).scalar_one_or_none()
+    assert pruned_dup is None
 
 
 @pytest.mark.anyio
