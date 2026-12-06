@@ -7,11 +7,11 @@
     <title>VoxBento — Real-Time AI Interpretation for Global Events</title>
     <link rel="icon" type="image/x-icon" href="{{ url_for('static', path='img/favicon.ico') }}" />
 
-    <!-- Tailwind CSS CDN -->
-    <link rel="stylesheet" href="{{ url_for('static', path='css/home-utilities.css') }}">
+    <!-- Shared design tokens must load before page utilities -->
+    <link rel="stylesheet" href="{{ url_for('static', path='css/tokens.css') }}?v={{ js_version }}" />
+    <link rel="stylesheet" href="{{ url_for('static', path='css/home-utilities.css') }}?v={{ js_version }}" />
 
     <!-- Custom CSS for animations and overrides -->
-    <link rel="stylesheet" href="{{ url_for('static', path='css/tokens.css') }}?v={{ js_version }}" />
     <link rel="stylesheet" href="{{ url_for('static', path='css/fonts.css') }}?v={{ js_version }}" />
     <link rel="stylesheet" href="{{ url_for('static', path='css/landing.css') }}?v={{ js_version }}" />
     <link rel="stylesheet" href="{{ url_for('static', path='css/home.css') }}?v={{ js_version }}" />
@@ -225,7 +225,7 @@
                 <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8">
                     <!-- Card 1: Human Interpretation -->
                     <div class="h-80 lg:h-96 w-full"
-                        onclick="if(window.innerWidth < 1024) this.querySelector('.solution-card').classList.toggle('rotate-active')">
+                        data-solution-card-toggle>
                         <div class="solution-card group">
                             <div class="solution-card-content">
                                 <!-- Back side -->
@@ -262,7 +262,7 @@
 
                     <!-- Card 2: AI Speech Translation -->
                     <div class="h-80 lg:h-96 w-full"
-                        onclick="if(window.innerWidth < 1024) this.querySelector('.solution-card').classList.toggle('rotate-active')">
+                        data-solution-card-toggle>
                         <div class="solution-card group">
                             <div class="solution-card-content">
                                 <!-- Back side -->
@@ -299,7 +299,7 @@
 
                     <!-- Card 3: Live Captions & Subtitles -->
                     <div class="h-80 lg:h-96 w-full"
-                        onclick="if(window.innerWidth < 1024) this.querySelector('.solution-card').classList.toggle('rotate-active')">
+                        data-solution-card-toggle>
                         <div class="solution-card group">
                             <div class="solution-card-content">
                                 <!-- Back side -->
@@ -336,7 +336,7 @@
 
                     <!-- Card 4: Media Routing -->
                     <div class="h-80 lg:h-96 w-full"
-                        onclick="if(window.innerWidth < 1024) this.querySelector('.solution-card').classList.toggle('rotate-active')">
+                        data-solution-card-toggle>
                         <div class="solution-card group">
                             <div class="solution-card-content">
                                 <!-- Back side -->

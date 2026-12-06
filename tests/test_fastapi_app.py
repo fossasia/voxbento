@@ -247,7 +247,12 @@ def test_home_renders_home_page():
     assert res.status_code == 200, res.text
     assert b"VoxBento" in res.content
     assert b"cdn.tailwindcss.com" not in res.content
+    assert b"css/home-utilities.css" in res.content
     assert b"css/home.css" in res.content
+
+    utilities = client.get("/static/css/home-utilities.css")
+    assert utilities.status_code == 200, utilities.text
+    assert b".bg-brand-500" in utilities.content
 
 def test_interpreter_booth_requires_auth():
     """Unauthenticated /interpreter/ requests redirect to login."""

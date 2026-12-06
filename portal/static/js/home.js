@@ -139,4 +139,11 @@ document.addEventListener("DOMContentLoaded", () => {
     closeMobileMenu();
   });
 
+  document.querySelectorAll("[data-solution-card-toggle]").forEach((trigger) => {
+    trigger.addEventListener("click", () => {
+      if (window.innerWidth < 1024) {
+        trigger.querySelector(".solution-card")?.classList.toggle("rotate-active");
+      }
+    });
+  });
 });
