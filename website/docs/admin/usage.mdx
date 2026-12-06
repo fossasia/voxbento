@@ -31,12 +31,13 @@ language; time is in minutes.
 - **AI voice** is the length of the speech made, per provider and voice.
 - **Listening** is how long listeners were connected to a channel: the audio stream of an interpreter or
   the floor, or an AI translation channel (translated captions, and AI voice where the room has it). Every
-  15 seconds Voxbento asks the audio server (MediaMTX) for its open listener connections, and checks its
-  own list of AI channel connections. It polls instead of counting heartbeats from the players because the
-  audio server already holds every connection, so no player has to report anything. Because of the 15 second
-  gap, each connection can be up to 15 seconds short, and a closed tab can keep
+  15 seconds Voxbento asks the audio server (MediaMTX) for its open audio connections, and checks its own
+  list of AI channel connections. It polls instead of counting heartbeats from the players because those
+  two lists already have every open connection, so no player has to report anything. Because of the 15
+  second gap, each connection can be up to 15 seconds short, and a closed tab can keep
   counting for about half a minute until the audio server notices it is gone. Interpreters hearing the floor or a colleague, and Mission Control listening in, are not counted. Their players mark their audio as staff listening; the mark is not secret, so a listener who copies it leaves out their own time.
-- **Listener connections** counts each time a listener connected. Someone who reconnects is counted again.
+- **Listener connections** counts each time a listener connected. Someone who reconnects is counted again. A
+  connection that opens and closes between two checks is not seen, so it is not counted.
 
 Voxbento saves usage about once a minute, and the page also shows what has not been saved yet. If the
 server stops suddenly, at most the last minute is lost. If the database could not be reached for a while
