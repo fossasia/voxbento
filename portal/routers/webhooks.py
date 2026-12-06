@@ -193,12 +193,25 @@ async def create_webhook(
 
     client, event = await _require_active_webhook_context(db, token)
 
-    # Serialize webhook operations per developer account
+    # Serialize webhook operations per developer account and re-verify approval/event state under lock
     is_sqlite = db.get_bind().dialect.name == "sqlite"
-    dev_stmt = select(DeveloperAccount).where(DeveloperAccount.id == client.developer_account_id)
+    dev_stmt = (
+        select(DeveloperAccount)
+        .where(DeveloperAccount.id == client.developer_account_id)
+        .execution_options(populate_existing=True)
+    )
     if not is_sqlite:
         dev_stmt = dev_stmt.with_for_update()
-    await db.execute(dev_stmt)
+    locked_dev = (await db.execute(dev_stmt)).scalars().first()
+    if not locked_dev or locked_dev.status != "approved":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Developer account is not approved")
+
+    event_stmt = select(Event).where(Event.id == event.id).execution_options(populate_existing=True)
+    if not is_sqlite:
+        event_stmt = event_stmt.with_for_update()
+    locked_event = (await db.execute(event_stmt)).scalars().first()
+    if not locked_event or locked_event.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
 
     # Reconcile pre-existing subscriptions so stale unsupported/unscoped rows do not consume quota
     await reconcile_subscriptions(db, client.developer_account_id, event_id=event.id)
@@ -233,8 +246,8 @@ async def create_webhook(
                 )
             )
             active_subs = count_result.scalars().all()
-            # Account for active duplicates of this target_url that will be pruned
-            active_duplicates_count = sum(1 for s in active_subs if s.target_url == data.target_url)
+            # Account for active duplicates in existing_subs[1:] that pruning will delete
+            active_duplicates_count = sum(1 for s in existing_subs[1:] if s.is_active)
             projected_active_count = len(active_subs) - active_duplicates_count + 1
             if projected_active_count > max_subs:
                 raise HTTPException(

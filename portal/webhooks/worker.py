@@ -76,7 +76,7 @@ async def _subscription_eligible(db, subscription_id: int) -> tuple[WebhookSubsc
         return None, "Developer account is not approved."
     if user is None or not user.is_active:
         return None, "Developer account owner is inactive."
-    if sub.oauth_client_id is not None and (oauth_client is None or oauth_client.status != "active"):
+    if oauth_client is None or oauth_client.status != "active":
         return None, "OAuth client is missing or inactive."
     return sub, None
 

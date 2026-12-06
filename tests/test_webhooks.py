@@ -217,7 +217,7 @@ async def _seed_scoped_sub(
     consecutive_failures: int = 0,
     is_active: bool = True,
 ) -> WebhookSubscription:
-    """Create a valid User, approved DeveloperAccount, Event, and event-scoped WebhookSubscription."""
+    """Create a valid User, approved DeveloperAccount, active OAuthClient, Event, and scoped WebhookSubscription."""
     user = User(email=f"{slug}@example.com", display_name=f"Dev {slug}", is_active=True)
     db.add(user)
     await db.flush()
@@ -225,8 +225,12 @@ async def _seed_scoped_sub(
     event = Event(slug=slug, display_name=slug.title())
     db.add_all([dev, event])
     await db.flush()
+    client = OAuthClient(developer_account_id=dev.id, client_id=f"client-{slug}", name=f"Client {slug}", status="active")
+    db.add(client)
+    await db.flush()
     sub = WebhookSubscription(
         developer_account_id=dev.id,
+        oauth_client_id=client.id,
         event_id=event.id,
         target_url=target_url,
         event_types=event_types or ["session.status_changed"],
@@ -458,7 +462,7 @@ async def test_process_delivery_circuit_breaker(db):
     audits = audit_result.scalars().all()
     assert len(audits) == 1
     assert audits[0].action == "webhook.circuit_breaker_tripped"
-    assert audits[0].client_id is None  # Zero-client case coverage
+    assert audits[0].client_id == sub.oauth_client_id
 
 
 @pytest.mark.anyio
@@ -488,7 +492,7 @@ async def test_process_delivery_circuit_breaker_with_multiple_clients(db):
     audits = audit_result.scalars().all()
     assert len(audits) == 1
     assert audits[0].action == "webhook.circuit_breaker_tripped"
-    assert audits[0].client_id == client1.id  # Verifies order_by(OAuthClient.id) selects the oldest client
+    assert audits[0].client_id == sub.oauth_client_id  # Verifies order_by(OAuthClient.id) selects the oldest client
 
 
 @pytest.mark.anyio
@@ -993,15 +997,10 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
     sub1 = await _seed_scoped_sub(
         db, slug="test-event", target_url="https://example.com/webhook1", event_types=[SESSION_STATUS_CHANGED]
     )
-    client = OAuthClient(
-        developer_account_id=sub1.developer_account_id, client_id="enqueue-client", name="Enqueue", status="active"
-    )
-    db.add(client)
-    await db.flush()
-    sub1.oauth_client_id = client.id
     # Sub 2: Active, subscribed to BOOTH_INTERPRETER_JOINED for same event
     sub2 = WebhookSubscription(
         developer_account_id=sub1.developer_account_id,
+        oauth_client_id=sub1.oauth_client_id,
         event_id=sub1.event_id,
         target_url="https://example.com/webhook2",
         event_types=[BOOTH_INTERPRETER_JOINED],
@@ -1011,6 +1010,7 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
     # Sub 3: Inactive, subscribed to SESSION_STATUS_CHANGED for same event
     sub3 = WebhookSubscription(
         developer_account_id=sub1.developer_account_id,
+        oauth_client_id=sub1.oauth_client_id,
         event_id=sub1.event_id,
         target_url="https://example.com/webhook3",
         event_types=[SESSION_STATUS_CHANGED],
@@ -1485,7 +1485,10 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
     client_inactive_owner = OAuthClient(
         developer_account_id=dev_inactive_owner.id, client_id="client_inactive_owner", name="Inactive", status="active"
     )
-    db.add_all([client_approved, client_rejected, client_inactive_owner])
+    client_suspended = OAuthClient(
+        developer_account_id=dev_approved.id, client_id="client_suspended", name="Suspended", status="suspended"
+    )
+    db.add_all([client_approved, client_rejected, client_inactive_owner, client_suspended])
     await db.flush()
 
     # 1. Unscoped subscription on an otherwise eligible account/user/client
@@ -1538,6 +1541,16 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
         secret_key="s4",
         is_active=True,
     )
+    # 5b. Suspended OAuth client on an otherwise eligible account/user/event
+    sub_suspended_client = WebhookSubscription(
+        developer_account_id=dev_approved.id,
+        oauth_client_id=client_suspended.id,
+        event_id=event_live.id,
+        target_url="https://example.com/suspended-client",
+        event_types=[SESSION_STATUS_CHANGED],
+        secret_key="s4b",
+        is_active=True,
+    )
     # 6. Eligible control: active user, approved developer, active OAuth client, live, scoped subscription
     sub_eligible = WebhookSubscription(
         developer_account_id=dev_approved.id,
@@ -1549,7 +1562,15 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
         is_active=True,
     )
     db.add_all(
-        [sub_unscoped, sub_clientless, sub_rejected_dev, sub_deleted_event, sub_inactive_owner, sub_eligible]
+        [
+            sub_unscoped,
+            sub_clientless,
+            sub_rejected_dev,
+            sub_deleted_event,
+            sub_inactive_owner,
+            sub_suspended_client,
+            sub_eligible,
+        ]
     )
     await db.flush()
 
@@ -1575,7 +1596,14 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
             payload={"is_active": True},
             status="delivering",
         )
-        for sub in (sub_unscoped, sub_clientless, sub_rejected_dev, sub_deleted_event, sub_inactive_owner)
+        for sub in (
+            sub_unscoped,
+            sub_clientless,
+            sub_rejected_dev,
+            sub_deleted_event,
+            sub_inactive_owner,
+            sub_suspended_client,
+        )
     ]
     db.add_all(prequeued_ineligible)
     await db.flush()
@@ -1587,10 +1615,8 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
 
     for delivery in prequeued_ineligible:
         await process_delivery(mock_client, db, delivery)
-        if delivery.subscription_id != sub_clientless.id:
-            assert delivery.status == "dead"
-    mock_client.post.assert_called_once()
-    mock_client.post.reset_mock()
+        assert delivery.status == "dead"
+    mock_client.post.assert_not_called()
 
     # Eligible control dispatches normally
     await process_delivery(mock_client, db, enqueued[0])
