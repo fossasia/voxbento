@@ -422,6 +422,13 @@ def test_open_rtmps_port_blocks_a_deploy_that_would_close_it(server: Server) -> 
     assert result.returncode == 0, output(result)
 
 
+def test_guards_read_all_of_a_large_compose_config(server: Server) -> None:
+    # The match comes first; a grep that stopped there would break the pipe under pipefail.
+    config = "MTX_RTMPSADDRESS: :1936\n" + "x" * 200_000
+    result = server.deploy(RTMPS_OPEN="mtx-id", CONFIG=config)
+    assert result.returncode == 0, output(result)
+
+
 def test_failed_backup_stops_before_the_switch(server: Server) -> None:
     result = server.deploy(FAIL_STAGE="backup")
     assert result.returncode == 1

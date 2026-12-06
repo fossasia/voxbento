@@ -213,7 +213,8 @@ fi
 # in .env. Never let a deploy without it remove a running relay (--remove-orphans).
 relay_running=$(docker ps -q --filter label=com.docker.compose.project=voxbento \
   --filter label=com.docker.compose.service=program-relay)
-if [ -n "$relay_running" ] && ! compose config --services | grep -qx program-relay; then
+# grep without -q reads all input: an early exit would fail the pipe under pipefail.
+if [ -n "$relay_running" ] && ! compose config --services | grep -x program-relay >/dev/null; then
   echo "ERROR: program-relay is running but this deploy would remove it."
   echo "Add COMPOSE_FILE=docker-compose.yml:docker-compose.relay.yml to .env"
   echo "(or run scripts/setup-youtube-relay.sh), then re-run the deploy."
@@ -223,7 +224,7 @@ fi
 # Never let a deploy without either file close a listening RTMPS port.
 rtmps_open=$(docker ps -q --filter label=com.docker.compose.project=voxbento \
   --filter label=com.docker.compose.service=mediamtx --filter publish=1936)
-if [ -n "$rtmps_open" ] && ! compose config | grep -q MTX_RTMPSADDRESS; then
+if [ -n "$rtmps_open" ] && ! compose config | grep MTX_RTMPSADDRESS >/dev/null; then
   echo "ERROR: MediaMTX accepts RTMPS on 1936 but this deploy would close it."
   echo "Add docker-compose.rtmps.yml (or docker-compose.relay.yml) to COMPOSE_FILE in .env"
   echo "(or run scripts/setup-youtube-relay.sh --ingest-only), then re-run the deploy."
