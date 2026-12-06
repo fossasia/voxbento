@@ -174,7 +174,9 @@ The server never builds. It pulls the images and runs `scripts/deploy.sh`:
 6. If any of step 5 fails, it rolls back: the previous commit, `.env` values,
    Caddyfile and images come back. If the failed release already migrated the
    database, the portal is stopped and the backup from step 4 is restored first, so
-   anything written in that window is lost. The run fails either way.
+   anything written in that window is lost. If no portal was running before the
+   deploy (a fresh server or a stopped stack), there is nothing to go back to and
+   the new release stays in place. The run fails either way.
 7. After a healthy deploy, it keeps the images of the last three releases, the last
    ten pre-deploy backups and the last twenty run logs, and removes older ones.
 
