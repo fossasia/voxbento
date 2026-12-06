@@ -29,7 +29,7 @@ import sqlalchemy as sa
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
 
-from portal.booth_identity import make_mediamtx_path, validate_event_slug, validate_language_code
+from portal.booth_identity import EVENT_SLUG_MAX_LENGTH, make_mediamtx_path, validate_event_slug, validate_language_code
 from portal.roles import assignment_error
 
 TOKEN_LENGTH = 64  # hex characters → 32 bytes of entropy
@@ -65,7 +65,7 @@ class Event(Base):
     __tablename__ = "events"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    slug: Mapped[str] = mapped_column(String(EVENT_SLUG_MAX_LENGTH), unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(200))
     transcription_api_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     encrypted_openai_api_key: Mapped[str | None] = mapped_column("openai_api_key", Text, nullable=True, default=None)

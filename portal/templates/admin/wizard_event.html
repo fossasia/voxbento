@@ -22,7 +22,7 @@
         <span class="hint">This is what interpreters and listeners will see.</span>
       </div>
 
-      <details class="create-panel" {% if slug %}open{% endif %}>
+      <details class="create-panel" {% if slug or slug_error %}open{% endif %}>
         <summary>Advanced — customise the URL slug</summary>
         <div class="create-body">
           <div class="field field--flush">
