@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, sta
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -162,6 +162,7 @@ from portal.room_setup import (
     server_unavailable_reason,
     summarize,
     voice_languages_for,
+    youtube_route,
 )
 from portal.room_setup import ALL_LANGUAGES as ROOM_ALL_LANGUAGES
 from portal.room_setup import COMMON_LANGUAGES as ROOM_COMMON_LANGUAGES
@@ -180,6 +181,7 @@ from portal.team import parse_place as parse_team_place
 from portal.team import remove_assignment as remove_team_assignment
 from portal.team import revoke_invite_link as revoke_team_invite_link
 from portal.transcription import ALLOWED_MODELS, ProviderConfig, ProviderEnum, get_api_key
+from portal.transcription.constants import RETIRED_OPENAI_REALTIME_MODELS
 from portal.transcription.worker import (
     State,
     WorkerCapacityError,
@@ -188,7 +190,12 @@ from portal.transcription.worker import (
     stop_transcription_worker,
     wait_for_worker_start,
 )
-from portal.translations.constants import RETIRED_TRANSLATION_MODELS, TRANSLATION_MODELS, TranslationProviderEnum
+from portal.translations.constants import (
+    LIBRETRANSLATE_MODEL_ID,
+    RETIRED_TRANSLATION_MODELS,
+    TRANSLATION_MODELS,
+    TranslationProviderEnum,
+)
 from portal.translations.model_languages import language_support_error
 from portal.translations.vocabulary import (
     VocabularyOverlapIndex,
@@ -204,7 +211,7 @@ from portal.user_admin import AccessChange, UserAdminError, delete_user_account,
 from portal.user_menu import resolve_user_menu, user_menu_context
 from portal.utils import _check_mediamtx, _make_jitsi_url, get_client_ip, safe_redirect, verify_same_origin
 from portal.websockets.manager import broadcast_transcription, manager, notify_glossary_changed
-from portal.websockets.revocation import revoke_booths_for_deleted_entity, revoke_membership_push
+from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
 from portal.workspace_routing import management_template_context, management_url
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
@@ -1279,6 +1286,7 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
         result = await apply_plan(session, event, room, plan, catalog, live_booth_codes=live)
     # The session has committed: drop the old voice settings so AI text languages stop speaking now.
     invalidate_tts_config(room_id)
+    await end_deleted_booths((event.slug, room_id, code) for code in result.removed_booths)
     query = {"updated": "1"}
     if result.kept_live_booths:
         query["kept_live"] = ",".join(result.kept_live_booths)
@@ -1532,6 +1540,7 @@ async def admin_delete_event(request: Request, event_id: int):
     """Delete an event by ID, returning 404 if missing or redirecting with an error alert on database failure."""
     try:
         async with get_session() as session:
+            deleted_booths = await _booth_keys(session, event_id=event_id)
             await revoke_booths_for_deleted_entity(session, level="event", target_id=event_id)
             deleted = await delete_event(session, event_id)
             if not deleted:
@@ -1544,6 +1553,7 @@ async def admin_delete_event(request: Request, event_id: int):
             url=management_url(request, "events/?error=delete_failed"),
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    await end_deleted_booths(deleted_booths)
     return safe_redirect(url=management_url(request, "events/"), status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -1735,6 +1745,7 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             # Services that cannot translate this room's languages are not offered.
             "translation_unfit": catalog.translation_hidden((room.floor_language_code, *snapshot.plan.ai_languages)),
             "audio_choice": room_audio_choice(room),
+            "youtube_route": youtube_route(room),
             # Sign in with YouTube (#1087): only once the operator configures a Google client, and only
             # for those its routes admit (event owners and Admins).
             "youtube_connect_enabled": settings.youtube_connect_enabled and admin_flags["is_event_owner"],
@@ -1790,16 +1801,43 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
         if room is None or room.event_id != event_id:
             raise HTTPException(status_code=404, detail="Room not found.")
         booths = await list_booths_for_room(session, room_id)
+        # A removed booth's transcript is kept (#1364); list its language so it can still be read.
+        stored_codes = await session.scalars(
+            select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+        )
+        booth_codes = {b.language_code for b in booths}
+        removed_booth_languages = sorted(
+            ((code, room_language_name(code)) for code in stored_codes if code not in booth_codes and code != "floor"),
+            key=lambda item: item[1],
+        )
     admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
     return templates.TemplateResponse(
         request=request,
         name="admin/room_transcripts.html",
-        context={"event": event, "room": room, "booths": booths, **admin_flags},
+        context={
+            "event": event,
+            "room": room,
+            "booths": booths,
+            "removed_booth_languages": removed_booth_languages,
+            **admin_flags,
+        },
     )
 
 
 class TranslationLanguageError(HTTPException):
     """A translation-language validation error that can be shown on its settings form."""
+
+
+BOOTH_IN_USE_MESSAGE = (
+    "Someone is in this booth, it is on air or its captions are running. "
+    "Change its language code once everyone has left, it is off air and captions are stopped."
+)
+
+
+def _booth_in_use(booth_id: str) -> bool:
+    """Whether anyone is in the booth (or reconnecting to it), it is on air, or its captions are running."""
+    state = booths.get_booth_sync(booth_id)
+    return booth_id in active_workers or (state is not None and (bool(state.participants) or state.broadcast_unlocked))
 
 
 async def _translation_form_response(
@@ -1891,6 +1929,9 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
         model = str(form.get("floor_translation_model", "")).strip()[:100]
         if translation.provider == TranslationProviderEnum.SELF_HOSTED.value:
             model = settings.self_hosted_llm_model_or_default(model) or ""
+        elif translation.provider == TranslationProviderEnum.LIBRETRANSLATE.value:
+            # LibreTranslate has no model allow-list; the registry id is its only valid model.
+            model = LIBRETRANSLATE_MODEL_ID if settings.libretranslate_enabled else ""
         elif translation.provider == TranslationProviderEnum.LOCAL.value:
             model = settings.local_translation_model_or_default(model) or ""
         model = model or translation.model
@@ -1956,6 +1997,11 @@ def _room_translation_choice(form: FormData, form_section: str) -> tuple[bool, s
         if floor_translation_enabled and form_section in ("", "translation") and not settings.self_hosted_llm_enabled:
             raise HTTPException(status_code=400, detail="Self-hosted translation is not configured on this server")
         floor_translation_model = settings.self_hosted_llm_model_or_default(floor_translation_model)
+    elif floor_translation_provider == TranslationProviderEnum.LIBRETRANSLATE.value:
+        # Turning translation off must still work after the server setting is removed.
+        if floor_translation_enabled and form_section in ("", "translation") and not settings.libretranslate_enabled:
+            raise HTTPException(status_code=400, detail="LibreTranslate is not configured on this server")
+        floor_translation_model = LIBRETRANSLATE_MODEL_ID if settings.libretranslate_enabled else None
     elif floor_translation_provider == TranslationProviderEnum.LOCAL.value:
         if (
             floor_translation_enabled
@@ -2256,6 +2302,8 @@ async def get_translation_models():
         models[TranslationProviderEnum.LOCAL.value] = list(settings.local_translation_model_list)
     if settings.self_hosted_llm_enabled:
         models[TranslationProviderEnum.SELF_HOSTED.value] = list(settings.self_hosted_llm_model_list)
+    if settings.libretranslate_enabled:
+        models[TranslationProviderEnum.LIBRETRANSLATE.value] = [LIBRETRANSLATE_MODEL_ID]
     return models
 
 
@@ -2411,8 +2459,10 @@ async def admin_delete_room(request: Request, event_id: int, room_id: int):
         room = await get_room_by_id(session, room_id)
         if room is None or room.event_id != event_id:
             raise HTTPException(status_code=404, detail="Room not found.")
+        deleted_booths = await _booth_keys(session, room_id=room_id)
         await revoke_booths_for_deleted_entity(session, level="room", target_id=room_id)
         await delete_room(session, room_id)
+    await end_deleted_booths(deleted_booths)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/rooms/"), status_code=status.HTTP_303_SEE_OTHER
     )
@@ -2594,7 +2644,12 @@ async def admin_booth_detail(request: Request, event_id: int, room_id: int, boot
         if saved_speech_model == "scribe_v2":
             saved_speech_model = "scribe_v2_realtime"
         for models, saved_provider, saved_model, retired in (
-            (speech_models, db_booth.transcription_provider, saved_speech_model, frozenset()),
+            (
+                speech_models,
+                db_booth.transcription_provider,
+                saved_speech_model,
+                frozenset(RETIRED_OPENAI_REALTIME_MODELS),
+            ),
             (translation_models, db_booth.translation_provider, db_booth.translation_model, RETIRED_TRANSLATION_MODELS),
         ):
             if not saved_provider:  # a new booth has no translation service saved yet
@@ -2606,6 +2661,11 @@ async def admin_booth_detail(request: Request, event_id: int, room_id: int, boot
             # Set after the step above: a self-hosted model the server no longer lists can't be saved, so it isn't offered.
             translation_models[TranslationProviderEnum.SELF_HOSTED.value] = [
                 (model, model) for model in settings.self_hosted_llm_model_list
+            ]
+        if settings.libretranslate_enabled:
+            # LibreTranslate has one engine; the booth form offers its single registry id.
+            translation_models[TranslationProviderEnum.LIBRETRANSLATE.value] = [
+                (LIBRETRANSLATE_MODEL_ID, "LibreTranslate")
             ]
         # Likewise a built-in model the server no longer offers can't be saved.
         translation_models[TranslationProviderEnum.LOCAL.value] = [
@@ -2875,8 +2935,10 @@ async def admin_delete_booth(request: Request, event_id: int, room_id: int, boot
     """Delete an interpretation booth from a room."""
     async with get_session() as session:
         await booth_in_room(session, event_id, room_id, booth_id)
+        deleted_booths = await _booth_keys(session, booth_id=booth_id)
         await revoke_booths_for_deleted_entity(session, level="booth", target_id=booth_id)
         await delete_booth(session, booth_id)
+    await end_deleted_booths(deleted_booths)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/rooms/{room_id}/booths/"),
         status_code=status.HTTP_303_SEE_OTHER,
@@ -2916,6 +2978,14 @@ async def admin_booth_translation_settings(
                     )
                 if not settings.self_hosted_llm_allows(translation_model):
                     raise HTTPException(status_code=400, detail="That model is not allowed for self-hosted translation")
+            if translation_provider == TranslationProviderEnum.LIBRETRANSLATE.value:
+                if translation_enabled and not settings.libretranslate_enabled:
+                    raise HTTPException(status_code=400, detail="LibreTranslate is not configured on this server")
+                if translation_model != LIBRETRANSLATE_MODEL_ID:
+                    if translation_enabled:
+                        raise HTTPException(status_code=400, detail="That model is not valid for LibreTranslate")
+                    # Pin to the canonical id so a later turn-on doesn't trip the model check.
+                    translation_model = LIBRETRANSLATE_MODEL_ID
             if (
                 translation_enabled
                 and translation_provider == TranslationProviderEnum.LOCAL.value
@@ -2960,10 +3030,15 @@ async def admin_booth_translation_settings(
     dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
 )
 async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_id: int):
-    """Update booth identity only when its translation model supports the new language."""
+    """Update booth identity only when its translation model supports the new language.
+
+    The language code is also the booth's live identity (its sockets, stream path and invite
+    sessions), so it can't change while anyone is using the booth.
+    """
     form = await request.form()
     language_name = form.get("language_name", "").strip()
     language_code_raw = form.get("language_code", "").strip()
+    old_booth_key: tuple[str, int, str] | None = None
     try:
         async with get_session() as session:
             booth = await booth_in_room(session, event_id, room_id, booth_id)
@@ -2974,6 +3049,13 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                     language_code = validate_language_code(language_code_raw)
                 except ValueError as e:
                     raise HTTPException(status_code=400, detail=str(e))
+                if language_code != booth.language_code:
+                    event = await get_event_by_id(session, event_id)
+                    if event is None:
+                        raise HTTPException(status_code=404, detail="Event not found.")
+                    old_booth_key = (event.slug, room_id, booth.language_code)
+                    if _booth_in_use(make_booth_id(*old_booth_key)):
+                        raise TranslationLanguageError(status_code=409, detail=BOOTH_IN_USE_MESSAGE)
                 # The booth's language is what its translation model translates from.
                 if language_code != booth.language_code and booth.translation_enabled:
                     _require_translatable(
@@ -2981,10 +3063,23 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         booth.translation_model,
                         (language_code, *_enabled_codes(booth.translation_languages)),
                     )
+                if language_code != booth.language_code:
+                    # The transcript so far stays under the language it was spoken in, no longer
+                    # tied to this booth, so deleting the relabelled booth can't remove it (#1366).
+                    await session.execute(
+                        update(TranscriptSegment)
+                        .where(TranscriptSegment.booth_id == booth.id, TranscriptSegment.language_code != language_code)
+                        .values(booth_id=None)
+                    )
                 booth.language_code = language_code
             await session.flush()
     except TranslationLanguageError as error:
         return await _translation_form_response(request, error, event_id, room_id, booth_id)
+    if old_booth_key is not None:
+        old_booth_id = make_booth_id(*old_booth_key)
+        # Nobody was in it, but its chat is still in memory under the old code.
+        if booths.get_booth_sync(old_booth_id) is not None and not _booth_in_use(old_booth_id):
+            await booths.remove_booth(*old_booth_key)
     return safe_redirect(
         url=_booth_saved_url(request, event_id, room_id, booth_id, "settings"),
         status_code=status.HTTP_303_SEE_OTHER,
@@ -3207,6 +3302,23 @@ async def booth_in_room(session, event_id: int, room_id: int, booth_id: int):
     if booth is None or booth.event_id != event_id or booth.room_id != room_id:
         raise HTTPException(status_code=404, detail="Booth not found.")
     return booth
+
+
+async def _booth_keys(
+    session: AsyncSession, *, booth_id: int | None = None, room_id: int | None = None, event_id: int | None = None
+) -> list[tuple[str, int, str]]:
+    """``(event slug, room id, language code)`` of the booths a delete removes, read before it runs."""
+    query = select(Event.slug, DBBooth.room_id, DBBooth.language_code).join(Event, Event.id == DBBooth.event_id)
+    if booth_id is not None:
+        query = query.where(DBBooth.id == booth_id)
+    elif room_id is not None:
+        query = query.where(DBBooth.room_id == room_id)
+    else:
+        # Deleting the event deletes its rooms, and with them every booth in those rooms.
+        event_rooms = select(Room.id).where(Room.event_id == event_id)
+        query = query.where((DBBooth.event_id == event_id) | DBBooth.room_id.in_(event_rooms))
+    rows = await session.execute(query)
+    return [(slug, room, code) for slug, room, code in rows.all()]
 
 
 def invalid_role_redirect(request: Request, path: str, role: str) -> RedirectResponse:
