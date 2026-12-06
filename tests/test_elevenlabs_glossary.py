@@ -17,7 +17,6 @@ from portal.config import settings
 from portal.database import configure, dispose, get_session, init_db
 from portal.live_demo import AudioPipe
 from portal.models import AIVocabularyEntry, Event, Room
-from portal.transcription import aggregator as aggregator_module
 from portal.transcription.aggregator import CaptionAggregator
 from portal.transcription.providers import elevenlabs as stt
 from portal.transcription.providers.base import ProviderConfig
@@ -177,7 +176,7 @@ async def test_eof_clears_unconfirmed_preview_after_joining_receiver(monkeypatch
     aggregator.publish_final = AsyncMock()
     await aggregator.handle_chunk("booth", "Settled words")
     aggregator._allocate_booth_sequence = AsyncMock(return_value=(1, None))
-    monkeypatch.setattr(aggregator_module, "CaptionAggregator", lambda *args, **kwargs: aggregator)
+    monkeypatch.setattr(stt, "CaptionAggregator", lambda *args, **kwargs: aggregator)
     monkeypatch.setattr(stt, "load_keyterms", AsyncMock(return_value=[]))
     received, stopped = asyncio.Event(), asyncio.Event()
 
