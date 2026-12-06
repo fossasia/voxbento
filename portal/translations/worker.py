@@ -359,7 +359,7 @@ class TranslationWorker:
                 # Each task reserves its per-language delivery turn before its first await.
                 # Let all of them start before the next source segment resolves.
                 await asyncio.sleep(0)
-            except BaseException:
+            except asyncio.CancelledError:
                 pending.cancel()
                 raise
             finally:
