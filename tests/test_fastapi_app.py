@@ -246,7 +246,8 @@ def test_home_renders_home_page():
     res = client.get("/")
     assert res.status_code == 200, res.text
     assert b"VoxBento" in res.content
-
+    assert b"cdn.tailwindcss.com" not in res.content
+    assert b"css/home.css" in res.content
 
 def test_interpreter_booth_requires_auth():
     """Unauthenticated /interpreter/ requests redirect to login."""
