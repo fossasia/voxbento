@@ -52,7 +52,7 @@ def parse_snapshot_cursor(value: str) -> SnapshotCursor | None:
         position = int(parts[2])
     except ValueError as exc:
         raise ValueError("Invalid export snapshot cursor") from exc
-    if not 1 <= position <= 2**63 - 1:
+    if not 1 <= position <= 2**31 - 1:
         raise ValueError("Invalid export snapshot cursor")
     return SnapshotCursor(snapshot_id, position)
 

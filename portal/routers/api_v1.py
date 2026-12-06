@@ -1452,7 +1452,7 @@ async def export_transcript(
     accept: str | None = Header(
         None, description="Content negotiation header (e.g. text/vtt, text/srt, application/x-subrip)"
     ),
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
     token: OAuthToken = Depends(require_oauth_scope("transcripts:read")),
 ):
     """Export source transcript segments or translations for a room booth in chronological order.
@@ -1573,6 +1573,11 @@ async def export_transcript(
         event = await _lock_event_for_request(db, event, write_lock=True)
         if event is None or event.deleted_at is not None:
             raise HTTPException(status_code=404, detail="Event not found")
+        room_query = select(Room.id).where(Room.id == target_room_id, Room.event_id == event.id)
+        if db.get_bind().dialect.name != "sqlite":
+            room_query = room_query.with_for_update(read=True, key_share=True)
+        if await db.scalar(room_query) is None:
+            raise HTTPException(status_code=404, detail="Room not found")
         try:
             snapshot_id = await create_snapshot(
                 db,

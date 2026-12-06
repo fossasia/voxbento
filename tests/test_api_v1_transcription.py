@@ -1288,9 +1288,10 @@ async def test_export_snapshot_cursor_cannot_be_used_for_another_room(real_db):
 
 
 @pytest.mark.anyio
-async def test_export_rejects_oversized_snapshot_position(event):
+@pytest.mark.parametrize("position", [2**31, 2**63])
+async def test_export_rejects_oversized_snapshot_position(event, position):
     db = _db(_result(first=event), _result(first=SimpleNamespace(id=10)))
-    cursor = f"s1:{'a' * 32}:{2**63}"
+    cursor = f"s1:{'a' * 32}:{position}"
 
     with pytest.raises(api_v1.HTTPException) as exc_info:
         await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", cursor=cursor, db=db, token=object())
@@ -1440,3 +1441,86 @@ async def test_export_vtt_and_srt_headers_when_truncated(real_db, export_format)
     assert "X-Next-Cursor" not in second.headers
     assert "Second cue" in second.body.decode("utf-8")
     assert "First cue" not in second.body.decode("utf-8")
+
+
+@pytest.fixture
+async def snapshot_http_env(tmp_path):
+    from fastapi import FastAPI
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'export.db'}")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory.begin() as db:
+        event = await create_event(db, slug=EVENT_SLUG, display_name="HTTP snapshot")
+        room = await create_room(db, event_id=event.id, display_name="Hall")
+        await create_booth(db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+        db.add_all(TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}") for n in (1, 2))
+
+    async def session():
+        async with factory.begin() as db:
+            yield db
+
+    app = FastAPI()
+    app.include_router(api_v1.router)
+    app.dependency_overrides[api_v1.get_db_session] = session
+    route = next(route for route in api_v1.router.routes if route.name == "export_transcript")
+    token_dependency = next(dep.call for dep in route.dependant.dependencies if dep.name == "token")
+    app.dependency_overrides[token_dependency] = lambda: object()
+    try:
+        yield app, factory, room.id
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_snapshot_cursor_is_committed_at_response_send(snapshot_http_env):
+    import json
+
+    import httpx
+
+    app, factory, room_id = snapshot_http_env
+    url = f"/api/v1/events/{EVENT_SLUG}/rooms/{room_id}/booths/en/transcripts/export"
+    continuation = None
+
+    async def at_send(scope, receive, send):
+        async def intercept(message):
+            nonlocal continuation
+            if message["type"] == "http.response.body" and message.get("body"):
+                first = json.loads(message["body"])
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    continuation = await client.get(url, params={"limit": 1, "cursor": first["next_cursor"]})
+            await send(message)
+
+        await app(scope, receive, intercept)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=at_send), base_url="http://test") as client:
+        first = await client.get(url, params={"limit": 1})
+    assert first.status_code == 200
+    assert continuation.status_code == 200
+    assert [row["text"] for row in continuation.json()["segments"]] == ["S2"]
+
+
+@pytest.mark.anyio
+async def test_snapshot_rechecks_room_deleted_in_another_transaction(snapshot_http_env):
+    import httpx
+
+    from portal.models import Room
+
+    app, factory, room_id = snapshot_http_env
+    original_lock = api_v1._lock_event_for_request
+
+    async def delete_before_lock(db, event, *, write_lock):
+        if write_lock:
+            async with factory.begin() as other:
+                await other.execute(delete(Room).where(Room.id == room_id))
+        return await original_lock(db, event, write_lock=write_lock)
+
+    with patch.object(api_v1, "_lock_event_for_request", side_effect=delete_before_lock):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(
+                f"/api/v1/events/{EVENT_SLUG}/rooms/{room_id}/booths/en/transcripts/export", params={"limit": 1}
+            )
+    assert response.status_code == 404
+    async with factory.begin() as db:
+        assert await db.scalar(select(func.count()).select_from(TranscriptExportSnapshot)) == 0
