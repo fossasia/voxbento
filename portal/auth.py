@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import secrets
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import NoReturn
@@ -81,6 +82,29 @@ PASSWORD_TOO_LONG_MESSAGE = (
     f"Password must be at most {PASSWORD_MAX_BYTES} bytes. "
     "Accented letters and other non-ASCII characters count as more than one byte."
 )
+
+
+DISPLAY_NAME_MAX = 200
+INVALID_DISPLAY_NAME = f"Enter a display name of up to {DISPLAY_NAME_MAX} characters, without control characters."
+
+
+def clean_display_name(raw) -> str | None:
+    """Collapse spaces and check the name. Returns None if it is empty, too long or has control characters."""
+    if not isinstance(raw, str):
+        return None
+    # Check the raw value: split() would turn controls such as \t, \x1c or \x85 into spaces before a later check sees them.
+    if any(unicodedata.category(ch) == "Cc" for ch in raw):
+        return None
+    name = " ".join(raw.split())
+    if not name or len(name) > DISPLAY_NAME_MAX:
+        return None
+    return name
+
+
+def display_name_left_blank(raw) -> bool:
+    """True when an optional name field was left empty. Only plain spaces count as empty, so a
+    value made of control characters (e.g. a lone tab) is still checked and refused."""
+    return raw is None or (isinstance(raw, str) and not raw.strip(" "))
 
 
 def password_too_long(password: str) -> bool:
@@ -881,7 +905,13 @@ def _ws_scope_error(booth_id: str, payload: dict, credential: str) -> str | None
 
 
 async def _ws_reject(websocket: WebSocket, code: int, message: str) -> NoReturn:
-    """Close *websocket* with *code* and refuse the connection with *message*."""
+    """Close *websocket* with *code* and refuse the connection with *message*.
+
+    Accept first: a close before ``accept()`` becomes an HTTP 403 handshake
+    failure, which browsers report as 1006, so the client could not tell a
+    refused session from a dropped connection and would keep retrying.
+    """
+    await websocket.accept()
     await websocket.close(code=code)
     raise WSAuthError(message)
 
