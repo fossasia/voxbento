@@ -428,6 +428,48 @@ async def test_workspace_setup_is_owner_only(event_room):
             assert response.headers["location"].startswith("/workspace/")
 
 
+# ── The meeting a new room gets ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("one", "other"), [("主会场", "会议室"), ("Main Hall", "Main-Hall"), ("Hall A", "Hall-A")])
+def test_rooms_of_one_event_get_meetings_of_their_own(one, other):
+    """#1485: only the ASCII letters and digits of a room's name are kept, so these pairs were one meeting."""
+    assert room_setup.default_jitsi_url("qa", 1, one) != room_setup.default_jitsi_url("qa", 2, other)
+
+
+def test_the_default_meeting_is_named_after_the_event_what_is_left_of_the_rooms_name_and_its_id():
+    base = settings.effective_jitsi_base_url.rstrip("/")
+    assert room_setup.default_jitsi_url("qa", 7, "Main Hall") == f"{base}/Voxbento-qa-MainHall-7"
+    assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa-8"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "fields"),
+    [
+        ("rooms/new", {"spoken_language": "en", "languages": ["es"], "delivery_es": INTERPRETER}),
+        ("rooms/", {}),
+        ("setup/rooms", {}),
+    ],
+)
+async def test_two_rooms_added_with_non_latin_names_do_not_share_a_meeting(admin_cookie, event_room, path, fields):
+    event, _ = event_room
+    async with _client() as c:
+        for name in ("主会场", "会议室"):
+            resp = await c.post(
+                f"/admin/events/{event.id}/{path}",
+                data={"display_name": name, **fields},
+                headers=ORIGIN,
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+            assert resp.status_code == 303, resp.text
+    async with get_session() as session:
+        rooms = list(await session.scalars(select(Room).where(Room.display_name.in_(["主会场", "会议室"]))))
+    assert len(rooms) == 2
+    assert all(room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-{event.slug}-{room.id}") for room in rooms)
+
+
 # ── Pages and saving ───────────────────────────────────────────────────────
 
 
@@ -495,7 +537,7 @@ async def test_creating_a_mixed_room(admin_cookie, event_room):
     room = await _room(room_id)
     assert room.display_name == "Track B"
     assert room.floor_language_code == "de"
-    assert room.jitsi_url and "Voxbento-setupcon-TrackB" in room.jitsi_url
+    assert room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-setupcon-TrackB-{room_id}")
     assert await _booth_codes(room_id) == ["es"]
     assert await _ai_codes(room_id) == {"fr", "ja"}
     assert await _voice_codes(room_id) == {"fr"}

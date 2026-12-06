@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from urllib.parse import urlparse
 
@@ -36,6 +37,17 @@ def _make_jitsi_url(base_url: str, room: str) -> str:
     if room.startswith(("http://", "https://")):
         return room
     return f"{base_url.rstrip('/')}/{room.lstrip('/')}"
+
+
+def default_meeting_name(event_slug: str, room_id: int, display_name: str) -> str:
+    """The Jitsi room a VoxBento room uses when no meeting link is saved for it.
+
+    It ends with the room id, so no two rooms share one. Only the ASCII letters and digits of the room's name
+    are kept, so by the name alone "主会场" and "会议室" were one meeting, and so were "Main Hall" and "Main-Hall"
+    (#1485).
+    """
+    clean_name = re.sub("[^a-zA-Z0-9]+", "", display_name)
+    return "-".join(part for part in ("Voxbento", event_slug, clean_name, str(room_id)) if part)
 
 
 # Cache for MediaMTX health check — avoids redundant HTTP calls on every page
