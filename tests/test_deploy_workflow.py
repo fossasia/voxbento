@@ -48,7 +48,7 @@ def deployment(tmp_path: Path) -> tuple[Path, Path, str, dict[str, str]]:
 name=$(basename "$0")
 printf '%s|%s|%s|%s\\n' "$name" "$*" "$PWD" "$(cat "$LIVE/release.txt")" >> "$CALLS"
 case "$name:$*" in
-  docker:*build*) stage=build ;;
+  docker:*pull*) stage=pull ;;
   docker:*run*) stage=preflight
     test "$(cat release.txt)" = new || exit 91
     test -f .env || exit 92 ;;
@@ -94,7 +94,7 @@ def run_deployment(env: dict[str, str], stage: str) -> subprocess.CompletedProce
     )
 
 
-@pytest.mark.parametrize("stage", ["build", "preflight", "caddy"])
+@pytest.mark.parametrize("stage", ["pull", "preflight", "caddy"])
 def test_failed_preflight_leaves_live_release_untouched(
     deployment: tuple[Path, Path, str, dict[str, str]],
     stage: str,
@@ -190,3 +190,42 @@ def test_deploy_uses_home_directory_and_prunes_only_this_project() -> None:
     assert "/home/ubuntu" not in script
     assert 'cd "${VOXBENTO_DIR:-$HOME/voxbento}"' in script
     assert "docker image prune -f --filter label=com.docker.compose.project=voxbento" in script
+
+
+def test_deploy_pulls_images_from_ghcr_and_never_builds_on_the_server() -> None:
+    script = yaml.safe_load(WORKFLOW.read_text())["jobs"]["deploy"]["steps"][1]["with"]["script"]
+    assert "compose build" not in script
+    assert "compose pull $ours" in script
+    assert "image_tag=$candidate_commit" in script
+    assert 'set_image_tag .env "$image_tag"' in script
+
+
+def test_successful_deploy_records_the_image_tag_in_the_live_env(
+    deployment: tuple[Path, Path, str, dict[str, str]],
+) -> None:
+    live, _, candidate, env = deployment
+    result = run_deployment(env, "")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"VOXBENTO_TAG={candidate}" in (live / ".env").read_text().splitlines()
+
+
+def test_ci_builds_and_pushes_the_three_images_before_deploying() -> None:
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    assert jobs["deploy"]["needs"] == "images"
+    assert jobs["images"]["permissions"]["packages"] == "write"
+    pushes = [s for s in jobs["images"]["steps"] if str(s.get("uses", "")).startswith("docker/build-push-action")]
+    tags = {s["with"]["tags"].split("/")[2].split(":")[0] for s in pushes}
+    assert tags == {"voxbento-portal", "voxbento-floor-bot", "voxbento-program-relay"}
+    assert all(s["with"]["push"] is True for s in pushes)
+
+
+def test_compose_services_name_their_ghcr_images() -> None:
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    relay = yaml.safe_load((ROOT / "docker-compose.relay.yml").read_text())["services"]
+    for service, name in (
+        (services["portal"], "voxbento-portal"),
+        (services["floor-bot"], "voxbento-floor-bot"),
+        (relay["program-relay"], "voxbento-program-relay"),
+    ):
+        assert service["image"].endswith(f"/{name}:${{VOXBENTO_TAG:-local}}")
+        assert "build" in service

@@ -150,6 +150,20 @@ MediaMTX advertises the server's public IP to browsers for UDP port 8189. Set
 `JVB_ADVERTISE_IPS` in `.env` to that IP; MediaMTX uses it too. To advertise different
 hosts, set `MEDIAMTX_PUBLIC_HOSTS` (comma-separated). No IP is hardcoded in `mediamtx.yml`.
 
+## Images and GHCR
+
+The production workflow builds the portal, floor-bot and program-relay images in
+GitHub Actions and pushes them to GitHub Container Registry as
+`ghcr.io/fossasia/voxbento-<service>:<commit-sha>`. The server never builds: the deploy
+runs `docker compose pull` for that commit, writes `VOXBENTO_TAG=<commit-sha>` to `.env`
+so later `docker compose` commands use the same images, then removes older tags.
+
+Deploy a specific commit (for a rollback) with **Run workflow** on the
+"Deploy to Production" workflow and its `commit` input. Leave it empty for the latest
+`main`. For local development nothing changes: `docker compose build` builds the images
+and tags them `:local`. A server needs free disk for two sets of images during a deploy
+(about 5 GB for the portal and floor-bot).
+
 ## Deployment preflight
 
 The production GitHub Actions workflow builds candidate images in a temporary Git

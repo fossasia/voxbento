@@ -8,8 +8,14 @@ on:
     branches:
       - main
 
-  # Manual trigger for rollbacks / forced re-deploy
+  # Manual trigger for rollbacks / forced re-deploy. `commit` deploys that commit; its
+  # images are rebuilt (from the Actions cache) if they are no longer in GHCR.
   workflow_dispatch:
+    inputs:
+      commit:
+        description: "Commit SHA to deploy (empty = the latest commit on main)"
+        required: false
+        default: ""
 
 concurrency:
   group: deploy-production
@@ -19,8 +25,90 @@ permissions:
   contents: read
 
 jobs:
+  # Build the images once in CI and push them to GHCR, tagged with the commit SHA.
+  # The server only pulls them; it never builds.
+  images:
+    if: >-
+      github.repository == 'fossasia/voxbento' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    name: Build images → GHCR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      commit: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Resolve the commit to deploy
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -e
+          if [ "$EVENT" = workflow_run ]; then
+            sha="$RUN_SHA"
+          elif [ -n "$INPUT_COMMIT" ]; then
+            sha="$INPUT_COMMIT"
+          else
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying $sha"
+
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ steps.commit.outputs.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push portal
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: ghcr.io/fossasia/voxbento-portal:${{ steps.commit.outputs.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=portal
+          cache-to: type=gha,scope=portal,mode=max
+
+      - name: Build and push floor-bot
+        uses: docker/build-push-action@v7
+        with:
+          context: ./floor-bot
+          push: true
+          platforms: linux/amd64
+          tags: ghcr.io/fossasia/voxbento-floor-bot:${{ steps.commit.outputs.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=floor-bot
+          cache-to: type=gha,scope=floor-bot,mode=max
+
+      - name: Build and push program-relay
+        uses: docker/build-push-action@v7
+        with:
+          context: ./program-relay
+          push: true
+          platforms: linux/amd64
+          tags: ghcr.io/fossasia/voxbento-program-relay:${{ steps.commit.outputs.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=program-relay
+          cache-to: type=gha,scope=program-relay,mode=max
+
   deploy:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    needs: images
     name: SSH deploy → voxbento.com
     runs-on: ubuntu-latest
 
@@ -31,11 +119,19 @@ jobs:
       # ── SSH into the production server and pull latest code ──────────────
       - name: Deploy via SSH
         uses: appleboy/ssh-action@v1.2.5
+        env:
+          DEPLOY_COMMIT: ${{ needs.images.outputs.commit }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           host: ${{ secrets.PROD_HOST }}
           username: ${{ secrets.PROD_USER }}
           key: ${{ secrets.PROD_SSH_KEY }}
           port: 22
+          # Passed to the server for this run only: the commit whose images to run, and a
+          # short-lived GITHUB_TOKEN so the server can pull from GHCR even if the packages
+          # are private.
+          envs: DEPLOY_COMMIT,GHCR_USER,GHCR_TOKEN
           # Timeout: 5 minutes (alembic migrations + docker restart can take ~60s)
           command_timeout: 5m
           script: |
@@ -49,19 +145,34 @@ jobs:
             deployment_dir="$PWD"
             test -z "$(git status --porcelain --untracked-files=no)"
             git fetch origin main
-            candidate_commit=$(git rev-parse origin/main)
+            candidate_commit=$(git rev-parse "${DEPLOY_COMMIT:-origin/main}^{commit}")
+            # The images are tagged with this commit SHA.
+            image_tag=$candidate_commit
             candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/voxbento-deploy.XXXXXX")
             git worktree add --detach "$candidate_dir" "$candidate_commit"
-            trap 'git -C "$deployment_dir" worktree remove --force "$candidate_dir"' EXIT
+            if [ -n "${GHCR_TOKEN:-}" ]; then
+              printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            fi
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true; git -C "$deployment_dir" worktree remove --force "$candidate_dir"' EXIT
             cd "$candidate_dir"
             umask 077
             cp "$deployment_dir/.env" .env
+            # Run the images CI built for this commit. Saved in .env so later manual
+            # `docker compose` commands on the server use the same images.
+            set_image_tag() {
+              { grep -v '^VOXBENTO_TAG=' "$1" || true; echo "VOXBENTO_TAG=$2"; } > "$1.tmp"
+              mv -f "$1.tmp" "$1"
+            }
+            set_image_tag .env "$image_tag"
 
             # Keep image tags, networks and persistent volumes under the existing
             # project name even when Compose runs in a temporary checkout.
             compose() { docker compose --project-name voxbento "$@"; }
-            echo "--- building deployment images ---"
-            compose build
+            # CI built and pushed these images; the server only pulls them.
+            echo "--- pulling deployment images ---"
+            ours=$(compose config --services | grep -E '^(portal|floor-bot|program-relay)$' || true)
+            # shellcheck disable=SC2086
+            compose pull $ours
 
             echo "--- validating production configuration ---"
             compose run --rm --no-deps portal \
@@ -97,7 +208,8 @@ jobs:
             # Only advance the live checkout after all preflight checks pass.
             cd "$deployment_dir"
             git checkout main
-            git merge --ff-only "$candidate_commit"
+            git merge --ff-only "$candidate_commit" || git checkout --detach "$candidate_commit"
+            set_image_tag .env "$image_tag"
             if [ -f Caddyfile ]; then
               # Rename on the same filesystem: Caddy must never read a partial copy.
               sudo install -m 644 Caddyfile /etc/caddy/Caddyfile.next
@@ -132,6 +244,12 @@ jobs:
             # Keep the previous images available until the replacement stack is
             # healthy. This preserves rollback options during a failed rollout.
             echo "--- cleaning up unused images ---"
+            # Keep only this release's images; older tags and server-built images go.
+            for image in portal floor-bot program-relay; do
+              docker images --format '{{.Repository}}:{{.Tag}}' "ghcr.io/fossasia/voxbento-$image" \
+                | grep -v ":$image_tag\$" | xargs -r docker rmi || true
+            done
+            docker rmi voxbento-portal:latest voxbento-floor-bot:latest voxbento-program-relay:latest 2>/dev/null || true
             docker image prune -f --filter label=com.docker.compose.project=voxbento
 
             # The rootless Jitsi layout uses new volumes. Remove the five
