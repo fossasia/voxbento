@@ -167,7 +167,7 @@
 }
 .btn.dev-btn-delete {
   color: #ef4444;
-  border-color: #fca5a5;
+  border-color: var(--vb-color-danger);
   padding: 6px 12px;
   font-size: 0.8rem;
   font-weight: 500;

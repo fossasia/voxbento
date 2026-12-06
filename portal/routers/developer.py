@@ -23,6 +23,7 @@ from portal.globals import asset_version_context
 from portal.models import DeveloperAccount, OAuthAuditLog, OAuthClient, WebhookSubscription
 from portal.notifications import queue_notification
 from portal.user_menu import resolve_user_menu, user_menu_context
+from portal.utils import verify_same_origin
 
 logger = logging.getLogger(__name__)
 
@@ -373,6 +374,8 @@ async def rotate_oauth_client_secret(
     user: dict = Depends(require_user),
     db: AsyncSession = Depends(get_db_session),
 ):
+    if not verify_same_origin(request):
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected")
     if not dashboard_csrf or not secrets.compare_digest(csrf_token, dashboard_csrf):
         raise HTTPException(status_code=403, detail="Invalid CSRF token")
 

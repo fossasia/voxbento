@@ -50,7 +50,7 @@ def _client():
 
     from fastapi_app import app
 
-    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"Origin": "http://test"})
 
 
 async def _developer_cookies(account_status: str | None = "approved") -> dict[str, str]:
@@ -970,3 +970,39 @@ async def test_rotate_client_secret_preserves_original_issue_time_across_reloads
         get2 = await c.get("/developer")
         assert get2.status_code == 200
         assert "Client Secret Rotated" not in get2.text
+
+
+@pytest.mark.anyio
+async def test_rotate_client_secret_rejects_cross_origin_and_missing_origin(setup_db):
+    from httpx import ASGITransport, AsyncClient
+
+    from fastapi_app import app
+
+    cookies = await _developer_cookies()
+    await _register(cookies, "Origin App", "https://app.example/cb")
+    (client,) = await _stored_clients()
+    old_hash = client.client_secret_hash
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as raw_client:
+        for k, v in cookies.items():
+            raw_client.cookies.set(k, v)
+
+        # Missing Origin / Referer
+        resp_missing = await raw_client.post(
+            f"/api/developer/clients/{client.client_id}/rotate-secret",
+            data={"csrf_token": cookies["dashboard_csrf"]},
+            follow_redirects=False,
+        )
+        assert resp_missing.status_code == 403
+
+        # Cross-origin Origin
+        resp_evil = await raw_client.post(
+            f"/api/developer/clients/{client.client_id}/rotate-secret",
+            data={"csrf_token": cookies["dashboard_csrf"]},
+            headers={"Origin": "https://evil.example"},
+            follow_redirects=False,
+        )
+        assert resp_evil.status_code == 403
+
+    (unchanged,) = await _stored_clients()
+    assert unchanged.client_secret_hash == old_hash
