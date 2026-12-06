@@ -45,10 +45,13 @@ def default_meeting_name(event_slug: str, room_id: int, display_name: str) -> st
     It ends with the room id, so no two rooms share one. Only the ASCII letters and digits of the room's name
     are kept, so by the name alone "主会场" and "会议室" were one meeting, and so were "Main Hall" and "Main-Hall"
     (#1485). A long name is cut to keep the whole within the 200 characters a meeting link may have.
+
+    The name's place stays when nothing of it is left ("Voxbento-qa--7"). Rooms added before #1485 keep
+    "Voxbento-<event>-<name>", which for a room named "7" is "Voxbento-qa-7".
     """
     clean_name = re.sub("[^a-zA-Z0-9]+", "", display_name)
     clean_name = clean_name[: 200 - len(f"Voxbento-{event_slug}--{room_id}")]
-    return "-".join(part for part in ("Voxbento", event_slug, clean_name, str(room_id)) if part)
+    return f"Voxbento-{event_slug}-{clean_name}-{room_id}"
 
 
 # Cache for MediaMTX health check — avoids redundant HTTP calls on every page

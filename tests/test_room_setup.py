@@ -441,7 +441,13 @@ def test_rooms_of_one_event_get_meetings_of_their_own(one, other):
 def test_the_default_meeting_is_named_after_the_event_what_is_left_of_the_rooms_name_and_its_id():
     base = settings.effective_jitsi_base_url.rstrip("/")
     assert room_setup.default_jitsi_url("qa", 7, "Main Hall") == f"{base}/Voxbento-qa-MainHall-7"
-    assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa-8"
+    assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa--8"
+
+
+def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_the_event_keeps():
+    """Before #1485 a room named "7" was given Voxbento-<event>-7, and it keeps that link."""
+    older_rooms_link = f"{settings.effective_jitsi_base_url.rstrip('/')}/Voxbento-qa-7"
+    assert room_setup.default_jitsi_url("qa", 7, "主会场") != older_rooms_link
 
 
 def test_the_default_meeting_of_a_long_room_name_is_a_link_the_meeting_source_takes():
@@ -476,7 +482,7 @@ async def test_two_rooms_added_with_non_latin_names_do_not_share_a_meeting(admin
     async with get_session() as session:
         rooms = list(await session.scalars(select(Room).where(Room.display_name.in_(["主会场", "会议室"]))))
     assert len(rooms) == 2
-    assert all(room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-{event.slug}-{room.id}") for room in rooms)
+    assert all(room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-{event.slug}--{room.id}") for room in rooms)
 
 
 # ── Pages and saving ───────────────────────────────────────────────────────
