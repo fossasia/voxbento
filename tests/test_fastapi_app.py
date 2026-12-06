@@ -14,6 +14,7 @@ os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi.websockets import WebSocketDisconnect
 
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
@@ -270,6 +271,7 @@ def test_interpreter_booth_jitsi_url_uses_base_url():
 
     expected = _make_jitsi_url(settings.effective_jitsi_base_url, settings.default_jitsi_room)
     assert expected.encode() in res.content
+    assert b"<option value='jitsi'>" in res.content
 
 
 def test_make_jitsi_url_bare_room():
@@ -316,6 +318,44 @@ def test_interpreter_booth_relay_attr_is_empty_when_unconfigured():
     assert res.status_code == 200, res.text
     assert b"data-relay-whep-url='None'" not in res.content
     assert b"data-relay-whep-url=''" in res.content
+
+
+@pytest.mark.parametrize(
+    ("source", "mode", "label"),
+    [
+        ("jitsi_bot", "whip", "meeting feed"),
+        ("program_ingest", "whip", "audio desk"),
+        ("program_ingest", "rtmps", "encoder"),
+        ("program_ingest", "rtmps_relay", "encoder"),
+    ],
+)
+def test_interpreter_monitors_room_floor(source, mode, label):
+    import anyio
+
+    from portal.database import create_booth, create_event, create_room, get_session
+
+    async def configure_room():
+        async with get_session() as session:
+            event = await create_event(session, slug="conference", display_name="Conference")
+            room = await create_room(session, event_id=event.id, display_name="Main")
+            room.floor_source = source
+            room.meeting_agent_enabled = source == "jitsi_bot"
+            if label == "audio desk":
+                room.program_session_secret_hash = "configured"
+            elif label == "encoder":
+                room.program_key_hash = "configured"
+            room.program_ingest_mode = mode
+            await create_booth(session, event_id=event.id, room_id=room.id, language_code="fr", language_name="French")
+            await session.commit()
+
+    anyio.run(configure_room)
+    res = client.get("/interpreter/conference/1/fr", cookies=_interpreter_cookie("conference", "fr"))
+    assert res.status_code == 200
+    assert f"<option value='floor' selected>Room floor audio ({label})</option>" in res.text
+    if mode == "whip":
+        assert "/conference/1/floor/whep?monitor=1'" in res.text
+    else:
+        assert "/conference/1/floor/?muted=false'" in res.text
 
 
 def test_interpreter_booth_status_changes_are_announced():
@@ -642,14 +682,12 @@ def test_ws_join_rejects_invalid_fields(field, value, error):
         "language": "French",
         "channel_id": "join-validation-audio",
     }
-    # A configured booth language, so a falsy language can't fail on the missing-language check instead.
     with patch("portal.websockets.handlers.get_booth_language_name", new=AsyncMock(return_value="French")):
         with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=_ws_auth()) as ws:
             ws.send_text(json.dumps({**join, field: value}))
             msg = json.loads(ws.receive_text())
             assert msg == {"type": "booth:error", "message": error}
 
-            # The socket stays usable after the rejected join.
             ws.send_text(json.dumps(join))
             types = {json.loads(ws.receive_text())["type"], json.loads(ws.receive_text())["type"]}
             assert types == {"booth:joined", "booth:state"}
@@ -666,6 +704,61 @@ def test_ws_join_without_language_uses_booth_language():
     joined = msg1 if msg1["type"] == "booth:joined" else msg2
     assert joined["type"] == "booth:joined"
     assert joined["state"]["language"] == "French"
+
+
+def _try_receive(ws, timeout: float) -> list:
+    """Collect text messages for up to *timeout* seconds, so a socket that gets nothing cannot hang."""
+    got: list = []
+    stop = threading.Event()
+
+    def _recv() -> None:
+        try:
+            while not stop.is_set():
+                got.append(ws.receive_text())
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_recv, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    stop.set()
+    return got
+
+
+def test_ws_role_less_connection_receives_no_broadcasts():
+    """An unauthorized (role-less) socket is refused a role and never receives private booth broadcasts (#809)."""
+    booth_id = _ws_booth("roleless", "en", "English")
+    channel = f"{booth_id}-audio"
+
+    # A role-less socket: no session cookie, so the server grants it no booth role.
+    with client.websocket_connect(f"/ws/booth/{booth_id}") as anon:
+        anon.send_text(
+            json.dumps(
+                {"type": "booth:join", "display_name": "Hacker", "role": "interpreter",
+                 "language": "English", "channel_id": channel}
+            )
+        )
+        reply = json.loads(anon.receive_text())
+        assert reply["type"] == "booth:error"
+        assert "No role" in reply["message"]
+
+        # An authorized interpreter joins the same booth and sends a chat, which broadcasts to members.
+        # The authorized socket always gets messages, so its receives are read directly (no hang risk).
+        with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=_ws_auth()) as auth:
+            auth.send_text(
+                json.dumps(
+                    {"type": "booth:join", "display_name": "Interpreter", "role": "interpreter",
+                     "language": "English", "channel_id": channel}
+                )
+            )
+            assert json.loads(auth.receive_text())["type"] == "booth:joined"
+            assert json.loads(auth.receive_text())["type"] == "booth:state"
+            auth.send_text(json.dumps({"type": "booth:chat", "body": "members only"}))
+            assert json.loads(auth.receive_text())["type"] == "booth:chat"
+
+        # The role-less socket received nothing beyond its own join error: no state, chat or handoff.
+        # Its receive is bounded, since a socket that is correctly getting nothing would block forever.
+        assert _try_receive(anon, 1.0) == []
 
 
 def test_ws_join_then_leave_broadcasts_state():
@@ -2012,6 +2105,16 @@ def test_interpreter_booth_by_identity_whip_whep_urls():
     assert "fossasia/1/fr/whep" in content
 
 
+def test_interpreter_booth_players_are_marked_as_staff_monitoring():
+    """Listening usage leaves out interpreters hearing their booth or the floor (#1166)."""
+    res = client.get("/interpreter/fossasia/1/fr", cookies=_interpreter_cookie("fossasia", "fr"))
+    assert res.status_code == 200, res.text
+    content = res.content.decode()
+    assert "data-whep-url='http://localhost:8889/fossasia/1/fr/whep?monitor=1'" in content
+    assert "data-url='http://localhost:8889/fossasia/1/floor/whep?monitor=1'" in content
+    assert "/whep'" not in content, "an unmarked player URL"
+
+
 def test_interpreter_booth_by_identity_no_role_returns_403():
     """Registered user without event membership gets 403 on the booth page."""
     # user_token without is_admin and no EventMembership in DB
@@ -2946,10 +3049,27 @@ def test_ws_captions_releases_reservation_on_cancellation(monkeypatch):
 
 def test_ws_tts_rejects_anonymous():
     """Anonymous connection to TTS websocket without auth is rejected."""
-    from fastapi.websockets import WebSocketDisconnect
+    with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+    assert exc_info.value.code == 4003
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+            _expect_refusal(ws)
+
+
+def test_ws_tts_auth_failure_closes_with_4003_not_1006():
+    """Auth failure must accept the handshake before closing with code 4003.
+
+    Verifies that ws_tts calls accept() before close() so that the connection
+    is accepted and closed with application code 4003 rather than failing at
+    the HTTP handshake level. Entering the websocket_connect context before
+    asserting on _expect_refusal(ws) ensures that a pre-accept handshake
+    rejection fails the test on context entry.
+    """
+    with client.websocket_connect("/ws/tts/1/en/testcon-1-en") as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
             _expect_refusal(ws)
     assert exc_info.value.code == 4003
 
@@ -3600,3 +3720,130 @@ def test_unhandled_exception_response_has_security_headers():
     assert res.status_code == 500
     assert res.headers["x-content-type-options"] == "nosniff"
     assert res.headers["content-security-policy"] == "frame-ancestors 'self'"
+
+
+# ── Mission Control chooses who is live without joining (#1338) ───────────────
+
+
+def _join_and_drain(ws, name, channel):
+    ws.send_text(
+        json.dumps(
+            {
+                "type": "booth:join",
+                "display_name": name,
+                "role": "interpreter",
+                "language": "French",
+                "channel_id": channel,
+            }
+        )
+    )
+    while True:
+        msg = json.loads(ws.receive_text())
+        if msg["type"] == "booth:joined":
+            pid = msg["participant_id"]
+            break
+    assert json.loads(ws.receive_text())["type"] == "booth:state"
+    return pid
+
+
+def test_ws_mission_control_observer_makes_an_interpreter_live():
+    booth = _ws_booth("mcobserver")
+    channel = f"{booth}-audio"
+    with (
+        client.websocket_connect(f"/ws/booth/{booth}", cookies=_ws_auth()) as ws_a,
+        client.websocket_connect(f"/ws/booth/{booth}", cookies=_ws_auth()) as ws_b,
+    ):
+        _ws_ready(ws_a, ws_b)
+        pid_a = _join_and_drain(ws_a, "IntA", channel)
+        pid_b = _join_and_drain(ws_b, "IntB", channel)
+        ws_a.receive_text()  # IntB's join, as seen by IntA
+
+        # Mission Control: an Admin's socket that never sends booth:join.
+        with client.websocket_connect(f"/ws/booth/{booth}", cookies=_ws_auth()) as ws_mc:
+            _ws_ready(ws_mc)
+            ws_mc.send_text(json.dumps({"type": "booth:set-active", "target_id": pid_b, "expected_active_id": pid_a}))
+            # The observer gets the broadcast like everyone else, then a direct answer.
+            state = json.loads(ws_mc.receive_text())
+            assert json.loads(ws_mc.receive_text()) == state
+            for ws in (ws_a, ws_b):
+                seen = json.loads(ws.receive_text())
+                assert seen["type"] == "booth:state"
+                assert seen["state"]["active_interpreter_id"] == pid_b
+
+            assert state["type"] == "booth:state"
+            assert state["state"]["active_interpreter_id"] == pid_b
+            assert {p["participant_id"] for p in state["state"]["participants"]} == {pid_a, pid_b}
+
+            # A second click based on the old view is refused, not applied.
+            ws_mc.send_text(json.dumps({"type": "booth:set-active", "target_id": pid_a, "expected_active_id": pid_a}))
+            refused = json.loads(ws_mc.receive_text())
+            assert refused["type"] == "booth:error"
+            assert "just changed" in refused["message"]
+
+
+def test_ws_observer_interpreter_cannot_choose_who_is_live():
+    booth = _ws_booth("mcinterp")
+    channel = f"{booth}-audio"
+    with client.websocket_connect(f"/ws/booth/{booth}", cookies=_ws_auth()) as ws_a:
+        _ws_ready(ws_a)
+        _join_and_drain(ws_a, "IntA", channel)
+        with client.websocket_connect(f"/ws/booth/{booth}", cookies=_ws_auth()) as ws_b:
+            _ws_ready(ws_b)
+            pid_b = _join_and_drain(ws_b, "IntB", channel)
+            ws_a.receive_text()
+
+            cookie = _interpreter_cookie(event_slug="mcinterp", language_code="fr")
+            with client.websocket_connect(f"/ws/booth/{booth}", cookies=cookie) as ws_obs:
+                _ws_ready(ws_obs)
+                ws_obs.send_text(json.dumps({"type": "booth:set-active", "target_id": pid_b}))
+                msg = json.loads(ws_obs.receive_text())
+
+    assert msg["type"] == "booth:error"
+    assert "choose who is live" in msg["message"]
+
+
+def test_ws_set_active_rejects_a_malformed_expected_active_id():
+    with client.websocket_connect("/ws/booth/mc-bad-expected", cookies=_ws_auth()) as ws:
+        ws.send_text(json.dumps({"type": "booth:set-active", "target_id": "x", "expected_active_id": 7}))
+        msg = json.loads(ws.receive_text())
+
+    assert msg["type"] == "booth:error"
+    assert "expected_active_id" in msg["message"]
+
+
+def test_ws_observer_gets_the_current_state_on_request():
+    booth = _ws_booth("mcgetstate")
+    channel = f"{booth}-audio"
+    with client.websocket_connect(f"/ws/booth/{booth}", cookies=_ws_auth()) as ws_a:
+        _ws_ready(ws_a)
+        pid_a = _join_and_drain(ws_a, "IntA", channel)
+        with client.websocket_connect(f"/ws/booth/{booth}", cookies=_ws_auth()) as ws_mc:
+            _ws_ready(ws_mc)
+            ws_mc.send_text(json.dumps({"type": "booth:get-state"}))
+            msg = json.loads(ws_mc.receive_text())
+
+    assert msg["type"] == "booth:state"
+    assert msg["state"]["active_interpreter_id"] == pid_a
+    assert [p["participant_id"] for p in msg["state"]["participants"]] == [pid_a]
+
+
+def test_ws_get_state_is_refused_without_a_booth_role():
+    # A socket with no credentials stays connected but has no role in the booth.
+    with client.websocket_connect(f"/ws/booth/{_ws_booth('mcnorole')}") as ws:
+        ws.send_text(json.dumps({"type": "booth:get-state"}))
+        msg = json.loads(ws.receive_text())
+
+    assert msg["type"] == "booth:error"
+
+
+def test_ws_get_state_does_not_create_a_booth_nobody_joined():
+    from portal.globals import booths
+
+    booth = "mcghost-1-fr"  # not in the booth registry
+    with client.websocket_connect(f"/ws/booth/{booth}", cookies=_ws_auth()) as ws:
+        ws.send_text(json.dumps({"type": "booth:get-state"}))
+        # The ready check is answered first, so get-state sent nothing.
+        ws.send_text(json.dumps({"type": "booth:ready-check"}))
+        assert json.loads(ws.receive_text())["type"] == "booth:error"
+
+    assert booths.get_booth_sync(booth) is None
