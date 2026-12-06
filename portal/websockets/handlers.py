@@ -385,15 +385,12 @@ async def _authorize_tts(
         try:
             payload = decode_token(token)
         except jwt.ExpiredSignatureError as exc:
-            try:
-                unverified = jwt.decode(
-                    token,
-                    settings.effective_jwt_secret,
-                    algorithms=["HS256"],
-                    options={"verify_exp": False},
-                )
-            except jwt.InvalidTokenError:
-                unverified = {}
+            unverified = jwt.decode(
+                token,
+                settings.effective_jwt_secret,
+                algorithms=["HS256"],
+                options={"verify_exp": False},
+            )
             if unverified.get("purpose") != "embed":
                 raise WSAuthError("Token has expired.") from exc
             if not recheck:

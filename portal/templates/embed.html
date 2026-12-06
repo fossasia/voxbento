@@ -35,7 +35,6 @@
     :root {
       {% if theme == "dark" %}
       --primary:    #{{ primary_color if primary_color != "2563eb" else "3b82f6" }};
-      --bg:         transparent;
       --surface:    #161a21;
       --border:     rgb(255 255 255 / .09);
       --text:       #eef1f6;
@@ -45,7 +44,6 @@
       --error-text: #f87171;
       {% else %}
       --primary:    #{{ primary_color }};
-      --bg:         transparent;
       --surface:    var(--vb-color-surface);
       --border:     var(--vb-color-border);
       --text:       var(--vb-color-text);
@@ -72,9 +70,9 @@
       {% endif %}
 
       <span class="channel-label"
-            aria-label="{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}"
             title="{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}">
-        {{- language_code | upper }}{% if audio_mode == 'tts' %} &middot; AI{% elif audio_mode == 'none' %} &middot; CC{% endif -%}
+        <span aria-hidden="true">{{- language_code | upper }}{% if audio_mode == 'tts' %} &middot; AI{% elif audio_mode == 'none' %} &middot; CC{% endif -%}</span>
+        <span class="sr-only">{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}</span>
       </span>
 
       <div class="status-row">
@@ -89,7 +87,7 @@
 
     {% if captions_enabled %}
     <div class="captions-box empty" id="captions-box">
-      <div class="captions-inner">
+      <div class="captions-inner" id="embed-caption-scroll">
         <div id="embed-caption-history" class="embed-caption-history"></div>
         <div id="embed-caption-current" class="embed-caption-current"></div>
       </div>

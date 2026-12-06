@@ -57,6 +57,7 @@ function makeFakeDoc(configObj) {
   makeEl('status-text');
   if (configObj.captions_enabled) {
     makeEl('captions-box');
+    makeEl('embed-caption-scroll', { scrollHeight: 100, clientHeight: 72, scrollTop: 0 });
     makeEl('embed-caption-history');
     makeEl('embed-caption-current');
   }
@@ -273,6 +274,10 @@ async function runTests() {
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Hallo Welt' }) });
     assert(doc.getElementById('embed-caption-history').children.length === 1, 'Renders translated_caption without language_code');
     assert(doc.getElementById('embed-caption-history').children[0].textContent === 'Hallo Welt', 'Rendered text matches');
+    assert(
+      doc.getElementById('embed-caption-scroll').scrollTop === 100,
+      'Scrolls inner embed-caption-scroll container to bottom on final caption'
+    );
 
     sockets[0].onclose({ code: 4003 });
     assert(doc.getElementById('status-text').textContent === 'Access denied', 'Shows Access denied on caption 4003 close');
@@ -574,6 +579,64 @@ async function runTests() {
       posted.some((m) => m.type === 'subtitle' && m.payload.text === 'Hallo Welt'),
       'Posts subtitle message to parent in headless captions-only mode'
     );
+  }
+
+  // Test 8: Audio blocked transient status clears on successful retry and playing class toggles
+  console.log('\nTest 8: Audio blocked clears on retry and playing class toggles');
+  {
+    const sockets = [];
+    class FakeWS {
+      constructor(url) { this.url = url; this.binaryType = ''; sockets.push(this); }
+      close() {}
+    }
+    let attempt = 0;
+    class FakeAudioCtx {
+      constructor() { this.state = 'suspended'; this.destination = {}; }
+      createGain() { return { gain: { value: 1 }, connect() {} }; }
+      resume() {
+        attempt++;
+        if (attempt === 1) return Promise.reject(new Error('NotAllowedError'));
+        this.state = 'running';
+        return Promise.resolve();
+      }
+      suspend() { this.state = 'suspended'; return Promise.resolve(); }
+    }
+    const doc = makeFakeDoc({
+      audio_mode: 'tts',
+      whep_url: '',
+      tts_url: 'wss://example.com/ws/tts/5/es/ev-5-floor',
+      caption_url: '',
+      captions_enabled: false,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
+      audio_delay_ms: 0,
+      source_lang_code: 'es',
+      target_lang_code: 'es',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    mod.initEmbedPlayer({
+      document: doc,
+      window: { location: { protocol: 'https:', host: 'example.com' }, setTimeout, clearTimeout },
+      WebSocket: FakeWS,
+      AudioContext: FakeAudioCtx,
+      AudioScheduler: { create() { return { scheduleBuffer() {}, reset() {} }; } },
+      TTSParser: { parseFrame() { return { header: { seq: 1 }, audioBytes: new Uint8Array(0) }; } },
+    });
+    sockets[0].onopen();
+    assert(doc.getElementById('status-text').textContent === 'Waiting for speaker', 'Starts at Waiting for speaker');
+    doc.getElementById('play-btn').listeners.click();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(doc.getElementById('status-text').textContent === 'Audio blocked', 'Shows Audio blocked on failed play');
+    assert(!doc.getElementById('status-dot').className.includes('playing'), 'Dot does not have playing class when blocked');
+
+    doc.getElementById('play-btn').listeners.click();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(doc.getElementById('status-text').textContent === 'Waiting for speaker', 'Restores Waiting for speaker after retry succeeds');
+    assert(doc.getElementById('status-dot').className.includes('playing'), 'Dot has playing class while playing');
+
+    doc.getElementById('play-btn').listeners.click();
+    assert(!doc.getElementById('status-dot').className.includes('playing'), 'Dot removes playing class on pause');
   }
 
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

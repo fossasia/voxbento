@@ -57,11 +57,19 @@ export function initEmbedPlayer(env = {}) {
   const statusText = doc.getElementById('status-text');
   const messageEl = doc.getElementById('embed-message');
   const captionsEl = doc.getElementById('captions-box') || null;
+  const captionsScrollEl = doc.getElementById('embed-caption-scroll') || captionsEl;
 
   const PLAY_SVG = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.75a.75.75 0 0 1 1.14-.64l8.5 5.25a.75.75 0 0 1 0 1.28l-8.5 5.25A.75.75 0 0 1 4 13.25V2.75Z"/></svg>';
   const PAUSE_SVG = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.25 3a.75.75 0 0 0-.75.75v8.5c0 .414.336.75.75.75h1.5a.75.75 0 0 0 .75-.75v-8.5A.75.75 0 0 0 5.75 3h-1.5Zm6 0a.75.75 0 0 0-.75.75v8.5c0 .414.336.75.75.75h1.5a.75.75 0 0 0 .75-.75v-8.5a.75.75 0 0 0-.75-.75h-1.5Z"/></svg>';
 
+  function syncPlayingDotClass() {
+    if (!statusDot) return;
+    const base = (statusDot.className || '').replace(/\s*\bplaying\b/g, '').trim();
+    statusDot.className = playing ? base + ' playing' : base;
+  }
+
   function setPlayBtnPlaying(isPlaying) {
+    syncPlayingDotClass();
     if (!playBtn) return;
     if (typeof playBtn.setAttribute === 'function') {
       playBtn.setAttribute('aria-label', isPlaying ? 'Pause audio' : 'Play audio');
@@ -94,8 +102,11 @@ export function initEmbedPlayer(env = {}) {
     );
   }
 
-  function setStatus(state, text) {
-    statusDot.className = 'status-dot ' + (state || '');
+  let lastStatus = null;
+
+  function setStatus(state, text, transient = false) {
+    if (!transient) lastStatus = [state, text];
+    statusDot.className = 'status-dot ' + (state || '') + (playing ? ' playing' : '');
     statusText.textContent = text;
   }
 
@@ -164,6 +175,7 @@ export function initEmbedPlayer(env = {}) {
             }
             playing = true;
             setMessage('');
+            if (lastStatus) setStatus(lastStatus[0], lastStatus[1]);
             setPlayBtnPlaying(true);
           },
           (err) => {
@@ -425,6 +437,7 @@ export function initEmbedPlayer(env = {}) {
             }
             playing = true;
             setMessage('');
+            if (lastStatus) setStatus(lastStatus[0], lastStatus[1]);
             setPlayBtnPlaying(true);
           });
       },
@@ -492,7 +505,7 @@ export function initEmbedPlayer(env = {}) {
       if (!playing) {
         audioController.play().catch((err) => {
           console.error('Playback blocked:', err);
-          setStatus('error', 'Audio blocked');
+          setStatus('error', 'Audio blocked', true);
           setMessage('Tap play to allow sound');
         });
       } else {
@@ -569,7 +582,7 @@ export function initEmbedPlayer(env = {}) {
       }
 
       const followLatest =
-        captionsEl.scrollHeight - captionsEl.scrollTop - captionsEl.clientHeight <= FOLLOW_THRESHOLD_PX;
+        captionsScrollEl.scrollHeight - captionsScrollEl.scrollTop - captionsScrollEl.clientHeight <= FOLLOW_THRESHOLD_PX;
       if (status === 'clear') {
         currentEl.textContent = '';
       } else if (status === 'final') {
@@ -592,7 +605,7 @@ export function initEmbedPlayer(env = {}) {
         captionsEl.classList.remove('empty');
       }
       if (followLatest) {
-        captionsEl.scrollTop = captionsEl.scrollHeight;
+        captionsScrollEl.scrollTop = captionsScrollEl.scrollHeight;
       }
     }
 

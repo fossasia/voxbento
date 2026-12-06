@@ -3939,6 +3939,18 @@ def test_embed_room_scoped_token_enforces_room_on_page_and_ws():
 
     _assert_caption_connects(f"scoped-ev-{r2_id}-de", unscoped)
 
+    # Same-room /ws/tts connects; cross-room /ws/tts closes with 4003; unscoped works for both
+    with client.websocket_connect(f"/ws/tts/{r1_id}/de/scoped-ev-{r1_id}-floor?token={scoped_r1}"):
+        pass
+
+    with pytest.raises(WebSocketDisconnect) as tts_exc:
+        with client.websocket_connect(f"/ws/tts/{r2_id}/de/scoped-ev-{r2_id}-floor?token={scoped_r1}") as ws:
+            _expect_refusal(ws)
+    assert tts_exc.value.code == 4003
+
+    with client.websocket_connect(f"/ws/tts/{r2_id}/de/scoped-ev-{r2_id}-floor?token={unscoped}"):
+        pass
+
 
 def test_ws_tts_expired_embed_token_closes_with_4001_on_connect_and_continues_midstream(monkeypatch):
     from datetime import datetime, timedelta, timezone

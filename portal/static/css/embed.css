@@ -11,6 +11,7 @@ html, body {
 }
 
 body {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -20,7 +21,6 @@ body {
 
 /* ── Player card ─────────────────────────────────────────────────────── */
 .player {
-  container-type: inline-size;
   width: 100%;
   max-width: 480px;
   background: var(--surface);
@@ -110,10 +110,10 @@ body {
   .status-dot.connecting span {
     animation: pulse 1.2s infinite;
   }
-  .status-dot.live span:nth-child(1) { animation: meter 0.9s ease-in-out infinite 0s; }
-  .status-dot.live span:nth-child(2) { animation: meter 0.9s ease-in-out infinite 0.15s; }
-  .status-dot.live span:nth-child(3) { animation: meter 0.9s ease-in-out infinite 0.3s; }
-  .status-dot.live span:nth-child(4) { animation: meter 0.9s ease-in-out infinite 0.45s; }
+  .status-dot.live.playing span:nth-child(1) { animation: meter 0.9s ease-in-out infinite 0s; }
+  .status-dot.live.playing span:nth-child(2) { animation: meter 0.9s ease-in-out infinite 0.15s; }
+  .status-dot.live.playing span:nth-child(3) { animation: meter 0.9s ease-in-out infinite 0.3s; }
+  .status-dot.live.playing span:nth-child(4) { animation: meter 0.9s ease-in-out infinite 0.45s; }
 }
 
 @keyframes pulse {
@@ -157,7 +157,7 @@ body {
 
 @media (hover: hover) {
   .play-btn:hover:not(:disabled) {
-    background: var(--vb-color-primary-hover);
+    background: color-mix(in srgb, var(--primary) 85%, black);
   }
 }
 
@@ -207,6 +207,22 @@ body {
 
 .embed-caption-history {
   color: var(--older-text);
+}
+
+.embed-caption-history > div:last-child {
+  color: var(--text);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
 }
 
 .embed-caption-current {

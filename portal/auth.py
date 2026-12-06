@@ -189,11 +189,10 @@ def create_listener_token(*, event_slug: str) -> str:
 def create_embed_token(*, event_slug: str, room_id: int | None = None) -> str:
     """Create a short-lived JWT for embed iframe access.
 
-    Identical claim shape to create_listener_token (kind='listener', event_slug)
-    so it passes both the embed route's claim checks and the /ws/captions
-    WebSocket auth's booth_id.startswith(event_slug + '-') check.
-    When ``room_id`` is provided, /embed, /ws/captions, and /ws/tts enforce
-    that the target channel belongs to that room.
+    Carries listener claims (kind='listener', event_slug, plus optional room_id)
+    so it passes both the embed route's claim checks and /ws/captions or /ws/tts
+    WebSocket authorization. When ``room_id`` is provided, /embed, /ws/captions,
+    and /ws/tts enforce that the target channel belongs to that room.
     Uses a shorter expiry (embed_token_expiry_seconds, default 30 min) because
     the token is visible in the iframe src= attribute in the third party's HTML.
     """
