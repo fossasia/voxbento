@@ -777,6 +777,60 @@ class UsageMetric(Base):
         return f"<UsageMetric event={self.event_id} metric={self.metric_name!r} value={self.value}>"
 
 
+class UsageRecord(Base):
+    """How much of one service an event used in one hour (#1166).
+
+    Written in batches by ``portal.usage`` (never on the live path): each save adds to the
+    row for its hour, room, service, provider, model and language. ``quantity`` is in
+    ``unit`` (seconds, characters or connections), so rows of one service add up.
+    """
+
+    __tablename__ = "usage_records"
+    __table_args__ = (
+        Index(
+            "uq_usage_records_bucket",
+            "event_id",
+            "period_start",
+            "room_id",
+            "service",
+            "provider",
+            "model",
+            "language_code",
+            unique=True,
+        ),
+        # The index above never matches two NULL room ids, so usage without a room gets its own.
+        Index(
+            "uq_usage_records_bucket_no_room",
+            "event_id",
+            "period_start",
+            "service",
+            "provider",
+            "model",
+            "language_code",
+            unique=True,
+            sqlite_where=sa.text("room_id IS NULL"),
+            postgresql_where=sa.text("room_id IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
+    # A plain value, not a foreign key: usage stays after a room is removed.
+    room_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    service: Mapped[str] = mapped_column(String(20))
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    model: Mapped[str] = mapped_column(String(100), default="")
+    language_code: Mapped[str] = mapped_column(String(10), default="")
+    unit: Mapped[str] = mapped_column(String(16))
+    quantity: Mapped[float] = mapped_column(sa.Float, default=0.0)
+    # Start of the UTC hour the usage happened in.
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    def __repr__(self) -> str:
+        return f"<UsageRecord event={self.event_id} service={self.service!r} quantity={self.quantity}>"
+
+
 # ---------------------------------------------------------------------------
 # Interpreter attendance (#1215)
 # ---------------------------------------------------------------------------
