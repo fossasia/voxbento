@@ -114,6 +114,9 @@ def backup(url: str, dest: Path, owner: str | None) -> dict:
     dst = sqlite3.connect(partial)
     try:
         src.backup(dst)
+        # The copy inherits WAL mode. A rollback reads it from a read-only mount,
+        # where a WAL file cannot be opened, so store it with a plain journal.
+        dst.execute("PRAGMA journal_mode=DELETE")
     finally:
         dst.close()
         src.close()

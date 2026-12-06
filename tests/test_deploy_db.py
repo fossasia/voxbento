@@ -113,7 +113,10 @@ def test_backup_copies_a_live_wal_database(tmp_path: Path) -> None:
     writer.close()
     conn.close()
     assert dest.stat().st_mode & 0o777 == 0o600
-    assert not dest.with_name("pre-deploy.db.partial").exists()
+    # Only the backup itself: no .partial, -wal or -shm files left behind.
+    assert sorted(path.name for path in dest.parent.iterdir()) == ["pre-deploy.db"]
+    # Byte 18 is 1 for a rollback journal and 2 for WAL.
+    assert dest.read_bytes()[18] == 1
     copy = sqlite3.connect(dest)
     assert copy.execute("SELECT booth_id FROM booth_live_state").fetchall() == [("in-wal",)]
     assert copy.execute("SELECT version_num FROM alembic_version").fetchall() == [("053",)]
@@ -156,6 +159,30 @@ def test_restore_replaces_the_database_and_its_wal(tmp_path: Path) -> None:
     check = sqlite3.connect(db)
     assert check.execute("SELECT version_num FROM alembic_version").fetchall() == [("053",)]
     assert check.execute("SELECT name FROM sqlite_master WHERE name = 'added_by_054'").fetchall() == []
+    check.close()
+
+
+def test_restore_reads_a_backup_from_a_read_only_directory(tmp_path: Path) -> None:
+    """The rollback mounts the backups read-only."""
+    db = tmp_path / "live.db"
+    conn = make_db(db)
+    conn.execute("INSERT INTO alembic_version VALUES ('053')")
+    conn.commit()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    deploy_db.backup(url(db), backups / "snapshot.db", None)
+    conn.execute("UPDATE alembic_version SET version_num = '054'")
+    conn.commit()
+    conn.close()
+    backups.chmod(0o555)
+    try:
+        assert deploy_db.restore(url(db), backups / "snapshot.db") == {"restored": str(backups / "snapshot.db")}
+    finally:
+        backups.chmod(0o755)
+    assert sorted(path.name for path in backups.iterdir()) == ["snapshot.db"]
+    check = sqlite3.connect(db)
+    assert check.execute("SELECT version_num FROM alembic_version").fetchall() == [("053",)]
+    assert check.execute("PRAGMA journal_mode").fetchone() == ("wal",)
     check.close()
 
 
