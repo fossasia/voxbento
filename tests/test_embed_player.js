@@ -192,9 +192,11 @@ async function runTests() {
     );
     sockets[0].onopen();
     assert(posted.some((m) => m.type === 'booth_state' && m.payload.state === 'connected'), 'Emits connected booth_state');
+    assert(doc.getElementById('status-text').textContent === 'Waiting for speaker', 'Shows Waiting for speaker on TTS open before first frame');
 
-    // Frame arriving before play is ignored
+    // Frame arriving before play is ignored for audio, but transitions status to Live
     sockets[0].onmessage({ data: new ArrayBuffer(8) });
+    assert(doc.getElementById('status-text').textContent === 'Live', 'Switches status to Live on first TTS frame');
     assert(scheduledBuffers.length === 0, 'Does not schedule audio before play');
 
     // Start playback so masterGain is initialized (gain === 1)
@@ -224,7 +226,7 @@ async function runTests() {
 
     // 4003 close stops reconnects and marks expired; subsequent play is rejected
     sockets[0].onclose({ code: 4003 });
-    assert(doc.getElementById('status-text').textContent === 'Session expired', 'Marks expired on 4003');
+    assert(doc.getElementById('status-text').textContent === 'Ended', 'Marks Ended on 4003');
     assert(posted.some((m) => m.type === 'error' && m.payload.code === 'session_expired'), 'Emits session_expired error');
     messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'play' } });
     for (let i = 0; i < 5; i++) await Promise.resolve();
@@ -267,7 +269,7 @@ async function runTests() {
     assert(doc.getElementById('play-btn').hidden === true, 'Hides play button in captions-only mode');
     assert(sockets.length === 1 && sockets[0].url.includes('/ws/captions/ev-5-de?token='), 'Connects only captionWs');
     sockets[0].onopen();
-    assert(doc.getElementById('status-text').textContent === 'Captions only', 'Shows Captions only status');
+    assert(doc.getElementById('status-text').textContent === 'Live', 'Shows Live status in captions-only mode');
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Hallo Welt' }) });
     assert(doc.getElementById('embed-caption-history').children.length === 1, 'Renders translated_caption without language_code');
     assert(doc.getElementById('embed-caption-history').children[0].textContent === 'Hallo Welt', 'Rendered text matches');
@@ -564,7 +566,7 @@ async function runTests() {
     });
     assert(sockets.length === 1, 'Headless captions-only connects captionWs');
     sockets[0].onopen();
-    assert(doc.getElementById('status-text').textContent === 'Captions only', 'Updates status from Connecting captions to Captions only');
+    assert(doc.getElementById('status-text').textContent === 'Live', 'Updates status from Connecting captions to Live');
     sockets[0].onmessage({
       data: JSON.stringify({ type: 'translated_caption', language_code: 'de', text: 'Hallo Welt' }),
     });

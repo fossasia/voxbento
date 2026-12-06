@@ -55,7 +55,29 @@ export function initEmbedPlayer(env = {}) {
   const playBtn = doc.getElementById('play-btn');
   const statusDot = doc.getElementById('status-dot');
   const statusText = doc.getElementById('status-text');
+  const messageEl = doc.getElementById('embed-message');
   const captionsEl = doc.getElementById('captions-box') || null;
+
+  const PLAY_SVG = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.75a.75.75 0 0 1 1.14-.64l8.5 5.25a.75.75 0 0 1 0 1.28l-8.5 5.25A.75.75 0 0 1 4 13.25V2.75Z"/></svg>';
+  const PAUSE_SVG = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.25 3a.75.75 0 0 0-.75.75v8.5c0 .414.336.75.75.75h1.5a.75.75 0 0 0 .75-.75v-8.5A.75.75 0 0 0 5.75 3h-1.5Zm6 0a.75.75 0 0 0-.75.75v8.5c0 .414.336.75.75.75h1.5a.75.75 0 0 0 .75-.75v-8.5a.75.75 0 0 0-.75-.75h-1.5Z"/></svg>';
+
+  function setPlayBtnPlaying(isPlaying) {
+    if (!playBtn) return;
+    if (typeof playBtn.setAttribute === 'function') {
+      playBtn.setAttribute('aria-label', isPlaying ? 'Pause audio' : 'Play audio');
+    }
+    if ('innerHTML' in playBtn) {
+      playBtn.innerHTML = isPlaying ? PAUSE_SVG : PLAY_SVG;
+    } else {
+      playBtn.textContent = isPlaying ? 'Pause' : 'Play';
+    }
+  }
+
+  function setMessage(text) {
+    if (!messageEl) return;
+    messageEl.textContent = text || '';
+    messageEl.hidden = !text;
+  }
 
   let playing = false;
   let expired = false;
@@ -81,11 +103,12 @@ export function initEmbedPlayer(env = {}) {
     if (expired) return;
     expired = true;
     playing = false;
-    setStatus('error', 'Session expired');
+    setStatus('error', 'Ended');
     if (playBtn) {
-      playBtn.textContent = '\u26a0 Session Expired \u2014 Reload Host Page';
+      playBtn.hidden = true;
       playBtn.disabled = true;
     }
+    setMessage('Reload the page to keep listening.');
     if (audioController && audioController.stop) audioController.stop();
     if (captionRetryTimer) { cancel(captionRetryTimer); captionRetryTimer = null; }
     if (ttsRetryTimer) { cancel(ttsRetryTimer); ttsRetryTimer = null; }
@@ -114,11 +137,11 @@ export function initEmbedPlayer(env = {}) {
         postToParent('booth_state', { state: s.peerConnection });
         if (s.peerConnection === 'connected') {
           setStatus('live', 'Live');
-          playBtn.disabled = false;
-          playBtn.textContent = playing ? '\u23f8  Pause' : '\u25b6  Play Audio';
+          if (playBtn) playBtn.disabled = false;
+          setPlayBtnPlaying(playing);
         } else if (s.peerConnection === 'failed' || s.peerConnection === 'closed') {
           setStatus('error', 'Stream unavailable');
-          playBtn.disabled = false;
+          if (playBtn) playBtn.disabled = false;
         } else {
           setStatus('connecting', 'Connecting\u2026');
         }
@@ -140,7 +163,8 @@ export function initEmbedPlayer(env = {}) {
               return;
             }
             playing = true;
-            playBtn.textContent = '\u23f8  Pause';
+            setMessage('');
+            setPlayBtnPlaying(true);
           },
           (err) => {
             if (reqId !== whepPlayRequestId || expired) return;
@@ -152,7 +176,7 @@ export function initEmbedPlayer(env = {}) {
         whepPlayRequestId++;
         audioEl.pause();
         playing = false;
-        playBtn.textContent = '\u25b6  Play Audio';
+        setPlayBtnPlaying(false);
       },
       stop() {
         detached = true;
@@ -314,6 +338,7 @@ export function initEmbedPlayer(env = {}) {
 
     function openTtsWs() {
       if (expired || !TTS_URL) return;
+      let receivedFrame = false;
       const ws = new WebSocketCtor(buildWsUrl(TTS_URL));
       ws.binaryType = 'arraybuffer';
       ttsWs = ws;
@@ -322,16 +347,21 @@ export function initEmbedPlayer(env = {}) {
 
       ws.onopen = function () {
         if (ttsWs !== ws) return;
-        setStatus('live', 'Live');
-        playBtn.disabled = false;
-        playBtn.textContent = playing ? '\u23f8  Pause' : '\u25b6  Play Audio';
+        setStatus('connecting', 'Waiting for speaker');
+        if (playBtn) playBtn.disabled = false;
+        setPlayBtnPlaying(playing);
         postToParent('booth_state', { state: 'connected' });
       };
 
       ws.onmessage = function (ev) {
         if (ttsWs !== ws) return;
         ttsRetryDelayMs = 1000;
-        if (!(ev.data instanceof ArrayBuffer) || !playing) return;
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        if (!receivedFrame) {
+          receivedFrame = true;
+          setStatus('live', 'Live');
+        }
+        if (!playing) return;
         try {
           const frame = ttsParser.parseFrame(ev.data);
           if (AUDIO_DELAY_MS > 0) {
@@ -394,7 +424,8 @@ export function initEmbedPlayer(env = {}) {
               throw new Error('AudioContext resume blocked');
             }
             playing = true;
-            playBtn.textContent = '\u23f8  Pause';
+            setMessage('');
+            setPlayBtnPlaying(true);
           });
       },
       pause() {
@@ -406,7 +437,7 @@ export function initEmbedPlayer(env = {}) {
             if (reqId === playRequestId) console.error('AudioContext suspend failed:', err);
           });
         }
-        playBtn.textContent = '\u25b6  Play Audio';
+        setPlayBtnPlaying(false);
       },
       stop() {
         const reqId = ++playRequestId;
@@ -461,7 +492,8 @@ export function initEmbedPlayer(env = {}) {
       if (!playing) {
         audioController.play().catch((err) => {
           console.error('Playback blocked:', err);
-          setStatus('error', 'Playback blocked \u2014 check browser permissions');
+          setStatus('error', 'Audio blocked');
+          setMessage('Tap play to allow sound');
         });
       } else {
         audioController.pause();
@@ -571,7 +603,7 @@ export function initEmbedPlayer(env = {}) {
       ws.onopen = function () {
         if (captionWs !== ws) return;
         if (AUDIO_MODE === 'none') {
-          setStatus('captions', 'Captions only');
+          setStatus('captions', 'Live');
           postToParent('booth_state', { state: 'connected' });
         }
       };

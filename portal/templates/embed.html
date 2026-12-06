@@ -33,23 +33,28 @@
   <style>
     /* ── CSS variables — all values are server-sanitised ─────────────────── */
     :root {
-      --primary:  #{{ primary_color }};
-      --font:     '{{ font_family }}', var(--vb-font);
       {% if theme == "dark" %}
-      --bg:        #0d0f10;
-      --surface:   #1a1d21;
-      --surface-2: #14171a;
-      --border:    #2a2d32;
-      --text:      #f1f5f9;
-      --muted:     #94a3b8;
+      --primary:    #{{ primary_color if primary_color != "2563eb" else "3b82f6" }};
+      --bg:         transparent;
+      --surface:    #161a21;
+      --border:     rgb(255 255 255 / .09);
+      --text:       #eef1f6;
+      --older-text: #aab3c2;
+      --muted:      #9aa4b5;
+      --live-text:  #4ade80;
+      --error-text: #f87171;
       {% else %}
-      --bg:        var(--vb-color-bg);
-      --surface:   var(--vb-color-surface);
-      --surface-2: var(--vb-color-surface-2);
-      --border:    var(--vb-color-border);
-      --text:      var(--vb-color-text);
-      --muted:     var(--vb-color-muted);
+      --primary:    #{{ primary_color }};
+      --bg:         transparent;
+      --surface:    var(--vb-color-surface);
+      --border:     var(--vb-color-border);
+      --text:       var(--vb-color-text);
+      --older-text: var(--vb-color-text-secondary);
+      --muted:      var(--vb-color-muted);
+      --live-text:  var(--vb-color-success-text);
+      --error-text: var(--vb-color-danger-text);
       {% endif %}
+      --font:       '{{ font_family }}', var(--vb-font);
     }
   </style>
 </head>
@@ -59,25 +64,40 @@
 
   <div class="player {% if headless %}headless{% endif %}">
 
-    <div class="status-row">
-      <div class="status-dot connecting" id="status-dot"></div>
-      <span id="status-text">Connecting&hellip;</span>
+    <div class="player-row">
+      {% if audio_mode != 'none' %}
+      <button class="play-btn" id="play-btn" type="button" aria-label="Play audio" disabled>
+        <svg class="icon-play" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.75a.75.75 0 0 1 1.14-.64l8.5 5.25a.75.75 0 0 1 0 1.28l-8.5 5.25A.75.75 0 0 1 4 13.25V2.75Z"/></svg>
+      </button>
+      {% endif %}
+
+      <span class="channel-label"
+            aria-label="{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}"
+            title="{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}">
+        {{- language_code | upper }}{% if audio_mode == 'tts' %} &middot; AI{% elif audio_mode == 'none' %} &middot; CC{% endif -%}
+      </span>
+
+      <div class="status-row">
+        <div class="status-dot connecting" id="status-dot" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <span id="status-text" class="status-text">Connecting&hellip;</span>
+      </div>
     </div>
 
-    <button class="play-btn" id="play-btn" {% if audio_mode == 'none' %}hidden{% endif %} disabled>
-      &#9654;&nbsp; Play Audio
-    </button>
+    <p id="embed-message" class="embed-message" hidden></p>
 
     {% if captions_enabled %}
     <div class="captions-box empty" id="captions-box">
-      <div id="embed-caption-history"></div>
-      <div id="embed-caption-current" class="embed-caption-current"></div>
-      <div id="embed-caption-placeholder">Captions will appear here&hellip;</div>
+      <div class="captions-inner">
+        <div id="embed-caption-history" class="embed-caption-history"></div>
+        <div id="embed-caption-current" class="embed-caption-current"></div>
+      </div>
     </div>
     {% endif %}
 
     <div class="footer">
-      Powered by <a href="https://voxbento.com" target="_blank" rel="noopener noreferrer">VoxBento</a>
+      <a href="https://voxbento.com" target="_blank" rel="noopener noreferrer">VoxBento</a>
     </div>
 
   </div>

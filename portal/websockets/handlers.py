@@ -380,9 +380,11 @@ async def _authorize_tts(
                 )
             except jwt.InvalidTokenError:
                 unverified = {}
-            if unverified.get("purpose") == "embed":
+            if unverified.get("purpose") != "embed":
+                raise WSAuthError("Token has expired.") from exc
+            if not recheck:
                 raise EmbedTokenExpiredError("Embed token has expired.") from exc
-            raise WSAuthError("Token has expired.") from exc
+            payload = unverified
         except jwt.InvalidTokenError as exc:
             raise WSAuthError("Invalid token.") from exc
 
