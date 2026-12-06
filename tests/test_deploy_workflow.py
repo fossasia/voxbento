@@ -68,7 +68,7 @@ case "$args" in
     cat > /dev/null
     fail restore && exit 4; exit 0 ;;
   "compose --project-name voxbento config --services") echo "${SERVICES:-portal}"; exit 0 ;;
-  "compose --project-name voxbento config") echo "${CONFIG:-services: {}}"; exit 0 ;;
+  "compose --project-name voxbento config") if [ -n "${CONFIG_FILE:-}" ]; then echo "$(<"$CONFIG_FILE")"; else echo "${CONFIG:-services: {}}"; fi; exit 0 ;;
   "ps -q --filter label=com.docker.compose.project=voxbento --filter label=com.docker.compose.service=program-relay")
     echo "${RELAY_RUNNING:-}"; exit 0 ;;
   "ps -q --filter label=com.docker.compose.project=voxbento --filter label=com.docker.compose.service=mediamtx --filter publish=1936")
@@ -424,8 +424,10 @@ def test_open_rtmps_port_blocks_a_deploy_that_would_close_it(server: Server) -> 
 
 def test_guards_read_all_of_a_large_compose_config(server: Server) -> None:
     # The match comes first; a grep that stopped there would break the pipe under pipefail.
-    config = "MTX_RTMPSADDRESS: :1936\n" + "x" * 200_000
-    result = server.deploy(RTMPS_OPEN="mtx-id", CONFIG=config)
+    # Bigger than any pipe buffer, and a file because Linux caps one env var at 128 KiB.
+    config = server.tmp / "large-config.yml"
+    config.write_text("MTX_RTMPSADDRESS: :1936\n" + "x" * 4_000_000)
+    result = server.deploy(RTMPS_OPEN="mtx-id", CONFIG_FILE=str(config))
     assert result.returncode == 0, output(result)
 
 
