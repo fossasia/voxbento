@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -104,6 +105,24 @@ def start_eviction_loop():
             pass
 
 
+#: A segment this unsure that anyone spoke, made only of prompt words, is Whisper repeating its prompt.
+PROMPT_ECHO_NO_SPEECH_PROB = 0.3
+
+
+def _is_prompt_echo_segment(segment: object, prompt: str) -> bool:
+    """Whether a segment only repeats the prompt Whisper was given, on silence or noise.
+
+    Spoken glossary terms score a near-zero ``no_speech_prob``; echoes of the prompt score
+    0.4-0.6 even though their text is confident, so one term on its own is judged by that.
+    """
+    no_speech_prob = getattr(segment, "no_speech_prob", 0.0)
+    if no_speech_prob < PROMPT_ECHO_NO_SPEECH_PROB:
+        return False
+    words = re.findall(r"\w+", getattr(segment, "text", "").casefold())
+    prompt_words = set(re.findall(r"\w+", prompt.casefold()))
+    return bool(words) and all(word in prompt_words for word in words)
+
+
 class LocalProvider(TranscriptionProvider):
     async def process_chunk(
         self,
@@ -161,6 +180,8 @@ class LocalProvider(TranscriptionProvider):
 
         valid_words = []
         for segment in segments:
+            if prompt and _is_prompt_echo_segment(segment, prompt):
+                continue
             if not getattr(segment, "words", None):
                 # Fallback if words aren't available
                 valid_words.append(segment.text.strip())

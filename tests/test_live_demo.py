@@ -1280,3 +1280,17 @@ async def test_stream_programming_errors_propagate_from_finish():
     with pytest.raises(TypeError, match="adapter bug"):
         await session.finish()
     assert not any(m.get("type") == "notice" for m in sent)
+
+
+def test_prompt_echo_segment_is_dropped_only_when_unsure_anyone_spoke():
+    from types import SimpleNamespace
+
+    from portal.transcription.providers.local import _is_prompt_echo_segment
+
+    prompt = "Glossary: Voxbento, Fossasia, Eventyay."
+    echo = SimpleNamespace(text=" Voxbento,", no_speech_prob=0.5)
+    spoken = SimpleNamespace(text=" Voxbento,", no_speech_prob=0.02)
+    other = SimpleNamespace(text=" Hello Voxbento", no_speech_prob=0.5)
+    assert _is_prompt_echo_segment(echo, prompt)
+    assert not _is_prompt_echo_segment(spoken, prompt)
+    assert not _is_prompt_echo_segment(other, prompt)
