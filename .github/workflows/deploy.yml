@@ -216,5 +216,7 @@ jobs:
           # The deploy runs detached and logs to the run directory, so a dropped SSH
           # connection cannot stop it half way. This step streams the log and its exit code.
           # shellcheck disable=SC2029
-          ssh production "cd '$run_dir' && $vars nohup setsid bash deploy.sh $SHA > deploy.log 2>&1 < /dev/null &
+          # cd stays out of the background job, and the log exists before tail opens it.
+          ssh production "cd '$run_dir' && : > deploy.log || exit 1
+            $vars nohup setsid bash deploy.sh $SHA >> deploy.log 2>&1 < /dev/null &
             pid=\$!; tail -n +1 -f --pid=\$pid deploy.log; wait \$pid"

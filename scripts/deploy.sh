@@ -93,7 +93,8 @@ running_portal_image() {
 wait_healthy() {
   local expected=$1 status i
   for i in $(seq 1 30); do
-    status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/healthz 2>/dev/null || echo 000)
+    # curl already prints 000 when it cannot connect.
+    status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/healthz 2>/dev/null) || true
     echo "  attempt $i/30: HTTP $status"
     if [ "$status" = 200 ]; then
       # A 200 from a container still running the old image proves nothing.
@@ -268,6 +269,8 @@ if switch_to "$target" "$target" "$prefix" && log "Waiting for portal health" &&
   log "Portal is healthy on $target"
 else
   echo "ERROR: $target did not become healthy"
+  # Nothing was serving before (a fresh server or a stopped stack), so there is no release to go back to.
+  [ -n "$previous_image" ] || die "deploy failed; no release was running before it, so $target stays in place"
   if rollback; then
     die "deploy failed; rolled back to $previous_commit"
   fi

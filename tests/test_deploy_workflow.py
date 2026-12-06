@@ -107,6 +107,8 @@ if [ "${FAIL_STAGE:-}" = "$stage" ] || [ "${FAIL_STAGE:-}" = "$stage$n" ]; then 
 CURL = r"""#!/usr/bin/env bash
 printf 'curl|%s\n' "$*" >> "$CALLS"
 image=$(cat "$STUB_STATE/image" 2>/dev/null)
+# Like curl -w '%{http_code}' when nothing listens yet.
+case " ${REFUSED:-} " in *" $image "*) printf 000; exit 7 ;; esac
 case " ${UNHEALTHY:-} " in *" $image "*) printf 503 ;; *) printf 200 ;; esac
 """
 
@@ -431,6 +433,22 @@ def test_guards_read_all_of_a_large_compose_config(server: Server) -> None:
     assert result.returncode == 0, output(result)
 
 
+def test_failed_deploy_with_nothing_running_before_stays_in_place(server: Server) -> None:
+    # A fresh server, or a stack someone stopped: there is no release to roll back to.
+    (server.state / "portal").unlink()
+    (server.state / "image").unlink()
+    result = server.deploy(REFUSED=f"img-{server.new}")
+    assert result.returncode == 1, output(result)
+    assert "attempt 1/30: HTTP 000\n" in result.stdout
+    assert f"no release was running before it, so {server.new} stays in place" in result.stderr
+    assert "Rolling back" not in result.stdout
+    assert server.head() == server.new
+    assert f"VOXBENTO_TAG={server.new}" in server.env_file()
+    assert sum(" up -d " in call for call in server.calls) == 1
+    assert not (server.tmp / "voxbento-deploy" / "history").exists()
+    server.assert_clean()
+
+
 def test_failed_backup_stops_before_the_switch(server: Server) -> None:
     result = server.deploy(FAIL_STAGE="backup")
     assert result.returncode == 1
@@ -687,3 +705,45 @@ def test_workflow_builds_once_per_commit_and_deploys_only_main() -> None:
     assert workflow["concurrency"] == {"group": "deploy-production", "cancel-in-progress": False}
     ssh = deploy["steps"][1]["run"]
     assert "StrictHostKeyChecking yes" in ssh and "PROD_SSH_KNOWN_HOSTS" in ssh
+
+
+def gnu_tail() -> bool:
+    return subprocess.run(["tail", "--version"], capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not gnu_tail(), reason="the server runs GNU tail (--pid)")
+def test_deploy_step_streams_the_server_log_and_exit_code(tmp_path: Path) -> None:
+    """Runs the workflow's Deploy step with ssh running the remote command locally."""
+    step = next(s for s in yaml.safe_load(WORKFLOW.read_text())["jobs"]["deploy"]["steps"] if s["name"] == "Deploy")
+    home, runner_temp, scripts, bin_dir = (tmp_path / name for name in ("home", "temp", "scripts", "bin"))
+    for directory in (home, runner_temp, scripts, bin_dir):
+        directory.mkdir()
+    # Writes its first line at once, like deploy.sh; tail must not miss it.
+    (scripts / "deploy.sh").write_text(
+        'echo "deploying $1 force=$DEPLOY_FORCE token=$(cat "$GHCR_TOKEN_FILE")"\nsleep 0.2\necho done\nexit 3\n'
+    )
+    (scripts / "deploy_db.py").write_text("")
+    (bin_dir / "ssh").write_text('#!/usr/bin/env bash\ncd "$HOME" && exec bash -c "$2"\n')
+    (bin_dir / "ssh").chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME": str(home),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": "7",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "SHA": "a" * 40,
+        "PREFIX": PREFIX,
+        "FORCE": "false",
+        "GHCR_USER": "fossasia",
+        "GHCR_TOKEN": "ghs_test",
+        "VOXBENTO_DIR": "",
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 3, output(result)
+    assert result.stdout.splitlines() == [f"deploying {'a' * 40} force=false token=ghs_test", "done"]
+    assert not (runner_temp / "ghcr-token").exists()
+    run_dir = home / "voxbento-deploy" / "runs" / "7-1"
+    assert run_dir.stat().st_mode & 0o777 == 0o700
+    assert (run_dir / "deploy.log").read_text().endswith("done\n")
