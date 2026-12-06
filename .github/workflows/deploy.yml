@@ -28,9 +28,15 @@ jobs:
   # Build the images once in CI and push them to GHCR, tagged with the commit SHA.
   # The server only pulls them; it never builds.
   images:
+    # Only upstream's own pushes to main are built and deployed. A fork PR whose branch is
+    # also called "main" has a different head repository and event, so it is skipped.
     if: >-
       github.repository == 'fossasia/voxbento' &&
-      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == 'fossasia/voxbento'))
     name: Build images → GHCR
     runs-on: ubuntu-latest
     permissions:
@@ -38,6 +44,7 @@ jobs:
       packages: write
     outputs:
       commit: ${{ steps.commit.outputs.sha }}
+      stale: ${{ steps.commit.outputs.stale }}
     steps:
       - name: Resolve the commit to deploy
         id: commit
@@ -57,24 +64,53 @@ jobs:
           fi
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .sha)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          # A CI run that finishes after a newer commit reached main must not replace it.
+          stale=false
+          if [ "$EVENT" = workflow_run ]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+            if [ "$sha" != "$latest" ]; then
+              stale=true
+              echo "$sha is no longer the latest main commit ($latest); skipping this deploy"
+            fi
+          fi
+          echo "stale=$stale" >> "$GITHUB_OUTPUT"
           echo "Deploying $sha"
 
       - name: Checkout
+        if: steps.commit.outputs.stale != 'true'
         uses: actions/checkout@v7.0.1
         with:
           ref: ${{ steps.commit.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
+        if: steps.commit.outputs.stale != 'true'
         uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
+        if: steps.commit.outputs.stale != 'true'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # A commit's tag is immutable: images that already exist are reused, never rebuilt,
+      # so a rollback runs exactly what was released.
+      - name: Check for existing images
+        id: existing
+        if: steps.commit.outputs.stale != 'true'
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          found=true
+          for image in portal floor-bot program-relay; do
+            docker buildx imagetools inspect "ghcr.io/fossasia/voxbento-$image:$SHA" >/dev/null 2>&1 || found=false
+          done
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+
       - name: Build and push portal
+        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs.found != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -86,6 +122,7 @@ jobs:
           cache-to: type=gha,scope=portal,mode=max
 
       - name: Build and push floor-bot
+        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs.found != 'true'
         uses: docker/build-push-action@v7
         with:
           context: ./floor-bot
@@ -97,6 +134,7 @@ jobs:
           cache-to: type=gha,scope=floor-bot,mode=max
 
       - name: Build and push program-relay
+        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs.found != 'true'
         uses: docker/build-push-action@v7
         with:
           context: ./program-relay
@@ -109,8 +147,12 @@ jobs:
 
   deploy:
     needs: images
+    if: needs.images.outputs.stale != 'true'
     name: SSH deploy → voxbento.com
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
 
     steps:
       - name: Checkout (for reference — actual code pull happens on server)
@@ -145,15 +187,16 @@ jobs:
             deployment_dir="$PWD"
             test -z "$(git status --porcelain --untracked-files=no)"
             git fetch origin main
+            if [ -n "${DEPLOY_COMMIT:-}" ]; then git fetch origin "$DEPLOY_COMMIT"; fi
             candidate_commit=$(git rev-parse "${DEPLOY_COMMIT:-origin/main}^{commit}")
             # The images are tagged with this commit SHA.
             image_tag=$candidate_commit
             candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/voxbento-deploy.XXXXXX")
             git worktree add --detach "$candidate_dir" "$candidate_commit"
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true; git -C "$deployment_dir" worktree remove --force "$candidate_dir"' EXIT
             if [ -n "${GHCR_TOKEN:-}" ]; then
               printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
             fi
-            trap 'docker logout ghcr.io >/dev/null 2>&1 || true; git -C "$deployment_dir" worktree remove --force "$candidate_dir"' EXIT
             cd "$candidate_dir"
             umask 077
             cp "$deployment_dir/.env" .env
@@ -163,7 +206,13 @@ jobs:
               { grep -v '^VOXBENTO_TAG=' "$1" || true; echo "VOXBENTO_TAG=$2"; } > "$1.tmp"
               mv -f "$1.tmp" "$1"
             }
-            set_image_tag .env "$image_tag"
+            # Compose reads the shell environment before .env, so this selects the images for
+            # every command below. It is saved to the live .env only once the portal is healthy.
+            export VOXBENTO_TAG="$image_tag"
+            if ! grep -q 'VOXBENTO_TAG' docker-compose.yml; then
+              echo "ERROR: $image_tag predates GHCR image deploys; deploy a newer commit."
+              exit 1
+            fi
 
             # Keep image tags, networks and persistent volumes under the existing
             # project name even when Compose runs in a temporary checkout.
@@ -209,7 +258,6 @@ jobs:
             cd "$deployment_dir"
             git checkout main
             git merge --ff-only "$candidate_commit" || git checkout --detach "$candidate_commit"
-            set_image_tag .env "$image_tag"
             if [ -f Caddyfile ]; then
               # Rename on the same filesystem: Caddy must never read a partial copy.
               sudo install -m 644 Caddyfile /etc/caddy/Caddyfile.next
@@ -231,6 +279,7 @@ jobs:
               echo "  attempt $i/30: HTTP $status"
               if [ "$status" = "200" ]; then
                 echo "Portal is healthy!"
+                set_image_tag "$deployment_dir/.env" "$image_tag"
                 break
               fi
               if [ "$i" = "30" ]; then

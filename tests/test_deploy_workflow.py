@@ -32,12 +32,13 @@ def deployment(tmp_path: Path) -> tuple[Path, Path, str, dict[str, str]]:
     git(remote, "init", "-b", "main")
     (remote / "release.txt").write_text("old")
     (remote / "Caddyfile").write_text("candidate config")
+    (remote / "docker-compose.yml").write_text("image: x:${VOXBENTO_TAG:-local}\n")
     (remote / ".gitignore").write_text(".env\n")
     git(remote, "add", ".")
     git(remote, "commit", "-m", "Old release")
     live = tmp_path / "live"
     git(tmp_path, "clone", str(remote), str(live))
-    (live / ".env").write_text("SECRET_KEY=test-only\n")
+    (live / ".env").write_text("SECRET_KEY=test-only\nVOXBENTO_TAG=oldtag\n")
     (remote / "release.txt").write_text("new")
     git(remote, "commit", "-am", "Candidate release")
     candidate = git(remote, "rev-parse", "HEAD")
@@ -197,7 +198,7 @@ def test_deploy_pulls_images_from_ghcr_and_never_builds_on_the_server() -> None:
     assert "compose build" not in script
     assert "compose pull $ours" in script
     assert "image_tag=$candidate_commit" in script
-    assert 'set_image_tag .env "$image_tag"' in script
+    assert 'set_image_tag "$deployment_dir/.env" "$image_tag"' in script
 
 
 def test_successful_deploy_records_the_image_tag_in_the_live_env(
@@ -206,17 +207,73 @@ def test_successful_deploy_records_the_image_tag_in_the_live_env(
     live, _, candidate, env = deployment
     result = run_deployment(env, "")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert f"VOXBENTO_TAG={candidate}" in (live / ".env").read_text().splitlines()
+    tags = [line for line in (live / ".env").read_text().splitlines() if line.startswith("VOXBENTO_TAG=")]
+    assert tags == [f"VOXBENTO_TAG={candidate}"]
+
+
+def test_failed_health_check_keeps_the_previous_image_tag(
+    deployment: tuple[Path, Path, str, dict[str, str]],
+) -> None:
+    live, _, _, env = deployment
+    result = run_deployment(env, "health")
+    assert result.returncode == 1, result.stdout + result.stderr
+    tags = [line for line in (live / ".env").read_text().splitlines() if line.startswith("VOXBENTO_TAG=")]
+    assert tags == ["VOXBENTO_TAG=oldtag"]
+
+
+def test_release_without_ghcr_images_is_refused(
+    deployment: tuple[Path, Path, str, dict[str, str]],
+) -> None:
+    live, temporary, _, env = deployment
+    remote = temporary / "remote"
+    (remote / "docker-compose.yml").write_text("image: x\n")
+    git(remote, "commit", "-am", "No image tag")
+    result = run_deployment(env, "")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "predates GHCR image deploys" in result.stdout + result.stderr
+    assert " up " not in (temporary / "calls").read_text()
 
 
 def test_ci_builds_and_pushes_the_three_images_before_deploying() -> None:
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     assert jobs["deploy"]["needs"] == "images"
     assert jobs["images"]["permissions"]["packages"] == "write"
+    assert jobs["deploy"]["permissions"] == {"contents": "read", "packages": "read"}
     pushes = [s for s in jobs["images"]["steps"] if str(s.get("uses", "")).startswith("docker/build-push-action")]
-    tags = {s["with"]["tags"].split("/")[2].split(":")[0] for s in pushes}
-    assert tags == {"voxbento-portal", "voxbento-floor-bot", "voxbento-program-relay"}
+    tags = {s["with"]["tags"] for s in pushes}
+    sha = "${{ steps.commit.outputs.sha }}"
+    assert tags == {
+        f"ghcr.io/fossasia/voxbento-portal:{sha}",
+        f"ghcr.io/fossasia/voxbento-floor-bot:{sha}",
+        f"ghcr.io/fossasia/voxbento-program-relay:{sha}",
+    }
     assert all(s["with"]["push"] is True for s in pushes)
+    assert all("existing.outputs.found != 'true'" in s["if"] for s in pushes)
+
+
+def test_only_upstream_pushes_to_main_reach_the_privileged_build() -> None:
+    condition = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]["if"]
+    for required in (
+        "github.repository == 'fossasia/voxbento'",
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.head_branch == 'main'",
+        "github.event.workflow_run.head_repository.full_name == 'fossasia/voxbento'",
+    ):
+        assert required in condition
+
+
+def test_checkout_does_not_keep_credentials_and_git_stays_out_of_images() -> None:
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]["steps"]
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert checkout["with"]["persist-credentials"] is False
+    assert ".git" in (ROOT / ".dockerignore").read_text().splitlines()
+
+
+def test_stale_workflow_runs_do_not_deploy() -> None:
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    resolve = next(s for s in jobs["images"]["steps"] if s.get("id") == "commit")
+    assert "no longer the latest main commit" in resolve["run"]
+    assert jobs["deploy"]["if"] == "needs.images.outputs.stale != 'true'"
 
 
 def test_compose_services_name_their_ghcr_images() -> None:
@@ -227,5 +284,5 @@ def test_compose_services_name_their_ghcr_images() -> None:
         (services["floor-bot"], "voxbento-floor-bot"),
         (relay["program-relay"], "voxbento-program-relay"),
     ):
-        assert service["image"].endswith(f"/{name}:${{VOXBENTO_TAG:-local}}")
+        assert service["image"] == f"${{VOXBENTO_REGISTRY:-ghcr.io/fossasia}}/{name}:${{VOXBENTO_TAG:-local}}"
         assert "build" in service
