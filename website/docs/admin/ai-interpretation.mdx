@@ -37,6 +37,11 @@ On a primary error, failed result or inference timeout, the same segment is sent
 fallback before captions and speech are delivered. A primary waiting for an engine slot
 also falls back after at most 12 seconds, or half the remaining translation lag budget,
 whichever is shorter. Its inference timeout starts only after a slot is available.
+When the primary's queue for a language is full, the segment goes straight to the
+fallback, and it is dropped only when the fallback's queue is full too. Once the primary
+has run and failed or timed out, the fallback's lag budget starts again from that moment,
+so a long primary timeout cannot leave the fallback without time to start. If the event
+credential of one of the two services cannot be decrypted, the other one still translates.
 Caption delivery keeps the original
 segment order even when a fallback call is slower than the next primary call. An intentionally empty translation
 is not retried. Each engine retains its own bounded, fair scheduler; a timed-out native
@@ -44,9 +49,13 @@ model keeps its slot until its thread actually finishes.
 At most 15 rejection notices per language may wait behind earlier captions. Further
 overloaded segments are dropped without adding notices to that backlog; accepted
 captions and the queued notices keep their original order.
-Transcript saves and translation dispatch also preserve source order. If more than
-15 segments are waiting to resolve for one source, later transcripts are still saved.
-With fallback enabled, their translations are skipped until that queue has room.
+Transcript saves run concurrently, so a later segment's transcript can be saved before
+an earlier one. Translation dispatch is ordered separately: with fallback enabled, a
+segment starts translating only after the earlier segments from its source have. Up to
+15 segments per source can wait for that turn. Beyond that, later transcripts are still
+saved, but with fallback enabled their translations are skipped until the queue has room.
+A listener connection that does not accept a caption within 5 seconds is closed, so it
+cannot hold up that language's captions for everyone else; the listener's page reconnects.
 
 After three consecutive failed primary calls, that room uses the fallback directly for
 30 seconds. One call then probes the primary; other calls in that room continue using
