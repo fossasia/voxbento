@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 
 from portal import usage, youtube_captions
 from portal.config import settings
@@ -93,6 +94,15 @@ KEYLESS_PROVIDERS = {
 #: Schedulers made on first use, by what each one limits (#1188); see ``scheduler_for``.
 SCHEDULERS: dict[tuple[str, str], TranslationScheduler] = {}
 DELIVERY_ORDER = TranslationDeliveryOrder()
+
+
+class _PrimaryCallFailed(Exception):
+    """The primary engine call itself raised; its error is the cause."""
+
+
+class _Resolution(Enum):
+    #: The caller did not try to reserve a resolution turn, so ``handle_translation`` reserves one.
+    NOT_RESERVED = "not reserved"
 
 
 def reset_worker_state(prefix: str | None = None) -> None:
@@ -379,23 +389,27 @@ class TranslationWorker:
         uuid_segment_id: str = "",
         seq: int = 0,
         *,
-        resolution_turn: DeliveryTurn | None = None,
+        resolution_turn: DeliveryTurn | None | _Resolution = _Resolution.NOT_RESERVED,
     ):
-        """Called when a finalized STT segment is saved. Fires off LLM requests for enabled target languages."""
+        """Called when a finalized STT segment is saved. Fires off LLM requests for enabled target languages.
+
+        ``resolution_turn`` is the turn the caller reserved before saving the transcript, or None when
+        that reservation was rejected. Left out, this reserves one itself.
+        """
         # The lag budget counts from here, so resolving the job below counts against it (#1189).
         arrived_at = time.monotonic()
-        if resolution_turn is None:
+        if resolution_turn is _Resolution.NOT_RESERVED:
             resolution_turn = RESOLUTION_ORDER.reserve(
                 (room_id, booth_id_str, "resolution"), enabled=True, rejected=True
             )
-            if resolution_turn is None:
-                # The existing no-fallback path must keep working even if another
-                # segment's transcript save is stalled. Only ordered failover needs
-                # to drop excess resolution work.
-                await self._resolve_and_dispatch(
-                    room_id, segment_id, text, booth_id_str, uuid_segment_id, seq, arrived_at, None
-                )
-                return
+        if resolution_turn is None:
+            # A rejected segment does not reserve again: its turn would land behind later
+            # segments. The existing no-fallback path must keep working even if another
+            # segment's transcript save is stalled. Only ordered failover drops it.
+            await self._resolve_and_dispatch(
+                room_id, segment_id, text, booth_id_str, uuid_segment_id, seq, arrived_at, None
+            )
+            return
         try:
             await self._resolve_and_dispatch(
                 room_id, segment_id, text, booth_id_str, uuid_segment_id, seq, arrived_at, resolution_turn
@@ -476,7 +490,7 @@ class TranslationWorker:
         fallback_provider = context.room.translation_fallback_provider
         fallback_model = context.room.translation_fallback_model
         if fallback_provider in ENGINES and fallback_model:
-            fallback_key = self._get_translation_api_key(event, fallback_provider)
+            fallback_key = self._readable_translation_api_key(event, fallback_provider, context.room.id)
             if fallback_key or fallback_provider in KEYLESS_PROVIDERS:
                 if (fallback_provider, fallback_model) != (context.provider, context.model):
                     fallback = FallbackTranslation(fallback_provider, fallback_model, fallback_key)
@@ -484,7 +498,7 @@ class TranslationWorker:
                 logger.warning(
                     "Room %s fallback provider %s has no usable event credential", context.room.id, fallback_provider
                 )
-        api_key = self._get_translation_api_key(event, context.provider)
+        api_key = self._readable_translation_api_key(event, context.provider, context.room.id)
         if not api_key and context.provider not in KEYLESS_PROVIDERS and fallback is None:
             logger.error(f"[{booth_id_str}] Translation API key not found for provider {context.provider}")
             return None
@@ -653,6 +667,14 @@ class TranslationWorker:
         """Resolve the API key for the given event and translation provider."""
         return get_translation_api_key(event, provider)
 
+    def _readable_translation_api_key(self, event: Event, provider: str, room_id: int) -> str | None:
+        """The provider's key, or None when it cannot be decrypted, so the other translator still runs."""
+        try:
+            return self._get_translation_api_key(event, provider)
+        except ValueError:
+            logger.warning("Room %s cannot decrypt the event's %s translation key", room_id, provider)
+            return None
+
     async def _translate_and_broadcast(
         self,
         event: Event,
@@ -699,6 +721,14 @@ class TranslationWorker:
                 fallback = None
         # Rooms take turns for the engine, and so do the languages within a room.
         job = scheduler_for(provider, model, event.id).admit(room.id, queue_key, arrived_at=arrived_at)
+        if job is None and fallback is not None:
+            # The primary has no room for the segment, so it goes straight to the fallback. Nothing
+            # reached the primary, so the attempt is not scored.
+            attempt.finish(None)
+            attempt = None
+            provider, model, api_key = fallback.provider, fallback.model, fallback.api_key
+            fallback = None
+            job = scheduler_for(provider, model, event.id).admit(room.id, queue_key, arrived_at=arrived_at)
         delivery_turn = DELIVERY_ORDER.reserve(
             (room.id, booth_id_str, lang_code), enabled=keep_delivery_order, rejected=job is None
         )
@@ -745,6 +775,7 @@ class TranslationWorker:
                     vocabulary_entries = []
 
             nobody_listens = False
+            primary_stopped_at: float | None = None
 
             async def infer(
                 current_job: TranslationJob,
@@ -752,7 +783,7 @@ class TranslationWorker:
                 current_model: str,
                 current_key: str | None,
             ) -> tuple[str | None, bool]:
-                nonlocal nobody_listens, synthesize_audio
+                nonlocal nobody_listens, synthesize_audio, primary_stopped_at
                 wait_timeout = (
                     PRIMARY_SLOT_WAIT_TIMEOUT
                     if fallback is not None and (current_provider, current_model) == primary_choice
@@ -776,22 +807,32 @@ class TranslationWorker:
                         return None, True
                     if fallback is not None and not current_key and current_provider not in KEYLESS_PROVIDERS:
                         return None, False
-                    value = await self._infer_holding_slot(
-                        current_job,
-                        timeout,
-                        booth_id_str,
-                        current_provider,
-                        current_model,
-                        current_key,
-                        text,
-                        lang_code,
-                        lang_name,
-                        source_lang_code,
-                        source_lang_name,
-                        room,
-                        vocabulary_entries,
-                        event_id=event.id,
-                    )
+                    try:
+                        value = await self._infer_holding_slot(
+                            current_job,
+                            timeout,
+                            booth_id_str,
+                            current_provider,
+                            current_model,
+                            current_key,
+                            text,
+                            lang_code,
+                            lang_name,
+                            source_lang_code,
+                            source_lang_name,
+                            room,
+                            vocabulary_entries,
+                            event_id=event.id,
+                        )
+                    except Exception as exc:
+                        # Provider SDKs raise their own error types. Only a failure of the primary
+                        # engine call counts against the primary; anything else fails the segment.
+                        if attempt is None or (current_provider, current_model) != primary_choice:
+                            raise
+                        primary_stopped_at = time.monotonic()
+                        raise _PrimaryCallFailed from exc
+                    if attempt is not None and (current_provider, current_model) == primary_choice:
+                        primary_stopped_at = time.monotonic()
                     return value, False
 
             if attempt is None:
@@ -799,23 +840,33 @@ class TranslationWorker:
             else:
                 try:
                     translated_text, downloading = await infer(job, provider, model, api_key)
-                except StaleTranslationJob:
-                    raise
                 except TimeoutError:
+                    # Waiting for a primary slot took too long.
                     if recheck_audience and target_booth_id:
                         nobody_listens = _audience(room.id, lang_code, booth_id_str, target_booth_id) is None
                     if not nobody_listens:
                         logger.warning("Primary translation slot wait timed out for room %s", room.id)
                     translated_text, downloading = None, False
-                except Exception as exc:
-                    logger.warning("Primary translation failed for room %s (%s)", room.id, type(exc).__name__)
+                except _PrimaryCallFailed as failed:
+                    logger.warning(
+                        "Primary translation failed for room %s (%s)", room.id, type(failed.__cause__).__name__
+                    )
                     translated_text, downloading = None, False
                 attempt.finish(None if downloading or nobody_listens else translated_text is not None)
                 if translated_text is None and fallback is not None and not nobody_listens:
                     provider, model, api_key = fallback.provider, fallback.model, fallback.api_key
-                    fallback_job = scheduler_for(provider, model, event.id).admit(
-                        room.id, queue_key, arrived_at=arrived_at
-                    )
+                    # Once the primary engine has run and given up (it failed or timed out), the
+                    # fallback's lag budget counts from then: the primary's own inference timeout
+                    # may already exceed the budget, and the fallback must still get its turn.
+                    fallback_arrived_at = primary_stopped_at
+                    fallback_scheduler = scheduler_for(provider, model, event.id)
+                    if fallback_scheduler is job.scheduler:
+                        # Same engine: keep the segment's admission rather than asking for a second.
+                        fallback_job = job.hand_over(arrived_at=fallback_arrived_at)
+                    else:
+                        fallback_job = fallback_scheduler.admit(
+                            room.id, queue_key, arrived_at=fallback_arrived_at or arrived_at
+                        )
                     if fallback_job is None:
                         if delivery_turn is not None:
                             await delivery_turn.wait()
@@ -1061,7 +1112,12 @@ class TranslationWorker:
             for target in targets
         }
         if job is None:
-            await asyncio.gather(*(notify_target(target) for target in targets))
+            try:
+                await asyncio.gather(*(notify_target(target) for target in targets))
+            finally:
+                # A notice task cancelled before it starts never runs its own cleanup.
+                for code in list(turns):
+                    close_turn(code)
             return
         try:
             vocabulary = {}

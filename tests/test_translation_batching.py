@@ -392,12 +392,37 @@ async def test_a_batch_caption_waits_for_an_earlier_caption_in_its_language(work
     monkeypatch.setattr(worker_module, "DELIVERY_ORDER", TranslationDeliveryOrder())
     earlier = worker_module.DELIVERY_ORDER.reserve((7, "source", "fr"), enabled=True)
     batch = asyncio.create_task(worker._process_completed_sentence(job, 10, "Hello", "source", "uuid", 2))
-    for _ in range(100):
-        await asyncio.sleep(0)
-    assert [call.args[2] for call in delivery.call_args_list] == ["de"]
-    earlier.close()
-    await batch
+    try:
+        for _ in range(100):
+            await asyncio.sleep(0)
+        assert [call.args[2] for call in delivery.call_args_list] == ["de"]
+        earlier.close()
+        await asyncio.wait_for(asyncio.shield(batch), 1)
+    finally:
+        earlier.close()
+        if not batch.done():
+            batch.cancel()
+            await asyncio.gather(batch, return_exceptions=True)
     assert [call.args[2] for call in delivery.call_args_list] == ["de", "fr"]
+    assert worker_module.DELIVERY_ORDER.tails == {}
+
+
+async def test_rejected_batch_closes_its_turns_when_cancelled_before_notices_start(worker_env, monkeypatch):
+    worker, job, engine, bundle, _ = worker_env
+    monkeypatch.setattr(worker_module, "DELIVERY_ORDER", TranslationDeliveryOrder())
+    scheduler = TranslationScheduler(1, queue_limit=1)
+    blocker = scheduler.admit(job.room.id, "source:batch")
+    monkeypatch.setitem(worker_module.SCHEDULERS, ("local", NLLB), scheduler)
+    targets = [worker_module._BatchTarget(t.code, t.name, f"booth-{t.code}", True) for t in TARGETS]
+    batch = asyncio.create_task(worker._translate_batch_and_broadcast(job, targets, 10, "Hello", "source", "uuid", 1))
+    try:
+        # One step reserves the turns and starts waiting on the notices, which have not run yet.
+        await asyncio.sleep(0)
+        batch.cancel()
+        await asyncio.gather(batch, return_exceptions=True)
+    finally:
+        blocker.close()
+    assert not engine.calls and not bundle.await_args_list
     assert worker_module.DELIVERY_ORDER.tails == {}
 
 

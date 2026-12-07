@@ -163,12 +163,23 @@ async def pipeline(monkeypatch):
     await dispose()
 
 
-async def run(env):
+async def new_segment(env, text="Hello"):
+    """A transcript row of its own: each caption saves one translation per language."""
     async with get_session() as session:
-        segment = TranscriptSegment(room_id=env.room.id, text="Hello", language_code="en")
+        segment = TranscriptSegment(room_id=env.room.id, text=text, language_code="en")
         session.add(segment)
         await session.flush()
-    await env.worker.handle_translation(env.room.id, segment.id, "Hello", "fallback-1-floor", "uuid", segment.id)
+    return segment.id
+
+
+def captions(env):
+    """(seq, translated text, error) of each caption frame sent, in order."""
+    return [(call.args[5], call.args[7], call.args[8]) for call in env.bundle.await_args_list if call.args[3] == b""]
+
+
+async def run(env):
+    segment_id = await new_segment(env)
+    await env.worker.handle_translation(env.room.id, segment_id, "Hello", "fallback-1-floor", "uuid", segment_id)
 
 
 @pytest.mark.anyio
@@ -369,7 +380,12 @@ async def test_listener_departure_during_primary_slot_wait_does_not_trip_circuit
 @pytest.mark.anyio
 async def test_slower_resolution_cannot_let_a_later_segment_reserve_delivery_first(pipeline, monkeypatch):
     env = pipeline
-    env.primary.result = "Bonjour"
+
+    async def translate(source, targets, texts, context, **kwargs):
+        return [[texts[0] + " translated"]]
+
+    monkeypatch.setattr(env.primary, "translate_batch", translate)
+    first_id, second_id = await new_segment(env, "First"), await new_segment(env, "Second")
     blocked, release, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original = env.worker._resolve_translation_job
     calls = 0
@@ -386,21 +402,20 @@ async def test_slower_resolution_cannot_let_a_later_segment_reserve_delivery_fir
 
     monkeypatch.setattr(env.worker, "_resolve_translation_job", resolve)
     first = asyncio.create_task(
-        env.worker.handle_translation(env.room.id, env.segment.id, "First", "fallback-1-floor", "one", 1)
+        env.worker.handle_translation(env.room.id, first_id, "First", "fallback-1-floor", "one", 1)
     )
     second = None
     try:
         await asyncio.wait_for(blocked.wait(), 2)
         second = asyncio.create_task(
-            env.worker.handle_translation(env.room.id, env.segment.id, "Second", "fallback-1-floor", "two", 2)
+            env.worker.handle_translation(env.room.id, second_id, "Second", "fallback-1-floor", "two", 2)
         )
         await asyncio.wait_for(second_started.wait(), 1)
         assert not env.bundle.await_args_list
     finally:
         release.set()
         await asyncio.gather(first, *([second] if second else []))
-    captions = [call.args[5] for call in env.bundle.await_args_list if call.args[3] == b""]
-    assert captions == [1, 2]
+    assert captions(env) == [(1, "First translated", None), (2, "Second translated", None)]
 
 
 @pytest.mark.anyio
@@ -411,7 +426,11 @@ async def test_slow_transcript_save_respects_fallback_dispatch_mode(pipeline, mo
     from portal.transcription.aggregator import CaptionAggregator
 
     env = pipeline
-    env.primary.result = "Bonjour"
+
+    async def translate(source, targets, texts, context, **kwargs):
+        return [[texts[0] + " translated"]]
+
+    monkeypatch.setattr(env.primary, "translate_batch", translate)
     if not fallback_enabled:
         async with get_session() as session:
             room = await session.get(Room, env.room.id)
@@ -423,9 +442,10 @@ async def test_slow_transcript_save_respects_fallback_dispatch_mode(pipeline, mo
         if text == "First":
             first_started.set()
             await release.wait()
-        else:
+        segment_id = await new_segment(env, text)
+        if text != "First":
             second_saved.set()
-        return env.segment.id
+        return segment_id
 
     monkeypatch.setattr(database, "save_transcript_segment", save)
     agg = CaptionAggregator(AsyncMock(), room_id=env.room.id)
@@ -449,8 +469,8 @@ async def test_slow_transcript_save_respects_fallback_dispatch_mode(pipeline, mo
         release.set()
         while background_tasks._tasks:
             await asyncio.gather(*list(background_tasks._tasks))
-    captions = [call.args[5] for call in env.bundle.await_args_list if call.args[3] == b""]
-    assert captions == ([1, 2] if fallback_enabled else [2, 1])
+    first, second = (1, "First translated", None), (2, "Second translated", None)
+    assert captions(env) == ([first, second] if fallback_enabled else [second, first])
 
 
 @pytest.mark.anyio
@@ -498,6 +518,11 @@ async def test_rejected_segments_have_a_bounded_ordered_notification_backlog(pip
     env = pipeline
     order = TranslationDeliveryOrder(rejection_limit=2)
     monkeypatch.setattr(worker_module, "DELIVERY_ORDER", order)
+    # The fallback is full too, so segments the primary cannot take are rejected. It is set up
+    # first: creating a scheduler drops idle ones, which would replace the limited primary.
+    backup = worker_module.scheduler_for("local", "nllb-200-distilled-600M", env.event.id)
+    backup.queue_limit = 1
+    blocker = backup.admit(env.room.id, "fallback-1-floor:fr")
     scheduler = worker_module.scheduler_for("self_hosted", "primary", env.event.id)
     scheduler.queue_limit = 1
     entered, release = asyncio.Event(), asyncio.Event()
@@ -540,12 +565,32 @@ async def test_rejected_segments_have_a_bounded_ordered_notification_backlog(pip
     finally:
         release.set()
         await asyncio.gather(first, *rejected)
+        blocker.close()
     assert [(call.args[5], call.args[8]) for call in env.bundle.await_args_list] == [
         (1, None),
         (2, "pipeline_failed"),
         (3, "pipeline_failed"),
     ]
-    assert scheduler.idle() and not order.tails and not order.rejections
+    assert scheduler.idle() and backup.idle() and not order.tails and not order.rejections
+    assert not env.backup.calls
+
+
+@pytest.mark.anyio
+async def test_full_primary_queue_sends_the_segment_to_the_fallback(pipeline):
+    env = pipeline
+    env.primary.result = "Bonjour primaire"
+    scheduler = worker_module.scheduler_for("self_hosted", "primary", env.event.id)
+    scheduler.queue_limit = 1
+    blocker = scheduler.admit(env.room.id, "fallback-1-floor:fr")
+    try:
+        await asyncio.wait_for(run(env), 1)
+    finally:
+        blocker.close()
+    assert not env.primary.calls and len(env.backup.calls) == 1
+    assert [(call.args[7], call.args[8]) for call in env.bundle.await_args_list] == [("Bonjour", None)] * 2
+    # Nothing reached the primary, so the attempt is not counted against it.
+    assert next(iter(circuit_module.CIRCUITS.values())).failures == 0
+    assert scheduler.idle()
 
 
 @pytest.mark.anyio
@@ -798,8 +843,7 @@ async def test_later_primary_result_waits_for_earlier_fallback_before_delivery(p
     finally:
         release.set()
         await asyncio.gather(earlier, *([later] if later else []))
-    captions = [call.args for call in env.bundle.await_args_list if call.args[3] == b""]
-    assert [(args[5], args[7]) for args in captions] == [(1, "earlier translated"), (2, "later translated")]
+    assert captions(env) == [(1, "earlier translated", None), (2, "later translated", None)]
     assert not worker_module.DELIVERY_ORDER.tails
 
 
@@ -818,6 +862,7 @@ async def test_enabling_fallback_during_inference_keeps_caption_order(pipeline, 
         return [[texts[0] + " translated"]]
 
     monkeypatch.setattr(env.primary, "translate_batch", primary)
+    segment_ids = {"First": await new_segment(env, "First"), "Second": await new_segment(env, "Second")}
 
     async def publish(text, seq, fallback):
         await env.worker._translate_and_broadcast(
@@ -830,7 +875,7 @@ async def test_enabling_fallback_during_inference_keeps_caption_order(pipeline, 
             "French",
             "en",
             "English",
-            env.segment.id,
+            segment_ids[text],
             text,
             "fallback-1-floor",
             f"uuid-{seq}",
@@ -851,4 +896,138 @@ async def test_enabling_fallback_during_inference_keeps_caption_order(pipeline, 
     finally:
         release.set()
         await asyncio.gather(first, *([second] if second else []))
-    assert [call.args[5] for call in env.bundle.await_args_list] == [1, 2]
+    assert captions(env) == [(1, "First translated", None), (2, "Second translated", None)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fallback_enabled", [True, False])
+async def test_rejected_resolution_turn_is_not_reserved_again(pipeline, monkeypatch, fallback_enabled):
+    env = pipeline
+    env.primary.result = "Bonjour"
+    if not fallback_enabled:
+        async with get_session() as session:
+            room = await session.get(Room, env.room.id)
+            room.translation_fallback_provider = None
+            room.translation_fallback_model = None
+    order = TranslationDeliveryOrder()
+    reserve = MagicMock(wraps=order.reserve)
+    monkeypatch.setattr(order, "reserve", reserve)
+    monkeypatch.setattr(worker_module, "RESOLUTION_ORDER", order)
+    await env.worker.handle_translation(
+        env.room.id, env.segment.id, "Hello", "fallback-1-floor", "uuid", 1, resolution_turn=None
+    )
+    # A new turn would sit behind captions that reserved after this one was rejected.
+    reserve.assert_not_called()
+    if fallback_enabled:
+        assert not env.primary.calls and not env.bundle.await_args_list
+    else:
+        assert env.bundle.await_args.args[7] == "Bonjour"
+
+
+@pytest.mark.anyio
+async def test_unreadable_fallback_key_keeps_the_primary_translating(pipeline):
+    env = pipeline
+    env.primary.result = "Bonjour primaire"
+    async with get_session() as session:
+        room = await session.get(Room, env.room.id)
+        room.translation_fallback_provider = "openai"
+        room.translation_fallback_model = "gpt-4o-mini"
+        event = await session.get(Event, env.event.id)
+        event.encrypted_translation_openai_api_key = "not a ciphertext"
+    await run(env)
+    assert len(env.primary.calls) == 1
+    assert env.bundle.await_args.args[7] == "Bonjour primaire"
+
+
+@pytest.mark.anyio
+async def test_unreadable_primary_key_still_uses_the_fallback(pipeline, monkeypatch):
+    env = pipeline
+    openai = Engine("should not run")
+    monkeypatch.setitem(worker_module.ENGINES, "openai", openai)
+    async with get_session() as session:
+        room = await session.get(Room, env.room.id)
+        room.floor_translation_provider = "openai"
+        room.floor_translation_model = "gpt-4o-mini"
+        event = await session.get(Event, env.event.id)
+        event.encrypted_translation_openai_api_key = "not a ciphertext"
+    await run(env)
+    assert not openai.calls and len(env.backup.calls) == 1
+    assert env.bundle.await_args.args[7] == "Bonjour"
+
+
+@pytest.mark.anyio
+async def test_audience_lookup_error_fails_the_segment_without_scoring_the_primary(pipeline, monkeypatch):
+    env = pipeline
+
+    def audience(*args):
+        raise RuntimeError("listener registry unavailable")
+
+    monkeypatch.setattr(worker_module, "_audience", audience)
+    await env.worker._translate_and_broadcast(
+        env.event,
+        env.room,
+        "self_hosted",
+        "primary",
+        None,
+        "fr",
+        "French",
+        "en",
+        "English",
+        env.segment.id,
+        "Hello",
+        "fallback-1-floor",
+        "uuid",
+        1,
+        "fallback-1-fr",
+        fallback=FallbackTranslation("local", "nllb-200-distilled-600M", None),
+        recheck_audience=True,
+    )
+    circuit = next(iter(circuit_module.CIRCUITS.values()))
+    assert circuit.failures == 0 and circuit.active == 0
+    assert not env.primary.calls and not env.backup.calls
+    assert env.bundle.await_args.args[8] == "pipeline_failed"
+
+
+@pytest.mark.anyio
+async def test_fallback_on_the_same_engine_keeps_the_segment_admission(pipeline, monkeypatch):
+    env = pipeline
+    async with get_session() as session:
+        room = await session.get(Room, env.room.id)
+        room.translation_fallback_provider = "self_hosted"
+        room.translation_fallback_model = "other"
+
+    async def translate(source, targets, texts, context, *, model, api_key=None):
+        env.primary.calls.append(model)
+        if model == "primary":
+            raise RuntimeError("primary model unavailable")
+        return [["Bonjour"]]
+
+    monkeypatch.setattr(env.primary, "translate_batch", translate)
+    scheduler = worker_module.scheduler_for("self_hosted", "primary", env.event.id)
+    scheduler.queue_limit = 1
+    await asyncio.wait_for(run(env), 1)
+    assert env.primary.calls == ["primary", "other"]
+    assert [(call.args[7], call.args[8]) for call in env.bundle.await_args_list] == [("Bonjour", None)] * 2
+    assert scheduler.idle()
+
+
+@pytest.mark.anyio
+async def test_fallback_after_a_primary_timeout_longer_than_the_lag_budget_still_runs(pipeline, monkeypatch):
+    env = pipeline
+    monkeypatch.setattr(worker_module.settings, "translation_max_lag_seconds", 0.1)
+    monkeypatch.setattr(
+        worker_module, "_inference_timeout", lambda provider, model: 0.15 if provider == "self_hosted" else 1
+    )
+    release = asyncio.Event()
+
+    async def translate(*args, **kwargs):
+        await release.wait()
+        return [["Too late"]]
+
+    monkeypatch.setattr(env.primary, "translate_batch", translate)
+    try:
+        await asyncio.wait_for(run(env), 1)
+    finally:
+        release.set()
+    assert len(env.backup.calls) == 1
+    assert env.bundle.await_args.args[7] == "Bonjour"
