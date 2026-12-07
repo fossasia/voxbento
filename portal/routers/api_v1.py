@@ -1694,6 +1694,8 @@ async def export_transcript(
             .order_by(TranscriptExportSnapshotItem.position)
             .limit(1)
         )
+        if origin is None:
+            raise HTTPException(status_code=410, detail="Export cursor expired; start a new export")
         first_number = snapshot_rows[0].position
     elif items and isinstance(cursor, str) and cursor.strip() and resolved_format in ("vtt", "srt"):
         window_conditions = [

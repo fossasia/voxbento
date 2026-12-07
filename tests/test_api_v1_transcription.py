@@ -1651,3 +1651,32 @@ async def test_subtitle_lookahead_keeps_positive_rounded_duration(snapshot_http_
     assert response.status_code == 200
     separator = "." if output_format == "vtt" else ","
     assert f"00:00:00{separator}000 --> 00:00:00{separator}001" in response.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("output_format", ["vtt", "srt"])
+async def test_subtitle_origin_removed_after_nonempty_page_returns_410(snapshot_http_env, output_format):
+    import httpx
+
+    app, factory, room_id = snapshot_http_env
+    url = f"/api/v1/events/{EVENT_SLUG}/rooms/{room_id}/booths/en/transcripts/export"
+    params = {"limit": 1, "format": output_format}
+    read_page = api_v1.read_snapshot_page
+
+    async def cleanup_after_read(db, cursor, *args, **kwargs):
+        page = await read_page(db, cursor, *args, **kwargs)
+        assert page[0], "Cleanup must happen after a nonempty continuation page"
+        async with factory.begin() as other:
+            snapshot = await other.get(TranscriptExportSnapshot, cursor.snapshot_id)
+            snapshot.expires_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+            await other.flush()
+            await snapshots.cleanup_expired_snapshots(other)
+        return page
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.get(url, params=params)
+        assert first.status_code == 200
+        with patch.object(api_v1, "read_snapshot_page", side_effect=cleanup_after_read):
+            response = await client.get(url, params={**params, "cursor": first.headers["X-Next-Cursor"]})
+    assert response.status_code == 410
+    assert response.json()["detail"] == "Export cursor expired; start a new export"
