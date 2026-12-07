@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from portal.transcription.aggregator import CaptionAggregator, CaptionState
+from portal.transcription.aggregator import CaptionAggregator
 
 
 async def collect_broadcasts(booth_id, message, received: list):
