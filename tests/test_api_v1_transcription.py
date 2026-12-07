@@ -11,9 +11,11 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+from fastapi import Depends
 from sqlalchemy import delete, func, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import portal.routers.api_v1 as api_v1
 import portal.transcript_export_snapshot as snapshots
@@ -174,9 +176,9 @@ async def real_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    # No session.begin() block: the export handler commits a new snapshot, and later calls need a new transaction.
     async with session_factory() as session:
-        async with session.begin():
-            yield session
+        yield session
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
 
@@ -1499,6 +1501,32 @@ async def test_snapshot_cursor_is_committed_at_response_send(snapshot_http_env):
     assert first.status_code == 200
     assert continuation.status_code == 200
     assert [row["text"] for row in continuation.json()["segments"]] == ["S2"]
+
+
+@pytest.mark.anyio
+async def test_export_reuses_the_auth_database_session(snapshot_http_env):
+    app, factory, room_id = snapshot_http_env
+    opened: list[AsyncSession] = []
+
+    async def counted_session():
+        async with factory.begin() as db:
+            opened.append(db)
+            yield db
+
+    async def token_with_session(_db: AsyncSession = Depends(api_v1.get_db_session)) -> object:
+        return object()
+
+    route = next(route for route in api_v1.router.routes if route.name == "export_transcript")
+    token_dependency = next(dep.call for dep in route.dependant.dependencies if dep.name == "token")
+    app.dependency_overrides[api_v1.get_db_session] = counted_session
+    app.dependency_overrides[token_dependency] = token_with_session
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(
+            f"/api/v1/events/{EVENT_SLUG}/rooms/{room_id}/booths/en/transcripts/export", params={"limit": 1}
+        )
+
+    assert response.status_code == 200
+    assert len(opened) == 1
 
 
 @pytest.mark.anyio
