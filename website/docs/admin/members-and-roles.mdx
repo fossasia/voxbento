@@ -50,7 +50,7 @@ When a third-party app (for example the Eventyay plugin) creates an event for an
 
 When a person connects an app to an event, the app gets only what that person may do. An Event owner can allow everything. A Room coordinator (given for the event, a room or a booth) can allow reading the event and running live sessions in their rooms (`rooms:read`, `booths:read`, `sessions:manage`, `sessions:read`, `transcripts:read`, `listeners:provision`), never creating or deleting rooms or booths. Such an app lists only the rooms the coordinator runs. Connecting it never changes the person's role.
 
-The exception is a trusted client: a confidential client the operator lists in `OAUTH_TRUSTED_CLIENT_IDS`, normally only the Eventyay integration. It checks organizers itself, so it gets every scope it asks for, whatever the person's role, and makes the person Event owner of the event when its server confirms the connection, not when they click **Allow**. List only clients you trust to check who organizes an event.
+The exception is a trusted client: a confidential client the operator lists in `OAUTH_TRUSTED_CLIENT_IDS`, normally only the Eventyay integration. VoxBento does not check organizers for it, so it gets every scope it asks for and registered, whatever the person's role, and makes the person Event owner of the event when its server confirms the connection, not when they click **Allow**. List a client only after confirming it checks who organizes an event, as the Eventyay integration does.
 
 ## Adding someone to the team
 
