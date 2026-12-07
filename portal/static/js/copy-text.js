@@ -15,6 +15,7 @@ export async function copyText(text, { doc = document, nav = navigator } = {}) {
       console.error('navigator.clipboard.writeText rejected, trying execCommand fallback', error)
     }
   }
+  const previouslyFocused = doc.activeElement
   const textarea = doc.createElement('textarea')
   textarea.value = text
   textarea.style.position = 'fixed'
@@ -30,23 +31,33 @@ export async function copyText(text, { doc = document, nav = navigator } = {}) {
     copied = false
   } finally {
     textarea.remove()
+    // Give focus back to the control the user was on (e.g. the Copy button).
+    if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
+      previouslyFocused.focus()
+    }
   }
   return Boolean(copied)
 }
 
-const resetTimers = new WeakMap()
+// The latest copy attempt per button. Only that attempt may update the label, and
+// its reset timer is the only one kept alive.
+const latestAttempt = new WeakMap()
 
 /**
  * Copy text and show the result on a button: 'Copied!' or 'Copy failed', then
- * back to 'Copy' after resetDelay ms. A rapid second click cancels the earlier reset.
+ * back to 'Copy' after resetDelay ms. A newer click cancels the pending reset and
+ * supersedes any earlier attempt still in flight, so a stale completion cannot
+ * overwrite the feedback for the latest click.
  */
 export async function copyWithButtonFeedback(button, text, { resetDelay = 2000, ...options } = {}) {
+  clearTimeout(latestAttempt.get(button)?.timer)
+  const attempt = { timer: null }
+  latestAttempt.set(button, attempt)
   const copied = await copyText(text, options)
-  clearTimeout(resetTimers.get(button))
+  if (latestAttempt.get(button) !== attempt) return copied
   button.textContent = copied ? 'Copied!' : 'Copy failed'
-  resetTimers.set(button, setTimeout(() => {
+  attempt.timer = setTimeout(() => {
     button.textContent = 'Copy'
-    resetTimers.delete(button)
-  }, resetDelay))
+  }, resetDelay)
   return copied
 }
