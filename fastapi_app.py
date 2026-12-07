@@ -407,8 +407,9 @@ async def general_exception_handler(request: Request, exc: Exception):
     return response
 
 
-# PortalStaticFiles makes browsers revalidate JavaScript, so a deploy cannot pair a new entry script
-# with a stale imported module (#1486).
+# PortalStaticFiles makes browsers revalidate JavaScript responses served after this change, so a later
+# deploy cannot pair a new entry script with a stale imported module (#1486). Browsers may still reuse
+# JavaScript cached before this change until its heuristic freshness ends.
 app.mount("/static", PortalStaticFiles(directory=_BASE_DIR / "portal" / "static"), name="static")
 
 app.include_router(public_router)
