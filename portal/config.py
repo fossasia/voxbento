@@ -113,6 +113,14 @@ class Settings(BaseSettings):
     # Empty string = frame-ancestors * (any site may embed).
     embed_allowed_origins: str = ""
 
+    # OAuth client IDs (comma-separated) trusted to vouch for event organizers, i.e. the
+    # Eventyay integration (#925). Only these may make the signing-in user an event owner.
+    oauth_trusted_client_ids: str = ""
+
+    @property
+    def oauth_trusted_client_id_set(self) -> frozenset[str]:
+        return frozenset(c.strip() for c in self.oauth_trusted_client_ids.split(",") if c.strip())
+
     # Database — SQLite for dev, PostgreSQL for prod
     database_url: str = "sqlite+aiosqlite:///./interpretation.db"
 

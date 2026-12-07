@@ -21,6 +21,14 @@ async def setup_db():
     await dispose()
 
 
+@pytest.fixture(autouse=True)
+def trust_confidential_client(monkeypatch):
+    """The confidential client here plays Eventyay, which the operator trusts (#925)."""
+    from portal.config import settings
+
+    monkeypatch.setattr(settings, "oauth_trusted_client_ids", "test_confidential_client")
+
+
 def _client():
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
@@ -159,7 +167,7 @@ class TestOAuthMultiOrganizer:
                 cookies={"user_token": user_token},
             )
 
-        # Because the client is confidential, it is trusted to handle multi-organizer auth
+        # The client is listed in OAUTH_TRUSTED_CLIENT_IDS, so it handles multi-organizer auth
         assert response.status_code == 303, f"Expected 303, got {response.status_code}: {response.json()}"
         assert "code=" in response.headers.get("location", "")
 
@@ -394,6 +402,7 @@ class TestOAuthMultiOrganizer:
             "client_id": client.client_id,
             "client_secret": "test_secret",
             "code_verifier": verifier,
+            "event": event.slug,
         }
 
         async with _client() as c:
@@ -580,6 +589,7 @@ async def test_token_exchange_with_the_client_secret_makes_the_organizer_owner(s
             "redirect_uri": "http://localhost/callback",
             "client_id": client.client_id,
             "code_verifier": verifier,
+            "event": event.slug,
         }
         wrong_secret = await c.post("/oauth/token", data={**token_data, "client_secret": "wrong"})
         assert wrong_secret.status_code == 401
@@ -593,7 +603,7 @@ async def test_token_exchange_with_the_client_secret_makes_the_organizer_owner(s
 # ── The client can bind the code to the event it started the flow for (#925) ──
 
 
-async def _code_for(c, client, user, event_id):
+async def _code_for(c, client, user, event_id, form=None):
     import base64
     import hashlib
     import urllib.parse
@@ -603,7 +613,8 @@ async def _code_for(c, client, user, event_id):
     verifier = "event-binding-verifier-event-binding-0123"
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     cookies = {"user_token": create_user_token(user_id=user.id, email=user.email)}
-    allow = await c.post("/oauth/authorize", data=_allow_form(client, event_id, challenge), cookies=cookies)
+    data = {**(form or _allow_form(client, event_id)), "code_challenge": challenge}
+    allow = await c.post("/oauth/authorize", data=data, cookies=cookies)
     code = urllib.parse.parse_qs(urllib.parse.urlparse(allow.headers["location"]).query)["code"][0]
     return {
         "grant_type": "authorization_code",
@@ -655,13 +666,137 @@ async def test_token_exchange_with_the_matching_event_returns_it(setup_oauth_cli
 
 
 @pytest.mark.anyio
-async def test_token_exchange_without_event_still_returns_the_code_event(setup_oauth_clients):
-    """Clients that do not send ``event`` yet keep working and can check the returned slug."""
-    organizer = setup_oauth_clients["unrelated_user"]
-    event = setup_oauth_clients["ownerless_event"]
+async def test_trusted_client_must_name_the_event(setup_oauth_clients):
+    """The issue as filed: the browser swapped in the victim's event and the client sent none."""
+    from sqlalchemy import select
+
+    from portal.database import get_session
+    from portal.routers.oauth import hash_token
+
+    attacker = setup_oauth_clients["unrelated_user"]
+    victim_event = setup_oauth_clients["event"]
     client = setup_oauth_clients["confidential_client"]
     async with _client() as c:
-        token_data = await _code_for(c, client, organizer, event.id)
+        token_data = await _code_for(c, client, attacker, victim_event.id)
+        res = await c.post("/oauth/token", data=token_data)
+        assert res.status_code == 400
+        assert res.json() == {"error": "invalid_request", "error_description": "Missing 'event' parameter"}
+    assert await _role(attacker.id, victim_event.id) is None
+    async with get_session() as session:
+        code = await session.scalar(
+            select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code_hash == hash_token(token_data["code"]))
+        )
+    assert code.used is False
+
+
+# ── Only clients in OAUTH_TRUSTED_CLIENT_IDS vouch for organizers (#925) ──
+
+
+@pytest.fixture
+async def developer_app(setup_oauth_clients):
+    """A confidential client any approved developer can register, not listed as trusted."""
+    from portal.database import get_session
+    from portal.models import DeveloperAccount
+    from portal.routers.oauth import hash_token
+
+    async with get_session() as session:
+        developer = DeveloperAccount(user_id=setup_oauth_clients["unrelated_user"].id, status="approved")
+        session.add(developer)
+        await session.flush()
+        app_client = OAuthClient(
+            developer_account_id=developer.id,
+            client_id="developer_app",
+            client_secret_hash=hash_token("test_secret"),
+            name="Developer App",
+            is_confidential=True,
+            redirect_uris=["http://localhost/callback"],
+            scopes_requested=["events:write", "events:read"],
+        )
+        session.add(app_client)
+        await session.flush()
+        session.expunge_all()
+    return app_client
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("event_key", ["event", "ownerless_event"])
+async def test_developer_app_cannot_name_someone_elses_event(setup_oauth_clients, developer_app, event_key):
+    """The developer authorizes their own confidential app for an event they do not own."""
+    from portal.auth import create_user_token
+
+    attacker = setup_oauth_clients["unrelated_user"]
+    event = setup_oauth_clients[event_key]
+    cookies = {"user_token": create_user_token(user_id=attacker.id, email=attacker.email)}
+    async with _client() as c:
+        page = await c.get(
+            "/oauth/authorize",
+            params={
+                "client_id": developer_app.client_id,
+                "redirect_uri": "http://localhost/callback",
+                "response_type": "code",
+                "scope": "events:write events:read",
+                "state": "state123",
+                "code_challenge": "challenge",
+                "code_challenge_method": "S256",
+                "event": event.slug,
+            },
+            cookies=cookies,
+        )
+        allow = await c.post("/oauth/authorize", data=_allow_form(developer_app, event.id), cookies=cookies)
+    assert page.status_code == 403
+    assert allow.status_code == 403
+    assert await _role(attacker.id, event.id) is None
+
+
+@pytest.mark.anyio
+async def test_developer_app_token_exchange_never_grants_ownership(setup_oauth_clients, developer_app):
+    """A Room coordinator connecting a developer app keeps their role and gets coordinator scopes only."""
+    from portal.database import get_session
+
+    coordinator = setup_oauth_clients["unrelated_user"]
+    event = setup_oauth_clients["event"]
+    async with get_session() as session:
+        session.add(EventMembership(user_id=coordinator.id, event_id=event.id, role="room_coordinator"))
+    async with get_session() as session:
+        app_client = await session.get(OAuthClient, developer_app.id)
+        app_client.scopes_requested = ["events:write", "events:read", "rooms:read"]
+    async with _client() as c:
+        form = {**_allow_form(developer_app, event.id), "scope": "events:write events:read rooms:read"}
+        token_data = await _code_for(c, developer_app, coordinator, event.id, form=form)
+        res = await c.post("/oauth/token", data=token_data)
+    assert res.status_code == 200
+    assert res.json()["scope"] == "rooms:read"
+    assert await _role(coordinator.id, event.id) == "room_coordinator"
+
+
+@pytest.mark.anyio
+async def test_developer_app_works_for_the_owners_own_event(setup_oauth_clients, developer_app):
+    """An event owner can still connect any app to their event, with or without ``event``."""
+    owner = setup_oauth_clients["user"]
+    event = setup_oauth_clients["event"]
+    async with _client() as c:
+        token_data = await _code_for(c, developer_app, owner, event.id)
         res = await c.post("/oauth/token", data=token_data)
     assert res.status_code == 200
     assert res.json()["event"] == event.slug
+    assert await _role(owner.id, event.id) == "event_owner"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("configured", "client_id", "is_confidential", "expected"),
+    [
+        (" test_confidential_client , other ,,", "test_confidential_client", True, True),
+        ("test_confidential_client", "test_confidential_client", False, False),
+        ("test_confidential_client", "developer_app", True, False),
+        ("", "test_confidential_client", True, False),
+    ],
+)
+async def test_is_trusted_client(monkeypatch, configured, client_id, is_confidential, expected):
+    """Only a listed client that holds a secret is trusted; a public client cannot prove who it is."""
+    from portal.config import settings
+    from portal.routers.oauth import is_trusted_client
+
+    monkeypatch.setattr(settings, "oauth_trusted_client_ids", configured)
+    client = OAuthClient(client_id=client_id, is_confidential=is_confidential)
+    assert is_trusted_client(client) is expected

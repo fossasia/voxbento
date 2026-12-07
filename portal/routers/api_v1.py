@@ -39,6 +39,7 @@ from portal.models import (
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
+from portal.routers.oauth import is_trusted_client
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
@@ -179,9 +180,9 @@ async def _verify_token_rbac(
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive")
 
-    # Confidential clients manage their own RBAC
+    # Trusted clients manage their own RBAC
     client = await db.get(OAuthClient, token.client_id)
-    if client and client.is_confidential and client.status == "active":
+    if client and is_trusted_client(client) and client.status == "active":
         return resolved_room
 
     # Check if user is Admin

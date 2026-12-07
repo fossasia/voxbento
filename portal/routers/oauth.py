@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from portal.auth import get_current_user, load_membership_scope, require_user
+from portal.config import settings
 from portal.database import get_db_session
 from portal.globals import asset_version_context
 from portal.models import (
@@ -85,6 +86,15 @@ def verify_pkce(code_verifier: str, code_challenge: str, method: str) -> bool:
     return False
 
 
+def is_trusted_client(client: OAuthClient) -> bool:
+    """Whether the operator trusts this client to check organizers itself (``OAUTH_TRUSTED_CLIENT_IDS``).
+
+    Any approved developer can register a confidential client, so holding a secret is not enough
+    to vouch for who organizes an event (#925).
+    """
+    return client.is_confidential and client.client_id in settings.oauth_trusted_client_id_set
+
+
 # What a Room coordinator may let an app do: run live sessions and read, never manage rooms or
 # booths (the roles table in website/docs/admin/members-and-roles.mdx).
 COORDINATOR_SCOPES = frozenset(
@@ -105,11 +115,11 @@ async def get_effective_scopes(
     """The requested scopes this person may grant the app for this event.
 
     Event owners grant everything. Room coordinators, given per event, room or booth (#757),
-    grant only COORDINATOR_SCOPES; the API still limits them to their rooms. Confidential
-    clients are trusted to check the organizer themselves.
+    grant only COORDINATOR_SCOPES; the API still limits them to their rooms. Trusted
+    clients check the organizer themselves.
     """
     scope = await load_membership_scope(db, int(user["sub"]))
-    if event_id in scope["owned_event_ids"] or client.is_confidential:
+    if event_id in scope["owned_event_ids"] or is_trusted_client(client):
         allowed = set(VALID_SCOPES)
     elif event_id in scope["coordinated_event_ids"]:
         allowed = set(COORDINATOR_SCOPES)
@@ -278,8 +288,8 @@ async def authorize_post(
         )
 
     # No membership changes here. Clicking Allow proves only that someone is signed in; anyone can
-    # open this page with any event. Event ownership is given at the token exchange, where the
-    # confidential client proves itself with its secret (_handle_authorization_code_grant).
+    # open this page with any event. Event ownership is given at the token exchange, where a
+    # trusted client proves itself with its secret (_handle_authorization_code_grant).
 
     # Generate authorization code
     code = generate_token()
@@ -343,6 +353,13 @@ async def _handle_authorization_code_grant(
 
     # The event on the code was chosen in the browser (#925). A client that sends the event it
     # started the flow for gets the code rejected when they differ, before any membership changes.
+    # A trusted client makes the user an event owner below, so it must send that event.
+    trusted = is_trusted_client(client)
+    if trusted and not event:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "invalid_request", "error_description": "Missing 'event' parameter"},
+        )
     code_event = await db.get(Event, auth_code.event_id)
     if code_event is None or (event is not None and event != code_event.slug):
         return JSONResponse(
@@ -366,7 +383,7 @@ async def _handle_authorization_code_grant(
     access_token_raw = generate_token()
     refresh_token_raw = generate_token()
 
-    if client.is_confidential:
+    if trusted:
         from sqlalchemy.exc import IntegrityError
 
         try:

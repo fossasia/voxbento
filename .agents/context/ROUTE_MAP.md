@@ -88,7 +88,7 @@ user currently owns that event, so a client can retry an event it created.
 Removed or demoted public-client owners and inactive accounts get 403 before any
 event or membership changes. New-event creation checks and locks
 the grant's original event; a deleted authorizing event returns 404. Active Admins
-and trusted confidential clients retain their management access.
+and trusted clients (`OAUTH_TRUSTED_CLIENT_IDS`) retain their management access.
 
 `DELETE /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires
 `rooms:write` and current event-management access. It uses the shared
@@ -102,7 +102,7 @@ close each removed booth's sockets, stop its transcription worker and drop its
 in-memory state.
 
 `GET /api/v1/events/{event_slug}/attendance` requires `events:read` and event
-ownership (or Admin / confidential client access). It merges saved
+ownership (or Admin / trusted client access). It merges saved
 `interpreter_attendance` rows with `AttendanceTracker.live_visits`, supports `day`,
 `tz`, `room_id`, `language_code`, `limit`/`offset`, and `format=json|csv` (UTF-8
 BOM with formula-escaped cells), and returns `Cache-Control: no-store`.

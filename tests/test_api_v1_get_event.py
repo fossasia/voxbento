@@ -20,9 +20,10 @@ authentication / account state
 - Token correctly scoped but user holds no membership → 403 (the only 403 path).
 - Previously valid token stops working once its user is deactivated → 403.
 
-confidential clients (pre-existing behavior from PR #624, pinned here)
-- Confidential clients bypass membership RBAC for their own event.
+trusted confidential clients (pre-existing behavior from PR #624, pinned here)
+- Trusted clients (OAUTH_TRUSTED_CLIENT_IDS) bypass membership RBAC for their own event.
 - The bypass does NOT cross event scope: wrong-event token is still 404.
+- An untrusted confidential client gets no bypass (#925).
 """
 
 from __future__ import annotations
@@ -35,6 +36,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 os.environ.setdefault("BOOTH_ACCESS_TOKEN", "")
+
+# _make_oauth_token gives every confidential client this ID, which the server trusts.
+TRUSTED_CLIENT_ID = "trusted-client"
 
 
 # ---------------------------------------------------------------------------
@@ -50,6 +54,13 @@ async def setup_db():
     await init_db()
     yield
     await dispose()
+
+
+@pytest.fixture(autouse=True)
+def trust_confidential_client(monkeypatch):
+    from portal.config import settings
+
+    monkeypatch.setattr(settings, "oauth_trusted_client_ids", TRUSTED_CLIENT_ID)
 
 
 def _client():
@@ -115,7 +126,7 @@ async def _make_oauth_token(
     """Insert a raw OAuthToken into the DB and return the raw (unhashed) token string.
 
     Defaults to a **public** client so ``_verify_token_rbac`` actually runs its
-    membership checks. Confidential clients short-circuit RBAC by design
+    membership checks. Trusted confidential clients short-circuit RBAC by design
     (``docs/threat_model.md`` §2), so a confidential default would make the
     membership assertions below pass vacuously.
     """
@@ -133,7 +144,7 @@ async def _make_oauth_token(
 
         client = OAuthClient(
             developer_account_id=dev.id,
-            client_id=secrets.token_hex(8),
+            client_id=TRUSTED_CLIENT_ID if is_confidential else secrets.token_hex(8),
             name="Test Client",
             redirect_uris=["https://example.com/callback"],
             scopes_requested=scopes,
@@ -193,7 +204,7 @@ class TestGetEventOwnerResolution:
     async def test_owner_id_is_none_when_no_owner_membership(self, setup_db):
         """An event with no event_owner row must report owner_id as null, not 500.
 
-        Uses a confidential client because that is the documented actor for
+        Uses a trusted confidential client because that is the documented actor for
         ownerless events (``docs/threat_model.md`` §2 — auto-provisioning);
         a public client has no membership here and would correctly get 403.
         """
@@ -421,7 +432,7 @@ class TestGetEventAuthentication:
 class TestGetEventConfidentialClient:
     @pytest.mark.anyio
     async def test_confidential_client_bypasses_membership_rbac(self, setup_db):
-        """Confidential clients are trusted to have verified permissions themselves."""
+        """Trusted confidential clients have verified permissions themselves."""
         event = await _make_event("m2m-event", "M2M Event")
         user = await _make_user("m2m@example.com")  # deliberately no membership
         raw_token = await _make_oauth_token(user.id, event.id, ["events:read"], is_confidential=True)
@@ -429,6 +440,20 @@ class TestGetEventConfidentialClient:
         resp = await _get_event(event.slug, raw_token)
 
         assert resp.status_code == 200, resp.text
+
+    @pytest.mark.anyio
+    async def test_untrusted_confidential_client_gets_no_bypass(self, setup_db, monkeypatch):
+        """Any approved developer can register a confidential client, so holding a secret is not enough (#925)."""
+        from portal.config import settings
+
+        monkeypatch.setattr(settings, "oauth_trusted_client_ids", "")
+        event = await _make_event("dev-app-event", "Developer App Event")
+        user = await _make_user("dev-app@example.com")  # deliberately no membership
+        raw_token = await _make_oauth_token(user.id, event.id, ["events:read"], is_confidential=True)
+
+        resp = await _get_event(event.slug, raw_token)
+
+        assert resp.status_code == 403
 
     @pytest.mark.anyio
     async def test_confidential_client_wrong_event_token_returns_404(self, setup_db):

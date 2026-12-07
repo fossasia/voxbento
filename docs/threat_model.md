@@ -13,14 +13,15 @@ This created a vulnerability:
 To mitigate these vulnerabilities, we have shifted from implicit trust to explicit verification:
 
 1. **Confidential vs. Public Clients**:
-   - **Confidential Clients** (e.g., backend servers with a secure `client_secret`) are trusted to assume owner scopes for ownerless events (e.g., during auto-provisioning) and during multi-organizer authorization. The actual user permission verification is deferred to the trusted client.
+   - **Trusted Clients** are confidential clients (backend servers with a secure `client_secret`) whose ID the operator lists in `OAUTH_TRUSTED_CLIENT_IDS`, normally only the Eventyay integration. They can assume owner scopes during auto-provisioning and multi-organizer authorization, their authorization-code exchange makes the user an Event owner, and API v1 skips membership checks for their tokens. The actual user permission verification is deferred to the trusted client, so it must send the event it started the flow for at token exchange (#925).
+   - **Other Confidential Clients** are any app an approved developer registers. Holding a secret proves only who the app is, not who organizes an event, so they are treated like public clients for scopes and membership.
    - **Public Clients** (e.g., SPAs without a secret) are **never** implicitly trusted to assume owner scopes. They must rely on explicitly granted `EventMembership` roles assigned to the user authorizing the client.
 
 2. **Strict Scope Verification (`get_effective_scopes`)**:
    - During the OAuth authorization flow (`/oauth/authorize`), the system checks the user's `EventMembership` for the specific `event_id` requested.
    - If the user is an `event_owner`, `super_admin`, or `owner`, they can grant all valid scopes.
    - If the user is a `room_coordinator`, they can only grant a subset of scopes (e.g., `rooms:read`, `sessions:manage`).
-   - If the user lacks a membership, the authorization is rejected with a `403 Forbidden`, unless the client is a trusted confidential client managing an ownerless event or multi-organizer authorization.
+   - If the user lacks a membership, the authorization is rejected with a `403 Forbidden`, unless the client is a trusted client managing an ownerless event or multi-organizer authorization.
 
 3. **Preventing Event Existence Leaks (404/403 Consistency)**:
    - When an API endpoint (e.g., `/api/v1/events/{event_slug}`) is accessed with an OAuth token, the system validates the token's `event_id`.
@@ -31,7 +32,9 @@ To mitigate these vulnerabilities, we have shifted from implicit trust to explic
 
 ### Verification (Tests)
 These constraints are enforced and verified by our test suite in `tests/test_oauth_multi_organizer.py`:
-- `test_oauth_confidential_client_trust`: Confirms confidential clients can assume owner scopes for ownerless events.
+- `test_oauth_confidential_client_trust`: Confirms trusted clients can assume owner scopes for ownerless events.
+- `test_developer_app_cannot_name_someone_elses_event` and `test_developer_app_token_exchange_never_grants_ownership`: Confirm an untrusted confidential client gets no owner scopes and changes no membership.
+- `test_trusted_client_must_name_the_event`: Confirms a trusted client that omits `event` at token exchange grants nothing.
 - `test_oauth_public_client_rejection`: Confirms public clients are rejected with a 403 when trying to assume owner scopes.
 - `test_token_reuse_wrong_organizer`: Confirms that reusing a token from Event A on Event B results in a rejection that does not leak the existence of Event B.
 
