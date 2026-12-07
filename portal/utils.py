@@ -46,12 +46,14 @@ def default_meeting_name(event_slug: str, room_id: int, display_name: str) -> st
     are kept, so by the name alone "主会场" and "会议室" were one meeting, and so were "Main Hall" and "Main-Hall"
     (#1485). A long name is cut to keep the whole within the 200 characters a meeting link may have.
 
-    The name's place stays when nothing of it is left ("Voxbento-qa--7"). Rooms added before #1485 keep
-    "Voxbento-<event>-<name>", which for a room named "7" is "Voxbento-qa-7".
+    Two hyphens come before the id ("Voxbento-qa-MainHall--7", and "Voxbento-qa---7" when nothing of the name
+    is left). Rooms added before #1485 keep "Voxbento-<event>-<name>", which never has two hyphens in a row: an
+    event slug has none, and no hyphen is left in the name. So a new room's meeting is not one an older room
+    keeps, in any event (the room "130" of "summit-hall" keeps "Voxbento-summit-hall-130").
     """
     clean_name = re.sub("[^a-zA-Z0-9]+", "", display_name)
-    clean_name = clean_name[: 200 - len(f"Voxbento-{event_slug}--{room_id}")]
-    return f"Voxbento-{event_slug}-{clean_name}-{room_id}"
+    clean_name = clean_name[: 200 - len(f"Voxbento-{event_slug}---{room_id}")]
+    return f"Voxbento-{event_slug}-{clean_name}--{room_id}"
 
 
 # Cache for MediaMTX health check — avoids redundant HTTP calls on every page

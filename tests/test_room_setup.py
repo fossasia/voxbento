@@ -440,8 +440,8 @@ def test_rooms_of_one_event_get_meetings_of_their_own(one, other):
 
 def test_the_default_meeting_is_named_after_the_event_what_is_left_of_the_rooms_name_and_its_id():
     base = settings.effective_jitsi_base_url.rstrip("/")
-    assert room_setup.default_jitsi_url("qa", 7, "Main Hall") == f"{base}/Voxbento-qa-MainHall-7"
-    assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa--8"
+    assert room_setup.default_jitsi_url("qa", 7, "Main Hall") == f"{base}/Voxbento-qa-MainHall--7"
+    assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa---8"
 
 
 def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_the_event_keeps():
@@ -450,11 +450,17 @@ def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_the_event_keeps
     assert room_setup.default_jitsi_url("qa", 7, "主会场") != older_rooms_link
 
 
+def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_another_event_keeps():
+    """An event slug may hold hyphens: the room "130" of "summit-hall" keeps Voxbento-summit-hall-130."""
+    older_rooms_link = f"{settings.effective_jitsi_base_url.rstrip('/')}/Voxbento-summit-hall-130"
+    assert room_setup.default_jitsi_url("summit", 130, "hall") != older_rooms_link
+
+
 def test_the_default_meeting_of_a_long_room_name_is_a_link_the_meeting_source_takes():
     """A room name may be 200 characters and an event slug 64; a meeting link's last part may be 200."""
     url = room_setup.default_jitsi_url("e" * 64, 123456, "Hall" * 50)
     name = url.rsplit("/", 1)[1]
-    assert len(name) == 200 and name.endswith("-123456")
+    assert len(name) == 200 and name.endswith("--123456")
     assert validate_meeting_url(url) == url
 
 
@@ -482,7 +488,7 @@ async def test_two_rooms_added_with_non_latin_names_do_not_share_a_meeting(admin
     async with get_session() as session:
         rooms = list(await session.scalars(select(Room).where(Room.display_name.in_(["主会场", "会议室"]))))
     assert len(rooms) == 2
-    assert all(room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-{event.slug}--{room.id}") for room in rooms)
+    assert all(room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-{event.slug}---{room.id}") for room in rooms)
 
 
 # ── Pages and saving ───────────────────────────────────────────────────────
@@ -552,7 +558,7 @@ async def test_creating_a_mixed_room(admin_cookie, event_room):
     room = await _room(room_id)
     assert room.display_name == "Track B"
     assert room.floor_language_code == "de"
-    assert room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-setupcon-TrackB-{room_id}")
+    assert room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-setupcon-TrackB--{room_id}")
     assert await _booth_codes(room_id) == ["es"]
     assert await _ai_codes(room_id) == {"fr", "ja"}
     assert await _voice_codes(room_id) == {"fr"}
