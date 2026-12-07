@@ -51,6 +51,33 @@ REASON_INVITE_REVOKED: str = "Invitation revoked"
 # another tab. Final for the client, so the two tabs do not take turns reclaiming it.
 WS_CLOSE_SUPERSEDED: int = 4009
 REASON_SUPERSEDED: str = "Booth opened elsewhere"
+# A listener that stopped reading: the client may reconnect and catch up.
+WS_CLOSE_TRY_AGAIN_LATER: int = 1013
+REASON_NOT_READING: str = "Not reading captions"
+
+#: Seconds one listener socket may take to accept a caption frame. Captions for a language are
+#: delivered in turn, so a socket that stops reading would otherwise hold up every listener of it.
+SOCKET_SEND_TIMEOUT: float = 5.0
+
+
+async def _close_stalled_socket(ws: WebSocket) -> None:
+    try:
+        await asyncio.wait_for(ws.close(code=WS_CLOSE_TRY_AGAIN_LATER, reason=REASON_NOT_READING), timeout=2.0)
+    except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+        pass
+
+
+async def _send_within_deadline(ws: WebSocket, send: Awaitable[None]) -> None:
+    """Await ``send``, or raise ``TimeoutError`` once ``SOCKET_SEND_TIMEOUT`` passes and close the socket.
+
+    The socket is closed in the background, so the caller does not wait on it a second time.
+    """
+    try:
+        async with asyncio.timeout(SOCKET_SEND_TIMEOUT):
+            await send
+    except TimeoutError:
+        track_task(asyncio.create_task(_close_stalled_socket(ws)))
+        raise
 
 
 @dataclass
@@ -570,11 +597,14 @@ class ListenerConnectionManager:
     async def broadcast(self, booth_id: str, message: dict) -> None:
         payload = json.dumps(message)
         dead: list[WebSocket] = []
-        for ws in list(self._rooms.get(booth_id, set())):
+
+        async def send(ws: WebSocket) -> None:
             try:
-                await ws.send_text(payload)
+                await _send_within_deadline(ws, ws.send_text(payload))
             except Exception:
                 dead.append(ws)
+
+        await asyncio.gather(*(send(ws) for ws in list(self._rooms.get(booth_id, set()))))
         for ws in dead:
             self.remove(ws, booth_id)
 
@@ -700,7 +730,7 @@ class TTSConnectionManager:
                             self._authorized_at[ws] = started
                 if ws not in self._rooms.get(key, set()):
                     return
-                await ws.send_bytes(frame)
+                await _send_within_deadline(ws, ws.send_bytes(frame))
             except WSAuthError:
                 self.remove(ws, room_id, language_code, booth_id)
                 try:
