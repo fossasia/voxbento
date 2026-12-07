@@ -273,7 +273,7 @@ def test_stale_workflow_runs_do_not_deploy() -> None:
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     resolve = next(s for s in jobs["images"]["steps"] if s.get("id") == "commit")
     assert "no longer the latest main commit" in resolve["run"]
-    assert jobs["deploy"]["if"] == "needs.images.outputs.stale != 'true'"
+    assert "needs.images.outputs.stale != 'true'" in jobs["deploy"]["if"]
 
 
 def test_compose_services_name_their_ghcr_images() -> None:
@@ -300,3 +300,12 @@ def test_rollback_checks_out_the_selected_commit_exactly(
     tags = [line for line in (live / ".env").read_text().splitlines() if line.startswith("VOXBENTO_TAG=")]
     assert tags == [f"VOXBENTO_TAG={old}"]
     assert old != candidate
+
+
+def test_manual_run_can_build_images_without_deploying() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    deploy_input = workflow[True]["workflow_dispatch"]["inputs"]["deploy"]
+    assert deploy_input["default"] is True
+    condition = workflow["jobs"]["deploy"]["if"]
+    assert "inputs.deploy" in condition
+    assert "needs.images.outputs.stale != 'true'" in condition

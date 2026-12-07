@@ -16,6 +16,11 @@ on:
         description: "Commit SHA to deploy (empty = the latest commit on main)"
         required: false
         default: ""
+      deploy:
+        description: "Deploy to the server (untick to only build and push the images)"
+        type: boolean
+        required: false
+        default: true
 
 concurrency:
   group: deploy-production
@@ -149,7 +154,7 @@ jobs:
 
   deploy:
     needs: images
-    if: needs.images.outputs.stale != 'true'
+    if: needs.images.outputs.stale != 'true' && (github.event_name != 'workflow_dispatch' || inputs.deploy)
     name: SSH deploy → voxbento.com
     runs-on: ubuntu-latest
     permissions:
