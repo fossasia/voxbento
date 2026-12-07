@@ -11,7 +11,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -48,6 +47,7 @@ from portal.routers.translation_models import router as translation_models_route
 from portal.routers.webhooks import router as webhooks_router
 from portal.routers.youtube import router as youtube_router
 from portal.security_headers import SecurityHeadersMiddleware, apply_security_headers, forwarded_https
+from portal.static_files import PortalStaticFiles
 from portal.websockets.handlers import router as ws_router
 from portal.workspace_routing import WorkspaceRoutingMiddleware
 
@@ -407,7 +407,9 @@ async def general_exception_handler(request: Request, exc: Exception):
     return response
 
 
-app.mount("/static", StaticFiles(directory=_BASE_DIR / "portal" / "static"), name="static")
+# PortalStaticFiles makes browsers revalidate JavaScript, so a deploy cannot pair a new entry script
+# with a stale imported module (#1486).
+app.mount("/static", PortalStaticFiles(directory=_BASE_DIR / "portal" / "static"), name="static")
 
 app.include_router(public_router)
 
