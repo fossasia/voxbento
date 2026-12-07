@@ -1129,3 +1129,40 @@ async def test_timed_out_close_warns_and_removes_revoked_session(transport_state
     else:
         assert "Could not force-abort revoked WebSocket: no usable transport" in caplog.text
     assert "private transport details" not in caplog.text
+
+
+# The close tasks started by broadcast() must be tracked, so the loop can't garbage collect them (#837).
+@pytest.mark.anyio
+async def test_broadcast_tracks_the_tasks_that_close_revoked_sockets(monkeypatch):
+    from portal.websockets import manager as manager_module
+
+    tracked: list[asyncio.Task] = []
+    original_track_task = manager_module.track_task
+
+    def recording_track_task(task: asyncio.Task) -> None:
+        tracked.append(task)
+        original_track_task(task)
+
+    monkeypatch.setattr(manager_module, "track_task", recording_track_task)
+
+    manager = ConnectionManager()
+    ws_removed_user = MockWebSocket()
+    ws_revoked_token = MockWebSocket()
+    manager.add(ws_removed_user, _make_session("booth-1", user_id=2))
+    manager.add(ws_revoked_token, _make_token_session("booth-1", token_id="tok-revoked"))
+
+    async def membership_checker(booth_id: str, user_ids: set[int]) -> set[int]:
+        return set()
+
+    async def token_checker(booth_id: str, tokens: set[str | int]) -> set[str | int]:
+        return set()
+
+    manager.set_membership_checker(membership_checker)
+    manager.set_token_checker(token_checker)
+
+    await manager.broadcast("booth-1", {"type": "booth:state", "state": {}})
+
+    assert sorted(t.get_name() for t in tracked) == ["ws-close-stale-tokens", "ws-close-stale-users"]
+    await asyncio.gather(*tracked)
+    assert ws_removed_user.closed_with == (WS_CLOSE_REVOKED, REASON_MEMBERSHIP_REMOVED)
+    assert ws_revoked_token.closed_with == (WS_CLOSE_REVOKED, REASON_INVITE_REVOKED)
