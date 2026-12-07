@@ -38,13 +38,18 @@ def _rejection(status: int):
 
 
 @pytest.mark.parametrize("language", ["en", "", "zh-TW"])
-def test_no_terms_gives_the_same_url_as_before(language):
-    before = (
-        "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime"
-        f"&language_code={language}&audio_format=pcm_16000&commit_strategy=vad"
-    )
-    assert stt.build_realtime_url("scribe_v2_realtime", language) == before
+def test_no_terms_url_preserves_explicit_language_and_omits_unset_language(language):
+    query = _query(stt.build_realtime_url("scribe_v2_realtime", language))
 
+    expected = {
+        "model_id": ["scribe_v2_realtime"],
+        "audio_format": ["pcm_16000"],
+        "commit_strategy": ["vad"],
+    }
+    if language:
+        expected["language_code"] = [language]
+
+    assert query == expected
 
 def test_terms_are_repeated_and_url_encoded():
     url = stt.build_realtime_url("scribe_v2_realtime", "th", ["VoxBento", "Mission Control", "R&D", "ไทย"])
