@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
 import httpx
+import numpy as np
 import pytest
 import websockets
 
@@ -22,6 +23,7 @@ from portal.transcription import aggregator as aggregator_module
 from portal.transcription.aggregator import CaptionAggregator
 from portal.transcription.providers import elevenlabs
 from portal.transcription.providers.base import ProviderConfig, TranscriptionProvider, pcm_to_wav
+from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
 
 
@@ -610,7 +612,7 @@ class TestTranscriptionProviders:
             mock_word1.end = 1.5
 
             mock_word2 = MagicMock()
-            mock_word2.word = "world"
+            mock_word2.word = " world"
             mock_word2.end = 2.0
 
             mock_segment.words = [mock_word1, mock_word2]
@@ -644,7 +646,7 @@ class _Word:
 class _Segment:
     def __init__(self, *words: _Word) -> None:
         self.words = list(words)
-        self.text = " ".join(w.word for w in words)
+        self.text = "".join(w.word for w in words)
 
 
 @pytest.mark.anyio
@@ -655,7 +657,7 @@ async def test_local_whisper_drops_only_the_overlap_it_actually_heard_again():
     from portal.transcription.providers.local import OVERLAP_BYTES, LocalProvider
 
     heard: list[float] = []
-    words = [_Segment(_Word("early", 0.5), _Word("late", 1.5))]
+    words = [_Segment(_Word("early", 0.5), _Word(" late", 1.5))]
 
     class FakeModel:
         def transcribe(self, audio, **kwargs):
@@ -1168,3 +1170,76 @@ async def test_interim_words_the_final_drops_after_the_cut_are_not_published(mon
     steps = [(words, 0.0, False), (words + " more", 1.0, False), ("", 2.0, True)]
     assert await _running_finals(monkeypatch, steps) == [words, "more"]
     assert await _running_finals(monkeypatch, [("Good", 0.0, False), ("", 1.0, True)]) == ["Good"]
+
+
+@pytest.mark.parametrize(
+    ("language", "words", "segment_text", "expected"),
+    [
+        (
+            "th",
+            [
+                _Word("ส", 0.1),
+                _Word("ว", 0.2),
+                _Word("ั", 0.3),
+                _Word("ส", 0.4),
+                _Word("ด", 0.5),
+                _Word("ี", 0.6),
+            ],
+            "สวัสดี",
+            "สวัสดี",
+        ),
+        (
+            "ja",
+            [_Word("今日", 0.5), _Word("は", 0.8), _Word("世界", 1.2)],
+            "今日は世界",
+            "今日は世界",
+        ),
+    ],
+)
+def test_local_whisper_preserves_non_spaced_token_spacing(
+    language: str, words: list[_Word], segment_text: str, expected: str
+) -> None:
+    """Issue #1400: Whisper sub-word pieces for languages without word spaces
+    (Thai, Japanese, Chinese) must not be broken apart by injected spaces."""
+    provider = LocalProvider()
+    mock_segment = MagicMock()
+    mock_segment.words = words
+    mock_segment.text = segment_text
+
+    mock_model = MagicMock()
+    mock_model.transcribe.return_value = ([mock_segment], None)
+
+    with patch("portal.transcription.providers.local.get_model", return_value=mock_model):
+        audio_data = np.zeros(16000, dtype=np.float32)
+        assert provider._run_inference(audio_data, language, "tiny", None, overlap_seconds=0.0) == expected
+
+
+def test_local_whisper_retains_english_word_spacing() -> None:
+    """Standard English Whisper tokens with leading spaces must preserve word separation."""
+    provider = LocalProvider()
+    en_words = [_Word(" Welcome", 0.5), _Word(" to", 1.0), _Word(" VoxBento", 1.5)]
+    mock_segment_en = MagicMock()
+    mock_segment_en.words = en_words
+    mock_segment_en.text = " Welcome to VoxBento"
+
+    mock_model = MagicMock()
+    mock_model.transcribe.return_value = ([mock_segment_en], None)
+
+    with patch("portal.transcription.providers.local.get_model", return_value=mock_model):
+        audio_data = np.zeros(16000, dtype=np.float32)
+        assert provider._run_inference(audio_data, "en", "tiny", None, overlap_seconds=0.0) == "Welcome to VoxBento"
+
+
+def test_local_whisper_fallback_when_segment_words_absent() -> None:
+    """When word-level timestamps are not provided, segment text is preserved directly."""
+    provider = LocalProvider()
+    mock_segment = MagicMock()
+    mock_segment.words = None
+    mock_segment.text = " ข้อความทดสอบ "
+
+    mock_model = MagicMock()
+    mock_model.transcribe.return_value = ([mock_segment], None)
+
+    with patch("portal.transcription.providers.local.get_model", return_value=mock_model):
+        audio_data = np.zeros(16000, dtype=np.float32)
+        assert provider._run_inference(audio_data, "th", "tiny", None, overlap_seconds=0.0) == "ข้อความทดสอบ"
