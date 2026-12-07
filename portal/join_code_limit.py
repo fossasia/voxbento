@@ -21,6 +21,26 @@ class JoinCodeThrottled(Exception):
         super().__init__("Join-code attempt budget exhausted")
 
 
+def normalize_join_code(code: str | None) -> str:
+    """Normalize a join code by removing surrounding whitespace and uppercasing it."""
+    return code.strip().upper() if code else ""
+
+
+def join_codes_match(submitted: str | None, expected: str | None) -> bool:
+    """Compare join codes after normalization without consuming an attempt."""
+    normalized_submitted = normalize_join_code(submitted)
+    normalized_expected = normalize_join_code(expected)
+
+    return bool(
+        normalized_submitted
+        and normalized_expected
+        and secrets.compare_digest(
+            normalized_submitted.encode(),
+            normalized_expected.encode(),
+        )
+    )
+
+
 def _client_key(client_ip: str) -> str:
     """IPv6 clients share one budget per /64, since a single host can rotate addresses inside it."""
     try:
@@ -53,7 +73,7 @@ def verify_join_code(client_ip: str, submitted: str | None, expected: str | None
     """
     if submitted is None:
         return False
-    submitted = submitted.strip().upper()
+    submitted = normalize_join_code(submitted)
     if not submitted:
         return False
     now = time.monotonic()
@@ -63,7 +83,7 @@ def verify_join_code(client_ip: str, submitted: str | None, expected: str | None
     if count >= JOIN_CODE_RATE_LIMIT:
         raise JoinCodeThrottled(max(1, math.ceil(JOIN_CODE_RATE_WINDOW_SECONDS - (now - start))))
     # A correct code must not reset the budget, or a code for one event would refill guesses for another.
-    if expected and secrets.compare_digest(submitted.encode(), expected.strip().upper().encode()):
+    if join_codes_match(submitted, expected):
         return True
     if key not in _join_code_attempts and len(_join_code_attempts) >= MAX_CLIENTS:
         _join_code_attempts.popitem(last=False)

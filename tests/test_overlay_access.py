@@ -152,6 +152,23 @@ async def test_session_rechecks_code_and_channel_and_issues_fresh_token(channel)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("suffix", ["", "/session"])
+@pytest.mark.parametrize(
+    "submitted",
+    ["ROOM42", "room42", "Room42", " ROOM42 ", "\troom42\n"],
+)
+async def test_overlay_routes_accept_normalized_join_codes_and_set_cookie(channel, suffix, submitted):
+    event, room, booth = channel
+    path = f"/overlay/{event.slug}/{room.id}/{booth.language_code}{suffix}"
+
+    async with client() as c:
+        response = await c.get(path, params={"code": submitted})
+
+    assert response.status_code == 200
+    assert response.cookies.get(f"listener_code_{event.slug}") == "ROOM42"
+
+
+@pytest.mark.anyio
 async def test_shared_budget_across_http_and_websocket(channel):
     event, room, _ = channel
     bid = f"{event.slug}-{room.id}-en"
