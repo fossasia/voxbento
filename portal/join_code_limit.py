@@ -71,8 +71,6 @@ def verify_join_code(client_ip: str, submitted: str | None, expected: str | None
     evicted, so a flood of new addresses cannot lock out other clients.
     Account authentication bypasses this budget.
     """
-    if submitted is None:
-        return False
     submitted = normalize_join_code(submitted)
     if not submitted:
         return False
