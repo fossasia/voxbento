@@ -25,9 +25,10 @@ logger = logging.getLogger(__name__)
 
 # Allow delayed finals after audio EOF without retaining a session indefinitely.
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 3.0
+
 REALTIME_URL = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
-
-
+# The realtime API answers invalid_request instead of session_started past 100 keyterms or
+# 1,000 characters in total (counted per code point).
 MAX_KEYTERMS = 100
 MAX_KEYTERM_CHARS = 1000
 # Keyterms travel in the URL, and a request line over about 8 KB is refused with HTTP 400.
