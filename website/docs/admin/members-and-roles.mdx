@@ -48,7 +48,9 @@ Roles are scoped: an Event owner of `pycon2026` has no special permissions in an
 
 When a third-party app (for example the Eventyay plugin) creates an event for an organizer, the organizer becomes its Event owner. The app's developer gets no automatic access; the organizer can add them to the team if they want help.
 
-When a person connects an app to an event, the app gets only what that person may do. An Event owner can allow everything. A Room coordinator (given for the event, a room or a booth) can allow reading the event and running live sessions in their rooms (`rooms:read`, `booths:read`, `sessions:manage`, `sessions:read`, `transcripts:read`, `listeners:provision`), never creating or deleting rooms or booths. Such an app lists only the rooms the coordinator runs. Only the Eventyay integration, listed by the operator in `OAUTH_TRUSTED_CLIENT_IDS`, can make the organizer Event owner, and only when its server confirms the connection, not when they click **Allow**. Connecting any other app never changes the person's role.
+When a person connects an app to an event, the app gets only what that person may do. An Event owner can allow everything. A Room coordinator (given for the event, a room or a booth) can allow reading the event and running live sessions in their rooms (`rooms:read`, `booths:read`, `sessions:manage`, `sessions:read`, `transcripts:read`, `listeners:provision`), never creating or deleting rooms or booths. Such an app lists only the rooms the coordinator runs. Connecting it never changes the person's role.
+
+The exception is a trusted client: a confidential client the operator lists in `OAUTH_TRUSTED_CLIENT_IDS`, normally only the Eventyay integration. It checks organizers itself, so it gets every scope it asks for, whatever the person's role, and makes the person Event owner of the event when its server confirms the connection, not when they click **Allow**. List only clients you trust to check who organizes an event.
 
 ## Adding someone to the team
 

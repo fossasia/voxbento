@@ -22,12 +22,14 @@ code, creating tokens, or granting event membership. A mismatch returns HTTP 400
 with `error: "invalid_grant"`. Both successful authorization-code and refresh-token
 responses include `event`, the slug bound to the issued token.
 
-Clients listed in `OAUTH_TRUSTED_CLIENT_IDS` (the Eventyay integration) must send
-it: they make the connecting user an Event owner, and the event on the code comes
-from the consent form, which the browser controls. Without `event` they get HTTP
-400 with `error: "invalid_request"` and the code stays unused. For other apps the
-field is optional, because they only get the scopes the user's own role allows
-for that event, and their exchange never changes the user's membership.
+Trusted clients, confidential clients listed in `OAUTH_TRUSTED_CLIENT_IDS` (the
+Eventyay integration), must send it: they make the connecting user an Event
+owner, and the event on the code comes from the consent form, which the browser
+controls. Without `event` they get HTTP 400 with `error: "invalid_request"` and
+the code stays unused. For other apps, including a public client whose ID is
+listed, the field is optional, because they only get the scopes the user's own
+role allows for that event, and their exchange never changes the user's
+membership.
 
 ## Obtaining a Token
 
