@@ -76,9 +76,17 @@ def test_only_first_qualifying_sentence_is_split_per_chunk(stream):
     assert events[1].text == "Six seven eight nine ten."
 
 
-def test_chunk_forces_final_at_word_limit(stream):
-    events = stream.chunk(words(MAX_CAPTION_WORDS))
-    assert len(events) == 1 and isinstance(events[0], FinalCaption)
+def test_default_word_limit_is_fifty():
+    assert MAX_CAPTION_WORDS == 50
+    assert CaptionStream().max_words == 50
+
+
+def test_chunk_below_word_limit_stays_partial(stream):
+    assert stream.chunk(words(49)) == [PartialCaption(words(49), "seg-1")]
+
+
+def test_chunk_forces_final_at_word_limit(stream, clock):
+    assert stream.chunk(words(50)) == [FinalCaption(words(50), "seg-1", clock.now)]
     assert stream.current_utterance == ""
 
 
@@ -114,9 +122,8 @@ def test_partial_replaces_rather_than_appends(stream):
     assert stream.partial("hello world") == [PartialCaption("hello world", "seg-1")]
 
 
-def test_partial_forces_final_at_word_limit(stream):
-    events = stream.partial(words(MAX_CAPTION_WORDS))
-    assert isinstance(events[0], FinalCaption) and events[0].segment_id == "seg-1"
+def test_partial_forces_final_at_word_limit(stream, clock):
+    assert stream.partial(words(50)) == [FinalCaption(words(50), "seg-1", clock.now)]
     assert stream.segment_id == "seg-2"
 
 
@@ -140,6 +147,11 @@ def test_interim_previews_without_keeping_text(stream):
 def test_clear_finishes_pending_words(stream, clock):
     stream.chunk("unfinished thought")
     assert stream.clear() == [FinalCaption("unfinished thought", "seg-1", clock.now)]
+
+
+def test_clear_strips_padding_from_pending_partial(stream, clock):
+    stream.partial("  padded words  ")
+    assert stream.clear() == [FinalCaption("padded words", "seg-1", clock.now)]
 
 
 def test_clear_with_nothing_pending_clears_screen(stream):
@@ -174,6 +186,22 @@ def test_reset_drops_pending_text(stream):
     stream.reset()
     assert stream.current_utterance == "" and stream.current_word_count == 0
     assert stream.segment_id == "seg-2"
+
+
+def test_restore_reopens_caption_in_front_of_newer_words(stream, clock):
+    events = stream.chunk("This is a full sentence. And more")
+    final = events[0]
+    stream.restore(final)
+    assert stream.current_utterance == "This is a full sentence. And more"
+    assert stream.segment_id == "seg-1" and stream.utterance_start_time == clock.now
+    assert stream.clear() == [FinalCaption("This is a full sentence. And more", "seg-1", clock.now)]
+
+
+def test_restore_without_start_time_uses_clock(stream, clock):
+    final = stream.finish("from nowhere")
+    assert final is not None and final.started_at == 0.0
+    stream.restore(final)
+    assert stream.utterance_start_time == clock.now
 
 
 # ── configuration ─────────────────────────────────────────────────────────────

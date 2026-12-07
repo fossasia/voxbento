@@ -118,9 +118,15 @@ class CaptionAggregator:
 
     async def _emit(self, booth_id: str, events: list[CaptionEvent]) -> None:
         """Carry out caption events in the order the stream produced them."""
+        published_final = False
         for event in events:
             if isinstance(event, FinalCaption):
-                await self._publish_final_event(booth_id, event)
+                await self._publish_final(booth_id, event)
+                published_final = True
+            elif published_final and self._is_stale(booth_id, event):
+                # Another handler for this booth updated the stream while this final was being
+                # published, and has already broadcast the newer state: do not roll it back.
+                continue
             elif isinstance(event, PartialCaption):
                 await self.broadcast_callback(
                     booth_id,
@@ -134,6 +140,23 @@ class CaptionAggregator:
                 )
             else:
                 await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
+
+    def _is_stale(self, booth_id: str, event: CaptionEvent) -> bool:
+        """Whether the stream has moved past what ``event`` would show on screen."""
+        stream = self._get_state(booth_id)
+        if isinstance(event, PartialCaption):
+            return event.segment_id != stream.segment_id or event.text != stream.current_utterance
+        return bool(stream.current_utterance)
+
+    async def _publish_final(self, booth_id: str, event: FinalCaption) -> None:
+        """Publish a final caption, reopening it in the stream if publication fails or is cancelled."""
+        published = False
+        try:
+            await self._publish_final_event(booth_id, event)
+            published = True
+        finally:
+            if not published:
+                self._get_state(booth_id).restore(event)
 
     async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True) -> bool:
         """Broadcast live partial text, finalizing utterances that exceed the size/time limits.
@@ -182,7 +205,7 @@ class CaptionAggregator:
         """Finish the booth's open caption with ``text`` (or its pending words) and publish it."""
         event = self._get_state(booth_id).finish(text)
         if event is not None:
-            await self._publish_final_event(booth_id, event)
+            await self._publish_final(booth_id, event)
 
     async def _publish_final_event(self, booth_id: str, event: FinalCaption):
         """Publish final room captions in allocation order across concurrent aggregators."""

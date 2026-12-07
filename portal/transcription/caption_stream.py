@@ -106,12 +106,25 @@ class CaptionStream:
 
     def finish(self, text: str = "") -> FinalCaption | None:
         """Close the open caption with ``text``, or with the pending words if ``text`` is blank."""
-        final_text = text.strip() or self.current_utterance
+        final_text = text.strip() or self.current_utterance.strip()
         if not final_text:
             return None
         event = FinalCaption(final_text, self.segment_id, self.utterance_start_time)
         self.reset()
         return event
+
+    def restore(self, event: FinalCaption) -> None:
+        """Reopen a finished caption whose publication did not complete, so it is not lost.
+
+        Its words go back in front of anything that arrived since, under its original segment
+        ID and start time, so the next ``clear()`` or ``finish()`` publishes them again.
+        """
+        self.current_utterance = f"{event.text} {self.current_utterance}".strip()
+        self.segment_id = event.segment_id
+        if event.started_at:
+            self.utterance_start_time = event.started_at
+        elif not self.utterance_start_time:
+            self.utterance_start_time = self._clock()
 
     def partial(self, text: str, *, finalize_on_limit: bool = True) -> list[CaptionEvent]:
         """Replace the open caption with a provider's full running hypothesis.
