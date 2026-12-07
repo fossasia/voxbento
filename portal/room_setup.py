@@ -10,7 +10,7 @@ of VoxBento runs on. The same plan creates a room and edits an existing one.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 
@@ -147,22 +147,34 @@ class EngineCatalog:
         support = {engine.provider: supported_languages(engine.provider, engine.model) for engine in self.translation}
         return {provider: codes for provider, codes in support.items() if codes is not None}
 
-    def translation_unfit(self, language_codes: Iterable[str | None]) -> set[str]:
-        """The translation services that cannot handle every one of these languages."""
+    def translation_unfit(
+        self, language_codes: Iterable[str | None], models: Mapping[str, Sequence[str]] | None = None
+    ) -> set[str]:
+        """The translation services that cannot handle every one of these languages.
+
+        A service listed in ``models`` fits when any one of those models handles all of them;
+        otherwise only its default model is checked.
+        """
         codes = list(language_codes)
+        offered = models or {}
         return {
             engine.provider
             for engine in self.translation
-            if unsupported_languages(engine.provider, engine.model, codes)
+            if all(
+                unsupported_languages(engine.provider, model, codes)
+                for model in offered.get(engine.provider) or (engine.model,)
+            )
         }
 
-    def translation_hidden(self, language_codes: Iterable[str | None]) -> set[str]:
+    def translation_hidden(
+        self, language_codes: Iterable[str | None], models: Mapping[str, Sequence[str]] | None = None
+    ) -> set[str]:
         """The unfit services a settings page leaves out of its service picker.
 
         None when no service fits: hiding them all would leave the picker empty, and saving
         one still explains which language it cannot translate.
         """
-        unfit = self.translation_unfit(language_codes)
+        unfit = self.translation_unfit(language_codes, models)
         return unfit if len(unfit) < len(self.translation) else set()
 
     def find(self, kind: str, provider: str) -> Engine | None:

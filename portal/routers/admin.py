@@ -1787,7 +1787,9 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
                             *(lang.language_code for lang in booth.translation_languages if lang.enabled),
                         )
                     ),
-                )
+                ),
+                # The fallback picker offers every built-in model, so one that fits keeps the service.
+                {TranslationProviderEnum.LOCAL.value: settings.local_translation_model_list},
             ),
             "audio_choice": room_audio_choice(room),
             "youtube_route": youtube_route(room),
@@ -2023,7 +2025,10 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
                 model = LIBRETRANSLATE_MODEL_ID
             else:
                 model = model or fallback.model
-            if (provider, model) == (room.floor_translation_provider, room.floor_translation_model):
+            if room.floor_translation_enabled and (provider, model) == (
+                room.floor_translation_provider,
+                room.floor_translation_model,
+            ):
                 raise TranslationLanguageError(
                     status_code=400, detail="Choose a fallback service or model different from the primary translator."
                 )

@@ -244,6 +244,36 @@ async def test_booth_only_translation_displays_fallback_controls(room_form):
     assert 'value="local"' in fallback_picker
 
 
+async def fallback_picker(room_form):
+    cookie, event_id, room_id = room_form
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", cookies=cookie) as client:
+        page = await client.get(f"/admin/events/{event_id}/rooms/{room_id}/")
+    assert page.status_code == 200
+    return page.text.split('id="translation_fallback_provider"', 1)[1].split("</select>", 1)[0]
+
+
+@pytest.mark.parametrize("models,offered", [(NLLB, False), (f"{NLLB},madlad400-3b-mt", True)])
+async def test_fallback_picker_keeps_a_service_one_of_whose_models_fits(room_form, monkeypatch, models, offered):
+    # NLLB cannot translate Breton; MADLAD can, so the built-in service stays when it is offered.
+    monkeypatch.setattr(admin_routes.settings, "local_translation_models", models)
+    async with get_session() as session:
+        session.add(RoomTranslationLanguage(room_id=room_form[2], language_code="br", language_name="Breton", enabled=True))
+    assert ('value="local"' in await fallback_picker(room_form)) is offered
+
+
+async def test_disabled_floor_primary_does_not_block_a_booth_fallback(room_form):
+    async with get_session() as session:
+        room = await session.get(Room, room_form[2])
+        room.floor_translation_enabled = False
+        room.floor_translation_provider = "local"
+        room.floor_translation_model = NLLB
+    await add_booth(room_form)
+    response = await post({"translation_fallback_provider": "local", "translation_fallback_model": NLLB}, room_form)
+    assert response.status_code == 303
+    room = await read_room(room_form[2])
+    assert (room.translation_fallback_provider, room.translation_fallback_model) == ("local", NLLB)
+
+
 @pytest.mark.parametrize("source,target", [("br", "fr"), ("en", "br")])
 async def test_fallback_save_validates_enabled_booths(room_form, source, target):
     await add_booth(room_form, source=source, target=target)
