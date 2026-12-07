@@ -1319,7 +1319,6 @@ def _subtitle_timestamps(
     return _format_playback_time(start_ms, sep), _format_playback_time(end_ms, sep)
 
 
-
 def _sanitize_vtt_text(text: str) -> str:
     """Sanitize cue text for WebVTT format by collapsing blank lines and escaping syntax markers."""
     if not text:
@@ -1340,7 +1339,7 @@ def _sanitize_srt_text(text: str) -> str:
 
 
 def _to_vtt(
-    items: list[Any], origin: datetime | None = None, *, first_number: int = 1, next_item: Any | None = None
+    items: list[Any], origin: datetime | None = None, *, first_number: int = 1, next_created_at: datetime | None = None
 ) -> str:
     """Serialize transcript items to WebVTT format using playback elapsed offsets."""
     if not items:
@@ -1350,17 +1349,15 @@ def _to_vtt(
     origin_utc = _to_utc(origin)
     lines = ["WEBVTT", ""]
     for i, item in enumerate(items, 1):
-        following = items[i] if i < len(items) else next_item
-        start, end = _subtitle_timestamps(
-            item.created_at, following.created_at if following is not None else None, origin_utc, "."
-        )
+        next_start = items[i].created_at if i < len(items) else next_created_at
+        start, end = _subtitle_timestamps(item.created_at, next_start, origin_utc, ".")
         cue_text = _sanitize_vtt_text(item.text)
         lines.extend([str(getattr(item, "position", first_number + i - 1)), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
 
 
 def _to_srt(
-    items: list[Any], origin: datetime | None = None, *, first_number: int = 1, next_item: Any | None = None
+    items: list[Any], origin: datetime | None = None, *, first_number: int = 1, next_created_at: datetime | None = None
 ) -> str:
     """Serialize transcript items to SubRip (SRT) format using playback elapsed offsets."""
     if not items:
@@ -1370,10 +1367,8 @@ def _to_srt(
     origin_utc = _to_utc(origin)
     lines: list[str] = []
     for i, item in enumerate(items, 1):
-        following = items[i] if i < len(items) else next_item
-        start, end = _subtitle_timestamps(
-            item.created_at, following.created_at if following is not None else None, origin_utc, ","
-        )
+        next_start = items[i].created_at if i < len(items) else next_created_at
+        start, end = _subtitle_timestamps(item.created_at, next_start, origin_utc, ",")
         cue_text = _sanitize_srt_text(item.text)
         lines.extend([str(getattr(item, "position", first_number + i - 1)), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
@@ -1558,7 +1553,7 @@ async def export_transcript(
     if before_dt:
         conditions.append(TranscriptSegment.created_at < before_dt)
 
-    next_item = None
+    next_created_at = None
     snapshot_id = None
     if snapshot_cursor is not None:
         snapshot_id = snapshot_cursor.snapshot_id
@@ -1571,15 +1566,24 @@ async def export_transcript(
             raise HTTPException(status_code=400, detail="Export target language differs from the first page")
         target_lang = snapshot.target_lang
         snapshot_rows, has_more = await read_snapshot_page(
-            db, snapshot_cursor, parsed_limit, include_lookahead=True, after_at=after_dt, before_at=before_dt, after_id=parsed_after_id
+            db,
+            snapshot_cursor,
+            parsed_limit,
+            include_lookahead=True,
+            after_at=after_dt,
+            before_at=before_dt,
+            after_id=parsed_after_id,
         )
         if not snapshot_rows:
             current_snapshot = await get_snapshot(db, snapshot_cursor)
             if current_snapshot is None or normalize_utc(current_snapshot.expires_at) <= utc_now():
                 raise HTTPException(status_code=410, detail="Export cursor expired; start a new export")
         if has_more:
-            next_item = snapshot_rows.pop()
-        items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at, position=row.position) for row in snapshot_rows]
+            next_created_at = snapshot_rows.pop().created_at
+        items = [
+            SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at, position=row.position)
+            for row in snapshot_rows
+        ]
         next_cursor = SnapshotCursor(snapshot.id, snapshot_rows[-1].position).encode() if has_more else None
     elif new_snapshot_requested:
         user_id = getattr(token, "user_id", None)
@@ -1604,10 +1608,15 @@ async def export_transcript(
             )
         except SnapshotTooLargeError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
-        snapshot_rows, has_more = await read_snapshot_page(db, SnapshotCursor(snapshot_id, 0), parsed_limit, include_lookahead=True)
+        snapshot_rows, has_more = await read_snapshot_page(
+            db, SnapshotCursor(snapshot_id, 0), parsed_limit, include_lookahead=True
+        )
         if has_more:
-            next_item = snapshot_rows.pop()
-        items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at, position=row.position) for row in snapshot_rows]
+            next_created_at = snapshot_rows.pop().created_at
+        items = [
+            SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at, position=row.position)
+            for row in snapshot_rows
+        ]
         next_cursor = SnapshotCursor(snapshot_id, snapshot_rows[-1].position).encode() if has_more else None
     elif target_lang:
         stmt = (
@@ -1632,7 +1641,7 @@ async def export_transcript(
             rows = all_rows
 
         items = [SimpleNamespace(id=seg.id, text=tr.text, created_at=seg.created_at) for seg, tr in rows]
-        next_item = SimpleNamespace(created_at=all_rows[parsed_limit][0].created_at) if has_more else None
+        next_created_at = all_rows[parsed_limit][0].created_at if has_more else None
     else:
         stmt = select(TranscriptSegment).where(*conditions).order_by(TranscriptSegment.created_at, TranscriptSegment.id)
         if parsed_limit is not None:
@@ -1646,7 +1655,7 @@ async def export_transcript(
         else:
             has_more = False
             items = all_rows
-        next_item = all_rows[parsed_limit] if has_more else None
+        next_created_at = all_rows[parsed_limit].created_at if has_more else None
 
     if snapshot_cursor is None and not new_snapshot_requested:
         if has_more and items:
@@ -1738,13 +1747,13 @@ async def export_transcript(
 
     if resolved_format == "vtt":
         return PlainTextResponse(
-            _to_vtt(items, origin, first_number=first_number, next_item=next_item),
+            _to_vtt(items, origin, first_number=first_number, next_created_at=next_created_at),
             media_type="text/vtt",
             headers=headers,
         )
     if resolved_format == "srt":
         return PlainTextResponse(
-            _to_srt(items, origin, first_number=first_number, next_item=next_item),
+            _to_srt(items, origin, first_number=first_number, next_created_at=next_created_at),
             media_type=srt_media_type,
             headers=headers,
         )
