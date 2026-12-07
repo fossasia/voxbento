@@ -300,8 +300,8 @@ def test_captions_only_room_is_allowed():
 
 
 def test_unsupported_local_translation_is_explained():
-    _, errors = _parse(languages=["az"], delivery_az=AI_TEXT)
-    assert any("The built-in translator doesn't support Azerbaijani" in error for error in errors)
+    _, errors = _parse(languages=["br"], delivery_br=AI_TEXT)
+    assert any("The built-in translator doesn't support Breton" in error for error in errors)
 
 
 def test_local_translation_support_is_checked_by_language_code():
@@ -309,8 +309,8 @@ def test_local_translation_support_is_checked_by_language_code():
     _, errors = _parse(spoken_language="el", languages=["fr", "zh"], delivery_fr=AI_TEXT, delivery_zh=AI_TEXT)
     assert not errors
 
-    _, errors = _parse(spoken_language="az", languages=["fr", "no"], delivery_fr=AI_TEXT, delivery_no=AI_TEXT)
-    assert any("The built-in translator doesn't support Azerbaijani, Norwegian" in error for error in errors), errors
+    _, errors = _parse(spoken_language="br", languages=["fr", "no"], delivery_fr=AI_TEXT, delivery_no=AI_TEXT)
+    assert any("The built-in translator doesn't support Breton, Norwegian" in error for error in errors), errors
 
 
 def test_unsupported_ai_voice_is_explained_per_language():
