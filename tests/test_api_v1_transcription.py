@@ -1574,6 +1574,42 @@ async def test_paginated_subtitles_keep_one_timeline(real_db, output_format, tra
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("output_format", ["vtt", "srt"])
+@pytest.mark.parametrize("translated", [False, True])
+async def test_legacy_cursor_subtitles_continue_the_window_timeline(real_db, output_format, translated):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Legacy cursor subtitles")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 10, tzinfo=timezone.utc)
+    segments = [
+        TranscriptSegment(
+            room_id=room.id, language_code="en", text=f"Cue {i}", created_at=start + timedelta(seconds=2 * i)
+        )
+        for i in range(4)
+    ]
+    real_db.add_all(segments)
+    await real_db.flush()
+    if translated:
+        real_db.add_all(
+            TranscriptTranslation(
+                segment_id=segment.id, language_code="fr", text=f"Sous-titre {i}", created_at=segment.created_at
+            )
+            for i, segment in enumerate(segments)
+        )
+        await real_db.flush()
+
+    query = {"format": output_format, "limit": 1, "after": start, "db": real_db, "token": object()}
+    if translated:
+        query["target_lang"] = "fr"
+    legacy_cursor = f"{segments[1].created_at.isoformat()}_{segments[1].id}"
+    page = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=legacy_cursor, **query)
+
+    sep = "." if output_format == "vtt" else ","
+    expected_text = "Sous-titre 2" if translated else "Cue 2"
+    assert f"2\n00:00:02{sep}000 --> 00:00:04{sep}000\n{expected_text}" in page.body.decode()
+
+
+@pytest.mark.anyio
 async def test_filtered_paginated_subtitles_use_the_filtered_origin(real_db):
     event = await create_event(real_db, slug=EVENT_SLUG, display_name="Filtered subtitles")
     room = await create_room(real_db, event_id=event.id, display_name="Hall")

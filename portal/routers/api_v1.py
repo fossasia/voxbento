@@ -1725,25 +1725,20 @@ async def export_transcript(
         if before_dt:
             window_conditions.append(TranscriptSegment.created_at < before_dt)
 
-        origin_query = select(TranscriptSegment.created_at).where(*window_conditions)
-        count_query = select(func.count(TranscriptSegment.id)).where(
-            *window_conditions,
-            or_(
-                TranscriptSegment.created_at < items[0].created_at,
-                and_(TranscriptSegment.created_at == items[0].created_at, TranscriptSegment.id < items[0].id),
-            ),
+        # One statement, so the origin and the earlier-cue count read the same committed rows.
+        preceding = or_(
+            TranscriptSegment.created_at < items[0].created_at,
+            and_(TranscriptSegment.created_at == items[0].created_at, TranscriptSegment.id < items[0].id),
         )
+        window_query = select(
+            func.min(TranscriptSegment.created_at), func.count(TranscriptSegment.id).filter(preceding)
+        ).where(*window_conditions)
         if target_lang:
-            origin_query = origin_query.join(TranscriptTranslation).where(
+            window_query = window_query.join(TranscriptTranslation).where(
                 TranscriptTranslation.language_code == target_lang
             )
-            count_query = count_query.join(TranscriptTranslation).where(
-                TranscriptTranslation.language_code == target_lang
-            )
-        origin = (
-            await db.execute(origin_query.order_by(TranscriptSegment.created_at, TranscriptSegment.id).limit(1))
-        ).scalar_one_or_none()
-        first_number += (await db.execute(count_query)).scalar_one()
+        origin, preceding_count = (await db.execute(window_query)).one()
+        first_number += preceding_count
 
     if resolved_format == "vtt":
         return PlainTextResponse(
