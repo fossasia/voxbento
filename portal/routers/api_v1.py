@@ -33,17 +33,30 @@ from portal.models import (
     OAuthToken,
     Room,
     RoomTranslationLanguage,
+    TranscriptExportSnapshotItem,
     TranscriptSegment,
     TranscriptTranslation,
     User,
+    utc_now,
 )
-from portal.rate_limit import auth_rate_limiter
+from portal.rate_limit import InMemoryRateLimiter, auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
+from portal.transcript_export_snapshot import (
+    SnapshotCursor,
+    SnapshotTooLargeError,
+    create_snapshot,
+    get_snapshot,
+    normalize_utc,
+    parse_snapshot_cursor,
+    read_snapshot_page,
+)
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity
+
+export_snapshot_limiter = InMemoryRateLimiter(max_requests=8, window_seconds=3600)
 
 logger = logging.getLogger(__name__)
 
@@ -1282,14 +1295,29 @@ def _to_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _format_playback_time(seconds: float, sep: str = ".") -> str:
-    """Format elapsed seconds as HH:MM:SS.mmm (or HH:MM:SS,mmm)."""
-    total_ms = int(round(seconds * 1000))
+def _format_playback_time(total_ms: int, sep: str) -> str:
+    """Format elapsed milliseconds as HH:MM:SS.mmm or HH:MM:SS,mmm."""
     hours = total_ms // 3_600_000
     minutes = (total_ms % 3_600_000) // 60_000
     secs = (total_ms % 60_000) // 1000
     ms = total_ms % 1000
     return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{ms:03d}"
+
+
+def _subtitle_timestamps(
+    created_at: datetime, next_created_at: datetime | None, origin_utc: datetime, sep: str
+) -> tuple[str, str]:
+    start = max(0.0, (_to_utc(created_at) - origin_utc).total_seconds())
+    end = start + 5.0
+    if next_created_at is not None:
+        next_start = (_to_utc(next_created_at) - origin_utc).total_seconds()
+        if next_start > start:
+            end = min(end, next_start)
+
+    start_ms = round(start * 1000)
+    end_ms = max(start_ms + 1, round(end * 1000))
+    return _format_playback_time(start_ms, sep), _format_playback_time(end_ms, sep)
+
 
 
 def _sanitize_vtt_text(text: str) -> str:
@@ -1322,19 +1350,12 @@ def _to_vtt(
     origin_utc = _to_utc(origin)
     lines = ["WEBVTT", ""]
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
         following = items[i] if i < len(items) else next_item
-        if following is not None:
-            next_dt = _to_utc(following.created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=".")
-        end = _format_playback_time(end_sec, sep=".")
+        start, end = _subtitle_timestamps(
+            item.created_at, following.created_at if following is not None else None, origin_utc, "."
+        )
         cue_text = _sanitize_vtt_text(item.text)
-        lines.extend([str(first_number + i - 1), f"{start} --> {end}", cue_text, ""])
+        lines.extend([str(getattr(item, "position", first_number + i - 1)), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
 
 
@@ -1349,19 +1370,12 @@ def _to_srt(
     origin_utc = _to_utc(origin)
     lines: list[str] = []
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
         following = items[i] if i < len(items) else next_item
-        if following is not None:
-            next_dt = _to_utc(following.created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=",")
-        end = _format_playback_time(end_sec, sep=",")
+        start, end = _subtitle_timestamps(
+            item.created_at, following.created_at if following is not None else None, origin_utc, ","
+        )
         cue_text = _sanitize_srt_text(item.text)
-        lines.extend([str(first_number + i - 1), f"{start} --> {end}", cue_text, ""])
+        lines.extend([str(getattr(item, "position", first_number + i - 1)), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
 
 
@@ -1423,6 +1437,7 @@ async def export_transcript(
         str | None,
         Query(
             min_length=1,
+            max_length=20,
             description="Return translations in this language instead of source segments",
         ),
     ] = None,
@@ -1439,13 +1454,13 @@ async def export_transcript(
         description="Optional segment ID tie-breaker for continuation when created_at matches after/start_time",
     ),
     cursor: str | None = Query(
-        None, description="Continuation cursor ('<iso_timestamp>_<id>' or '<id>') from previous response"
+        None, description="Opaque continuation cursor from the previous response (legacy timestamp/ID cursors accepted)"
     ),
     limit: int | None = Query(None, ge=1, description="Optional maximum number of segments to export (default: all)"),
     accept: str | None = Header(
         None, description="Content negotiation header (e.g. text/vtt, text/srt, application/x-subrip)"
     ),
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
     token: OAuthToken = Depends(require_oauth_scope("transcripts:read")),
 ):
     """Export source transcript segments or translations for a room booth in chronological order.
@@ -1453,12 +1468,13 @@ async def export_transcript(
     Supports JSON (default), WebVTT (text/vtt), and SubRip (text/plain, text/srt, application/x-subrip).
     By default, exports the complete transcript without truncation. Results can be filtered by time range
     (after/start_time, before/end_time) and optionally bounded by limit with cursor/after_id continuation.
+    A limited export freezes its matching rows for one hour; pass next_cursor unchanged to read later pages.
     """
     target_lang = target_lang if isinstance(target_lang, str) else None
 
-    result = await db.execute(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
-    event = result.scalars().first()
-    if not event:
+    new_snapshot_requested = isinstance(limit, int) and limit >= 1 and not (isinstance(cursor, str) and cursor.strip())
+    event = await _get_event_for_request(db, event_slug, write_lock=False)
+    if not event or getattr(event, "deleted_at", None) is not None:
         raise HTTPException(status_code=404, detail="Event not found")
 
     room = await _verify_token_rbac(db, token, event, room_id, lock_event=True)
@@ -1490,8 +1506,13 @@ async def export_transcript(
     parsed_limit = limit if isinstance(limit, int) and limit >= 1 else None
     window_after_dt = _to_utc(raw_after)
     window_after_id = parsed_after_id
+    cursor = cursor if isinstance(cursor, str) and cursor.strip() else None
+    try:
+        snapshot_cursor = parse_snapshot_cursor(cursor.strip()) if cursor else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid export cursor") from exc
 
-    if cursor and isinstance(cursor, str):
+    if cursor and snapshot_cursor is None:
         cursor_clean = cursor.strip()
         if "_" in cursor_clean:
             ts_part, _, id_part = cursor_clean.rpartition("_")
@@ -1537,7 +1558,58 @@ async def export_transcript(
     if before_dt:
         conditions.append(TranscriptSegment.created_at < before_dt)
 
-    if target_lang:
+    next_item = None
+    snapshot_id = None
+    if snapshot_cursor is not None:
+        snapshot_id = snapshot_cursor.snapshot_id
+        snapshot = await get_snapshot(db, snapshot_cursor)
+        if snapshot is None or normalize_utc(snapshot.expires_at) <= utc_now():
+            raise HTTPException(status_code=410, detail="Export cursor expired; start a new export")
+        if (snapshot.event_id, snapshot.room_id, snapshot.language_code) != (event.id, target_room_id, language_code):
+            raise HTTPException(status_code=404, detail="Export cursor not found")
+        if target_lang is not None and target_lang != snapshot.target_lang:
+            raise HTTPException(status_code=400, detail="Export target language differs from the first page")
+        target_lang = snapshot.target_lang
+        snapshot_rows, has_more = await read_snapshot_page(
+            db, snapshot_cursor, parsed_limit, include_lookahead=True, after_at=after_dt, before_at=before_dt, after_id=parsed_after_id
+        )
+        if not snapshot_rows:
+            current_snapshot = await get_snapshot(db, snapshot_cursor)
+            if current_snapshot is None or normalize_utc(current_snapshot.expires_at) <= utc_now():
+                raise HTTPException(status_code=410, detail="Export cursor expired; start a new export")
+        if has_more:
+            next_item = snapshot_rows.pop()
+        items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at, position=row.position) for row in snapshot_rows]
+        next_cursor = SnapshotCursor(snapshot.id, snapshot_rows[-1].position).encode() if has_more else None
+    elif new_snapshot_requested:
+        user_id = getattr(token, "user_id", None)
+        if isinstance(user_id, int) and await export_snapshot_limiter.is_rate_limited(str(user_id)):
+            raise HTTPException(status_code=429, detail="Too many new transcript exports; continue an existing export")
+        event = await _lock_event_for_request(db, event, write_lock=True)
+        if event is None or event.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="Event not found")
+        room_query = select(Room.id).where(Room.id == target_room_id, Room.event_id == event.id)
+        if db.get_bind().dialect.name != "sqlite":
+            room_query = room_query.with_for_update(read=True, key_share=True)
+        if await db.scalar(room_query) is None:
+            raise HTTPException(status_code=404, detail="Room not found")
+        try:
+            snapshot_id = await create_snapshot(
+                db,
+                event_id=event.id,
+                room_id=target_room_id,
+                language_code=language_code,
+                target_lang=target_lang,
+                conditions=conditions,
+            )
+        except SnapshotTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        snapshot_rows, has_more = await read_snapshot_page(db, SnapshotCursor(snapshot_id, 0), parsed_limit, include_lookahead=True)
+        if has_more:
+            next_item = snapshot_rows.pop()
+        items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at, position=row.position) for row in snapshot_rows]
+        next_cursor = SnapshotCursor(snapshot_id, snapshot_rows[-1].position).encode() if has_more else None
+    elif target_lang:
         stmt = (
             select(TranscriptSegment, TranscriptTranslation)
             .join(TranscriptSegment, TranscriptTranslation.segment_id == TranscriptSegment.id)
@@ -1576,11 +1648,12 @@ async def export_transcript(
             items = all_rows
         next_item = all_rows[parsed_limit] if has_more else None
 
-    if has_more and items:
-        last_item = items[-1]
-        next_cursor = f"{_to_utc(last_item.created_at).isoformat()}_{last_item.id}"
-    else:
-        next_cursor = None
+    if snapshot_cursor is None and not new_snapshot_requested:
+        if has_more and items:
+            last_item = items[-1]
+            next_cursor = f"{_to_utc(last_item.created_at).isoformat()}_{last_item.id}"
+        else:
+            next_cursor = None
 
     format_str = format if isinstance(format, str) else None
     accepted_types = _parse_accept_header(accept)
@@ -1614,7 +1687,15 @@ async def export_transcript(
 
     origin = None
     first_number = 1
-    if items and isinstance(cursor, str) and cursor.strip() and resolved_format in ("vtt", "srt"):
+    if items and snapshot_id is not None and resolved_format in ("vtt", "srt"):
+        origin = await db.scalar(
+            select(TranscriptExportSnapshotItem.created_at)
+            .where(TranscriptExportSnapshotItem.snapshot_id == snapshot_id)
+            .order_by(TranscriptExportSnapshotItem.position)
+            .limit(1)
+        )
+        first_number = snapshot_rows[0].position
+    elif items and isinstance(cursor, str) and cursor.strip() and resolved_format in ("vtt", "srt"):
         window_conditions = [
             TranscriptSegment.room_id == target_room_id,
             TranscriptSegment.language_code == language_code,
