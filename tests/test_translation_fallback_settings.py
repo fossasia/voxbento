@@ -263,6 +263,26 @@ async def test_fallback_picker_keeps_a_service_one_of_whose_models_fits(room_for
     assert ('value="local"' in await fallback_picker(room_form)) is offered
 
 
+@pytest.mark.parametrize("floor_enabled", [True, False])
+async def test_blank_built_in_fallback_model_picks_one_that_fits(room_form, monkeypatch, floor_enabled):
+    # The picker offers the built-in service for a Breton room because MADLAD fits, so the
+    # "Recommended" (blank) choice must save MADLAD rather than the first-listed NLLB.
+    monkeypatch.setattr(admin_routes.settings, "local_translation_models", f"{NLLB},madlad400-3b-mt")
+    async with get_session() as session:
+        room = await session.get(Room, room_form[2])
+        room.floor_translation_enabled = floor_enabled
+        if floor_enabled:
+            session.add(
+                RoomTranslationLanguage(room_id=room_form[2], language_code="br", language_name="Breton", enabled=True)
+            )
+    if not floor_enabled:
+        await add_booth(room_form, target="br")
+    response = await post({"translation_fallback_provider": "local", "translation_fallback_model": ""}, room_form)
+    assert response.status_code == 303
+    room = await read_room(room_form[2])
+    assert (room.translation_fallback_provider, room.translation_fallback_model) == ("local", "madlad400-3b-mt")
+
+
 async def test_disabled_floor_primary_does_not_block_a_booth_fallback(room_form):
     async with get_session() as session:
         room = await session.get(Room, room_form[2])

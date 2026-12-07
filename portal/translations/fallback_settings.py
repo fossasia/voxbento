@@ -26,6 +26,22 @@ async def lock_event_translation_settings(session: AsyncSession, event_id: int) 
         await session.execute(select(Event.id).where(Event.id == event_id).with_for_update())
 
 
+async def booth_translation_codes(session: AsyncSession, room: Room) -> list[str]:
+    """The spoken and target languages of every booth in the room that translates."""
+    booths = await session.scalars(
+        select(DBBooth).where(DBBooth.room_id == room.id, DBBooth.translation_enabled.is_(True))
+    )
+    codes: list[str] = []
+    for booth in booths:
+        targets = await session.scalars(
+            select(BoothTranslationLanguage.language_code).where(
+                BoothTranslationLanguage.booth_id == booth.id, BoothTranslationLanguage.enabled.is_(True)
+            )
+        )
+        codes.extend((booth.language_code, *targets))
+    return codes
+
+
 async def fallback_configuration_error(session: AsyncSession, room: Room) -> str | None:
     provider, model = room.translation_fallback_provider, room.translation_fallback_model
     if not provider or not model:

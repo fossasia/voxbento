@@ -200,8 +200,12 @@ from portal.translations.constants import (
     TRANSLATION_MODELS,
     TranslationProviderEnum,
 )
-from portal.translations.fallback_settings import fallback_configuration_error, lock_event_translation_settings
-from portal.translations.model_languages import language_support_error
+from portal.translations.fallback_settings import (
+    booth_translation_codes,
+    fallback_configuration_error,
+    lock_event_translation_settings,
+)
+from portal.translations.model_languages import language_support_error, unsupported_languages
 from portal.translations.vocabulary import (
     VocabularyOverlapIndex,
     VocabularyScopeError,
@@ -1957,12 +1961,22 @@ def _enabled_codes(translation_languages) -> list[str]:
     return [lang.language_code for lang in translation_languages if lang.enabled]
 
 
-def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> None:
+def _fitting_local_model(language_codes: Sequence[str | None]) -> str | None:
+    """The first built-in model this server offers that translates every one of these languages."""
+    local = TranslationProviderEnum.LOCAL.value
+    models = settings.local_translation_model_list
+    return next((model for model in models if not unsupported_languages(local, model, language_codes)), None)
+
+
+def _apply_ai_settings(
+    room: Room, form: FormData, catalog: EngineCatalog, booth_codes: Sequence[str | None] = ()
+) -> None:
     """Save the room page's AI settings: services, models, voice and translator instructions.
 
     What a room offers (captions on or off, which languages use AI) belongs to the room setup
     form, so this never switches anything on or off. A service the event can't use, or one
-    left out of the form, keeps the room's current choice.
+    left out of the form, keeps the room's current choice. ``booth_codes`` are the languages of
+    the room's translating booths, which a fallback also serves.
     """
     previous_primary = (room.floor_translation_provider, room.floor_translation_model)
     speech = catalog.find("speech", str(form.get("floor_transcription_provider", "")))
@@ -2010,7 +2024,15 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
                     raise TranslationLanguageError(
                         status_code=400, detail="The fallback built-in model is not offered on this server."
                     )
-                model = model or fallback.model
+                if not model:
+                    # The picker offers the built-in service when one of its models fits, so its
+                    # default is the first model that does, not just the first one listed.
+                    floor_codes = (
+                        (room.floor_language_code, *_enabled_codes(room.translation_languages))
+                        if room.floor_translation_enabled
+                        else ()
+                    )
+                    model = _fitting_local_model((*floor_codes, *booth_codes)) or fallback.model
             elif provider == TranslationProviderEnum.SELF_HOSTED.value:
                 if model and not settings.self_hosted_llm_allows(model):
                     raise TranslationLanguageError(
@@ -2210,7 +2232,7 @@ async def _process_room_ai_section(session: AsyncSession, room: Room, event_id: 
     event = await get_event_by_id(session, event_id)
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found.")
-    _apply_ai_settings(room, form, engine_catalog(event))
+    _apply_ai_settings(room, form, engine_catalog(event), await booth_translation_codes(session, room))
 
 
 @router.post(
