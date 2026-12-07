@@ -91,6 +91,16 @@ class TranscriptionWorkerSession:
             return
         logger.info(f"[{self.booth_id}][{self.session_id}] Session started in state STARTING")
         self.task = asyncio.create_task(self._run_loop())
+        self.task.add_done_callback(self._on_finished)
+
+    def _on_finished(self, task: asyncio.Task) -> None:
+        if active_workers.get(self.booth_id) is self:
+            active_workers.pop(self.booth_id)
+        if not task.cancelled():
+            try:
+                task.result()
+            except Exception:
+                logger.exception("[%s][%s] Transcription worker ended unexpectedly", self.booth_id, self.session_id)
 
     def stop(self):
         if self.state in (State.STOPPING, State.STOPPED):

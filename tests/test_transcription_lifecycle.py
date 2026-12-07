@@ -10,6 +10,7 @@ import pytest
 
 from portal.config import settings
 from portal.transcription.process import FfmpegProcess
+from portal.transcription.providers.base import ProviderConfig
 from portal.transcription.worker import (
     State,
     active_workers,
@@ -131,6 +132,33 @@ async def test_wait_for_worker_start_is_true_once_ffmpeg_is_up(mock_providers):
     await start_transcription_worker("evt", "fr", "booth_start_ok", None, "local", "base", None)
 
     assert await wait_for_worker_start("booth_start_ok") is True
+
+
+@pytest.mark.anyio
+async def test_failed_ffmpeg_launch_releases_capacity(monkeypatch):
+    monkeypatch.setattr(settings, "max_transcription_workers", 2)
+
+    async def fail_launch(_self):
+        raise OSError("ffmpeg executable missing")
+
+    monkeypatch.setattr(FfmpegProcess, "__aenter__", fail_launch)
+    config = ProviderConfig(api_key="test")
+    for language in ("en", "fr"):
+        booth_id = f"event-one-1-{language}"
+        assert await start_transcription_worker(
+            "event-one", language, booth_id, None, "openai", "whisper-1", config, room_id=1
+        )
+        assert await wait_for_worker_start(booth_id) is False
+        session = active_workers[booth_id]
+        with pytest.raises(OSError, match="ffmpeg executable missing"):
+            await session.task
+        await asyncio.sleep(0)
+        assert session.state == State.STOPPED
+        assert booth_id not in active_workers
+
+    assert await start_transcription_worker(
+        "event-one", "de", "event-one-1-de", None, "openai", "whisper-1", config, room_id=1
+    )
 
 
 @pytest.mark.anyio
