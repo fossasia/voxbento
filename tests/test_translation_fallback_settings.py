@@ -257,7 +257,9 @@ async def test_fallback_picker_keeps_a_service_one_of_whose_models_fits(room_for
     # NLLB cannot translate Breton; MADLAD can, so the built-in service stays when it is offered.
     monkeypatch.setattr(admin_routes.settings, "local_translation_models", models)
     async with get_session() as session:
-        session.add(RoomTranslationLanguage(room_id=room_form[2], language_code="br", language_name="Breton", enabled=True))
+        session.add(
+            RoomTranslationLanguage(room_id=room_form[2], language_code="br", language_name="Breton", enabled=True)
+        )
     assert ('value="local"' in await fallback_picker(room_form)) is offered
 
 
