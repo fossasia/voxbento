@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
-import re
 import secrets
 import urllib.parse
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import jwt
@@ -16,17 +16,21 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from unilimit.integrations.fastapi import RateLimit
 
 from portal.auth import (
     ADMIN_CSRF_COOKIE,
+    DISPLAY_NAME_MAX,
+    INVALID_DISPLAY_NAME,
     PASSWORD_TOO_LONG_MESSAGE,
+    clean_display_name,
     create_participant_token,
     create_token,
     create_user_token,
     decode_token,
+    display_name_left_blank,
     generate_admin_csrf_token,
     get_current_user,
     hash_password,
@@ -80,7 +84,7 @@ logger = logging.getLogger(__name__)
 _DUMMY_PASSWORD_HASH = "$2b$12$OEvt/xgDNq5iYebPcyO6L.ntTqE5qjv39rH/iPdAnvHg33d2vcG4e"  # nosec B105 # timing-only dummy; never grants access
 
 
-def _is_retryable_sign_in_write_conflict(exc: DBAPIError) -> bool:
+def _is_retryable_sign_in_write_conflict(exc: SQLAlchemyError) -> bool:
     """Return whether a SQLite snapshot or lock conflict can be retried safely."""
     message = str(exc).lower()
     return any(marker in message for marker in ("busy", "locked", "snapshot"))
@@ -201,9 +205,20 @@ async def join_via_invite(request: Request, token: str) -> RedirectResponse:
     return response
 
 
+async def read_json_body(request: Request) -> dict[str, Any]:
+    """Return the JSON object in the request body, answering 400 instead of a 500 for anything else."""
+    try:
+        data = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be valid JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be a JSON object")
+    return data
+
+
 @router.post("/api/auth/check-email")
 async def check_email_api(request: Request):
-    data = await request.json()
+    data = await read_json_body(request)
     email = data.get("email", "").strip().lower()
     if not email:
         raise HTTPException(status_code=422, detail="Email required")
@@ -231,6 +246,7 @@ def render_registration(
             "errors": errors or [],
             "email": email,
             "display_name": display_name,
+            "display_name_max": DISPLAY_NAME_MAX,
             "turnstile_enabled": settings.registration_turnstile_enabled,
             "turnstile_site_key": settings.turnstile_site_key,
         },
@@ -255,7 +271,8 @@ async def register_submit(request: Request):
         return render_registration(request, errors=[exc.detail], status_code=exc.status_code, headers=exc.headers)
     form = await request.form()
     email = form.get("email", "").strip().lower()
-    display_name = form.get("display_name", "").strip()
+    raw_display_name = form.get("display_name", "")
+    display_name = clean_display_name(raw_display_name)
     password_raw = form.get("password", "")
     password = password_raw.strip()
     password_confirm = form.get("password_confirm", "")
@@ -263,8 +280,11 @@ async def register_submit(request: Request):
     errors = []
     if not email or "@" not in email:
         errors.append("Valid email is required.")
-    if not display_name:
+    if not str(raw_display_name).strip():
         errors.append("Display name is required.")
+    elif display_name is None:
+        errors.append(INVALID_DISPLAY_NAME)
+    display_name = display_name or str(raw_display_name).strip()
     if password_raw and not password:
         errors.append("Password cannot be blank or only whitespace.")
     elif password_raw and len(password_raw) < 8:
@@ -448,9 +468,10 @@ async def user_login_submit(request: Request):
             async with get_session() as session:
                 await update_user(session, user.id, last_sign_in_at=utc_now())
             break
-        except (OperationalError, DBAPIError) as exc:
+        except SQLAlchemyError as exc:
             if attempt == 2 or not _is_retryable_sign_in_write_conflict(exc):
-                raise
+                logger.warning("Failed to record last_sign_in_at for user %s", user.id, exc_info=True)
+                break
             await asyncio.sleep(0)
     redirect_to = next_url if next_url else "/account"
     response = safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
@@ -476,7 +497,7 @@ async def get_auth_status(request: Request):
 
 @router.post("/api/auth/magic-link")
 async def request_magic_link(request: Request):
-    data = await request.json()
+    data = await read_json_body(request)
     email = data.get("email", "").strip().lower()
     next_url = data.get("next_url", "")
 
@@ -595,7 +616,7 @@ async def redeem_magic_link(request: Request, token: str, next: str | None = Non
 
 @router.post("/api/auth/forgot-password")
 async def forgot_password_request(request: Request):
-    data = await request.json()
+    data = await read_json_body(request)
     email = data.get("email", "").strip().lower()
 
     if not check_rate_limit("forgot_password", email, max_requests=5, window_seconds=3600):
@@ -742,8 +763,6 @@ ACCOUNT_NOTICES = {
     "password_set": "Your password was set. You can now sign in with it or with an email link.",
     "password_removed": "Your password was removed. Sign in with a link sent to your email from now on.",  # nosec B105 # UI notice
 }
-DISPLAY_NAME_MAX = 200
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @router.get("/account")
@@ -791,9 +810,8 @@ async def update_profile(request: Request):
         return safe_redirect(url="/login", status_code=status.HTTP_303_SEE_OTHER)
 
     form = await request.form()
-    raw = form.get("display_name")
-    display_name = " ".join(raw.split()) if isinstance(raw, str) else ""
-    if not display_name or len(display_name) > DISPLAY_NAME_MAX or _CONTROL_CHARS.search(display_name):
+    display_name = clean_display_name(form.get("display_name"))
+    if display_name is None:
         return safe_redirect(url="/account?error=display_name", status_code=status.HTTP_303_SEE_OTHER)
 
     async with get_session() as session:
@@ -902,9 +920,9 @@ async def submit_hosting_request(request: Request):
 @router.post("/api/auth/set-password")
 async def set_password_api(request: Request):
     user_token = await require_user(request)
-    data = await request.json()
-    password = data.get("password", "") if isinstance(data, dict) else ""
-    current_password = data.get("current_password", "") if isinstance(data, dict) else ""
+    data = await read_json_body(request)
+    password = data.get("password", "")
+    current_password = data.get("current_password", "")
 
     if not isinstance(password, str) or len(password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
@@ -935,8 +953,8 @@ async def set_password_api(request: Request):
 @router.post("/api/auth/remove-password")
 async def remove_password_api(request: Request):
     user_token = await require_user(request)
-    data = await request.json()
-    password = data.get("password", "") if isinstance(data, dict) else ""
+    data = await read_json_body(request)
+    password = data.get("password", "")
 
     async with get_session() as session:
         user = await get_user_by_id(session, int(user_token["sub"]))
@@ -1070,7 +1088,10 @@ async def invite_accept_submit(request: Request, token: str):
                     raise HTTPException(status_code=400, detail="Invalid password.")
             else:
                 raw_confirm = form.get("password_confirm", "")
-                display_name = form.get("display_name", "").strip()
+                raw_display_name = form.get("display_name", "")
+                display_name = clean_display_name(raw_display_name)
+                if not display_name_left_blank(raw_display_name) and display_name is None:
+                    raise HTTPException(status_code=400, detail=INVALID_DISPLAY_NAME)
                 if len(submitted_password) < 8:
                     raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
                 if password_too_long(submitted_password):

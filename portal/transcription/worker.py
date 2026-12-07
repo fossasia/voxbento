@@ -7,7 +7,9 @@ from enum import Enum
 from typing import Dict
 
 import portal.webhooks.worker as _wh_worker
+from portal import usage
 from portal.config import settings
+from portal.transcription.constants import RETIRED_OPENAI_REALTIME_MODELS
 from portal.transcription.process import FfmpegProcess
 from portal.transcription.providers.atlascloud import AtlasCloudProvider
 from portal.transcription.providers.base import ProviderConfig
@@ -16,6 +18,7 @@ from portal.transcription.providers.elevenlabs import ElevenLabsProvider
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
 from portal.transcription.providers.openai import OpenAIProvider
+from portal.webhooks.events import BOOTH_TRANSCRIPTION_STARTED, BOOTH_TRANSCRIPTION_STOPPED
 
 logger = logging.getLogger(__name__)
 
@@ -111,8 +114,31 @@ class TranscriptionWorkerSession:
             except Exception as e:
                 logger.error(f"[{self.booth_id}][{self.session_id}] Task ended with exception: {e}")
 
+    def _count_audio(self, seconds: float) -> None:
+        # The provider and model that actually run: an unknown name falls back to local Whisper, OpenAI
+        # streams a retired realtime model with its replacement, ElevenLabs only streams its realtime
+        # model, and NVIDIA runs the function set for the server, not the booth's model setting.
+        provider = self.provider_name if self.provider_name in PROVIDERS else "local"
+        if provider == "openai":
+            model = RETIRED_OPENAI_REALTIME_MODELS.get(self.model_size, self.model_size)
+        elif provider == "elevenlabs":
+            model = "scribe_v2_realtime"
+        elif provider == "nvidia":
+            model = settings.nvidia_function_id or ""
+        else:
+            model = self.model_size
+        usage.record(
+            usage.TRANSCRIPTION,
+            seconds,
+            event_slug=self.event_slug,
+            room_id=self.room_id,
+            provider=provider,
+            model=model,
+            language_code=self.language_code,
+        )
+
     async def _run_loop(self):
-        """Run provider retries and finish process, webhook, and model cleanup on exit."""
+        """Run provider retries, audio capture, and webhook/model cleanup on exit."""
         self.loop_entered = True
         retry_count = 0
         try:
@@ -123,13 +149,14 @@ class TranscriptionWorkerSession:
 
                 self.state = State.RUNNING
                 await _wh_worker.enqueue_webhook(
-                    "booth.transcription.started",
+                    BOOTH_TRANSCRIPTION_STARTED,
                     {"booth_id": self.booth_id, "session_id": self.session_id, "event_slug": self.event_slug},
                 )
 
                 # The context manager entirely encapsulates ffmpeg process lifecycle and cleanup.
                 async with FfmpegProcess(self.rtsp_url, self.sample_rate, self.booth_id) as process:
                     self.ready.set()
+                    process = usage.MeteredProcess(process, self.provider.sample_rate, self._count_audio)
                     try:
                         actual_language = self.transcription_language or self.language_code
                         if actual_language == "floor":
@@ -196,13 +223,14 @@ class TranscriptionWorkerSession:
             self.ready.set()
             self.state = State.STOPPED
             await _wh_worker.enqueue_webhook(
-                "booth.transcription.stopped",
+                BOOTH_TRANSCRIPTION_STOPPED,
                 {"booth_id": self.booth_id, "session_id": self.session_id, "event_slug": self.event_slug},
             )
             if self.provider_name == "local":
                 from portal.transcription.providers.local import decrement_model_ref
 
                 decrement_model_ref(self.model_size)
+            usage.meter.request_flush()
             logger.info(f"[{self.booth_id}][{self.session_id}] Transcription worker exited and cleaned up cleanly.")
 
 
@@ -308,3 +336,10 @@ async def stop_transcription_worker(booth_id: str):
         async with active_workers_lock:
             if active_workers.get(booth_id) is session:
                 active_workers.pop(booth_id)
+        if session.room_id is not None:
+            # Imported here: meeting analysis reads room setup, which imports this package.
+            from portal.meeting_analysis.auto import schedule_auto_report
+
+            # The session may have ended: its event can ask for a meeting report on it. Captions that
+            # start again within the wait carry on the same session, so no report is written then.
+            schedule_auto_report(session.room_id, session.language_code, lambda: booth_id in active_workers)

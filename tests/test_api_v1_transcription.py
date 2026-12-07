@@ -28,10 +28,12 @@ def _result(first=None, all_=()):
     result = MagicMock()
     result.scalars.return_value.first.return_value = first
     result.scalars.return_value.all.return_value = list(all_)
+    result.all.return_value = list(all_)
     return result
 
 
 def _db(*results):
+    """Construct a mock AsyncSession executing predefined results sequentially."""
     db = MagicMock()
     db.execute = AsyncMock(side_effect=list(results))
     return db
@@ -39,13 +41,13 @@ def _db(*results):
 
 @pytest.fixture
 def event():
+    """Fixture providing a mock Event namespace."""
     return SimpleNamespace(id=1, slug=EVENT_SLUG)
 
 
 @pytest.fixture(autouse=True)
 def _skip_rbac():
-    # Authorisation is covered elsewhere; these tests are about what happens
-    # after the caller has been let in.
+    """Bypass token RBAC validation during endpoint unit tests."""
     with patch.object(api_v1, "_verify_token_rbac", AsyncMock()):
         yield
 
@@ -69,6 +71,7 @@ def running_worker():
 
 @pytest.mark.anyio
 async def test_stop_uses_the_room_scoped_booth_id(event):
+    """Verify stop_transcription derives the room-scoped booth id correctly."""
     stop = AsyncMock()
     with patch.object(api_v1, "stop_transcription_worker", stop):
         response = await api_v1.stop_transcription(
@@ -81,6 +84,7 @@ async def test_stop_uses_the_room_scoped_booth_id(event):
 
 @pytest.mark.anyio
 async def test_stop_for_an_unknown_event_is_a_404():
+    """Verify stop_transcription raises 404 when the event is not found."""
     with pytest.raises(api_v1.HTTPException) as exc_info:
         await api_v1.stop_transcription(EVENT_SLUG, ROOM_ID, "en", db=_db(_result(first=None)), token=object())
 
@@ -92,6 +96,7 @@ async def test_stop_for_an_unknown_event_is_a_404():
 
 @pytest.mark.anyio
 async def test_status_reports_every_booth_in_the_room(event):
+    """Verify get_transcription_status reports all booths configured in the room."""
     booths_in_room = [SimpleNamespace(language_code="en"), SimpleNamespace(language_code="fr")]
     db = _db(_result(first=event), _result(all_=booths_in_room))
 
@@ -103,6 +108,7 @@ async def test_status_reports_every_booth_in_the_room(event):
 
 @pytest.mark.anyio
 async def test_status_reports_transcription_running_from_the_worker_registry(event, running_worker):
+    """Verify running status is sourced directly from active_workers registry."""
     running_worker("pycon2026-3-en")
     booths_in_room = [SimpleNamespace(language_code="en"), SimpleNamespace(language_code="fr")]
     db = _db(_result(first=event), _result(all_=booths_in_room))
@@ -116,6 +122,7 @@ async def test_status_reports_transcription_running_from_the_worker_registry(eve
 
 @pytest.mark.anyio
 async def test_status_does_not_count_a_worker_in_another_room(event, running_worker):
+    """Verify worker status is scoped strictly to the requested room."""
     running_worker("pycon2026-4-en")
     db = _db(_result(first=event), _result(all_=[SimpleNamespace(language_code="en")]))
 
@@ -126,6 +133,7 @@ async def test_status_does_not_count_a_worker_in_another_room(event, running_wor
 
 @pytest.mark.anyio
 async def test_status_reports_whether_the_booth_is_live_in_memory(event):
+    """Verify is_active indicates whether the booth is live in memory."""
     db = _db(_result(first=event), _result(all_=[SimpleNamespace(language_code="en")]))
     live = SimpleNamespace(booth_id="pycon2026-3-en")
 
@@ -139,6 +147,7 @@ async def test_status_reports_whether_the_booth_is_live_in_memory(event):
 
 @pytest.mark.anyio
 async def test_status_for_a_room_with_no_booths_is_empty(event):
+    """Verify get_transcription_status returns empty status map when no booths exist."""
     db = _db(_result(first=event), _result(all_=[]))
 
     response = await api_v1.get_transcription_status(EVENT_SLUG, ROOM_ID, db=db, token=object())
@@ -209,6 +218,8 @@ async def test_export_returns_segments_for_a_booth(event):
             {"id": 1, "text": "Hello world", "created_at": now.isoformat()},
             {"id": 2, "text": "Second segment", "created_at": now.isoformat()},
         ],
+        "has_more": False,
+        "next_cursor": None,
     }
 
 
@@ -249,10 +260,14 @@ async def test_export_404_for_soft_deleted_event(real_db):
 
 @pytest.mark.anyio
 async def test_export_404_for_unknown_booth(event):
-    """Missing booth in event/room raises HTTP 404."""
+    """A language with no booth and no kept transcript in the event/room raises HTTP 404."""
     with pytest.raises(api_v1.HTTPException) as exc_info:
         await api_v1.export_transcript(
-            EVENT_SLUG, ROOM_ID, "en", db=_db(_result(first=event), _result(first=None)), token=object()
+            EVENT_SLUG,
+            ROOM_ID,
+            "en",
+            db=_db(_result(first=event), _result(first=None), _result(first=None)),
+            token=object(),
         )
 
     assert exc_info.value.status_code == 404
@@ -280,6 +295,8 @@ async def test_export_returns_translations_when_target_lang_given(event):
         "segments": [
             {"id": 5, "text": "Bonjour le monde", "created_at": now.isoformat()},
         ],
+        "has_more": False,
+        "next_cursor": None,
     }
 
 
@@ -400,3 +417,713 @@ def test_export_rejects_empty_target_lang():
     assert response.status_code == 422
     errors = response.json().get("detail", [])
     assert any(err.get("loc") == ["query", "target_lang"] for err in errors)
+
+
+@pytest.mark.anyio
+async def test_export_vtt_format(event):
+    """Test exporting transcript as WebVTT with playback elapsed timestamps."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(id=1, text="Hello world", language_code="en", created_at=now),
+    ]
+    db = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", format="vtt", db=db, token=object())
+
+    assert response.media_type == "text/vtt"
+    body = response.body.decode("utf-8")
+    assert body.startswith("WEBVTT\n")
+    assert "00:00:00.000 --> 00:00:05.000" in body
+    assert "Hello world" in body
+
+
+@pytest.mark.anyio
+async def test_export_vtt_empty_format(event):
+    """Test exporting empty transcript as WebVTT terminates header with two newlines."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    db = _db(_result(first=event), _result(first=booth), _result(all_=[]))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", format="vtt", db=db, token=object())
+
+    assert response.media_type == "text/vtt"
+    assert response.body.decode("utf-8") == "WEBVTT\n\n"
+
+
+@pytest.mark.anyio
+async def test_export_srt_format(event):
+    """Test exporting transcript as SubRip (SRT) format with playback timestamps."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(id=1, text="Hello world", language_code="en", created_at=now),
+    ]
+    db = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", format="srt", db=db, token=object())
+
+    assert response.media_type == "text/plain"
+    body = response.body.decode("utf-8")
+    assert "1\n00:00:00,000 --> 00:00:05,000\nHello world" in body
+
+
+@pytest.mark.anyio
+async def test_export_subtitle_cues_do_not_overlap(event):
+    """Test that consecutive cues shorter than 5s do not overlap in subtitles."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    t0 = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=2)
+    segments = [
+        SimpleNamespace(id=1, text="Short utterance", language_code="en", created_at=t0),
+        SimpleNamespace(id=2, text="Next utterance", language_code="en", created_at=t1),
+    ]
+    db = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", format="vtt", db=db, token=object())
+    body = response.body.decode("utf-8")
+    assert "00:00:00.000 --> 00:00:02.000" in body
+    assert "00:00:02.000 --> 00:00:07.000" in body
+
+
+@pytest.mark.anyio
+async def test_export_accept_header_content_negotiation(event):
+    """Test content negotiation via Accept header."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(id=1, text="Header test", language_code="en", created_at=now),
+    ]
+    db = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", accept="text/vtt", db=db, token=object())
+
+    assert response.media_type == "text/vtt"
+    body = response.body.decode("utf-8")
+    assert body.startswith("WEBVTT\n")
+    assert "Header test" in body
+
+
+@pytest.mark.anyio
+async def test_export_accept_header_srt_media_types(event):
+    """Test content negotiation via Accept header for SRT formats."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(id=1, text="SRT test", language_code="en", created_at=now),
+    ]
+    db1 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res1 = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", accept="text/srt", db=db1, token=object())
+    assert res1.media_type == "text/srt"
+
+    db2 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res2 = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", accept="application/x-subrip", db=db2, token=object()
+    )
+    assert res2.media_type == "application/x-subrip"
+
+
+@pytest.mark.anyio
+async def test_export_real_db_queries_and_filters(real_db):
+    """Test real SQLite database integration with filters, translations, and non-UTC offsets."""
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="PyCon 2026")
+    room_a = await create_room(real_db, event_id=event.id, display_name="Hall A")
+    room_b = await create_room(real_db, event_id=event.id, display_name="Hall B")
+    await create_booth(real_db, event_id=event.id, room_id=room_a.id, language_code="en", language_name="English")
+
+    t1 = datetime(2026, 10, 24, 10, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 10, 24, 10, 5, 0, tzinfo=timezone.utc)
+
+    seg_a1 = TranscriptSegment(room_id=room_a.id, language_code="en", text="Welcome to room A", created_at=t1)
+    seg_a2 = TranscriptSegment(room_id=room_a.id, language_code="en", text="Room A ongoing", created_at=t2)
+    seg_a_fr = TranscriptSegment(room_id=room_a.id, language_code="fr", text="Bienvenue", created_at=t1)
+    seg_b = TranscriptSegment(room_id=room_b.id, language_code="en", text="Room B text", created_at=t1)
+
+    real_db.add_all([seg_a1, seg_a2, seg_a_fr, seg_b])
+    await real_db.flush()
+
+    # Translation stored later than speech
+    t_stored = datetime(2026, 10, 24, 10, 1, 0, tzinfo=timezone.utc)
+    trans_a1_es = TranscriptTranslation(
+        segment_id=seg_a1.id, language_code="es", text="Bienvenido a la sala A", created_at=t_stored
+    )
+    real_db.add(trans_a1_es)
+    await real_db.flush()
+
+    # 1. Base JSON export: only room_a and language "en"
+    result = await api_v1.export_transcript(EVENT_SLUG, room_a.id, "en", db=real_db, token=object())
+    assert [r["text"] for r in result["segments"]] == ["Welcome to room A", "Room A ongoing"]
+
+    # 2. Filter after T1 with non-UTC offset (+05:30)
+    t1_offset = datetime(2026, 10, 24, 15, 30, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    result_after = await api_v1.export_transcript(
+        EVENT_SLUG, room_a.id, "en", after=t1_offset, db=real_db, token=object()
+    )
+    assert [r["text"] for r in result_after["segments"]] == ["Room A ongoing"]
+
+    # 3. Filter before T2
+    result_before = await api_v1.export_transcript(EVENT_SLUG, room_a.id, "en", before=t2, db=real_db, token=object())
+    assert [r["text"] for r in result_before["segments"]] == ["Welcome to room A"]
+
+    # 4. Translations target_lang uses source segment timestamp (t1, not t_stored)
+    result_trans = await api_v1.export_transcript(
+        EVENT_SLUG, room_a.id, "en", target_lang="es", db=real_db, token=object()
+    )
+    assert len(result_trans["segments"]) == 1
+    assert result_trans["segments"][0]["text"] == "Bienvenido a la sala A"
+    assert result_trans["segments"][0]["created_at"] == t1.isoformat()
+
+    # 5. VTT format output with playback offset
+    vtt_res = await api_v1.export_transcript(EVENT_SLUG, room_a.id, "en", format="vtt", db=real_db, token=object())
+    vtt_text = vtt_res.body.decode("utf-8")
+    assert vtt_text.startswith("WEBVTT\n")
+    assert "00:00:00.000 --> 00:00:05.000" in vtt_text
+    assert "Welcome to room A" in vtt_text
+    assert "00:05:00.000 --> 00:05:05.000" in vtt_text
+    assert "Room A ongoing" in vtt_text
+
+    # 6. Limit parameter caps returned segments
+    result_limited = await api_v1.export_transcript(EVENT_SLUG, room_a.id, "en", limit=1, db=real_db, token=object())
+    assert len(result_limited["segments"]) == 1
+    assert result_limited["segments"][0]["text"] == "Welcome to room A"
+
+
+@pytest.mark.anyio
+async def test_export_vtt_sanitizes_cue_text(event):
+    """WebVTT export collapses blank lines, escapes ampersands/angle brackets, and neutralizes arrows."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(
+            id=1,
+            text="Line 1\n\n\nLine 2 & <tag> --> arrow",
+            language_code="en",
+            created_at=now,
+        ),
+    ]
+    db = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", format="vtt", db=db, token=object())
+    body = response.body.decode("utf-8")
+
+    # Blank lines collapsed to single newline
+    assert "Line 1\nLine 2" in body
+    # Ampersand escaped
+    assert "&amp;" in body
+    # Angle brackets escaped
+    assert "&lt;tag&gt;" in body
+    # Arrow marker neutralized
+    assert "--> arrow" not in body
+    assert "--&gt; arrow" in body
+
+
+@pytest.mark.anyio
+async def test_export_srt_sanitizes_blank_lines_without_html_escaping(event):
+    """SRT export collapses blank lines but does not escape ampersands, brackets, or arrows."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(
+            id=1,
+            text="First line\n\nSecond line & <tag> --> test",
+            language_code="en",
+            created_at=now,
+        ),
+    ]
+    db = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+
+    response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", format="srt", db=db, token=object())
+    body = response.body.decode("utf-8")
+
+    # Blank lines collapsed to single newline
+    assert "First line\nSecond line & <tag> --> test" in body
+    # No WebVTT escaping in SRT
+    assert "&amp;" not in body
+    assert "&lt;" not in body
+
+
+@pytest.mark.anyio
+async def test_export_accept_header_case_insensitive(event):
+    """Accept header content negotiation matches media-types case-insensitively."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [
+        SimpleNamespace(id=1, text="Case test", language_code="en", created_at=now),
+    ]
+
+    db_vtt = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res_vtt = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", accept="TEXT/VTT; charset=utf-8", db=db_vtt, token=object()
+    )
+    assert res_vtt.media_type == "text/vtt"
+    assert "WEBVTT" in res_vtt.body.decode("utf-8")
+
+    db_srt = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res_srt = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", accept="APPLICATION/X-SUBRIP", db=db_srt, token=object()
+    )
+    assert res_srt.media_type == "application/x-subrip"
+
+
+def test_parse_accept_header_helper():
+    """Verify _parse_accept_header orders by q-factor, discards q=0, and strips parameters."""
+    assert api_v1._parse_accept_header(None) == []
+    assert api_v1._parse_accept_header("") == []
+    assert api_v1._parse_accept_header("   ") == []
+
+    parsed = api_v1._parse_accept_header("text/vtt;q=0.5, text/srt;q=0.9")
+    assert parsed == ["text/srt", "text/vtt"]
+
+    parsed_q0 = api_v1._parse_accept_header("text/vtt;q=0, text/srt;q=0.8, application/json;q=0.0")
+    assert parsed_q0 == ["text/srt"]
+
+    parsed_params = api_v1._parse_accept_header("text/vtt; charset=utf-8; q=0.7, application/x-subrip; q=0.8")
+    assert parsed_params == ["application/x-subrip", "text/vtt"]
+
+    parsed_ties = api_v1._parse_accept_header("text/srt;q=0.8, application/x-subrip;q=0.8")
+    assert parsed_ties == ["text/srt", "application/x-subrip"]
+
+
+@pytest.mark.anyio
+async def test_export_accept_header_qvalue_priority(event):
+    """Test Accept header negotiation selects format with highest quality value."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [SimpleNamespace(id=1, text="Q test", language_code="en", created_at=now)]
+
+    # SRT has higher q than VTT
+    db1 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res1 = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", accept="text/vtt;q=0.5, text/srt;q=0.9", db=db1, token=object()
+    )
+    assert res1.media_type == "text/srt"
+    assert "00:00:00,000" in res1.body.decode("utf-8")
+
+    # VTT has higher q than SRT
+    db2 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res2 = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", accept="text/srt;q=0.5, text/vtt;q=0.9", db=db2, token=object()
+    )
+    assert res2.media_type == "text/vtt"
+    assert "WEBVTT" in res2.body.decode("utf-8")
+
+    # application/json has higher q than text/vtt
+    db3 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res3 = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", accept="application/json;q=0.9, text/vtt;q=0.5", db=db3, token=object()
+    )
+    assert isinstance(res3, dict)
+    assert "segments" in res3
+
+
+@pytest.mark.anyio
+async def test_export_accept_header_qzero_unacceptable(event):
+    """Test Accept header treats q=0 as unacceptable for format and SRT media type."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [SimpleNamespace(id=1, text="Q0 test", language_code="en", created_at=now)]
+
+    # text/vtt has q=0, falls back to text/srt
+    db1 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res1 = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", accept="text/vtt;q=0, text/srt;q=0.8", db=db1, token=object()
+    )
+    assert res1.media_type == "text/srt"
+
+    # text/vtt has q=0, no other format offered, falls back to JSON
+    db2 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res2 = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", accept="text/vtt;q=0", db=db2, token=object())
+    assert isinstance(res2, dict)
+    assert "segments" in res2
+
+    # application/x-subrip has q=0, picks text/srt for SRT Content-Type
+    db3 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res3 = await api_v1.export_transcript(
+        EVENT_SLUG,
+        ROOM_ID,
+        "en",
+        format="srt",
+        accept="application/x-subrip;q=0, text/srt;q=0.7",
+        db=db3,
+        token=object(),
+    )
+    assert res3.media_type == "text/srt"
+
+
+@pytest.mark.anyio
+async def test_export_explicit_format_preserves_behavior_with_accept(event):
+    """Test explicit format query parameter preserves format behavior regardless of Accept."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    now = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    segments = [SimpleNamespace(id=1, text="Format param test", language_code="en", created_at=now)]
+
+    # Explicit format=srt preserves SRT format even when Accept prefers text/vtt
+    db1 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res1 = await api_v1.export_transcript(
+        EVENT_SLUG,
+        ROOM_ID,
+        "en",
+        format="srt",
+        accept="text/vtt;q=1.0, application/x-subrip;q=0.8",
+        db=db1,
+        token=object(),
+    )
+    assert res1.media_type == "application/x-subrip"
+    assert "00:00:00,000" in res1.body.decode("utf-8")
+
+    # Explicit format=vtt preserves VTT format even when Accept prefers text/srt
+    db2 = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res2 = await api_v1.export_transcript(
+        EVENT_SLUG,
+        ROOM_ID,
+        "en",
+        format="vtt",
+        accept="text/srt;q=1.0",
+        db=db2,
+        token=object(),
+    )
+    assert res2.media_type == "text/vtt"
+    assert "WEBVTT" in res2.body.decode("utf-8")
+
+
+@pytest.mark.anyio
+async def test_export_more_than_1000_segments_without_truncation(real_db):
+    """Verify default export returns >1,000 segments completely without silent truncation."""
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="PyCon 2026 Large")
+    room = await create_room(real_db, event_id=event.id, display_name="Large Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+
+    t0 = datetime(2026, 10, 24, 10, 0, 0, tzinfo=timezone.utc)
+    total_count = 1005
+    segments = [
+        TranscriptSegment(
+            room_id=room.id,
+            language_code="en",
+            text=f"Utterance {i}",
+            created_at=t0 + timedelta(seconds=i),
+        )
+        for i in range(total_count)
+    ]
+    real_db.add_all(segments)
+    await real_db.flush()
+
+    # 1. JSON complete export returns all 1,005 rows with has_more=False
+    res_json = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    assert len(res_json["segments"]) == total_count
+    assert res_json["has_more"] is False
+    assert res_json["next_cursor"] is None
+    assert res_json["segments"][0]["text"] == "Utterance 0"
+    assert res_json["segments"][-1]["text"] == f"Utterance {total_count - 1}"
+
+    # 2. WebVTT complete export includes first and last cues
+    res_vtt = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", format="vtt", db=real_db, token=object())
+    vtt_body = res_vtt.body.decode("utf-8")
+    assert "Utterance 0" in vtt_body
+    assert f"Utterance {total_count - 1}" in vtt_body
+    assert res_vtt.headers.get("X-Has-More") is None
+
+
+@pytest.mark.anyio
+async def test_export_continuation_with_equal_timestamps(real_db):
+    """Verify cursor and after_id continuation uses ID tie-breaker when created_at timestamps collide."""
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="PyCon 2026 Ties")
+    room = await create_room(real_db, event_id=event.id, display_name="Tie Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+
+    t0 = datetime(2026, 10, 24, 10, 0, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 10, 24, 10, 1, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 10, 24, 10, 2, 0, tzinfo=timezone.utc)
+
+    s1 = TranscriptSegment(room_id=room.id, language_code="en", text="Segment 1", created_at=t0)
+    s2 = TranscriptSegment(room_id=room.id, language_code="en", text="Segment 2 tied", created_at=t1)
+    s3 = TranscriptSegment(room_id=room.id, language_code="en", text="Segment 3 tied", created_at=t1)
+    s4 = TranscriptSegment(room_id=room.id, language_code="en", text="Segment 4", created_at=t2)
+    real_db.add_all([s1, s2, s3, s4])
+    await real_db.flush()
+
+    # Page 1: limit=2 returns s1 and s2, has_more=True, cursor bound to s2
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=2, db=real_db, token=object())
+    assert [s["text"] for s in p1["segments"]] == ["Segment 1", "Segment 2 tied"]
+    assert p1["has_more"] is True
+    expected_cursor = f"{t1.isoformat()}_{s2.id}"
+    assert p1["next_cursor"] == expected_cursor
+
+    # Page 2 via next_cursor: continues after (t1, s2.id), returning s3 and s4 without dropping s3
+    p2 = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], limit=2, db=real_db, token=object()
+    )
+    assert [s["text"] for s in p2["segments"]] == ["Segment 3 tied", "Segment 4"]
+    assert p2["has_more"] is False
+    assert p2["next_cursor"] is None
+
+    # Page 2 via explicit after and after_id yields identical continuation
+    p2_explicit = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", after=t1, after_id=s2.id, db=real_db, token=object()
+    )
+    assert [s["text"] for s in p2_explicit["segments"]] == ["Segment 3 tied", "Segment 4"]
+
+
+async def _seed_minute_segments(db, count=4, *, translate_to=None):
+    """One booth with `count` segments a minute apart, optionally translated."""
+    event = await create_event(db, slug=EVENT_SLUG, display_name="Paged export")
+    room = await create_room(db, event_id=event.id, display_name="Hall")
+    await create_booth(db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 9, 0, tzinfo=timezone.utc)
+    segments = [
+        TranscriptSegment(
+            room_id=room.id, language_code="en", text=f"Segment {i}", created_at=start + timedelta(minutes=i)
+        )
+        for i in range(1, count + 1)
+    ]
+    db.add_all(segments)
+    await db.flush()
+    if translate_to:
+        db.add_all(
+            [
+                TranscriptTranslation(
+                    segment_id=segment.id,
+                    language_code=translate_to,
+                    text=f"Segmento {i}",
+                    created_at=segment.created_at,
+                )
+                for i, segment in enumerate(segments, start=1)
+            ]
+        )
+        await db.flush()
+    return room, start
+
+
+def _texts(page):
+    return [segment["text"] for segment in page["segments"]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("window", ["after", "start_time"])
+async def test_export_cursor_continues_when_the_time_filter_is_repeated(real_db, window):
+    """A client that keeps after/start_time while following next_cursor gets the next page (#1451)."""
+    room, start = await _seed_minute_segments(real_db)
+    query = {window: start, "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3", "Segment 4"]
+    assert p2["has_more"] is False
+    assert p2["next_cursor"] is None
+
+
+@pytest.mark.anyio
+async def test_export_translation_cursor_continues_when_the_time_filter_is_repeated(real_db):
+    room, start = await _seed_minute_segments(real_db, translate_to="es")
+    query = {"after": start, "target_lang": "es", "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segmento 1", "Segmento 2"]
+    assert _texts(p2) == ["Segmento 3", "Segmento 4"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_cursor_stays_inside_the_before_bound(real_db):
+    room, start = await _seed_minute_segments(real_db, count=5)
+    query = {"after": start, "before": start + timedelta(minutes=4), "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_ignores_a_cursor_from_before_the_window(real_db):
+    """A stale cursor cannot move the start of the window back before after/start_time."""
+    room, start = await _seed_minute_segments(real_db)
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=start + timedelta(minutes=2),
+        cursor=first["next_cursor"],
+        db=real_db,
+        token=object(),
+    )
+
+    assert _texts(page) == ["Segment 3", "Segment 4"]
+
+
+@pytest.mark.anyio
+async def test_export_cursor_continues_when_after_and_after_id_are_repeated(real_db):
+    """after, after_id and the cursor can all be sent together, and paging still moves forward."""
+    room, start = await _seed_minute_segments(real_db)
+    query = {"after": start, "after_id": 1, "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3", "Segment 4"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_stale_cursor_keeps_after_and_after_id_in_effect(real_db):
+    """With a cursor from before the window, after and its after_id tie-break still decide the first row."""
+    room, start = await _seed_minute_segments(real_db)
+    every = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    second = every["segments"][1]
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=start + timedelta(minutes=2),
+        after_id=second["id"],
+        cursor=first["next_cursor"],
+        db=real_db,
+        token=object(),
+    )
+
+    assert _texts(page) == ["Segment 3", "Segment 4"]
+
+
+async def _seed_tied_segments(db):
+    """s1 at t1; s2, s3 and s4 tied at t2; s5 at t3. Returns the room, the times and the segment ids."""
+    event = await create_event(db, slug=EVENT_SLUG, display_name="Tied export")
+    room = await create_room(db, event_id=event.id, display_name="Hall")
+    await create_booth(db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    t1, t2, t3 = (datetime(2026, 10, 24, 9, minute, tzinfo=timezone.utc) for minute in (1, 2, 3))
+    rows = [
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}", created_at=at)
+        for n, at in enumerate((t1, t2, t2, t2, t3), start=1)
+    ]
+    db.add_all(rows)
+    await db.flush()
+    return room, (t1, t2, t3), [row.id for row in rows]
+
+
+@pytest.mark.anyio
+async def test_export_cursor_id_breaks_the_tie_when_after_is_repeated(real_db):
+    """A page that ends inside a group of tied rows continues inside that group (cursor id applied)."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+    query = {"after": t1 - timedelta(minutes=1), "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["S1", "S2"]
+    assert _texts(p2) == ["S3", "S4"]
+
+
+@pytest.mark.anyio
+async def test_export_after_id_breaks_the_tie_at_the_start_of_the_window(real_db):
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", after=t2, after_id=ids[1], db=real_db, token=object()
+    )
+
+    assert _texts(page) == ["S3", "S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("window", ["after", "start_time"])
+@pytest.mark.parametrize("cursor_format", ["timestamp", "id-only"])
+async def test_export_cursor_at_exclusive_start_does_not_include_tied_rows(real_db, window, cursor_format):
+    room, (_, t2, _), ids = await _seed_tied_segments(real_db)
+    cursor = f"{t2.isoformat()}_{ids[1]}" if cursor_format == "timestamp" else str(ids[1])
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        cursor=cursor,
+        db=real_db,
+        token=object(),
+        **{window: t2},
+    )
+
+    assert _texts(page) == ["S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("after_row", "cursor_row"), [(2, 1), (1, 2)], ids=["cursor-behind", "cursor-ahead"])
+async def test_export_cursor_at_the_start_instant_keeps_the_stricter_tie_break(real_db, after_row, cursor_row):
+    """At the same instant as after, the later of after_id and the cursor id decides where the page starts."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=t2,
+        after_id=ids[after_row],
+        cursor=f"{t2.isoformat()}_{ids[cursor_row]}",
+        db=real_db,
+        token=object(),
+    )
+
+    # Rows 1 and 2 (S2 and S3) are both at t2, so the stricter tie-break is S3 in both cases.
+    assert _texts(page) == ["S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "bad_id",
+    ["", "abc", "\u00b2", "\u2460", "0", "99999999999999999999", pytest.param("9" * 4301, id="4301-digits")],
+)
+async def test_export_ignores_a_cursor_whose_id_is_not_a_row_id(real_db, bad_id):
+    """A cursor without a usable row id is ignored instead of skipping rows or failing the request."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", after=t1, cursor=f"{t2.isoformat()}_{bad_id}", db=real_db, token=object()
+    )
+
+    assert _texts(page) == ["S2", "S3", "S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_cursor", ["\u00b2", "99999999999999999999"])
+async def test_export_ignores_an_id_only_cursor_that_is_not_a_row_id(real_db, bad_cursor):
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=bad_cursor, db=real_db, token=object())
+
+    assert _texts(page) == ["S1", "S2", "S3", "S4", "S5"]
+
+
+@pytest.mark.anyio
+async def test_export_vtt_and_srt_headers_when_truncated(event):
+    """Verify WebVTT and SRT responses expose X-Has-More and X-Next-Cursor headers when limited."""
+    booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
+    t0 = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=5)
+    segments = [
+        SimpleNamespace(id=1, text="First cue", language_code="en", created_at=t0),
+        SimpleNamespace(id=2, text="Second cue", language_code="en", created_at=t1),
+    ]
+
+    db_vtt = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res_vtt = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", format="vtt", limit=1, db=db_vtt, token=object()
+    )
+    assert res_vtt.headers.get("X-Has-More") == "true"
+    assert res_vtt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
+    assert "First cue" in res_vtt.body.decode("utf-8")
+    assert "Second cue" not in res_vtt.body.decode("utf-8")
+
+    db_srt = _db(_result(first=event), _result(first=booth), _result(all_=segments))
+    res_srt = await api_v1.export_transcript(
+        EVENT_SLUG, ROOM_ID, "en", format="srt", limit=1, db=db_srt, token=object()
+    )
+    assert res_srt.headers.get("X-Has-More") == "true"
+    assert res_srt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
+    assert "First cue" in res_srt.body.decode("utf-8")
+    assert "Second cue" not in res_srt.body.decode("utf-8")

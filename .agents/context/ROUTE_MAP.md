@@ -96,6 +96,17 @@ room-deletion helper to clear self-relay and incoming relay references and delet
 dependent data. Publishing booths return 409; missing or foreign events/rooms
 return 404; successful deletion returns 204.
 
+The event, room and booth deletes, from the admin pages or this API, the guided
+room setup and the v1 room update (`upsert_room`, for a language it drops) also
+close each removed booth's sockets, stop its transcription worker and drop its
+in-memory state.
+
+`GET /api/v1/events/{event_slug}/attendance` requires `events:read` and event
+ownership (or Admin / confidential client access). It merges saved
+`interpreter_attendance` rows with `AttendanceTracker.live_visits`, supports `day`,
+`tz`, `room_id`, `language_code`, `limit`/`offset`, and `format=json|csv` (UTF-8
+BOM with formula-escaped cells), and returns `Cache-Control: no-store`.
+
 ## WebSocket Endpoints
 
 | Path | Auth | Protocol |
@@ -160,6 +171,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `…/booths/{booth_id}/transcription-settings` | — | Updates provider/model; starts/stops worker |
 | POST | `…/booths/{booth_id}/tokens/` | — | Creates InviteToken with optional expiry |
 | POST | `…/booths/{booth_id}/tokens/{token_id}/revoke` | — | Marks token as used (revokes) |
+| POST | `…/booths/{booth_id}/edit` | — | Updates language name/code; a code change returns 409 while the booth has participants, Go Live on or a worker |
 | GET | `/admin/events/{event_id}/members/` | `admin/event_members.html` | EventMembership list |
 | POST | `/admin/events/{event_id}/members/` | — | Upserts EventMembership by email + role |
 | POST | `/admin/events/{event_id}/members/{membership_id}/delete` | — | Removes EventMembership |
@@ -199,6 +211,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | `portal/routers/meeting_analysis.py` | Room meeting reports page, report generation, Markdown download and status API |
 | `portal/room_setup.py` | Room plan parsing, available AI services, booth/translation-language reconciliation, and room summaries; uses existing tables |
 | `portal/workspace_routing.py` | `/workspace` handler mapping, legacy organizer redirects, and template URL context |
+| `portal/routers/webhooks.py` | Webhook subscription management API and available events |
 | `portal/websockets/manager.py` | `ws_booth` and `ws_captions` endpoints |
 | `portal/websockets/handlers.py` | Specific `_handle_*` logic for WS messages |
 | `fastapi_app.py` | Application lifespan, router include aggregation |
@@ -246,6 +259,47 @@ with `?error=invalid_role&role=…` and the page explains why.
   `GET /relays`, `PUT /relays/{room_id}` `{source, destination, fingerprint}`,
   `DELETE /relays/{room_id}`, unauthenticated `GET /healthz`.
 
+## Sign in with YouTube routes (#1087)
+
+`portal/routers/youtube.py`; see `docs/youtube-connect.md`. Event-owner
+(`require_event_owner`), `Cache-Control: no-store`, 404 while
+`YOUTUBE_OAUTH_CLIENT_ID`/`_SECRET` are unset (except the status route, which
+returns `available: false`). PUT/DELETE are origin-checked and require
+the admin CSRF token (`require_admin_csrf`, `X-CSRF-Token`).
+
+- `GET /workspace/events/{event_id}/youtube`: `{available, connected, channel_title,
+  channel_id, connected_at, last_error}`. `DELETE` revokes the refresh token at Google
+  (unless another event uses the same channel), deletes the connection and clears every
+  room's broadcast.
+- `GET /workspace/events/{event_id}/youtube/connect?room_id=N`: sets the signed
+  `vb_yt_oauth` cookie (nonce, PKCE verifier, event, room, user; HttpOnly, SameSite=Lax,
+  path `/youtube/oauth`, 10 min) and 303s to Google.
+- `GET /youtube/oauth/callback` (not a workspace route; `/oauth/` keeps `code=` out of the
+  access log): 400 bad/expired cookie or state mismatch, 403 different signed-in user or no
+  ownership; otherwise stores the encrypted refresh token and 303s to the room page with
+  `?youtube=connected|cancelled|error|no-channel#audio`. A different channel than before
+  clears every room's broadcast and the relay destination filled in from it. Link,
+  reconnect and disconnect are serialized per event.
+- `GET /workspace/events/{event_id}/youtube/broadcasts`: active + upcoming broadcasts, live
+  first; 409 `{detail, last_error}` when access was revoked.
+- `PUT/DELETE /workspace/events/{event_id}/rooms/{room_id}/youtube/broadcast`: PUT
+  `{broadcast}` (link or id) links the room and, in relay mode, stores the bound stream's
+  ingest address and key as the relay destination; 422 bad link / not on the channel / no
+  bound stream, 409 sign in again, 502 YouTube unavailable. The key is never returned.
+  DELETE unlinks, turns YouTube captions off and keeps the relay destination.
+- `PUT /workspace/events/{event_id}/rooms/{room_id}/youtube/captions` (plan 006): `{language}`
+  (`null`, `"floor"` or an enabled translation code). Sets the broadcast up for posted captions
+  (`liveBroadcasts.update`, only before it is live), fetches the caption address and starts
+  `portal/youtube_captions.py`; saves `rooms.youtube_captions_language` only on success.
+  409 no connection / no broadcast / ultra-low latency / ended / already live / sign in again,
+  422 language that would never post, 502 YouTube unavailable. The caption URL is never returned.
+  `portal/youtube_caption_sync.py` restores and stops delivery in the background (every 30 s).
+- `GET .../program-ingest` adds `youtube` (`broadcast_id`, `title`, `life_cycle_status`,
+  `stream_status`, `health`, `latency_preference`, `checked_at`, `captions` = `{language,
+  state, reason, last_ok_at, choices}`, or `{error}`) when the room has a linked broadcast on
+  a connected channel; cached 60 s per room (captions are live), five minutes after a quota or
+  rate-limit error.
+
 ## Meeting report routes (#1080)
 
 - `GET /workspace/events/{event_id}/rooms/{room_id}/analysis/`: owners and room
@@ -254,8 +308,11 @@ with `?error=invalid_role&role=…` and the page explains why.
 - `POST /workspace/events/{event_id}/rooms/{room_id}/analysis/`: event owners,
   origin-checked. Form `session` (`{channel}:{first segment id}`, one of the
   channel's sessions as listed on the page), or `channel` alone for its latest
-  session; `channel` is `floor` or a booth language code with stored segments. Redirects with `?error=disabled|busy|channel`; one report per room
-  is written at a time, in a tracked background task.
+  session; `channel` is `floor` or a booth language code with stored segments. Optional `language`: write the report
+  from the session's translation into that language (`transcript_translations`). Redirects with
+  `?error=disabled|busy|channel|language`; one report per room is written at a time, in a tracked background task.
+  Events with `meeting_analysis_auto` also get reports when a channel's captions stop (no route; `portal/meeting_analysis/auto.py`).
+  `GET /mission-control/{event_slug}/` passes each enabled room's reports URL in `data-config`. Mission Control and the workspace room embed its role-scoped panel with `?panel=1`.
 - `GET /workspace/events/{event_id}/rooms/{room_id}/analysis/{report_id}/`:
   owners and coordinators; one report with Summary and Transcript tabs. The
   transcript shows the segments of the report's session up to `covered_until`.
@@ -292,3 +349,8 @@ behavior. See `website/docs/api/authentication.mdx` for integration rollout.
 
 `POST /login` requires verified email and uses the `login` rate-limit bucket:
 10 attempts per normalized email per hour. There is no separate admin sign-in form.
+
+## OAuth Routes (#980)
+
+- `POST /oauth/token`: exchanges authorization code for access and refresh tokens. Validates client, PKCE verifier, and enforces `auth_code.is_expired` with portable UTC timezone normalization.
+- Protected API endpoints (`portal/routers/api_v1.py`) use `require_oauth_scope`, verifying client active status, scope membership, and `oauth_token.is_expired` boundary.

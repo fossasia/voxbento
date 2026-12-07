@@ -18,11 +18,21 @@ from sqlalchemy.exc import SQLAlchemyError
 import portal.webhooks.worker as _wh_worker
 from portal.auth import WSAuthError, can_perform_role
 from portal.booth_identity import booth_id_to_mediamtx_path, parse_booth_id
-from portal.booth_publish import TICKET_TTL_SECS, issue_ticket
+from portal.booth_publish import (
+    TICKET_TTL_SECS,
+    end_publishers,
+    issue_ticket,
+    stop_booth_publish,
+    take_booth_publishers,
+    take_departed_publishers,
+    take_replaced_publishers,
+)
+from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
 from portal.globals import booths
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
+from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
 
 
 def utc_now() -> datetime:
@@ -301,15 +311,20 @@ class ConnectionManager:
         code: int = WS_CLOSE_REVOKED,
         reason: str = REASON_MEMBERSHIP_REMOVED,
     ) -> None:
-        """Revoke authorization and disconnect all active sockets in a booth (e.g. booth deletion)."""
+        """Revoke authorization and disconnect all active sockets in a booth (e.g. booth deletion).
+
+        Nobody may publish to the booth afterwards, so its broadcast is stopped before
+        anything is awaited (refusing any outstanding publish ticket) and its MediaMTX
+        source is ended too.
+        """
+        booths.lock_broadcast_sync(booth_id)
         self._allowed_cache.pop(booth_id, None)
         room_sockets = list(self._rooms.get(booth_id, set()))
-        if not room_sockets:
-            return
         for ws in room_sockets:
             self.revoke_session(ws)
         tasks = [self.close_session(ws, code=code, reason=reason) for ws in room_sockets]
         await asyncio.gather(*tasks, return_exceptions=True)
+        await stop_booth_publish(booth_id, take_booth_publishers(booth_id))
 
     async def broadcast(self, booth_id: str, message: dict) -> None:
         """Send *message* to booth members authorized for *booth_id*.
@@ -599,6 +614,8 @@ class TTSConnectionManager:
         self._authorized_at: dict[WebSocket, float] = {}
         # Keeps a large audience from taking every pooled DB connection at once.
         self._authorization_slots = asyncio.Semaphore(max_concurrent_authorizations)
+        # What each socket listens to and since when, for listening time (#1166).
+        self._subscribed: dict[WebSocket, tuple[int, str, str, datetime]] = {}
 
     def _get_key(self, room_id: int, language_code: str, booth_id: str) -> str:
         return f"{room_id}-{language_code}-{booth_id}"
@@ -614,12 +631,14 @@ class TTSConnectionManager:
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         self._rooms.setdefault(key, set()).add(ws)
+        self._subscribed[ws] = (room_id, language_code, booth_id, datetime.now(tz=timezone.utc))
         if authorize is not None:
             self._authorizers[ws] = authorize
 
     def remove(self, ws: WebSocket, room_id: int, language_code: str, booth_id: str) -> None:
         self._authorizers.pop(ws, None)
         self._authorized_at.pop(ws, None)
+        self._subscribed.pop(ws, None)
         key = self._get_key(room_id, language_code, booth_id)
         room = self._rooms.get(key, set())
         room.discard(ws)
@@ -629,6 +648,10 @@ class TTSConnectionManager:
     def has_listeners(self, room_id: int, language_code: str, booth_id: str) -> bool:
         key = self._get_key(room_id, language_code, booth_id)
         return bool(self._rooms.get(key, set()))
+
+    def subscriptions(self) -> list[tuple[WebSocket, int, str, str, datetime]]:
+        """Every subscribed socket as ``(socket, room_id, language_code, booth_id, connected_at)``."""
+        return [(ws, *subscription) for ws, subscription in self._subscribed.items()]
 
     async def broadcast_bundle(
         self,
@@ -820,7 +843,7 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
 
     if role == INTERPRETER:
         await _wh_worker.enqueue_webhook(
-            "booth.interpreter.joined",
+            BOOTH_INTERPRETER_JOINED,
             {
                 "booth_id": session.booth_id,
                 "participant_id": participant.participant_id,
@@ -841,6 +864,8 @@ async def _handle_leave(session: Session) -> None:
         connection_id=session.connection_id,
     )
     session.participant_id = None
+    departed = take_departed_publishers(session.booth_id, state)
+    await end_publishers(departed)
     await broadcast_booth_state(session.booth_id, state)
 
 
@@ -848,19 +873,27 @@ async def _remove_retained_participants(removal: Awaitable[list[tuple[str, dict]
     """Remove participants whose access was revoked while their socket was down, and tell their booths.
 
     Without this they would keep their place, and an active slot with live audio, until the
-    reconnect or restart grace ran out, although they can no longer reconnect.
+    reconnect or restart grace ran out, although they can no longer reconnect. Their WHIP
+    session is ended as well: nothing else would stop it while their browser is unreachable.
     """
-    for booth_id, state in await removal:
+    removed = [(booth_id, state, take_departed_publishers(booth_id, state)) for booth_id, state in await removal]
+    for booth_id, state, departed in removed:
+        await end_publishers(departed)
         await broadcast_booth_state(booth_id, state)
 
 
 def schedule_participant_expiry(booth_id: str, participant_id: str, connection_id: str | None, delay: float) -> None:
-    """Remove the participant after *delay* seconds unless they reconnect first."""
+    """Remove the participant after *delay* seconds unless they reconnect first.
+
+    Once the grace has run out they are no longer in the booth, so audio they still send is ended.
+    """
 
     async def expire() -> None:
         await asyncio.sleep(delay)
         state = await booths.expire_participant(booth_id, participant_id, connection_id)
         if state is not None:
+            departed = take_departed_publishers(booth_id, state)
+            await end_publishers(departed)
             await broadcast_booth_state(booth_id, state)
 
     track_task(asyncio.create_task(expire(), name=f"booth-expire-{booth_id}"))
@@ -872,7 +905,8 @@ async def release_participant(session: Session, *, immediate: bool) -> None:
     A dropped connection keeps the participant, and the active slot they hold,
     for ``booth_reconnect_grace_seconds`` so the same session can reclaim them;
     their WHIP audio goes to MediaMTX directly and keeps playing meanwhile.
-    *immediate* (access revoked or changed) removes them at once.
+    *immediate* (access revoked or changed) removes them at once and ends the
+    WHIP session they opened, whatever state their browser is in (#1285).
     """
     participant_id = session.participant_id
     if not participant_id:
@@ -888,6 +922,9 @@ async def release_participant(session: Session, *, immediate: bool) -> None:
         if state is None:
             return  # another socket holds them now
         schedule_participant_expiry(session.booth_id, participant_id, session.connection_id, grace)
+    # Still in the booth during the grace, so this only claims a publisher who was removed.
+    departed = take_departed_publishers(session.booth_id, state)
+    await end_publishers(departed)
     await broadcast_booth_state(session.booth_id, state)
 
 
@@ -908,21 +945,69 @@ async def _handle_chat(ws: WebSocket, session: Session, data: dict) -> None:
 
 
 async def _handle_set_active(ws: WebSocket, session: Session, data: dict) -> None:
-    if not session.participant_id:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "Join the booth first."}))
-        return
+    """Choose who is live, from inside the booth or from Mission Control.
+
+    Mission Control watches without joining, so a socket that has not joined is
+    allowed when the role the server granted it can set active. An optional
+    ``expected_active_id`` (a participant ID, or null for nobody) refuses the
+    change if someone else changed who is live first.
+    """
     target_id = data.get("target_id")
-    if not target_id:
+    if not target_id or not isinstance(target_id, str):
         await ws.send_text(json.dumps({"type": "booth:error", "message": "Missing target_id."}))
         return
-    try:
-        state = await booths.set_active_interpreter(
-            session.booth_id, session.participant_id, target_id, session.language, session.channel_id
+    expected_active_id = data.get("expected_active_id", ANY_ACTIVE)
+    if (
+        expected_active_id is not ANY_ACTIVE
+        and expected_active_id is not None
+        and not isinstance(expected_active_id, str)
+    ):
+        await ws.send_text(
+            json.dumps({"type": "booth:error", "message": "expected_active_id must be a string or null."})
         )
+        return
+    try:
+        if session.participant_id:
+            state = await booths.set_active_interpreter(
+                session.booth_id,
+                session.participant_id,
+                target_id,
+                session.language,
+                session.channel_id,
+                expected_active_id,
+            )
+        else:
+            state = await booths.observer_set_active(
+                session.booth_id, session.granted_role, target_id, expected_active_id
+            )
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
+    # End the audio of whoever was taken off air, even if their socket is down.
+    replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
+    await end_publishers(replaced)
+    # Broadcast first, so a requester that drops now cannot keep the booth from
+    # hearing about the change. Then answer it directly: the broadcast skips
+    # sockets whose membership check fails, and it would wait with no reply.
     await broadcast_booth_state(session.booth_id, state)
+    await ws.send_text(json.dumps({"type": "booth:state", "state": state}))
+
+
+async def _handle_get_state(ws: WebSocket, session: Session, _data: dict) -> None:
+    """Send this socket the booth's current state.
+
+    Mission Control watches without joining, so it never gets ``booth:joined``;
+    it asks for this after (re)connecting so a change it missed while offline
+    does not leave it acting on an old view of who is live.
+    """
+    if session.granted_role not in ALL_ROLES:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "You can't view this booth."}))
+        return
+    # Never create the booth here: nobody has joined, so there is nothing to
+    # choose between, and a booth made now could keep a missing language.
+    state = await booths.get_booth(session.booth_id)
+    if state is not None:
+        await ws.send_text(json.dumps({"type": "booth:state", "state": state}))
 
 
 async def _handle_update_state(ws: WebSocket, session: Session, data: dict) -> None:
@@ -994,12 +1079,18 @@ async def _handle_set_broadcast_unlocked(ws: WebSocket, session: Session, data: 
         return
     try:
         state = await booths.set_broadcast_unlocked(session.booth_id, unlocked, session.language, session.channel_id)
+        # Claimed before any await, so a later unlock and go-live cannot be stopped by this Stop.
+        stopped = take_booth_publishers(session.booth_id) if not unlocked else []
         # Locking the booth must immediately stop everything tied to it: the
         # transcription worker (which pulls audio independently of any browser)
         # is torn down here so captions stop even if the interpreter's client is
         # unresponsive. Publisher mic/ingest state is already reset inside
-        # set_broadcast_unlocked.
+        # set_broadcast_unlocked; the MediaMTX session is ended below.
         if not unlocked:
+            # The WHIP session goes to MediaMTX directly; end it first so the audio
+            # stops even if the interpreter's tab never tears it down, without
+            # waiting for transcription cleanup or the broadcast.
+            await stop_booth_publish(session.booth_id, stopped, only_while_locked=True)
             try:
                 from portal.transcription.worker import stop_transcription_worker
 
