@@ -34,7 +34,8 @@ language; time is in minutes.
   15 seconds Voxbento asks the audio server (MediaMTX) for its open audio connections, and checks its own
   list of AI channel connections. It polls instead of counting heartbeats from the players because those
   two lists already have every open connection, so no player has to report anything. Because of the 15
-  second gap, each connection can be up to 15 seconds short, and a closed tab can keep
+  second gap, each connection can be up to 15 seconds short. If the audio server could not be reached when
+  a listener left, the time since the last check that worked is lost too. A closed tab can keep
   counting for about half a minute until the audio server notices it is gone. Interpreters hearing the floor or a colleague, and Mission Control listening in, are not counted. Their players mark their audio as staff listening; the mark is not secret, so a listener who copies it leaves out their own time.
 - **Listener connections** counts each time a listener connected. Someone who reconnects is counted again. A
   connection that opens and closes between two checks is not seen, so it is not counted.

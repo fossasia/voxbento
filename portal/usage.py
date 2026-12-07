@@ -463,7 +463,8 @@ class ListeningSampler:
     credited for that gap even if a sample in between failed. A session's first sample
     credits it from when it connected, but never from before this sampler started, so a
     restart does not count time (or connections) the last run already saved. The time
-    after a session's last sample is lost: at most one sample interval per connection.
+    after a session's last successful sample is lost: at most one sample interval per
+    connection, or longer if samples failed while it left.
     """
 
     meter: UsageMeter
