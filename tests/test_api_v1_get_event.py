@@ -37,6 +37,8 @@ import pytest
 
 os.environ.setdefault("BOOTH_ACCESS_TOKEN", "")
 
+from portal.config import settings
+
 # _make_oauth_token gives every confidential client this ID, which the server trusts.
 TRUSTED_CLIENT_ID = "trusted-client"
 
@@ -58,8 +60,6 @@ async def setup_db():
 
 @pytest.fixture(autouse=True)
 def trust_confidential_client(monkeypatch):
-    from portal.config import settings
-
     monkeypatch.setattr(settings, "oauth_trusted_client_ids", TRUSTED_CLIENT_ID)
 
 
@@ -444,8 +444,6 @@ class TestGetEventConfidentialClient:
     @pytest.mark.anyio
     async def test_untrusted_confidential_client_gets_no_bypass(self, setup_db, monkeypatch):
         """Any approved developer can register a confidential client, so holding a secret is not enough (#925)."""
-        from portal.config import settings
-
         monkeypatch.setattr(settings, "oauth_trusted_client_ids", "")
         event = await _make_event("dev-app-event", "Developer App Event")
         user = await _make_user("dev-app@example.com")  # deliberately no membership

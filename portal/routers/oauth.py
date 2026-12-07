@@ -28,6 +28,7 @@ from portal.models import (
     OAuthClient,
     OAuthConsentGrant,
     OAuthToken,
+    User,
 )
 from portal.rate_limit import auth_rate_limiter, token_rate_limiter
 from portal.roles import EVENT_OWNER
@@ -366,6 +367,11 @@ async def _handle_authorization_code_grant(
             status_code=400,
             content={"error": "invalid_grant", "error_description": "Code was issued for another event"},
         )
+
+    # An Admin may deactivate the user between Allow and the exchange; they must not come out an owner.
+    code_user = await db.get(User, auth_code.user_id)
+    if code_user is None or not code_user.is_active:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
     # Atomically claim the authorization code
     update_result = await db.execute(

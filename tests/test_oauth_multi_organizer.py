@@ -6,9 +6,22 @@ os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from fastapi_app import app
-from portal.models import Event, EventMembership, OAuthAuthorizationCode, OAuthClient, OAuthToken, User
+from portal.auth import create_user_token
+from portal.config import settings
+from portal.database import get_session
+from portal.models import (
+    DeveloperAccount,
+    Event,
+    EventMembership,
+    OAuthAuthorizationCode,
+    OAuthClient,
+    OAuthToken,
+    User,
+)
+from portal.routers.oauth import hash_token, is_trusted_client
 
 
 @pytest.fixture(autouse=True)
@@ -24,8 +37,6 @@ async def setup_db():
 @pytest.fixture(autouse=True)
 def trust_confidential_client(monkeypatch):
     """The confidential client here plays Eventyay, which the operator trusts (#925)."""
-    from portal.config import settings
-
     monkeypatch.setattr(settings, "oauth_trusted_client_ids", "test_confidential_client")
 
 
@@ -668,11 +679,6 @@ async def test_token_exchange_with_the_matching_event_returns_it(setup_oauth_cli
 @pytest.mark.anyio
 async def test_trusted_client_must_name_the_event(setup_oauth_clients):
     """The issue as filed: the browser swapped in the victim's event and the client sent none."""
-    from sqlalchemy import select
-
-    from portal.database import get_session
-    from portal.routers.oauth import hash_token
-
     attacker = setup_oauth_clients["unrelated_user"]
     victim_event = setup_oauth_clients["event"]
     client = setup_oauth_clients["confidential_client"]
@@ -689,16 +695,28 @@ async def test_trusted_client_must_name_the_event(setup_oauth_clients):
     assert code.used is False
 
 
+@pytest.mark.anyio
+async def test_user_deactivated_before_the_exchange_gets_nothing(setup_oauth_clients):
+    """An Admin deactivates the organizer between Allow and the token exchange."""
+    organizer = setup_oauth_clients["unrelated_user"]
+    event = setup_oauth_clients["ownerless_event"]
+    client = setup_oauth_clients["confidential_client"]
+    async with _client() as c:
+        token_data = await _code_for(c, client, organizer, event.id)
+        async with get_session() as session:
+            (await session.get(User, organizer.id)).is_active = False
+        res = await c.post("/oauth/token", data={**token_data, "event": event.slug})
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_grant"
+    assert await _role(organizer.id, event.id) is None
+
+
 # ── Only clients in OAUTH_TRUSTED_CLIENT_IDS vouch for organizers (#925) ──
 
 
 @pytest.fixture
 async def developer_app(setup_oauth_clients):
     """A confidential client any approved developer can register, not listed as trusted."""
-    from portal.database import get_session
-    from portal.models import DeveloperAccount
-    from portal.routers.oauth import hash_token
-
     async with get_session() as session:
         developer = DeveloperAccount(user_id=setup_oauth_clients["unrelated_user"].id, status="approved")
         session.add(developer)
@@ -722,8 +740,6 @@ async def developer_app(setup_oauth_clients):
 @pytest.mark.parametrize("event_key", ["event", "ownerless_event"])
 async def test_developer_app_cannot_name_someone_elses_event(setup_oauth_clients, developer_app, event_key):
     """The developer authorizes their own confidential app for an event they do not own."""
-    from portal.auth import create_user_token
-
     attacker = setup_oauth_clients["unrelated_user"]
     event = setup_oauth_clients[event_key]
     cookies = {"user_token": create_user_token(user_id=attacker.id, email=attacker.email)}
@@ -751,8 +767,6 @@ async def test_developer_app_cannot_name_someone_elses_event(setup_oauth_clients
 @pytest.mark.anyio
 async def test_developer_app_token_exchange_never_grants_ownership(setup_oauth_clients, developer_app):
     """A Room coordinator connecting a developer app keeps their role and gets coordinator scopes only."""
-    from portal.database import get_session
-
     coordinator = setup_oauth_clients["unrelated_user"]
     event = setup_oauth_clients["event"]
     async with get_session() as session:
@@ -794,9 +808,6 @@ async def test_developer_app_works_for_the_owners_own_event(setup_oauth_clients,
 )
 async def test_is_trusted_client(monkeypatch, configured, client_id, is_confidential, expected):
     """Only a listed client that holds a secret is trusted; a public client cannot prove who it is."""
-    from portal.config import settings
-    from portal.routers.oauth import is_trusted_client
-
     monkeypatch.setattr(settings, "oauth_trusted_client_ids", configured)
     client = OAuthClient(client_id=client_id, is_confidential=is_confidential)
     assert is_trusted_client(client) is expected
