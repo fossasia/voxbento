@@ -210,8 +210,8 @@ async def test_failed_final_publication_keeps_the_caption_pending():
 
 
 @pytest.mark.anyio
-async def test_stale_partial_does_not_overwrite_newer_state():
-    """When another handler updates a booth during a final's publication, the older partial is dropped."""
+async def test_newer_pending_words_are_shown_after_an_older_final():
+    """After a final publishes, the booth's current words are shown, never an older snapshot."""
     received = []
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -228,5 +228,21 @@ async def test_stale_partial_does_not_overwrite_newer_state():
     release.set()
     await first
 
-    partials = [m["text"] for m in received if m["status"] == "partial"]
-    assert partials == ["And more words arriving now"]
+    assert [m["text"] for m in received if m["status"] == "partial"] == ["And more words arriving now"] * 2
+    assert [m["status"] for m in received][-2:] == ["final", "partial"]
+    assert received[-1]["text"] == "And more words arriving now"
+
+
+@pytest.mark.anyio
+async def test_every_unpublished_final_in_a_batch_is_kept_in_order():
+    """If the first of two finals from one chunk fails, both stay pending, in order."""
+    long_remainder = " ".join(f"w{n}" for n in range(55))
+
+    async def callback(booth_id, message):
+        if message["status"] == "final":
+            raise ConnectionError("socket closed")
+
+    aggregator = CaptionAggregator(callback)
+    with pytest.raises(ConnectionError):
+        await aggregator.handle_chunk("b", f"This is a full sentence. {long_remainder}")
+    assert aggregator.states["b"].current_utterance == f"This is a full sentence. {long_remainder}"

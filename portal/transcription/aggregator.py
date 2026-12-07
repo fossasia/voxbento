@@ -119,44 +119,61 @@ class CaptionAggregator:
     async def _emit(self, booth_id: str, events: list[CaptionEvent]) -> None:
         """Carry out caption events in the order the stream produced them."""
         published_final = False
-        for event in events:
+        for index, event in enumerate(events):
             if isinstance(event, FinalCaption):
-                await self._publish_final(booth_id, event)
+                later_finals = [e for e in events[index + 1 :] if isinstance(e, FinalCaption)]
+                await self._publish_final(booth_id, event, later_finals)
                 published_final = True
-            elif published_final and self._is_stale(booth_id, event):
-                # Another handler for this booth updated the stream while this final was being
-                # published, and has already broadcast the newer state: do not roll it back.
-                continue
+            elif published_final:
+                # Other handlers for this booth may have moved the stream on while the final was
+                # being published, and the final cleared the partial line on screen: show the
+                # stream as it is now rather than this older snapshot.
+                await self._broadcast_current(booth_id)
             elif isinstance(event, PartialCaption):
-                await self.broadcast_callback(
-                    booth_id,
-                    {
-                        "type": "caption",
-                        "status": "partial",
-                        "text": event.text,
-                        "segment_id": event.segment_id,
-                        **await self.partial_timing(booth_id),
-                    },
-                )
+                await self._broadcast_partial(booth_id, event.text, event.segment_id)
             else:
-                await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
+                await self._broadcast_clear(booth_id)
 
-    def _is_stale(self, booth_id: str, event: CaptionEvent) -> bool:
-        """Whether the stream has moved past what ``event`` would show on screen."""
+    async def _broadcast_partial(self, booth_id: str, text: str, segment_id: str) -> None:
+        await self.broadcast_callback(
+            booth_id,
+            {
+                "type": "caption",
+                "status": "partial",
+                "text": text,
+                "segment_id": segment_id,
+                **await self.partial_timing(booth_id),
+            },
+        )
+
+    async def _broadcast_clear(self, booth_id: str) -> None:
+        await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
+
+    async def _broadcast_current(self, booth_id: str) -> None:
+        """Show the booth's pending words as they are now, or clear the line if there are none."""
         stream = self._get_state(booth_id)
-        if isinstance(event, PartialCaption):
-            return event.segment_id != stream.segment_id or event.text != stream.current_utterance
-        return bool(stream.current_utterance)
+        if stream.current_utterance:
+            await self._broadcast_partial(booth_id, stream.current_utterance, stream.segment_id)
+        else:
+            await self._broadcast_clear(booth_id)
 
-    async def _publish_final(self, booth_id: str, event: FinalCaption) -> None:
-        """Publish a final caption, reopening it in the stream if publication fails or is cancelled."""
+    async def _publish_final(
+        self, booth_id: str, event: FinalCaption, later_finals: list[FinalCaption] | None = None
+    ) -> None:
+        """Publish a final caption, keeping it and any later unpublished finals if publication fails.
+
+        On failure or cancellation the finals go back into the stream in their original order,
+        merged with any newer pending words, so the next ``clear()`` or ``finish()`` publishes them.
+        """
         published = False
         try:
             await self._publish_final_event(booth_id, event)
             published = True
         finally:
             if not published:
-                self._get_state(booth_id).restore(event)
+                stream = self._get_state(booth_id)
+                for unpublished in reversed([event, *(later_finals or [])]):
+                    stream.restore(unpublished)
 
     async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True) -> bool:
         """Broadcast live partial text, finalizing utterances that exceed the size/time limits.
