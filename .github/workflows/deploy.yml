@@ -103,14 +103,16 @@ jobs:
         env:
           SHA: ${{ steps.commit.outputs.sha }}
         run: |
-          found=true
           for image in portal floor-bot program-relay; do
-            docker buildx imagetools inspect "ghcr.io/fossasia/voxbento-$image:$SHA" >/dev/null 2>&1 || found=false
+            if docker buildx imagetools inspect "ghcr.io/fossasia/voxbento-$image:$SHA" >/dev/null 2>&1; then
+              echo "$image=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$image=false" >> "$GITHUB_OUTPUT"
+            fi
           done
-          echo "found=$found" >> "$GITHUB_OUTPUT"
 
       - name: Build and push portal
-        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs.found != 'true'
+        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs['portal'] != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -122,7 +124,7 @@ jobs:
           cache-to: type=gha,scope=portal,mode=max
 
       - name: Build and push floor-bot
-        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs.found != 'true'
+        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs['floor-bot'] != 'true'
         uses: docker/build-push-action@v7
         with:
           context: ./floor-bot
@@ -134,7 +136,7 @@ jobs:
           cache-to: type=gha,scope=floor-bot,mode=max
 
       - name: Build and push program-relay
-        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs.found != 'true'
+        if: steps.commit.outputs.stale != 'true' && steps.existing.outputs['program-relay'] != 'true'
         uses: docker/build-push-action@v7
         with:
           context: ./program-relay
@@ -256,8 +258,14 @@ jobs:
 
             # Only advance the live checkout after all preflight checks pass.
             cd "$deployment_dir"
-            git checkout main
-            git merge --ff-only "$candidate_commit" || git checkout --detach "$candidate_commit"
+            # The latest main moves the main branch; any other commit (a rollback) is
+            # checked out exactly, so its Compose files and Caddyfile are the ones deployed.
+            if [ "$candidate_commit" = "$(git rev-parse origin/main)" ]; then
+              git checkout main
+              git merge --ff-only "$candidate_commit"
+            else
+              git checkout --detach "$candidate_commit"
+            fi
             if [ -f Caddyfile ]; then
               # Rename on the same filesystem: Caddy must never read a partial copy.
               sudo install -m 644 Caddyfile /etc/caddy/Caddyfile.next

@@ -51,7 +51,7 @@ printf '%s|%s|%s|%s\\n' "$name" "$*" "$PWD" "$(cat "$LIVE/release.txt")" >> "$CA
 case "$name:$*" in
   docker:*pull*) stage=pull ;;
   docker:*run*) stage=preflight
-    test "$(cat release.txt)" = new || exit 91
+    test "$(cat release.txt)" = "${EXPECT_RELEASE:-new}" || exit 91
     test -f .env || exit 92 ;;
   sudo:*validate*) stage=caddy ;;
   sudo:install*) stage=install ;;
@@ -248,7 +248,7 @@ def test_ci_builds_and_pushes_the_three_images_before_deploying() -> None:
         f"ghcr.io/fossasia/voxbento-program-relay:{sha}",
     }
     assert all(s["with"]["push"] is True for s in pushes)
-    assert all("existing.outputs.found != 'true'" in s["if"] for s in pushes)
+    assert all("existing.outputs[" in s["if"] and "!= 'true'" in s["if"] for s in pushes)
 
 
 def test_only_upstream_pushes_to_main_reach_the_privileged_build() -> None:
@@ -286,3 +286,17 @@ def test_compose_services_name_their_ghcr_images() -> None:
     ):
         assert service["image"] == f"${{VOXBENTO_REGISTRY:-ghcr.io/fossasia}}/{name}:${{VOXBENTO_TAG:-local}}"
         assert "build" in service
+
+
+def test_rollback_checks_out_the_selected_commit_exactly(
+    deployment: tuple[Path, Path, str, dict[str, str]],
+) -> None:
+    live, _, candidate, env = deployment
+    old = git(live, "rev-parse", "HEAD")
+    result = run_deployment({**env, "DEPLOY_COMMIT": old, "EXPECT_RELEASE": "old"}, "")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert git(live, "rev-parse", "HEAD") == old
+    assert (live / "release.txt").read_text() == "old"
+    tags = [line for line in (live / ".env").read_text().splitlines() if line.startswith("VOXBENTO_TAG=")]
+    assert tags == [f"VOXBENTO_TAG={old}"]
+    assert old != candidate
