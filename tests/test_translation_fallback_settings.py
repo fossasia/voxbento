@@ -136,10 +136,10 @@ async def test_libretranslate_fallback_takes_only_its_own_model(room_form, monke
 async def test_unsupported_room_language_is_rejected_on_fallback_save(room_form):
     async with get_session() as session:
         session.add(
-            RoomTranslationLanguage(room_id=room_form[2], language_code="az", language_name="Azerbaijani", enabled=True)
+            RoomTranslationLanguage(room_id=room_form[2], language_code="br", language_name="Breton", enabled=True)
         )
     response = await post({"translation_fallback_provider": "local"}, room_form)
-    assert response.status_code == 400 and "Azerbaijani" in response.text
+    assert response.status_code == 400 and "Breton" in response.text
     assert (await read_room(room_form[2])).translation_fallback_provider is None
 
 
@@ -161,8 +161,8 @@ async def test_api_language_update_preserves_fallback_compatibility(room_form):
     async with get_session() as session:
         room = await session.get(Room, room_form[2])
         with pytest.raises(HTTPException) as error:
-            await _check_translation_languages(session, {"target_languages": ["fr", "az"]}, room)
-        assert error.value.status_code == 422 and "Azerbaijani" in error.value.detail
+            await _check_translation_languages(session, {"target_languages": ["fr", "br"]}, room)
+        assert error.value.status_code == 422 and "Breton" in error.value.detail
         with pytest.raises(HTTPException):
             await _check_translation_languages(
                 session, {"translation_provider": "local", "translation_model": NLLB}, room
@@ -214,12 +214,12 @@ async def add_booth(room_form, *, source="en", target="fr", enabled=True, provid
         return booth.id
 
 
-@pytest.mark.parametrize("booth_source,status", [("en", 303), ("az", 400)])
+@pytest.mark.parametrize("booth_source,status", [("en", 303), ("br", 400)])
 async def test_disabled_floor_does_not_block_valid_booth_fallback_settings(room_form, booth_source, status):
     async with get_session() as session:
         room = await session.get(Room, room_form[2])
         room.floor_translation_enabled = False
-        room.floor_language_code = "az"  # Unsupported by NLLB, but unused while the floor is disabled.
+        room.floor_language_code = "br"  # Unsupported by NLLB, but unused while the floor is disabled.
     await add_booth(room_form, source=booth_source)
     response = await post({"translation_fallback_provider": "local", "translation_fallback_model": NLLB}, room_form)
     assert response.status_code == status
@@ -232,7 +232,7 @@ async def test_booth_only_translation_displays_fallback_controls(room_form):
         room = await session.get(Room, room_form[2])
         room.floor_translation_enabled = False
         room.floor_transcription_enabled = False
-        room.floor_language_code = "az"
+        room.floor_language_code = "br"
     await add_booth(room_form)
     cookie, event_id, room_id = room_form
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", cookies=cookie) as client:
@@ -244,11 +244,11 @@ async def test_booth_only_translation_displays_fallback_controls(room_form):
     assert 'value="local"' in fallback_picker
 
 
-@pytest.mark.parametrize("source,target", [("az", "fr"), ("en", "az")])
+@pytest.mark.parametrize("source,target", [("br", "fr"), ("en", "br")])
 async def test_fallback_save_validates_enabled_booths(room_form, source, target):
     await add_booth(room_form, source=source, target=target)
     response = await post({"translation_fallback_provider": "local"}, room_form)
-    assert response.status_code == 400 and "Azerbaijani" in response.text
+    assert response.status_code == 400 and "Breton" in response.text
     assert (await read_room(room_form[2])).translation_fallback_provider is None
 
 
@@ -259,7 +259,7 @@ async def test_fallback_save_rejects_matching_booth_translator(room_form):
 
 
 async def test_booth_translation_update_preserves_fallback_compatibility(room_form):
-    booth_id = await add_booth(room_form, source="az", enabled=False)
+    booth_id = await add_booth(room_form, source="br", enabled=False)
     assert (await post({"translation_fallback_provider": "local"}, room_form)).status_code == 303
     cookie, event_id, room_id = room_form
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", cookies=cookie) as client:
@@ -285,7 +285,7 @@ async def test_booth_source_update_rolls_back_if_fallback_cannot_translate_it(ro
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", cookies=cookie) as client:
         response = await client.post(
             f"/admin/events/{event_id}/rooms/{room_id}/booths/{booth_id}/edit",
-            data={"language_code": "az"},
+            data={"language_code": "br"},
             headers={"origin": "http://test"},
         )
     assert response.status_code == 400
