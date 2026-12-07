@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import secrets
 import urllib.parse
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import jwt
@@ -205,21 +204,32 @@ async def join_via_invite(request: Request, token: str) -> RedirectResponse:
     return response
 
 
-async def read_json_body(request: Request) -> dict[str, Any]:
+async def read_json_body(request: Request) -> dict[str, object]:
     """Return the JSON object in the request body, answering 400 instead of a 500 for anything else."""
     try:
         data = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be valid JSON")
     if not isinstance(data, dict):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be a JSON object")
     return data
 
 
+def read_string_field(data: dict[str, object], field: str) -> str:
+    """Return a string field from a JSON object, or answer 400 when its type is invalid."""
+    value = data.get(field, "")
+    if not isinstance(value, str):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{field} must be a string",
+        )
+    return value
+
+
 @router.post("/api/auth/check-email")
 async def check_email_api(request: Request):
     data = await read_json_body(request)
-    email = data.get("email", "").strip().lower()
+    email = read_string_field(data, "email").strip().lower()
     if not email:
         raise HTTPException(status_code=422, detail="Email required")
     # Do not turn this unauthenticated endpoint into an account-enumeration
@@ -521,8 +531,8 @@ def limit_email_requests_per_ip(request: Request, action: str) -> None:
 async def request_magic_link(request: Request):
     limit_email_requests_per_ip(request, "magic_link")
     data = await read_json_body(request)
-    email = data.get("email", "").strip().lower()
-    next_url = data.get("next_url", "")
+    email = read_string_field(data, "email").strip().lower()
+    next_url = read_string_field(data, "next_url")
 
     if not check_rate_limit("magic_link", email, max_requests=5, window_seconds=3600):
         raise HTTPException(status_code=429, detail="Too many requests")
@@ -641,7 +651,7 @@ async def redeem_magic_link(request: Request, token: str, next: str | None = Non
 async def forgot_password_request(request: Request):
     limit_email_requests_per_ip(request, "forgot_password")
     data = await read_json_body(request)
-    email = data.get("email", "").strip().lower()
+    email = read_string_field(data, "email").strip().lower()
 
     if not check_rate_limit("forgot_password", email, max_requests=5, window_seconds=3600):
         raise HTTPException(status_code=429, detail="Too many requests")
