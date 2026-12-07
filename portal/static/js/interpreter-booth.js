@@ -1,5 +1,6 @@
 import { createBackoff, finalCloseMessage } from './booth-reconnect.js'
 import { micIsActive, watchMicTracks } from './mic-activity.js'
+import { copyWithButtonFeedback } from './copy-text.js'
 
 const portal = document.getElementById('interpreter-portal')
 
@@ -413,12 +414,7 @@ function bindEventHandlers() {
     elements.copyListenerUrl.addEventListener('click', () => {
       const url = elements.listenerUrlDisplay.textContent
       if (!url) return
-      navigator.clipboard.writeText(url).then(() => {
-        elements.copyListenerUrl.textContent = 'Copied!'
-        setTimeout(() => {
-          elements.copyListenerUrl.textContent = 'Copy'
-        }, 2000)
-      }).catch(() => {})
+      copyWithButtonFeedback(elements.copyListenerUrl, url)
     })
   }
 
