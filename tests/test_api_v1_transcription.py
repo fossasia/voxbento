@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -1623,6 +1624,7 @@ async def test_filtered_paginated_subtitles_use_the_filtered_origin(real_db):
     query = {
         "format": "vtt",
         "limit": 1,
+        "after": start,
         "before": start + timedelta(minutes=3),
         "db": real_db,
         "token": object(),
@@ -1630,15 +1632,13 @@ async def test_filtered_paginated_subtitles_use_the_filtered_origin(real_db):
     first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
     second = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=first.headers["X-Next-Cursor"], **query)
 
-    assert "\n1\n00:00:00.000 --> 00:00:05.000" in first.body.decode()
-    assert "\n2\n00:01:00.000 --> 00:01:05.000" in second.body.decode()
+    assert "\n1\n00:00:00.000 --> 00:00:05.000\nCue 1" in first.body.decode()
+    assert "\n2\n00:01:00.000 --> 00:01:05.000\nCue 2" in second.body.decode()
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("output_format", ["vtt", "srt"])
 async def test_translated_subtitle_cursor_replay_is_stable(snapshot_http_env, output_format):
-    import httpx
-
     app, factory, room_id = snapshot_http_env
     start = datetime(2026, 12, 1, tzinfo=timezone.utc)
     async with factory.begin() as db:
@@ -1671,8 +1671,6 @@ async def test_translated_subtitle_cursor_replay_is_stable(snapshot_http_env, ou
 @pytest.mark.anyio
 @pytest.mark.parametrize("output_format", ["vtt", "srt"])
 async def test_subtitle_lookahead_keeps_positive_rounded_duration(snapshot_http_env, output_format):
-    import httpx
-
     app, factory, room_id = snapshot_http_env
     start = datetime(2026, 12, 1, tzinfo=timezone.utc)
     async with factory.begin() as db:
@@ -1692,8 +1690,6 @@ async def test_subtitle_lookahead_keeps_positive_rounded_duration(snapshot_http_
 @pytest.mark.anyio
 @pytest.mark.parametrize("output_format", ["vtt", "srt"])
 async def test_subtitle_origin_removed_after_nonempty_page_returns_410(snapshot_http_env, output_format):
-    import httpx
-
     app, factory, room_id = snapshot_http_env
     url = f"/api/v1/events/{EVENT_SLUG}/rooms/{room_id}/booths/en/transcripts/export"
     params = {"limit": 1, "format": output_format}
