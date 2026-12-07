@@ -115,6 +115,52 @@ async def _get_event_for_request(db: AsyncSession, event_slug: str, *, write_loc
     return result.scalars().first()
 
 
+async def _event_for_token(
+    db: AsyncSession, token: OAuthToken, event: Event, *, lock_event: bool = False, write_lock: bool = False
+) -> Event:
+    """The event the token was issued for, optionally locked; 404 for any other or deleted event."""
+    if lock_event:
+        event = await _lock_event_for_request(db, event, write_lock=write_lock)
+
+    if event is None or event.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    if token.event_id != event.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    return event
+
+
+async def _scope_unless_whole_event(db: AsyncSession, token: OAuthToken, event: Event) -> dict[str, set[int]] | None:
+    """None if the token may act on the whole event (trusted client, Admin, Event owner), else the user's roles.
+
+    Raises 403 for an inactive user.
+    """
+    from portal.models import User
+
+    user = await db.get(User, token.user_id)
+
+    # Account state is security-critical, so read it from the User row rather
+    # than trusting the token: admin_toggle_user_active deactivates a user
+    # without revoking their OAuth tokens, so an unexpired token outlives the
+    # account unless we re-check here, ahead of every bypass below.
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive")
+
+    # Trusted clients manage their own RBAC
+    client = await db.get(OAuthClient, token.client_id)
+    if client and is_trusted_client(client) and client.status == "active":
+        return None
+
+    # Check if user is Admin
+    if getattr(user, "is_admin", False):
+        return None
+
+    scope = await load_membership_scope(db, token.user_id)
+    if event.id in scope["owned_event_ids"]:
+        return None
+    return scope
+
+
 async def _verify_token_rbac(
     db: AsyncSession,
     token: OAuthToken,
@@ -136,14 +182,7 @@ async def _verify_token_rbac(
     Event owners may do (#757); Room coordinators pass only for live-session and read actions.
     write_lock=True serializes the request against concurrent event deletion.
     """
-    if lock_event:
-        event = await _lock_event_for_request(db, event, write_lock=write_lock)
-
-    if event is None or event.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
-
-    if token.event_id != event.id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    event = await _event_for_token(db, token, event, lock_event=lock_event, write_lock=write_lock)
 
     resolved_room: Room | None = None
     if room_id is not None:
@@ -169,28 +208,8 @@ async def _verify_token_rbac(
         if not resolved_room:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
 
-    from portal.models import User
-
-    user = await db.get(User, token.user_id)
-
-    # Account state is security-critical, so read it from the User row rather
-    # than trusting the token: admin_toggle_user_active deactivates a user
-    # without revoking their OAuth tokens, so an unexpired token outlives the
-    # account unless we re-check here, ahead of every bypass below.
-    if not user or not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive")
-
-    # Trusted clients manage their own RBAC
-    client = await db.get(OAuthClient, token.client_id)
-    if client and is_trusted_client(client) and client.status == "active":
-        return resolved_room
-
-    # Check if user is Admin
-    if getattr(user, "is_admin", False):
-        return resolved_room
-
-    scope = await load_membership_scope(db, token.user_id)
-    if event.id in scope["owned_event_ids"]:
+    scope = await _scope_unless_whole_event(db, token, event)
+    if scope is None:
         return resolved_room
 
     # Room coordinators may be given per event, room or booth (#757); the room was checked above.
@@ -293,17 +312,23 @@ async def get_event(
 async def get_rooms(
     event_slug: str,
     db: AsyncSession = Depends(get_db_session),
-    token: OAuthToken = Depends(require_oauth_scope("events:read")),
+    token: OAuthToken = Depends(require_oauth_scope("events:read", "rooms:read")),
 ):
     result = await db.execute(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
     event = result.scalars().first()
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    await _verify_token_rbac(db, token, event, lock_event=True)
+    event = await _event_for_token(db, token, event, lock_event=True)
+    scope = await _scope_unless_whole_event(db, token, event)
+    if scope is not None and event.id not in scope["coordinated_event_ids"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User lost RBAC access to this resource")
 
     room_result = await db.execute(select(Room).where(Room.event_id == event.id))
     rooms = room_result.scalars().all()
+    if scope is not None:
+        # A Room coordinator's app lists only the rooms they coordinate (#757).
+        rooms = [r for r in rooms if coordinates_room(scope, r.id, event.id)]
 
     return [
         {
