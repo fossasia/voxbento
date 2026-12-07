@@ -51,6 +51,7 @@ def test_no_terms_url_preserves_explicit_language_and_omits_unset_language(langu
 
     assert query == expected
 
+
 def test_terms_are_repeated_and_url_encoded():
     url = stt.build_realtime_url("scribe_v2_realtime", "th", ["VoxBento", "Mission Control", "R&D", "ไทย"])
     query = _query(url)
