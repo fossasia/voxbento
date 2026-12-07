@@ -80,7 +80,7 @@ function exclusive(group) {
   return group;
 }
 
-function page({ choice = 'youtube', initialRoute = '', relayDisabled = false } = {}) {
+function page({ choice = 'youtube', initialRoute = '', relayDisabled = false, rtmpsDisabled = false } = {}) {
   const root = new FakeNode('root');
   const choices = exclusive(['youtube', 'meeting', 'encoder', 'desk'].map((value) => radio('audio_choice', value, { checked: value === choice })));
   choices.forEach((input) => root.appendChild(input));
@@ -95,6 +95,14 @@ function page({ choice = 'youtube', initialRoute = '', relayDisabled = false } =
     input.closest = (selector) => (selector === '.program-mode-option' ? input.option : null);
     return input;
   }));
+  // The fieldset that holds the route options, and the message for a server that offers none of them.
+  const routeClasses = new Set();
+  const routesPicker = guide.appendChild(new FakeNode('routes-picker', {
+    matches: ['.youtube-routes'],
+    classes: routeClasses,
+    classList: { toggle: (name, force) => { if (force) routeClasses.add(name); else routeClasses.delete(name); } },
+  }));
+  const noRoutesNote = guide.appendChild(new FakeNode('no-routes-note', { matches: ['[data-routes-none]'], hidden: true }));
   const panels = Object.fromEntries(['', 'multi forward', 'tab'].map((value) => {
     const panel = guide.appendChild(new FakeNode(`panel-${value}`, { matches: ['[data-route-panel]'] }));
     panel.dataset.routePanel = value;
@@ -108,7 +116,10 @@ function page({ choice = 'youtube', initialRoute = '', relayDisabled = false } =
   const ingest = encoderPanel.appendChild(new FakeNode('program-ingest'));
   const picker = ingest.appendChild(new FakeNode('picker', { matches: ['.program-mode-picker'] }));
   const modes = Object.fromEntries(['whip', 'rtmps', 'rtmps_relay'].map((value) => [value,
-    picker.appendChild(radio('program-mode', value, { checked: value === 'whip', disabled: value === 'rtmps_relay' && relayDisabled }))]));
+    picker.appendChild(radio('program-mode', value, {
+      checked: value === 'whip',
+      disabled: (value === 'rtmps_relay' && relayDisabled) || (value === 'rtmps' && rtmpsDisabled),
+    }))]));
   exclusive(Object.values(modes));
   const setup = ingest.appendChild(new FakeNode('setup'));
   const connect = setup.appendChild(new FakeNode('youtube-connect'));
@@ -126,7 +137,7 @@ function page({ choice = 'youtube', initialRoute = '', relayDisabled = false } =
   vm.runInContext(source, context);
   // What program-ingest.js dispatches after each status check.
   const status = (detail) => ingest.dispatchEvent({ type: 'program-ingest:status', detail });
-  return { choices, routes, panels, connectSlot, ingestSlot, tabBlocked, encoderPanel, ingest, picker, modes, setup, connect, status };
+  return { choices, routes, routesPicker, noRoutesNote, panels, connectSlot, ingestSlot, tabBlocked, encoderPanel, ingest, picker, modes, setup, connect, status };
 }
 
 const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'change' }); };
@@ -288,6 +299,32 @@ const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'c
   assert.equal(p.routes[2].checked, false);
   p.status({ enabled: false, mode: 'whip', available: true });
   assert.equal(p.routes[2].option.hidden, false);
+}
+
+// Program ingest off: no route is on offer. The empty picker goes, the "choose how" prompt goes with it, and a
+// message says why, so the guide is not left blank.
+{
+  const p = page({ initialRoute: 'tab', relayDisabled: true, rtmpsDisabled: true });
+  p.status({ enabled: false, mode: 'whip', available: false });
+  assert.equal(p.routes.every((route) => route.option.hidden), true);
+  assert.equal(p.routesPicker.classes.has('is-empty'), true);
+  assert.equal(p.noRoutesNote.hidden, false);
+  assert.equal(p.panels[''].hidden, true);
+  assert.equal(p.panels['multi forward'].hidden, true);
+  // When the server offers routes again, the picker and the prompt come back and the message goes.
+  p.modes.rtmps.disabled = false;
+  p.modes.rtmps_relay.disabled = false;
+  p.status({ enabled: false, mode: 'whip', available: true });
+  assert.equal(p.routesPicker.classes.has('is-empty'), false);
+  assert.equal(p.noRoutesNote.hidden, true);
+  assert.equal(p.panels[''].hidden, false);
+}
+// With any route on offer the message never shows.
+{
+  const p = page({ relayDisabled: true });
+  p.status({ enabled: false, mode: 'whip', available: true });
+  assert.equal(p.noRoutesNote.hidden, true);
+  assert.equal(p.routesPicker.classes.has('is-empty'), false);
 }
 
 console.log('youtube-source.js: ok');

@@ -138,6 +138,9 @@ const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode]
   assert.deepEqual(hiddenModes(p), ['rtmps_relay']);
   assert.equal(p.radios.rtmps_relay.checked, false);
   assert.equal(p.radios.whip.checked, true);
+  // The owner is told why the room's mode is not the one selected.
+  assert.equal(p.note.hidden, false);
+  assert.match(p.note.textContent, /VoxBento forwarding to YouTube isn't available on this server, so OBS streaming to YouTube itself is selected/);
 }
 
 // A room saved to a mode the server runs gets it chosen.
@@ -197,6 +200,39 @@ const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode]
   await flush();
   assert.deepEqual(hiddenModes(p), ['rtmps_relay']);
   assert.equal(p.radios.rtmps_relay.disabled, true);
+}
+
+// Program ingest off clears every choice. When it comes back, one mode is chosen again, without a note:
+// the owner had chosen nothing, so there is nothing to explain.
+{
+  const p = page();
+  p.answer(0, status({ available: false, relay_available: false, rtmps_available: false }));
+  await flush();
+  assert.equal(Object.values(p.radios).filter((radio) => radio.checked).length, 0);
+  p.tick();
+  p.answer(1, status());
+  await flush();
+  assert.deepEqual(Object.keys(p.radios).filter((mode) => p.radios[mode].checked), ['whip']);
+  assert.equal(p.note.hidden, true);
+}
+
+// The fallback note goes as soon as the mode it names is no longer the selected one.
+{
+  const p = page();
+  p.answer(0, status());
+  await flush();
+  p.radios.rtmps_relay.checked = true;
+  p.radios.rtmps_relay.dispatchEvent({ type: 'change' });
+  p.tick();
+  p.answer(1, status({ relay_available: false }));
+  await flush();
+  assert.equal(p.radios.whip.checked, true);
+  assert.equal(p.note.hidden, false);
+  p.tick();
+  p.answer(2, status({ available: false, relay_available: false, rtmps_available: false }));
+  await flush();
+  assert.equal(p.radios.whip.checked, false);
+  assert.equal(p.note.hidden, true);
 }
 
 console.log('program-ingest.js: ok');

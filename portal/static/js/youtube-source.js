@@ -13,6 +13,9 @@ const ingestSlot = guide?.querySelector('[data-youtube-ingest-slot]');
 const connectSlot = guide?.querySelector('[data-youtube-account-slot]');
 const routes = guide ? [...guide.querySelectorAll('input[name="youtube-route"]')] : [];
 const audioChoices = [...document.querySelectorAll('input[name="audio_choice"]')];
+// The fieldset holding the route options, and the message shown when the server offers none of them.
+const routePicker = guide?.querySelector('.youtube-routes') || null;
+const noRoutesNote = guide?.querySelector('[data-routes-none]') || null;
 
 // The program-ingest mode each route stands for.
 const routeModes = {multi: 'rtmps', forward: 'rtmps_relay'};
@@ -23,6 +26,8 @@ let routeChosen = false;
 let rtmpsActive = false;
 // Program ingest is on for this server, as of the card's last status check (the browser-tab route needs it).
 let ingestAvailable = true;
+// The server offers no route at all, as of the last availability check.
+let noRoutes = false;
 
 // Comment markers remember where each moved block lives when this guide is closed.
 function placeholder(node, name) {
@@ -54,7 +59,9 @@ function showRoutePanels(route) {
   const blocked = route === 'tab' && rtmpsActive;
   guide.querySelectorAll('[data-route-panel]').forEach(panel => {
     const routes = panel.dataset.routePanel.split(' ');
-    panel.hidden = !(routes.includes(route) || (blocked && routes.includes('multi')));
+    // The "choose how" prompt means nothing when the server offers no route to choose.
+    panel.hidden = !(routes.includes(route) || (blocked && routes.includes('multi'))) ||
+      (noRoutes && panel.dataset.routePanel === '');
   });
   guide.querySelectorAll('[data-tab-blocked]').forEach(note => { note.hidden = !blocked; });
 }
@@ -123,6 +130,10 @@ function syncAvailability() {
     if (option) option.hidden = unavailable;
     if (unavailable && route.checked) route.checked = false;
   });
+  // With no route on offer the picker would be an empty block, so it goes and a message says why.
+  noRoutes = routes.length > 0 && routes.every(route => route.disabled);
+  routePicker?.classList.toggle('is-empty', noRoutes);
+  if (noRoutesNote) noRoutesNote.hidden = !noRoutes;
   showRoutePanels(selectedRoute());
 }
 

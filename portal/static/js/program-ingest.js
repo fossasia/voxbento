@@ -21,6 +21,8 @@ let busy = false;
 let modeChosen = false;
 let latest = null;
 let statusRequest = 0;
+// Why the selected mode is not the one the owner wanted: {mode, text}, shown while that mode stays selected.
+let fallbackNote = null;
 
 const stateLabels = {
   disabled: 'Disabled',
@@ -239,20 +241,23 @@ async function refresh() {
     });
     // With nothing on offer the picker would be an empty frame; the warning below says what is missing.
     modePicker.classList.toggle('is-empty', !Object.values(offered).some(Boolean));
-    if (!modeChosen && data.enabled && offered[data.mode]) {
-      modeRadios[data.mode].checked = true;
+    // The mode the owner wants: the room's saved one until they pick, then the one they picked. Nothing may be
+    // checked (program ingest was off), and then there is nothing to explain.
+    const checkedMode = () => card.querySelector('input[name="program-mode"]:checked')?.value || '';
+    const wanted = !modeChosen && data.enabled ? data.mode : checkedMode();
+    const target = wanted && offered[wanted] ? wanted : Object.keys(modeRadios).find(mode => offered[mode]) || '';
+    Object.entries(modeRadios).forEach(([mode, radio]) => { radio.checked = mode === target; });
+    // A wanted mode the server does not offer is replaced by one it does: say so.
+    if (wanted && !offered[wanted] && target) {
+      fallbackNote = {
+        mode: target,
+        text: `${modeLabels[wanted]} isn't available on this server, so ${modeLabels[target]} is selected.`,
+      };
     }
-    // A mode the server stopped offering cannot stay chosen: say so and move to one it does offer.
-    const chosen = selectedMode();
-    if (!offered[chosen]) {
-      const fallback = Object.keys(modeRadios).find(mode => offered[mode]);
-      modeRadios[chosen].checked = false;
-      if (fallback) {
-        modeRadios[fallback].checked = true;
-        modeNote.textContent = `${modeLabels[chosen]} isn't available on this server, so ${modeLabels[fallback]} is selected.`;
-        modeNote.hidden = false;
-      }
-    }
+    // The note stays only while the mode it names is the selected one.
+    if (fallbackNote && checkedMode() !== fallbackNote.mode) fallbackNote = null;
+    modeNote.textContent = fallbackNote ? fallbackNote.text : '';
+    modeNote.hidden = !fallbackNote;
     applyMode(selectedMode());
     document.getElementById('program-endpoint').value = data.endpoint;
     document.getElementById('program-rtmps-server').value = data.rtmps_server;
@@ -292,6 +297,7 @@ function showSecret(data) {
 card.querySelectorAll('input[name="program-mode"]').forEach(radio => {
   radio.addEventListener('change', () => {
     modeChosen = true;
+    fallbackNote = null;
     modeNote.hidden = true;
     applyMode(selectedMode());
     if (latest) renderStatus(latest);
