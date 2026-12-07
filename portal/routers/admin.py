@@ -228,7 +228,6 @@ _BASE_DIR = Path(__file__).resolve().parent.parent
 
 logger = logging.getLogger(__name__)
 _MAX_GENERATED_SLUG_ATTEMPTS = 100
-_EVENT_SLUG_UNIQUE_INDEX = "ix_events_slug"
 templates = Jinja2Templates(
     directory=str(_BASE_DIR / "templates"),
     context_processors=[management_template_context, user_menu_context, asset_version_context],
@@ -640,14 +639,6 @@ def _generated_slug_candidate(base_slug: str, attempt: int) -> str:
     return f"{prefix}{suffix}"
 
 
-def _is_event_slug_unique_violation(error: IntegrityError) -> bool:
-    message = str(error.orig).lower()
-    return (
-        message == "unique constraint failed: events.slug"
-        or f'unique constraint "{_EVENT_SLUG_UNIQUE_INDEX}"' in message
-    )
-
-
 async def _event_slug_exists(session: AsyncSession, slug: str) -> bool:
     return await session.scalar(select(Event.id).where(Event.slug == slug)) is not None
 
@@ -1015,7 +1006,6 @@ async def admin_setup_create_event(request: Request, principal: dict = Depends(r
         return _render_event_setup_error(request, display_name, candidate, str(exc))
 
     max_attempts = _MAX_GENERATED_SLUG_ATTEMPTS if generated_slug else 1
-    attempt = 1
     async with get_session() as session:
         for attempt in range(1, max_attempts + 1):
             slug = _generated_slug_candidate(candidate, attempt) if generated_slug else candidate
@@ -1047,53 +1037,14 @@ async def admin_setup_create_event(request: Request, principal: dict = Depends(r
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         )
 
-    event_id: int | None = None
-    for attempt in range(attempt, max_attempts + 1):
-        slug = _generated_slug_candidate(candidate, attempt) if generated_slug else candidate
-        try:
-            async with get_session() as session:
-                if await _event_slug_exists(session, slug):
-                    if generated_slug:
-                        continue
-                    return _render_event_setup_error(
-                        request,
-                        display_name,
-                        slug,
-                        f"An event with the slug '{slug}' already exists. Choose another.",
-                    )
-
-                event = await create_event_with_owner(
-                    session,
-                    slug=slug,
-                    display_name=display_name,
-                    owner_user_id=principal["user_id"],
-                )
-                event_id = event.id
-        except IntegrityError as exc:
-            if not _is_event_slug_unique_violation(exc):
-                raise
-            async with get_session() as session:
-                slug_was_taken = await _event_slug_exists(session, slug)
-            if not slug_was_taken:
-                raise
-            event_id = None
-            if generated_slug:
-                continue
-            return _render_event_setup_error(
-                request,
-                display_name,
-                slug,
-                f"An event with the slug '{slug}' already exists. Choose another.",
-            )
-        break
-
-    if event_id is None:
-        return _render_event_setup_error(
-            request,
-            display_name,
-            candidate,
-            "Could not generate an available URL slug. Please enter a custom slug.",
+    async with get_session() as session:
+        event = await create_event_with_owner(
+            session,
+            slug=slug,
+            display_name=display_name,
+            owner_user_id=principal["user_id"],
         )
+        event_id = event.id
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/setup/rooms"),
         status_code=status.HTTP_303_SEE_OTHER,

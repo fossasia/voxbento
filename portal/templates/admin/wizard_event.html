@@ -13,7 +13,7 @@
 
     {% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
 
-    <form method="post" action="{{ management_prefix }}/setup">
+    <form method="post" action="{{ management_prefix }}/setup" data-submit-once>
       <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
       <div class="field">
         <label for="display_name">Event name</label>
