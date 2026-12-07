@@ -1455,7 +1455,7 @@ async def export_transcript(
     accept: str | None = Header(
         None, description="Content negotiation header (e.g. text/vtt, text/srt, application/x-subrip)"
     ),
-    db: AsyncSession = Depends(get_db_session, scope="function"),
+    db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("transcripts:read")),
 ):
     """Export source transcript segments or translations for a room booth in chronological order.
@@ -1739,6 +1739,10 @@ async def export_transcript(
             )
         origin, preceding_count = (await db.execute(window_query)).one()
         first_number += preceding_count
+
+    if new_snapshot_requested:
+        # The request session commits only after the response is sent; a client may use the cursor before then.
+        await db.commit()
 
     if resolved_format == "vtt":
         return PlainTextResponse(
