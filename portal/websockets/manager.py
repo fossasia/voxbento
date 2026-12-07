@@ -61,9 +61,11 @@ SOCKET_SEND_TIMEOUT: float = 5.0
 
 
 async def _close_stalled_socket(ws: WebSocket) -> None:
+    # Not cancelled on a deadline of its own: when the close frame cannot be written either, the
+    # server's websocket close timeout aborts the connection, and cancelling the close would stop it.
     try:
-        await asyncio.wait_for(ws.close(code=WS_CLOSE_TRY_AGAIN_LATER, reason=REASON_NOT_READING), timeout=2.0)
-    except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+        await ws.close(code=WS_CLOSE_TRY_AGAIN_LATER, reason=REASON_NOT_READING)
+    except (WebSocketDisconnect, RuntimeError, OSError):
         pass
 
 

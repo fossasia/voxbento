@@ -144,3 +144,25 @@ async def test_stalled_listener_cannot_hold_up_a_listener_broadcast(monkeypatch)
     assert manager._rooms["floor_1"] == {reading}
     await asyncio.wait_for(_wait_until(lambda: stalled.closed_with is not None), 1)
     assert stalled.closed_with == manager_module.WS_CLOSE_TRY_AGAIN_LATER
+
+
+@pytest.mark.anyio
+async def test_a_slow_close_of_a_stalled_listener_is_not_cut_short(monkeypatch):
+    # Cancelling the close would stop the server's own close timeout from aborting the connection.
+    monkeypatch.setattr(manager_module, "SOCKET_SEND_TIMEOUT", 0.05)
+    manager = TTSConnectionManager()
+    release = asyncio.Event()
+
+    class SlowClose(StalledWebSocket):
+        async def close(self, code=1000, reason=None):
+            await release.wait()
+            self.closed_with = code
+
+    stalled = SlowClose()
+    manager.add(stalled, 1, "es", "floor_1")
+    await asyncio.wait_for(manager.broadcast_bundle(1, "es", "floor_1", b"", "uuid-1", 1, "hello", "hola"), 1)
+    # Longer than the close deadline this used to have.
+    await asyncio.sleep(2.1)
+    release.set()
+    await asyncio.wait_for(_wait_until(lambda: stalled.closed_with is not None), 1)
+    assert stalled.closed_with == manager_module.WS_CLOSE_TRY_AGAIN_LATER
