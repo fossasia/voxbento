@@ -2032,6 +2032,34 @@ def test_create_event_booth_duplicate_returns_existing():
     assert res.json()["booth_id"] == "duptest-1-fr"
 
 
+def test_create_event_booth_gives_each_room_it_adds_a_meeting_of_its_own():
+    """A room this endpoint adds is saved with its own meeting link (#1485)."""
+    import anyio
+    from sqlalchemy import select
+
+    from portal.database import get_session
+    from portal.models import Room
+    from portal.room_setup import default_jitsi_url
+
+    # The first call adds the event's only room; the second names a room id that does not exist, which adds another.
+    first = client.post("/api/events/meetings/booths", json={"language_code": "fr", "room_name": "主会场"})
+    second = client.post(
+        "/api/events/meetings/booths", json={"language_code": "fr", "room_id": 99, "room_name": "会议室"}
+    )
+    assert (first.status_code, second.status_code) == (201, 201)
+
+    async def saved_rooms():
+        async with get_session() as session:
+            rooms = (await session.scalars(select(Room).order_by(Room.id))).all()
+            return [(room.id, room.display_name, room.jitsi_url) for room in rooms]
+
+    rooms = anyio.run(saved_rooms)
+    assert [name for _, name, _ in rooms] == ["主会场", "会议室"]
+    assert [link for _, _, link in rooms] == [
+        default_jitsi_url("meetings", room_id, name) for room_id, name, _ in rooms
+    ]
+
+
 def test_create_event_booth_invalid_language_code():
     """Invalid language code returns 400."""
     res = client.post(

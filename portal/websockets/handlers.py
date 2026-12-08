@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import secrets
 import time
 from datetime import datetime, timezone
 
@@ -23,7 +22,7 @@ from portal.auth import (
     user_session_is_valid,
 )
 from portal.database import get_booth_language_name, get_session, get_user_by_id
-from portal.join_code_limit import JoinCodeThrottled
+from portal.join_code_limit import JoinCodeThrottled, join_codes_match
 from portal.websockets.manager import (
     REASON_ACCOUNT_DEACTIVATED,
     REASON_AUTH_REVOKED,
@@ -304,9 +303,7 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
                 if not is_authorized:
                     submitted = websocket.query_params.get("code") or websocket.cookies.get(f"listener_code_{booth_event}")
                     try:
-                        is_authorized = verify_join_code(
-                            websocket.client.host if websocket.client else "unknown", submitted, ev.listener_join_code,
-                        )
+                        is_authorized = verify_join_code(websocket.client.host if websocket.client else "unknown", submitted, ev.listener_join_code)
                     except JoinCodeThrottled:
                         reject_code = 1008
                 if not is_authorized:
@@ -496,7 +493,7 @@ async def _authorize_tts(
         if recheck:
             # The connection was accepted with this code, so a recheck only confirms it is still the
             # event's code. It is not a guess: other clients' bad guesses from the same IP must not close it.
-            if not secrets.compare_digest(cookie_code.encode(), ev.listener_join_code.encode()):
+            if not join_codes_match(cookie_code, ev.listener_join_code):
                 raise WSAuthError("Invalid listener join code.")
             return
         try:
