@@ -5,12 +5,148 @@ const speechDelivery = createDeliveryQueue();
 
 var captionsContainer = document.getElementById("captions-container");
 var toggleCaptionsBtn = document.getElementById("toggle-captions-btn");
+var captionsFocusBtn = document.getElementById("captions-focus-btn");
+var captionsFocusReturnTarget = null;
+var captionsWasMinimized = false;
+var captionsFocusInertElements = [];
+var captionsFocusScrollPosition = null;
+var captionsFocusPointerScrollPosition = null;
 toggleCaptionsBtn.addEventListener("click", function () {
   var hidden = captionsContainer.classList.toggle("minimized");
   toggleCaptionsBtn.textContent = hidden ? "Show" : "Hide";
   toggleCaptionsBtn.setAttribute("aria-expanded", String(!hidden));
   if (!hidden) scrollCaptionsToLatest();
 });
+
+function setCaptionsFocusPageInert(active) {
+  if (active) {
+    captionsFocusInertElements = [];
+    var current = captionsContainer;
+    while (current && current !== document.body) {
+      var parent = current.parentElement;
+      if (!parent) break;
+      Array.from(parent.children).forEach(function (sibling) {
+        if (sibling !== current && !sibling.contains(captionsContainer)) {
+          captionsFocusInertElements.push({ element: sibling, inert: sibling.inert });
+          sibling.inert = true;
+        }
+      });
+      current = parent;
+    }
+    return;
+  }
+
+  captionsFocusInertElements.forEach(function (item) {
+    item.element.inert = item.inert;
+  });
+  captionsFocusInertElements = [];
+}
+
+function syncCaptionsFocusMode(active) {
+  captionsContainer.classList.toggle("focus-mode", active);
+  document.body.classList.toggle("listener-captions-focus", active);
+  setCaptionsFocusPageInert(active);
+  captionsFocusBtn.setAttribute("aria-pressed", String(active));
+  captionsFocusBtn.setAttribute(
+    "aria-label",
+    active ? "Exit captions-only full screen" : "Enter captions-only full screen",
+  );
+  captionsFocusBtn.textContent = active ? "Exit full screen" : "Full screen";
+  if (!active) {
+    captionsContainer.classList.toggle("minimized", captionsWasMinimized);
+    toggleCaptionsBtn.textContent = captionsWasMinimized ? "Show" : "Hide";
+    toggleCaptionsBtn.setAttribute("aria-expanded", String(!captionsWasMinimized));
+    if (captionsFocusReturnTarget && typeof captionsFocusReturnTarget.focus === "function") {
+      captionsFocusReturnTarget.focus({ preventScroll: true });
+    }
+    if (captionsFocusScrollPosition) {
+      window.scrollTo(captionsFocusScrollPosition.x, captionsFocusScrollPosition.y);
+    }
+    captionsFocusReturnTarget = null;
+    captionsFocusScrollPosition = null;
+  }
+}
+
+async function enterCaptionsFocusMode() {
+  if (captionsContainer.classList.contains("focus-mode")) return;
+
+  captionsFocusReturnTarget = document.activeElement;
+  captionsWasMinimized = captionsContainer.classList.contains("minimized");
+  if (captionsWasMinimized) {
+    captionsContainer.classList.remove("minimized");
+    toggleCaptionsBtn.textContent = "Hide";
+    toggleCaptionsBtn.setAttribute("aria-expanded", "true");
+  }
+  syncCaptionsFocusMode(true);
+  scrollCaptionsToLatest();
+
+  if (typeof captionsContainer.requestFullscreen === "function") {
+    try {
+      await captionsContainer.requestFullscreen();
+      if (
+        !captionsContainer.classList.contains("focus-mode") &&
+        document.fullscreenElement === captionsContainer
+      ) {
+        await document.exitFullscreen();
+      }
+    } catch (error) {
+      console.warn("Unable to enter browser full screen; using captions focus layout.", error);
+    }
+  }
+}
+
+function exitCaptionsFocusMode() {
+  if (document.fullscreenElement === captionsContainer) {
+    document.exitFullscreen().catch(function (error) {
+      console.warn("Unable to exit browser full screen.", error);
+    });
+    return;
+  }
+  syncCaptionsFocusMode(false);
+}
+
+if (captionsFocusBtn) {
+  captionsFocusBtn.addEventListener("pointerdown", function () {
+    if (!captionsContainer.classList.contains("focus-mode")) {
+      captionsFocusPointerScrollPosition = { x: window.scrollX, y: window.scrollY };
+    }
+  });
+
+  captionsFocusBtn.addEventListener("pointercancel", function () {
+    captionsFocusPointerScrollPosition = null;
+  });
+
+  captionsFocusBtn.addEventListener("click", function () {
+    if (captionsContainer.classList.contains("focus-mode")) {
+      captionsFocusPointerScrollPosition = null;
+      exitCaptionsFocusMode();
+    } else {
+      captionsFocusScrollPosition = captionsFocusPointerScrollPosition || {
+        x: window.scrollX,
+        y: window.scrollY,
+      };
+      captionsFocusPointerScrollPosition = null;
+      enterCaptionsFocusMode();
+    }
+  });
+
+  document.addEventListener("fullscreenchange", function () {
+    if (document.fullscreenElement !== captionsContainer && captionsContainer.classList.contains("focus-mode")) {
+      syncCaptionsFocusMode(false);
+    }
+  });
+
+  document.addEventListener("keydown", function (event) {
+    if (
+      event.key === "Escape" &&
+      !event.defaultPrevented &&
+      captionsContainer.classList.contains("focus-mode") &&
+      document.fullscreenElement !== captionsContainer
+    ) {
+      exitCaptionsFocusMode();
+    }
+  });
+}
 
 // Caption text size, remembered per browser.
 var CAPTION_SIZES = [0.875, 1, 1.125, 1.25, 1.5, 1.75];
@@ -301,6 +437,7 @@ var pendingRoomId = null;
 var lastBroadcastUnlocked = null; // last broadcast_unlocked seen for the selected booth
 var segmentStore = Object.create(null);
 var expectedSeq = null;
+var firstQueuedSeq = null;
 var isSegmentPlaying = false;
 var fallbackQueueTimer = null;
 var seqWaitTimer = null;
@@ -421,9 +558,14 @@ function openTtsWs(roomId, langCode, boothId) {
         var seq = frame.header.seq;
         if (!seq) return;
 
-        // Align sequence counter to the stream if it was reset (e.g. after language switch)
-        if (expectedSeq === null || expectedSeq === undefined) {
-          expectedSeq = seq;
+        // The queue starts at the first segment this feed sends. Translations can
+        // finish out of order, so an earlier one goes first until one is scheduled.
+        if (
+          expectedSeq === null ||
+          expectedSeq === undefined ||
+          (seq < expectedSeq && expectedSeq === firstQueuedSeq && !isSegmentPlaying)
+        ) {
+          expectedSeq = firstQueuedSeq = seq;
         }
         if (seq < expectedSeq) return; // Late stage-2 audio must not replay an expired segment.
 
@@ -941,7 +1083,8 @@ function handleCaptionsMessage(event) {
           });
         }
       } else if (data.status === "final") {
-        if (expectedSeq === null && data.seq) expectedSeq = data.seq;
+        // Only the TTS feed moves the speech queue: a caption's segment may have
+        // been translated before that feed subscribed, and then never arrives on it.
         var mode = captionModeSelect ? captionModeSelect.value : "original";
         var isTranslationActive =
           Boolean(translationLangSelect.value) && mode !== "original";
@@ -949,10 +1092,6 @@ function handleCaptionsMessage(event) {
         var sid = data.seq
           ? "seq-" + data.seq
           : data.segment_id || "legacy-" + Date.now();
-        if (!segmentStore[sid]) {
-          segmentStore[sid] = { id: sid };
-        }
-        segmentStore[sid].caption = data.text;
 
         // Seamlessly rename the partial block to the seq ID so pumpSegmentQueue can target it
         if (data.segment_id && data.seq) {

@@ -96,6 +96,17 @@ room-deletion helper to clear self-relay and incoming relay references and delet
 dependent data. Publishing booths return 409; missing or foreign events/rooms
 return 404; successful deletion returns 204.
 
+The event, room and booth deletes, from the admin pages or this API, the guided
+room setup and the v1 room update (`upsert_room`, for a language it drops) also
+close each removed booth's sockets, stop its transcription worker and drop its
+in-memory state.
+
+`GET /api/v1/events/{event_slug}/attendance` requires `events:read` and event
+ownership (or Admin / confidential client access). It merges saved
+`interpreter_attendance` rows with `AttendanceTracker.live_visits`, supports `day`,
+`tz`, `room_id`, `language_code`, `limit`/`offset`, and `format=json|csv` (UTF-8
+BOM with formula-escaped cells), and returns `Cache-Control: no-store`.
+
 ## WebSocket Endpoints
 
 | Path | Auth | Protocol |
@@ -136,6 +147,8 @@ with `?error=invalid_role&role=…` and the page explains why.
 | GET | `/admin/events/{event_id}/caption-overlays/` | `admin/caption_overlays.html` | Owner-only caption preview, appearance and OBS/vMix URLs; canonical `/workspace` mapping; no-store; linked from event quick actions |
 | GET | `/admin/events/{event_id}/attendance/` | `admin/attendance.html` | Owner-only interpreter attendance (#1215): join/leave, time in booth, interpreting time; `day`/`booth` filters, days in the `vb_tz` cookie's time zone; canonical `/workspace` mapping; no-store |
 | GET | `/admin/events/{event_id}/attendance/export` | CSV | Owner-only per-visit CSV (UTC) honouring the same filters; formula cells neutralized |
+| GET | `/admin/events/{event_id}/usage/` | `admin/usage.html` | Owner-only usage (#1166): transcription, translation, AI voice and listening totals per room and provider, saved plus not yet saved; `start`/`end` UTC days; canonical `/workspace` mapping; no-store |
+| GET | `/admin/events/{event_id}/usage/export` | CSV | Owner-only usage CSV, one row per UTC day, room, service, provider, model and language, honouring the same dates; formula cells neutralized |
 | GET | `/admin/events/{event_id}/api-settings/` | `admin/api_settings.html` | View encrypted API keys |
 | POST | `/admin/events/{event_id}/api-settings` | — | Update transcription API keys (Fernet-encrypted) |
 | POST | `/admin/events/{event_id}/delete` | — | Cascade-deletes event |
@@ -160,6 +173,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `…/booths/{booth_id}/transcription-settings` | — | Updates provider/model; starts/stops worker |
 | POST | `…/booths/{booth_id}/tokens/` | — | Creates InviteToken with optional expiry |
 | POST | `…/booths/{booth_id}/tokens/{token_id}/revoke` | — | Marks token as used (revokes) |
+| POST | `…/booths/{booth_id}/edit` | — | Updates language name/code; a code change returns 409 while the booth has participants, Go Live on or a worker |
 | GET | `/admin/events/{event_id}/members/` | `admin/event_members.html` | EventMembership list |
 | POST | `/admin/events/{event_id}/members/` | — | Upserts EventMembership by email + role |
 | POST | `/admin/events/{event_id}/members/{membership_id}/delete` | — | Removes EventMembership |
@@ -274,11 +288,19 @@ the admin CSRF token (`require_admin_csrf`, `X-CSRF-Token`).
   `{broadcast}` (link or id) links the room and, in relay mode, stores the bound stream's
   ingest address and key as the relay destination; 422 bad link / not on the channel / no
   bound stream, 409 sign in again, 502 YouTube unavailable. The key is never returned.
-  DELETE unlinks and keeps the relay destination.
+  DELETE unlinks, turns YouTube captions off and keeps the relay destination.
+- `PUT /workspace/events/{event_id}/rooms/{room_id}/youtube/captions` (plan 006): `{language}`
+  (`null`, `"floor"` or an enabled translation code). Sets the broadcast up for posted captions
+  (`liveBroadcasts.update`, only before it is live), fetches the caption address and starts
+  `portal/youtube_captions.py`; saves `rooms.youtube_captions_language` only on success.
+  409 no connection / no broadcast / ultra-low latency / ended / already live / sign in again,
+  422 language that would never post, 502 YouTube unavailable. The caption URL is never returned.
+  `portal/youtube_caption_sync.py` restores and stops delivery in the background (every 30 s).
 - `GET .../program-ingest` adds `youtube` (`broadcast_id`, `title`, `life_cycle_status`,
-  `stream_status`, `health`, `latency_preference`, `checked_at`, or `{error}`) when the room
-  has a linked broadcast on a connected channel; cached 60 s per room, five minutes after a
-  quota or rate-limit error.
+  `stream_status`, `health`, `latency_preference`, `checked_at`, `captions` = `{language,
+  state, reason, last_ok_at, choices}`, or `{error}`) when the room has a linked broadcast on
+  a connected channel; cached 60 s per room (captions are live), five minutes after a quota or
+  rate-limit error.
 
 ## Meeting report routes (#1080)
 
