@@ -41,6 +41,7 @@ from portal.models import (
 )
 from portal.rate_limit import InMemoryRateLimiter, auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
+from portal.room_setup import default_jitsi_url
 from portal.transcript_export_snapshot import (
     SnapshotCursor,
     SnapshotTooLargeError,
@@ -761,6 +762,8 @@ async def _create_or_update_base_room(
             _apply_room_settings(room, payload_dict)
             db.add(room)
             await db.flush()
+            # The meeting is named after the room's id, which exists only now.
+            room.jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
     except IntegrityError:
         room_res = await db.execute(
             select(Room).where(Room.event_id == event.id, Room.eventyay_room_id == eventyay_room_id)
