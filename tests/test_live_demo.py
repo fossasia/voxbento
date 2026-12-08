@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ from portal.crypto import decrypt_val, encrypt_val
 from portal.database import configure, create_event, create_room, create_user, dispose, get_session, init_db
 from portal.models import AIVocabularyEntry, LiveDemoSettings
 from portal.routers.demo import router as demo_router
+from portal.transcription.providers import local
 from portal.translations.vocabulary import VocabularyEntryInput
 from portal.tts.constants import SUPERTONIC_SUPPORTED_LANGS
 
@@ -1282,15 +1284,27 @@ async def test_stream_programming_errors_propagate_from_finish():
     assert not any(m.get("type") == "notice" for m in sent)
 
 
-def test_prompt_echo_segment_is_dropped_only_when_unsure_anyone_spoke():
-    from types import SimpleNamespace
+@pytest.mark.parametrize(
+    ("words", "no_speech_prob", "expected"),
+    [
+        ([(" Voxbento,", 2.0)], 0.5, ""),
+        ([(" Voxbento,", 2.0)], 0.02, "Voxbento,"),
+        ([(" Hello", 1.5), (" Voxbento", 2.0)], 0.5, "Hello Voxbento"),
+        # The first word is in the overlap, so only the echoed term is left.
+        ([(" Hello", 0.5), (" Voxbento", 2.0)], 0.5, ""),
+    ],
+)
+def test_local_whisper_drops_prompt_echoes(monkeypatch, words, no_speech_prob, expected):
+    segment = SimpleNamespace(
+        text="".join(word for word, _ in words),
+        words=[SimpleNamespace(word=word, end=end) for word, end in words],
+        no_speech_prob=no_speech_prob,
+    )
+    model = SimpleNamespace(transcribe=lambda *args, **kwargs: ([segment], None))
+    monkeypatch.setattr(local, "get_model", lambda size: model)
 
-    from portal.transcription.providers.local import _is_prompt_echo_segment
+    text = local.LocalProvider()._run_inference(
+        np.zeros(1, np.float32), "en", "base", None, "Glossary: Voxbento.", overlap_seconds=1.0
+    )
 
-    prompt = "Glossary: Voxbento, Fossasia, Eventyay."
-    echo = SimpleNamespace(text=" Voxbento,", no_speech_prob=0.5)
-    spoken = SimpleNamespace(text=" Voxbento,", no_speech_prob=0.02)
-    other = SimpleNamespace(text=" Hello Voxbento", no_speech_prob=0.5)
-    assert _is_prompt_echo_segment(echo, prompt)
-    assert not _is_prompt_echo_segment(spoken, prompt)
-    assert not _is_prompt_echo_segment(other, prompt)
+    assert text == expected

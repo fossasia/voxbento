@@ -105,21 +105,21 @@ def start_eviction_loop():
             pass
 
 
-#: A segment this unsure that anyone spoke, made only of prompt words, is Whisper repeating its prompt.
+#: Text this unlikely to be speech, made only of prompt words, is Whisper repeating its prompt.
 PROMPT_ECHO_NO_SPEECH_PROB = 0.3
 
 
-def _is_prompt_echo_segment(segment: object, prompt: str) -> bool:
-    """Whether a segment only repeats the prompt Whisper was given, on silence or noise.
+def _is_prompt_echo(text: str, no_speech_prob: float, prompt: str) -> bool:
+    """Whether text from one segment only repeats Whisper's prompt, on silence or noise.
 
-    Spoken glossary terms score a near-zero ``no_speech_prob``; echoes of the prompt score
-    0.4-0.6 even though their text is confident, so one term on its own is judged by that.
+    Echoes of the prompt read as confident text, so ``no_speech_prob`` tells them from spoken
+    terms: usually under 0.1 for speech and 0.4 or more for an echo. Very quiet, noisy speech
+    can cross the threshold and is then dropped too.
     """
-    no_speech_prob = getattr(segment, "no_speech_prob", 0.0)
     if no_speech_prob < PROMPT_ECHO_NO_SPEECH_PROB:
         return False
-    words = re.findall(r"\w+", getattr(segment, "text", "").casefold())
-    prompt_words = set(re.findall(r"\w+", prompt.casefold()))
+    words = re.findall(r"\w+", text.casefold())
+    prompt_words = frozenset(re.findall(r"\w+", prompt.casefold()))
     return bool(words) and all(word in prompt_words for word in words)
 
 
@@ -180,17 +180,16 @@ class LocalProvider(TranscriptionProvider):
 
         valid_words = []
         for segment in segments:
-            if prompt and _is_prompt_echo_segment(segment, prompt):
-                continue
             if not getattr(segment, "words", None):
                 # Fallback if words aren't available
-                valid_words.append(segment.text)
-                continue
-
-            for word in segment.words:
+                new_words = [segment.text]
+            else:
                 # Skip words inside the overlap, already captioned from the previous chunk. Its real
                 # length is used: none for the first chunk, less than 1.0 s after a short one.
-                if word.end > overlap_seconds:
-                    valid_words.append(word.word)
+                new_words = [word.word for word in segment.words if word.end > overlap_seconds]
+            # Judged on what is left after the overlap: an earlier word must not hide an echo.
+            if prompt and _is_prompt_echo("".join(new_words), segment.no_speech_prob, prompt):
+                continue
+            valid_words.extend(new_words)
 
         return "".join(valid_words).strip()
