@@ -1528,6 +1528,8 @@ async def export_transcript(
 
     after_dt = _to_utc(raw_after)
     before_dt = _to_utc(raw_before)
+    snapshot_requested = new_snapshot_requested and raw_after is None and parsed_after_id is None
+    snapshot_created = False
 
     conditions = [
         TranscriptSegment.room_id == target_room_id,
@@ -1569,7 +1571,7 @@ async def export_transcript(
                 raise HTTPException(status_code=410, detail="Export cursor expired; start a new export")
         items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at) for row in snapshot_rows]
         next_cursor = SnapshotCursor(snapshot.id, snapshot_rows[-1].position).encode() if has_more else None
-    elif new_snapshot_requested:
+    elif snapshot_requested:
         user_id = getattr(token, "user_id", None)
         if isinstance(user_id, int) and await export_snapshot_limiter.is_rate_limited(str(user_id)):
             raise HTTPException(status_code=429, detail="Too many new transcript exports; continue an existing export")
@@ -1582,20 +1584,24 @@ async def export_transcript(
         if await db.scalar(room_query) is None:
             raise HTTPException(status_code=404, detail="Room not found")
         try:
-            snapshot_id = await create_snapshot(
-                db,
-                event_id=event.id,
-                room_id=target_room_id,
-                language_code=language_code,
-                target_lang=target_lang,
-                conditions=conditions,
-            )
-        except SnapshotTooLargeError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-        snapshot_rows, has_more = await read_snapshot_page(db, SnapshotCursor(snapshot_id, 0), parsed_limit)
-        items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at) for row in snapshot_rows]
-        next_cursor = SnapshotCursor(snapshot_id, snapshot_rows[-1].position).encode() if has_more else None
-    elif target_lang:
+            async with db.begin_nested():
+                snapshot_id = await create_snapshot(
+                    db,
+                    event_id=event.id,
+                    room_id=target_room_id,
+                    language_code=language_code,
+                    target_lang=target_lang,
+                    conditions=conditions,
+                )
+                snapshot_rows, has_more = await read_snapshot_page(db, SnapshotCursor(snapshot_id, 0), parsed_limit)
+        except SnapshotTooLargeError:
+            snapshot_requested = False
+        else:
+            snapshot_created = True
+            items = [SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at) for row in snapshot_rows]
+            next_cursor = SnapshotCursor(snapshot_id, snapshot_rows[-1].position).encode() if has_more else None
+
+    if snapshot_cursor is None and not snapshot_created and target_lang:
         stmt = (
             select(TranscriptSegment, TranscriptTranslation)
             .join(TranscriptSegment, TranscriptTranslation.segment_id == TranscriptSegment.id)
@@ -1618,7 +1624,7 @@ async def export_transcript(
             rows = all_rows
 
         items = [SimpleNamespace(id=seg.id, text=tr.text, created_at=seg.created_at) for seg, tr in rows]
-    else:
+    elif snapshot_cursor is None and not snapshot_created:
         stmt = select(TranscriptSegment).where(*conditions).order_by(TranscriptSegment.created_at, TranscriptSegment.id)
         if parsed_limit is not None:
             stmt = stmt.limit(parsed_limit + 1)
@@ -1632,7 +1638,7 @@ async def export_transcript(
             has_more = False
             items = all_rows
 
-    if snapshot_cursor is None and not new_snapshot_requested:
+    if snapshot_cursor is None and not snapshot_created:
         if has_more and items:
             last_item = items[-1]
             next_cursor = f"{_to_utc(last_item.created_at).isoformat()}_{last_item.id}"
@@ -1669,7 +1675,7 @@ async def export_transcript(
     if next_cursor:
         headers["X-Next-Cursor"] = next_cursor
 
-    if new_snapshot_requested:
+    if snapshot_created:
         # The request session commits only after the response is sent; a client may use the cursor before then.
         await db.commit()
 
