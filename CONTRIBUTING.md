@@ -131,7 +131,7 @@ Always commit the generated migration files in `alembic/versions/`. Do **not** c
 5. Do not use jQuery or external UI frameworks.
 6. Push your branch and open a PR against `dev`.
 7. **Include a screencast of the working local deployment.** Every PR must include a screen recording in the PR description (or comments) demonstrating your changes actually working in a local deployment of VoxBento (e.g., interacting with the app in the browser).
-   - **What is not accepted:** Do **not** upload recordings of file diffs/code changes or of running tests (CI, `pytest`, or terminal test runs). PRs with invalid or off-topic screencasts **will be closed directly**.
+   - **What is not accepted:** Do **not** upload AI-generated screencasts, recordings of file diffs/code changes, or recordings of running tests (CI, `pytest`, or terminal test runs). PRs with invalid, AI-generated, or off-topic screencasts **will be closed directly**.
    - **Automatic closure:** PRs without a screencast are labeled `needs-screencast` by GitHub Actions and **automatically closed after 72 hours** if a valid recording is not added.
 8. **Keep no more than 3 PRs open at a time when possible.** Limiting the number of concurrent PRs helps maintainers and reviewers focus on each change and provide thorough, timely reviews. Before opening another PR, try to get one of your existing PRs merged or otherwise closed.
 9. **AI attribution** — if you used an AI coding assistant (e.g. Claude, Gemini, Copilot) to write or substantially shape any part of the PR (code, tests, documentation or the PR description), put one line naming the model and the tool at the end of the part of the PR description you wrote, above any bot-generated summary (Sourcery, CodeRabbit):
