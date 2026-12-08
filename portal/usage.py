@@ -32,10 +32,10 @@ import asyncio
 import logging
 import math
 import re
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Container, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -463,7 +463,8 @@ class ListeningSampler:
     credited for that gap even if a sample in between failed. A session's first sample
     credits it from when it connected, but never from before this sampler started, so a
     restart does not count time (or connections) the last run already saved. The time
-    after a session's last sample is lost: at most one sample interval per connection.
+    after a session's last successful sample is lost: at most one sample interval per
+    connection, or longer if samples failed while it left.
     """
 
     meter: UsageMeter
@@ -525,3 +526,96 @@ class ListeningSampler:
         while True:
             await asyncio.sleep(interval)
             await self.sample(tts_manager.subscriptions())
+
+
+# ── Report ────────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class UsageLine:
+    """Usage of one service on one UTC day (``day`` is None for a whole range)."""
+
+    day: date | None
+    room_id: int | None
+    service: str
+    provider: str
+    model: str
+    language_code: str
+    quantity: float
+
+    @property
+    def unit(self) -> str:
+        return UNITS.get(self.service, "")
+
+
+_SERVICE_ORDER = {service: index for index, service in enumerate(UNITS)}
+
+
+def _order(room_id: int | None, service: str, provider: str, model: str, language_code: str) -> tuple:
+    # Rooms that no longer exist (no id) last; services in the order the page shows them.
+    return (room_id is None, room_id or 0, _SERVICE_ORDER.get(service, 99), provider, model, language_code)
+
+
+def lines_for_event(
+    db_rows: Iterable[UsageRecord],
+    pending: dict[UsageKey, float],
+    *,
+    event_id: int,
+    event_slug: str,
+    room_ids: Container[int],
+    start: date | None = None,
+    end: date | None = None,
+) -> list[UsageLine]:
+    """Saved rows plus the counters not saved yet, totalled per UTC day, within ``start``..``end``.
+
+    A counter for a room not in ``room_ids`` (the event's rooms) is left out, as ``save_usage`` drops it.
+    """
+    totals: dict[tuple, float] = {}
+
+    def add(period_start: datetime, room_id, service, provider, model, language_code, quantity) -> None:
+        # SQLite drops the time zone; every stored time is UTC.
+        day = (period_start.astimezone(timezone.utc) if period_start.tzinfo else period_start).date()
+        if (start is not None and day < start) or (end is not None and day > end):
+            return
+        key = (day, room_id, service, provider, model, language_code)
+        totals[key] = totals.get(key, 0.0) + quantity
+
+    for row in db_rows:
+        add(row.period_start, row.room_id, row.service, row.provider, row.model, row.language_code, row.quantity)
+    for key, amount in pending.items():
+        if key.room_id is not None and key.room_id not in room_ids:
+            continue
+        if key.event_id == event_id or (key.event_slug is not None and key.event_slug == event_slug):
+            add(key.period_start, key.room_id, key.service, key.provider, key.model, key.language_code, amount)
+    ordered = sorted(totals.items(), key=lambda item: (item[0][0], *_order(*item[0][1:])))
+    return [UsageLine(*key, quantity) for key, quantity in ordered]
+
+
+def whole_range(lines: Iterable[UsageLine]) -> list[UsageLine]:
+    """The same usage, totalled over the whole range instead of per day."""
+    totals: dict[tuple, float] = {}
+    for line in lines:
+        key = (line.room_id, line.service, line.provider, line.model, line.language_code)
+        totals[key] = totals.get(key, 0.0) + line.quantity
+    return [
+        UsageLine(None, *key, quantity) for key, quantity in sorted(totals.items(), key=lambda item: _order(*item[0]))
+    ]
+
+
+def total_by_service(lines: Iterable[UsageLine]) -> dict[str, float]:
+    totals = dict.fromkeys(UNITS, 0.0)
+    for line in lines:
+        totals[line.service] = totals.get(line.service, 0.0) + line.quantity
+    return totals
+
+
+def day_range(start: date | None, end: date | None) -> tuple[datetime | None, datetime | None]:
+    """UTC bounds of the hours that make up ``start``..``end`` (inclusive days)."""
+    lower = datetime(start.year, start.month, start.day, tzinfo=timezone.utc) if start else None
+    # The last representable day has no next day to stop before; nothing comes after it anyway.
+    upper = (
+        datetime(end.year, end.month, end.day, tzinfo=timezone.utc) + timedelta(days=1)
+        if end and end < date.max
+        else None
+    )
+    return lower, upper
