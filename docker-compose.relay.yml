@@ -45,6 +45,7 @@ services:
   # Media plane: RTSP from MediaMTX in, RTMPS to YouTube out. No published ports;
   # only the portal reaches its control API, authenticated with the shared secret.
   program-relay:
+    image: ${VOXBENTO_REGISTRY:-ghcr.io/fossasia}/voxbento-program-relay:${VOXBENTO_TAG:-local}
     build:
       context: ./program-relay
       dockerfile: Dockerfile
