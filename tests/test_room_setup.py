@@ -359,6 +359,8 @@ def test_elevenlabs_voice_needs_its_key():
     catalog = engine_catalog(_event(encrypted_deepgram_api_key=encrypt_val("k")))
     assert catalog.find("voice", "elevenlabs") is None
     assert "ElevenLabs" in catalog.locked
+    assert "th" in catalog.locked_voice_support["ElevenLabs"]
+    assert "Deepgram" not in catalog.locked_voice_support
 
 
 @pytest.mark.anyio
