@@ -39,6 +39,7 @@ from portal.models import (
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
+from portal.room_setup import default_jitsi_url
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
@@ -748,6 +749,8 @@ async def _create_or_update_base_room(
             _apply_room_settings(room, payload_dict)
             db.add(room)
             await db.flush()
+            # The meeting is named after the room's id, which exists only now.
+            room.jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
     except IntegrityError:
         room_res = await db.execute(
             select(Room).where(Room.event_id == event.id, Room.eventyay_room_id == eventyay_room_id)
@@ -1260,6 +1263,16 @@ class TranscriptExportResponse(BaseModel):
     next_cursor: str | None = Field(default=None, description="Continuation cursor for fetching subsequent segments")
 
 
+def _cursor_id(value: str) -> int | None:
+    """A cursor's row id, or None unless it is plain ASCII digits within a 32-bit SQL integer."""
+    # 2**31 - 1 has 10 digits; checking the length first also keeps int() away from very long strings.
+    if value.isascii() and value.isdigit() and len(value) <= 10:
+        number = int(value)
+        if 0 < number <= 2**31 - 1:
+            return number
+    return None
+
+
 def _to_utc(dt: datetime | None) -> datetime | None:
     """Normalize a datetime to timezone-aware UTC.
 
@@ -1478,14 +1491,21 @@ async def export_transcript(
         if "_" in cursor_clean:
             ts_part, _, id_part = cursor_clean.rpartition("_")
             try:
-                if not raw_after:
-                    raw_after = datetime.fromisoformat(ts_part)
-                if parsed_after_id is None and id_part.isdigit():
-                    parsed_after_id = int(id_part)
+                cursor_after = datetime.fromisoformat(ts_part)
             except (ValueError, TypeError):
-                pass
-        elif cursor_clean.isdigit() and parsed_after_id is None:
-            parsed_after_id = int(cursor_clean)
+                cursor_after = None
+            cursor_id = _cursor_id(id_part)
+            # The cursor marks where the previous page ended, so paging continues from it even when
+            # the client repeats after/start_time (#1451). A malformed cursor, or one from before the
+            # window, is ignored; at the window's own start instant an explicit after_id remains
+            # the tie-break, while a time-only filter stays exclusive.
+            if cursor_after is not None and cursor_id is not None:
+                if raw_after is None or _to_utc(cursor_after) > _to_utc(raw_after):
+                    raw_after, parsed_after_id = cursor_after, cursor_id
+                elif _to_utc(cursor_after) == _to_utc(raw_after) and parsed_after_id is not None:
+                    parsed_after_id = max(cursor_id, parsed_after_id)
+        elif (cursor_id := _cursor_id(cursor_clean)) is not None and raw_after is None and parsed_after_id is None:
+            parsed_after_id = cursor_id
 
     after_dt = _to_utc(raw_after)
     before_dt = _to_utc(raw_before)
