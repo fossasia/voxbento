@@ -1166,7 +1166,13 @@ async def test_export_snapshot_freezes_translations_and_accepts_repeated_filters
     real_db.add_all(translations)
     await real_db.flush()
 
-    query = {"after": start, "target_lang": "es", "limit": 2, "db": real_db, "token": object()}
+    query = {
+        "before": start + timedelta(minutes=5),
+        "target_lang": "es",
+        "limit": 2,
+        "db": real_db,
+        "token": object(),
+    }
     first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
     translations[-1].text = "changed after page one"
     late = TranscriptSegment(room_id=room.id, language_code="en", text="S2", created_at=start + timedelta(minutes=2))
@@ -1192,7 +1198,7 @@ async def test_export_snapshot_applies_later_time_filters_to_frozen_rows(real_db
     )
     await real_db.flush()
 
-    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", after=start, limit=1, db=real_db, token=object())
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
     second = await api_v1.export_transcript(
         EVENT_SLUG,
         room.id,
@@ -1302,7 +1308,7 @@ async def test_export_rejects_oversized_snapshot_position(event, position):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("row_cap,text_cap", [(2, 100), (10, 4)])
-async def test_export_rejects_snapshot_over_size_limit(real_db, monkeypatch, row_cap, text_cap):
+async def test_export_falls_back_to_bounded_page_when_snapshot_exceeds_size_limit(real_db, monkeypatch, row_cap, text_cap):
     event = await create_event(real_db, slug=EVENT_SLUG, display_name="Oversized snapshot")
     room = await create_room(real_db, event_id=event.id, display_name="Hall")
     await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
@@ -1311,9 +1317,10 @@ async def test_export_rejects_snapshot_over_size_limit(real_db, monkeypatch, row
     monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_ROWS", row_cap)
     monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_TEXT_BYTES", text_cap)
 
-    with pytest.raises(api_v1.HTTPException) as exc_info:
-        await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
-    assert exc_info.value.status_code == 413
+    page = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+    assert [row["text"] for row in page["segments"]] == ["ab"]
+    assert page["has_more"] is True
+    assert page["next_cursor"]
 
 
 @pytest.mark.anyio
@@ -1321,13 +1328,17 @@ async def test_export_size_limit_counts_text_after_nul(real_db, monkeypatch):
     event = await create_event(real_db, slug=EVENT_SLUG, display_name="NUL snapshot")
     room = await create_room(real_db, event_id=event.id, display_name="Hall")
     await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
-    real_db.add(TranscriptSegment(room_id=room.id, language_code="en", text="a\x00bc"))
+    real_db.add_all(
+        TranscriptSegment(room_id=room.id, language_code="en", text=text)
+        for text in ("a\x00bc", "next")
+    )
     await real_db.flush()
     monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_TEXT_BYTES", 3)
 
-    with pytest.raises(api_v1.HTTPException) as exc_info:
-        await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
-    assert exc_info.value.status_code == 413
+    page = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+    assert [row["text"] for row in page["segments"]] == ["a\x00bc"]
+    assert page["has_more"] is True
+    assert page["next_cursor"]
 
 
 @pytest.mark.anyio
