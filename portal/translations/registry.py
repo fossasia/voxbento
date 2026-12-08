@@ -83,6 +83,15 @@ _NLLB_200_LANGUAGES = {
     "uk": "ukr_Cyrl", "ur": "urd_Arab", "vi": "vie_Latn", "wo": "wol_Latn", "xh": "xho_Latn", "yo": "yor_Latn",
     "zh": "zho_Hans", "zu": "zul_Latn",
 }
+# The ISO 639-1 code names a macrolanguage here, and NLLB-200 has one member language of it under that member's
+# own code (as "ar" above is Modern Standard Arabic). Where it has two, this is the more widely used one in its
+# usual script: Iranian Persian (not Dari, prs_Arab), North Azerbaijani (not South, azb_Arab), Kurmanji (not
+# Sorani, ckb_Arab) and Kanuri in Latin script (not knc_Arab).
+_NLLB_200_LANGUAGES |= {
+    "ay": "ayr_Latn", "az": "azj_Latn", "fa": "pes_Arab", "kr": "knc_Latn", "ku": "kmr_Latn", "lv": "lvs_Latn",
+    "mg": "plt_Latn", "mn": "khk_Cyrl", "ms": "zsm_Latn", "ne": "npi_Deva", "om": "gaz_Latn", "or": "ory_Orya",
+    "ps": "pbt_Arab", "qu": "quy_Latn", "sq": "als_Latn", "sw": "swh_Latn", "uz": "uzn_Latn", "yi": "ydd_Hebr",
+}
 
 NLLB_200_DISTILLED_600M = TranslationModel(
     id="nllb-200-distilled-600M",
