@@ -139,6 +139,15 @@ class EngineCatalog:
         return {engine.provider: sorted(voice_languages_for(engine.provider)) for engine in self.voice}
 
     @property
+    def locked_voice_support(self) -> dict[str, list[str]]:
+        """Languages spoken by keyed voice services that aren't unlocked on this event yet."""
+        return {
+            _BRANDS[provider]: sorted(voice_languages_for(provider))
+            for provider in ("elevenlabs", "deepgram")
+            if self.find("voice", provider) is None and _BRANDS[provider] in self.locked
+        }
+
+    @property
     def translation_support(self) -> dict[str, list[str]]:
         """The languages of each translation service that has a fixed list, for the setup form.
 
