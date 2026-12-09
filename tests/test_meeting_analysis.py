@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import timedelta
 
@@ -1435,8 +1436,6 @@ async def test_a_later_stop_overtakes_the_earlier_timer(monkeypatch):
 
 @pytest.mark.anyio
 async def test_stopping_captions_schedules_an_automatic_report(monkeypatch):
-    import asyncio
-
     from portal.meeting_analysis import auto
     from portal.transcription import worker as transcription_worker
 

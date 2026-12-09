@@ -148,8 +148,8 @@ async def test_failed_ffmpeg_launch_releases_capacity(monkeypatch):
         assert await start_transcription_worker(
             "event-one", language, booth_id, None, "openai", "whisper-1", config, room_id=1
         )
-        assert await wait_for_worker_start(booth_id) is False
         session = active_workers[booth_id]
+        assert await wait_for_worker_start(booth_id) is False
         with pytest.raises(OSError, match="ffmpeg executable missing"):
             await session.task
         await asyncio.sleep(0)

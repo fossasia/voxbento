@@ -97,10 +97,14 @@ class TranscriptionWorkerSession:
         if active_workers.get(self.booth_id) is self:
             active_workers.pop(self.booth_id)
         if not task.cancelled():
-            try:
-                task.result()
-            except Exception:
-                logger.exception("[%s][%s] Transcription worker ended unexpectedly", self.booth_id, self.session_id)
+            exception = task.exception()
+            if exception is not None:
+                logger.error(
+                    "[%s][%s] Transcription worker ended unexpectedly",
+                    self.booth_id,
+                    self.session_id,
+                    exc_info=(type(exception), exception, exception.__traceback__),
+                )
         if self.room_id is not None:
             from portal.meeting_analysis.auto import schedule_auto_report
 
@@ -271,9 +275,7 @@ async def start_transcription_worker(
             if not existing_session:
                 limit = settings.max_transcription_workers
                 if len(active_workers) >= limit:
-                    raise WorkerCapacityError(
-                        f"System at maximum capacity ({limit} concurrent transcription booths)."
-                    )
+                    raise WorkerCapacityError(f"System at maximum capacity ({limit} concurrent transcription booths).")
 
                 if provider == "local":
                     from portal.transcription.providers.local import increment_model_ref, start_eviction_loop
