@@ -2027,6 +2027,65 @@ def test_create_event_booth_duplicate_returns_existing():
     assert res.json()["booth_id"] == "duptest-1-fr"
 
 
+@pytest.mark.parametrize(
+    ("case", "room_fields", "expected_name"),
+    [
+        ("omitted", {}, "Main Plenary Hall"),
+        ("null", {"room_name": None}, "Main Plenary Hall"),
+        ("empty", {"room_name": ""}, "Main Plenary Hall"),
+        ("rename", {"room_name": "Renamed Hall"}, "Renamed Hall"),
+    ],
+)
+def test_create_event_booth_preserves_existing_room_name(case, room_fields, expected_name):
+    """An optional room name must not overwrite a saved name when omitted or empty."""
+    import anyio
+
+    from portal.database import get_session
+    from portal.models import Room
+
+    url = f"/api/events/room-name-{case}/booths"
+    first = client.post(url, json={"language_code": "en", "room_name": "Main Plenary Hall"})
+    assert first.status_code == 201, first.text
+    room_id = first.json()["room_id"]
+
+    second = client.post(url, json={"language_code": "fr", "room_id": room_id, **room_fields})
+    assert second.status_code == 201, second.text
+    assert second.json()["room_id"] == room_id
+    assert second.json()["language_code"] == "fr"
+
+    async def saved_name():
+        async with get_session() as session:
+            room = await session.get(Room, room_id)
+            assert room is not None
+            return room.display_name
+
+    assert anyio.run(saved_name) == expected_name
+
+
+@pytest.mark.parametrize(
+    ("case", "room_fields", "expected_name"),
+    [("implicit", {}, "Main Room"), ("explicit", {"room_id": 99}, "Room 99")],
+)
+def test_create_event_booth_keeps_new_room_default_name(case, room_fields, expected_name):
+    """New rooms still receive their usual fallback names."""
+    import anyio
+
+    from portal.database import get_session
+    from portal.models import Room
+
+    response = client.post(f"/api/events/new-room-{case}/booths", json={"language_code": "en", **room_fields})
+    assert response.status_code == 201, response.text
+    room_id = response.json()["room_id"]
+
+    async def saved_name():
+        async with get_session() as session:
+            room = await session.get(Room, room_id)
+            assert room is not None
+            return room.display_name
+
+    assert anyio.run(saved_name) == expected_name
+
+
 def test_create_event_booth_gives_each_room_it_adds_a_meeting_of_its_own():
     """A room this endpoint adds is saved with its own meeting link (#1485)."""
     import anyio
