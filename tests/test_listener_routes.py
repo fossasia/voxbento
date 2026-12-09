@@ -118,20 +118,31 @@ class TestListenerRoutes:
         assert b"Invalid join code." in resp.content
 
     @pytest.mark.anyio
-    async def test_valid_join_code_sets_cookie(self, seed_event):
+    @pytest.mark.parametrize(
+        ("expected_code", "submitted_code"),
+        [
+            ("ROOM42", "ROOM42"),
+            ("ROOM42", "room42"),
+            ("ROOM42", " Room42 "),
+            ("EVENT99", "event99"),
+            ("ABC123", "aBc123"),
+            ("TECH2026", " tech2026 "),
+        ],
+    )
+    async def test_valid_join_code_sets_cookie(self, seed_event, expected_code, submitted_code):
         event, _, _ = seed_event
 
         from portal.database import get_session
 
         async with get_session() as s:
             db_event = await s.get(type(event), event.id)
-            db_event.listener_join_code = "ROOM42"
+            db_event.listener_join_code = expected_code
 
         async with _client() as c:
-            resp = await c.get(f"/listener/{event.slug}?code=ROOM42")
+            resp = await c.get(f"/listener/{event.slug}", params={"code": submitted_code})
 
         assert resp.status_code == 200
-        assert "listener_code_testcon" in resp.headers["set-cookie"]
+        assert resp.cookies.get(f"listener_code_{event.slug}") == expected_code
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("forwarded_proto, secure", [("https", True), (None, False)])
@@ -147,7 +158,7 @@ class TestListenerRoutes:
 
         headers = {"x-forwarded-proto": forwarded_proto} if forwarded_proto else {}
         async with _client() as c:
-            resp = await c.get(f"/listener/{event.slug}?code=ROOM42", headers=headers)
+            resp = await c.get(f"/listener/{event.slug}", params={"code": "ROOM42"}, headers=headers)
 
         cookie = resp.headers["set-cookie"]
         assert ("Secure" in cookie) is secure
