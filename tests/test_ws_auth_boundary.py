@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import portal.websockets.manager as manager_module
 from portal.websockets.manager import (
     REASON_ACCOUNT_DEACTIVATED,
     REASON_AUTH_REVOKED,
@@ -1134,8 +1135,6 @@ async def test_timed_out_close_warns_and_removes_revoked_session(transport_state
 # The close tasks started by broadcast() must be tracked, so the loop can't garbage collect them (#837).
 @pytest.mark.anyio
 async def test_broadcast_tracks_the_tasks_that_close_revoked_sockets(monkeypatch):
-    from portal.websockets import manager as manager_module
-
     tracked: list[asyncio.Task] = []
     original_track_task = manager_module.track_task
 
