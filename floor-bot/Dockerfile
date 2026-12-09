@@ -1,8 +1,9 @@
 FROM mcr.microsoft.com/playwright/python:v1.40.0-jammy
 
-# The Ubuntu mirrors can be unreachable over HTTP from CI builders.
-# Fail on incomplete indexes rather than trying to install from a partial update.
-RUN sed -i -E 's@http://((archive|security|ports)\.ubuntu\.com/)@https://\1@g' /etc/apt/sources.list \
+# Use the archive mirror for Jammy security packages because the rotating
+# security mirror can briefly advertise indexes whose package files are gone.
+# Keep retries and fail on incomplete indexes rather than installing partially.
+RUN sed -i -E 's@https?://(security|ports)\.ubuntu\.com/ubuntu@https://archive.ubuntu.com/ubuntu@g; s@http://archive\.ubuntu\.com/@https://archive.ubuntu.com/@g' /etc/apt/sources.list \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update --error-on=any \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y \
     ffmpeg \
