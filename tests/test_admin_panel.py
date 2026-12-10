@@ -1875,9 +1875,30 @@ class TestRoomCRUD:
         assert "us,de,uns" in export.text
 
     @pytest.mark.anyio
-    async def test_concurrent_glossary_uploads_skip_overlapping_terms(self, concurrent_db, admin_cookie, seed_event):
+    async def test_concurrent_glossary_uploads_skip_overlapping_terms(
+        self, concurrent_db, admin_cookie, seed_event, monkeypatch
+    ):
         event, room, _ = seed_event
         path = f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary/upload"
+        first_read = asyncio.Event()
+        second_read = asyncio.Event()
+        original_scalars = AsyncSession.scalars
+
+        async def overlap_entry_reads(session, statement, *args, **kwargs):
+            result = await original_scalars(session, statement, *args, **kwargs)
+            if statement.column_descriptions[0].get("entity") is AIVocabularyEntry:
+                if first_read.is_set():
+                    second_read.set()
+                else:
+                    first_read.set()
+                    # Without serialization, both uploads can read before the first writes.
+                    try:
+                        await asyncio.wait_for(second_read.wait(), timeout=1)
+                    except TimeoutError:
+                        pass
+            return result
+
+        monkeypatch.setattr(AsyncSession, "scalars", overlap_entry_reads)
 
         async def upload(term: str, case_sensitive: bool):
             content = (
@@ -1892,7 +1913,9 @@ class TestRoomCRUD:
                     follow_redirects=False,
                 )
 
-        responses = await asyncio.gather(upload("WebRTC", True), upload("webrtc", False))
+        first_upload = asyncio.create_task(upload("WebRTC", True))
+        await asyncio.wait_for(first_read.wait(), timeout=5)
+        responses = await asyncio.gather(first_upload, upload("webrtc", False))
         assert all(response.status_code == 303 for response in responses)
         locations = [response.headers["location"] for response in responses]
         assert sum("vocab_imported=1" in location for location in locations) == 1
