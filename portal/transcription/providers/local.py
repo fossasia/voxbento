@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -104,6 +106,59 @@ def start_eviction_loop():
             pass
 
 
+@functools.lru_cache(maxsize=64)
+def _hotwords(model_size: str, terms: tuple[str, ...]) -> str:
+    """The terms joined for ``hotwords``, keeping whole terms from the front that fit in the
+    ``max_length // 2 - 1`` tokens faster-whisper keeps (``WhisperModel.get_prompt`` cuts the rest
+    mid-term). Non-Latin scripts take many more tokens per character (#1164). Cached per model and terms.
+    """
+    model = get_model(model_size)
+    limit = model.max_length // 2 - 1
+    kept = list(terms)
+    while kept and len(model.hf_tokenizer.encode(" " + ", ".join(kept), add_special_tokens=False).ids) > limit:
+        kept.pop()
+    if len(kept) < len(terms):
+        logger.warning(
+            "Glossary too long for Whisper's prompt (%d tokens): using the first %d of %d terms",
+            limit,
+            len(kept),
+            len(terms),
+        )
+    return ", ".join(kept)
+
+
+COMPRESSION_RATIO_THRESHOLD = 2.4
+LOG_PROB_THRESHOLD = -1.0
+NO_SPEECH_THRESHOLD = 0.6
+
+
+def _needs_fallback(segment) -> bool:
+    """Whether faster-whisper would retry this segment at a higher temperature: its text repeats
+    itself (a loop) or has low confidence, unless it is silence (``generate_with_fallback``)."""
+    low_confidence = segment.avg_logprob < LOG_PROB_THRESHOLD
+    if low_confidence and segment.no_speech_prob > NO_SPEECH_THRESHOLD:
+        return False
+    return low_confidence or segment.compression_ratio > COMPRESSION_RATIO_THRESHOLD
+
+
+#: Text this unlikely to be speech, made only of prompt words, is Whisper repeating its prompt.
+PROMPT_ECHO_NO_SPEECH_PROB = 0.3
+
+
+def _is_prompt_echo(text: str, no_speech_prob: float, prompt: str) -> bool:
+    """Whether text from one segment only repeats Whisper's prompt, on silence or noise.
+
+    Echoes of the prompt read as confident text, so ``no_speech_prob`` tells them from spoken
+    terms: usually under 0.1 for speech and 0.4 or more for an echo. Very quiet, noisy speech
+    can cross the threshold and is then dropped too.
+    """
+    if no_speech_prob < PROMPT_ECHO_NO_SPEECH_PROB:
+        return False
+    words = re.findall(r"\w+", text.casefold())
+    prompt_words = frozenset(re.findall(r"\w+", prompt.casefold()))
+    return bool(words) and all(word in prompt_words for word in words)
+
+
 class LocalProvider(TranscriptionProvider):
     async def process_chunk(
         self,
@@ -133,7 +188,14 @@ class LocalProvider(TranscriptionProvider):
         if prompt is None:
             prompt = config.prompt
         return await asyncio.to_thread(
-            self._run_inference, audio_data, language_code, model_variant, booth_state, prompt, overlap_seconds
+            self._run_inference,
+            audio_data,
+            language_code,
+            model_variant,
+            booth_state,
+            prompt,
+            overlap_seconds,
+            terms=config.terms,
         )
 
     def _run_inference(
@@ -144,32 +206,48 @@ class LocalProvider(TranscriptionProvider):
         booth_state: BoothTranscriptionState | None,
         prompt: str | None = None,
         overlap_seconds: float = 1.0,
+        terms: tuple[str, ...] = (),
     ) -> str:
         model = get_model(model_size)
-        segments, _ = model.transcribe(
-            audio_data,
-            beam_size=5,
-            vad_filter=True,
-            language=language_code if language_code else None,
-            word_timestamps=True,
-            compression_ratio_threshold=2.4,
-            no_speech_threshold=0.6,
-            log_prob_threshold=-1.0,
-            condition_on_previous_text=False,
-            initial_prompt=prompt,
-        )
+        options = {
+            "beam_size": 5,
+            "vad_filter": True,
+            "language": language_code if language_code else None,
+            "word_timestamps": True,
+            "compression_ratio_threshold": COMPRESSION_RATIO_THRESHOLD,
+            "no_speech_threshold": NO_SPEECH_THRESHOLD,
+            "log_prob_threshold": LOG_PROB_THRESHOLD,
+            "condition_on_previous_text": False,
+            "initial_prompt": prompt,
+        }
+        segments = None
+        hotwords = _hotwords(model_size, tuple(terms)) if terms else ""
+        if hotwords:
+            # Biases decoding towards the event glossary's spellings (#1164). Whisper can loop on the
+            # hotwords instead (a long non-Latin glossary repeats "流媒体服务器1, ..."), and its
+            # temperature fallback then retries the loop up to five more times, stalling the chunk
+            # for 20 s or more. So the glossary gets one pass at temperature 0, and a chunk Whisper
+            # rejects is transcribed again without it, as if the glossary were off.
+            segments = list(model.transcribe(audio_data, hotwords=hotwords, temperature=0.0, **options)[0])
+            if any(_needs_fallback(segment) for segment in segments):
+                logger.info("Whisper rejected the chunk with the glossary terms; transcribing it without them")
+                segments = None
+        if segments is None:
+            # Without terms the call is unchanged.
+            segments, _ = model.transcribe(audio_data, **options)
 
         valid_words = []
         for segment in segments:
             if not getattr(segment, "words", None):
                 # Fallback if words aren't available
-                valid_words.append(segment.text.strip())
-                continue
-
-            for word in segment.words:
+                new_words = [segment.text]
+            else:
                 # Skip words inside the overlap, already captioned from the previous chunk. Its real
                 # length is used: none for the first chunk, less than 1.0 s after a short one.
-                if word.end > overlap_seconds:
-                    valid_words.append(word.word.strip())
+                new_words = [word.word for word in segment.words if word.end > overlap_seconds]
+            # Judged on what is left after the overlap: an earlier word must not hide an echo.
+            if prompt and _is_prompt_echo("".join(new_words), segment.no_speech_prob, prompt):
+                continue
+            valid_words.extend(new_words)
 
-        return " ".join(valid_words).strip()
+        return "".join(valid_words).strip()
