@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { initVocabularyUpload } from '../portal/static/js/vocabulary-upload.js';
 
 const downloader = readFileSync(new URL('../portal/static/js/download-model.js', import.meta.url), 'utf8')
   .replace('export function', 'function');
@@ -60,7 +61,8 @@ assert.doesNotMatch(roomDetailSource, /\bfunction\s+initTabs\b/);
 // (tabs.js and model-filter.js have their own tests).
 const modelFilter = readFileSync(new URL('../portal/static/js/model-filter.js', import.meta.url), 'utf8')
   .replace(/^export /gm, '');
-const roomDetail = modelFilter + roomDetailSource.replace(/^import .*$/gm, '');
+const roomDetail = modelFilter + '\nfunction initVocabularyUpload() {}\n' +
+  roomDetailSource.replace(/^import .*$/gm, '');
 for (const details of [null, { hidden: false }]) {
   const provider = { value: 'local', addEventListener() {} };
   const options = [{ dataset: { provider: 'local' } }, { dataset: { provider: 'openai' } }];
@@ -138,10 +140,6 @@ for (const [reverse, newerFails] of [[false, false], [true, false], [false, true
 console.log('Room AI regression checks passed');
 
 // Glossary picker and drop events share validation and submit the native form only once.
-const uploadScript = roomDetailSource.slice(
-  roomDetailSource.indexOf('function initVocabularyUpload()'),
-  roomDetailSource.indexOf('\ninitAudioChooser();'),
-);
 function glossaryHarness() {
   function element() {
     const classes = new Set();
@@ -163,13 +161,14 @@ function glossaryHarness() {
     'vocabulary_file': input, 'vocabulary-upload': form, 'vocabulary-filename': element(),
     'vocabulary-error': element(), 'vocabulary-drop-hint': element(),
   };
-  vm.runInNewContext(uploadScript + '\ninitVocabularyUpload();', { document: { getElementById: (id) => elements[id] } });
+  const page = element();
+  initVocabularyUpload({ getElementById: (id) => elements[id] }, page);
   function fire(target, type, files = [], types = ['Files']) {
     const event = { prevented: false, preventDefault() { this.prevented = true; }, dataTransfer: { files, types } };
     target.handlers[type](event);
     return event;
   }
-  return { input, form, button, elements, fire };
+  return { input, form, button, elements, fire, page };
 }
 const csv = (name = 'glossary.csv', size = 100, type = 'text/csv') => ({ name, size, type });
 for (const method of ['picker', 'drop']) {
@@ -237,5 +236,22 @@ for (const method of ['picker', 'drop']) {
   fire(form, 'dragenter');
   fire(form, 'drop', [csv('invalid.txt')]);
   assert.equal(dragging(), false);
+}
+{
+  const { input, form, button, elements, fire, page } = glossaryHarness();
+  const file = csv();
+  fire(form, 'drop', [file]);
+  assert.equal(fire(form, 'drop', [], ['text/plain']).prevented, false);
+  assert.equal(input.files[0], file);
+  assert.equal(elements['vocabulary-filename'].textContent, 'Selected: glossary.csv');
+  assert.equal(elements['vocabulary-error'].hidden, true);
+
+  assert.equal(fire(form, 'submit').prevented, false);
+  page.handlers.pageshow({ persisted: false });
+  assert.equal(button.disabled, true);
+  assert.equal(fire(form, 'submit').prevented, true);
+  page.handlers.pageshow({ persisted: true });
+  assert.equal(button.disabled, false);
+  assert.equal(fire(form, 'submit').prevented, false);
 }
 console.log('Glossary upload regression checks passed (picker, drop, validation, recovery, drag feedback, single submission)');

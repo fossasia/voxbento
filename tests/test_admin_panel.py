@@ -36,7 +36,7 @@ from portal.database import (
     list_memberships_for_event,
     list_memberships_for_room,
 )
-from portal.models import EventAPIKey, User
+from portal.models import AIVocabularyEntry, EventAPIKey, User
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1875,6 +1875,34 @@ class TestRoomCRUD:
         assert "us,de,uns" in export.text
 
     @pytest.mark.anyio
+    async def test_concurrent_glossary_uploads_skip_overlapping_terms(self, concurrent_db, admin_cookie, seed_event):
+        event, room, _ = seed_event
+        path = f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary/upload"
+
+        async def upload(term: str, case_sensitive: bool):
+            content = (
+                "source_term,target_language,target_term,case_sensitive\n"
+                f"{term},de,WebRTC,{str(case_sensitive).lower()}\n"
+            )
+            async with _client() as client:
+                return await client.post(
+                    path,
+                    files={"vocabulary_file": ("glossary.csv", content, "text/csv")},
+                    cookies=admin_cookie,
+                    follow_redirects=False,
+                )
+
+        responses = await asyncio.gather(upload("WebRTC", True), upload("webrtc", False))
+        assert all(response.status_code == 303 for response in responses)
+        locations = [response.headers["location"] for response in responses]
+        assert sum("vocab_imported=1" in location for location in locations) == 1
+        assert sum("vocab_imported=0" in location and "Existing+duplicate" in location for location in locations) == 1
+        async with get_session() as session:
+            entries = list(await session.scalars(select(AIVocabularyEntry).where(AIVocabularyEntry.room_id == room.id)))
+        assert len(entries) == 1
+        assert entries[0].source_term.casefold() == "webrtc"
+
+    @pytest.mark.anyio
     async def test_room_vocabulary_upload_rejects_cross_event_room(self, admin_cookie, seed_event):
         """A room belonging to a different event must not accept this event's vocabulary."""
         from portal.database import create_event, create_room, get_session
@@ -3416,6 +3444,8 @@ class TestBoothCRUD:
         async with _client() as c:
             page = await c.get(f"/interpreter/{event.slug}/{room.id}/en", cookies=session_cookie)
         assert resolve_relay_attr(page.text) != "", "relay was never configured, so nothing is proven"
+        # Interpreters listening to the relay booth are not listeners (#1166).
+        assert resolve_relay_attr(page.text).endswith("/whep?monitor=1")
 
         async with _client() as c:
             resp = await c.post(

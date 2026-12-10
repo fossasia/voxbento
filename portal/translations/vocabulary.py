@@ -6,11 +6,11 @@ import io
 import itertools
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import pycountry
-from sqlalchemy import case, or_, select
+from sqlalchemy import ColumnElement, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.models import AIVocabularyEntry, DBBooth, Room
@@ -380,15 +380,8 @@ def restore_terms(translated: str, segment: ProtectedSegment) -> str | None:
     return _SPACED_PLACEHOLDER.sub(target_term, translated)
 
 
-async def resolve_vocabulary_entries(
-    session: AsyncSession,
-    event_id: int,
-    room_id: int | None,
-    booth_id: int | None,
-    target_language: str,
-    transcript_text: str,
-    max_entries: int = 80,
-) -> list[AIVocabularyEntry]:
+def vocabulary_scope_filter(room_id: int | None, booth_id: int | None) -> ColumnElement[bool]:
+    """The event-wide, room and booth scopes that apply to one booth (or to the floor when booth_id is None)."""
     # Each scope is matched exactly: an entry pinned to one booth must not be
     # selected for its siblings just because they share a room.
     scope_filters = [
@@ -404,11 +397,32 @@ async def resolve_vocabulary_entries(
                 AIVocabularyEntry.room_id.is_(None) | (AIVocabularyEntry.room_id == room_id)
             )
         scope_filters.append(booth_filter)
+    return or_(*scope_filters)
+
+
+def vocabulary_scope_rank(entry: AIVocabularyEntry, room_id: int | None, booth_id: int | None) -> int:
+    """2 for a booth-pinned entry, 1 for a room entry, 0 for an event-wide one."""
+    if booth_id is not None and entry.booth_id == booth_id:
+        return 2
+    if room_id is not None and entry.booth_id is None and entry.room_id == room_id:
+        return 1
+    return 0
+
+
+async def resolve_vocabulary_entries(
+    session: AsyncSession,
+    event_id: int,
+    room_id: int | None,
+    booth_id: int | None,
+    target_language: str,
+    transcript_text: str,
+    max_entries: int = 80,
+) -> list[AIVocabularyEntry]:
     stream = await session.stream_scalars(
         select(AIVocabularyEntry).where(
             AIVocabularyEntry.event_id == event_id,
             AIVocabularyEntry.target_language.in_(("all", target_language)),
-            or_(*scope_filters),
+            vocabulary_scope_filter(room_id, booth_id),
         )
     )
     candidates: list[AIVocabularyEntry] = []
@@ -421,11 +435,7 @@ async def resolve_vocabulary_entries(
             await asyncio.sleep(0)
 
     def scope_rank(entry: AIVocabularyEntry) -> int:
-        if booth_id is not None and entry.booth_id == booth_id:
-            return 2
-        if room_id is not None and entry.booth_id is None and entry.room_id == room_id:
-            return 1
-        return 0
+        return vocabulary_scope_rank(entry, room_id, booth_id)
 
     # "all" and target-specific rows compete for the same source term; scope then
     # priority decides which translation wins, before any cap is applied.
@@ -548,18 +558,56 @@ def clean_speech_term(term: str) -> str:
     return " ".join(_CONTROL_CHARS.sub(" ", term).split())
 
 
-def _estimated_keyterm_tokens(term: str) -> int:
+def estimated_keyterm_tokens(term: str) -> int:
     # Roughly three characters a token, rounded up; no tokenizer is shared with Deepgram.
     return max(1, -(-len(term) // 3))
 
 
-async def speech_keyterms(session: AsyncSession, room_id: int) -> list[str]:
+def fit_speech_terms(
+    source_terms: Iterable[str],
+    *,
+    max_terms: int = MAX_KEYTERMS,
+    budget: int = MAX_KEYTERM_TOKENS,
+    cost: Callable[[str], int] = estimated_keyterm_tokens,
+) -> list[str]:
+    """Each term once, cleaned, in the given order, while ``cost`` stays within ``budget``.
+
+    A term that does not fit is skipped, so a shorter one after it can still take the room
+    left. The defaults are Deepgram's limits.
+    """
+    keyterms: list[str] = []
+    seen: set[str] = set()
+    for source_term in source_terms:
+        if len(keyterms) >= max_terms:
+            break
+        term = clean_speech_term(source_term)
+        folded = term.casefold()
+        if not term or folded in seen:
+            continue
+        term_cost = cost(term)
+        if term_cost > budget:
+            continue
+        seen.add(folded)
+        keyterms.append(term)
+        budget -= term_cost
+    return keyterms
+
+
+async def speech_keyterms(
+    session: AsyncSession,
+    room_id: int,
+    *,
+    max_terms: int = MAX_KEYTERMS,
+    budget: int = MAX_KEYTERM_TOKENS,
+    cost: Callable[[str], int] = estimated_keyterm_tokens,
+) -> list[str]:
     """The glossary's source terms for a room, to help speech recognition hear them.
 
     The source terms are what the floor speaker says, whatever language they are translated
     into, so every event-wide entry and every entry of this room or one of its booths counts.
-    Each term is listed once, the most important first, until Deepgram's budget is used up.
-    Empty when the room has switched its glossary off.
+    Each term is listed once, the most important first, until the provider's budget is used up
+    (Deepgram's by default; see ``fit_speech_terms``). Empty when the room has switched its
+    glossary off.
     """
     room = (
         await session.execute(select(Room.event_id, Room.floor_ai_vocabulary_enabled).where(Room.id == room_id))
@@ -586,20 +634,4 @@ async def speech_keyterms(session: AsyncSession, room_id: int) -> list[str]:
             AIVocabularyEntry.id,
         )
     )
-    keyterms: list[str] = []
-    seen: set[str] = set()
-    budget = MAX_KEYTERM_TOKENS
-    for source_term in source_terms:
-        term = clean_speech_term(source_term)
-        folded = term.casefold()
-        if not term or folded in seen:
-            continue
-        cost = _estimated_keyterm_tokens(term)
-        if cost > budget:
-            continue
-        seen.add(folded)
-        keyterms.append(term)
-        budget -= cost
-        if len(keyterms) >= MAX_KEYTERMS:
-            break
-    return keyterms
+    return fit_speech_terms(source_terms, max_terms=max_terms, budget=budget, cost=cost)

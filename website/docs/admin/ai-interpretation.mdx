@@ -48,6 +48,8 @@ Event owners manage custom glossaries to enforce accurate translation of brand n
 
 On the room page's **AI settings** tab, use the **Glossary** card. Drop one UTF-8 CSV file (up to 2 MB) into the upload area or use the file picker. Check the selected filename, choose whether to add terms to the current glossary or replace it, then click **Upload**. Dropping a file selects it without uploading it.
 
+The card is shown for every room that has captions, also when the room has no AI language. In a room with captions only, the **Use the glossary** switch sits in the **Captions** card, and each row needs `all` as `target_language` and the term repeated as `target_term`, because the glossary then only helps the captions spell the term correctly (see [Glossary in Speech Recognition](#glossary-in-speech-recognition)).
+
 #### CSV Format
 
 **Required headers:**
@@ -88,6 +90,14 @@ To prevent token bloating and latency spikes during live simultaneous interpreta
 
 This keeps real-time prompts compact, minimizing LLM inference latency.
 
+## Glossary in Speech Recognition
+
+The glossary also helps the captions themselves. A product name or acronym that is transcribed wrongly can no longer be matched by the glossary, so the mistake would carry into the translation. When the room's **Use the glossary** switch is on, the built-in Whisper captions are given the source terms of the glossary (booth, room and event-wide entries, most important first, about 400 characters in total) to bias recognition towards their spelling. Whisper only keeps about 220 tokens of these terms. Scripts such as Thai, Hindi or Chinese need more tokens per character, so for them the least important terms are left out until the rest fit.
+
+- The terms are read once when the caption worker starts, so a glossary change applies the next time the worker starts. The lookup has a two-second timeout. If it times out or hits a database error, captions run without glossary terms.
+- Built-in Whisper, Deepgram and ElevenLabs captions use the glossary (Deepgram and ElevenLabs receive the room's source terms as keyterms). The other cloud transcription services (OpenAI, NVIDIA, AtlasCloud) don't use it yet.
+- A short glossary of difficult names helps most. Whisper may still mishear a very quiet or heavily accented word.
+
 ## Provider Compatibility
 
 - **OpenAI / OpenRouter / Groq**: Shared system and user messages with contextual instructions.
@@ -114,6 +124,23 @@ Its models are large, so the operator decides which ones events may use, and onl
 Rooms never download a model themselves. A room can use a model that is already on the server: downloaded on this page, already in the Hugging Face cache, or a folder on the server. Otherwise it translates nothing and the server log says the model is not downloaded. This includes the default model on a new server.
 
 Rooms and booths can only pick a listed model: the room forms fall back to the first listed model, and the booth form and the API v1 room update reject any other. If you take a model off the list, rooms and booths that use it translate nothing until they are saved again, which moves them to a listed model. Turning translation off always works.
+
+### Translation Health
+
+The **Translation health** section at the bottom of the same page shows how translation is doing across all events over the last 5 minutes. Reload the page to update it.
+
+- **Engines now**: for each translation engine in use (a built-in model, the self-hosted server, or one event's hosted service), how many calls are running out of how many it may run at once, and how many segments are waiting for it.
+- **By model**: segments translated, failed and dropped as stale, with the median (p50) and slow (p95) start lag and inference time. Start lag is the time from when a segment arrived until the engine started on it; a segment that cannot start within `TRANSLATION_MAX_LAG_SECONDS` of arriving is dropped as stale so the language catches up with the speaker.
+- **Built-in models in memory**: which built-in models are loaded now and roughly how much memory they take. A model nobody uses for an hour is unloaded.
+
+The section keeps at most the latest 100,000 segments. On a server busy enough to pass that within 5 minutes, this page and the Mission Control status say so and count only those.
+
+Mission Control shows a **Translation** status for each room that translates, with the counts beside it. Over the last 5 minutes, checked in this order:
+
+- **Idle**: no segment was translated, failed or dropped.
+- **Failing**: at least 2 segments failed, and failures are at least half of all segments.
+- **Lagging**: at least one segment was dropped as stale, or, when `TRANSLATION_MAX_LAG_SECONDS` is greater than 0, the slow (p95) start lag is at least half of it.
+- **Healthy**: anything else, including a single failure.
 
 ## Self-hosted Translation Server
 

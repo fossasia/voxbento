@@ -205,7 +205,7 @@
   <div data-audio-panel="desk">{% include 'admin/_program_sender.html' %}</div>
 </section>
 
-<section class="room-panel rs" id="room-panel-ai" role="tabpanel" aria-labelledby="room-tab-ai" data-room-panel="ai">
+<section class="room-panel room-panel--wide rs" id="room-panel-ai" role="tabpanel" aria-labelledby="room-tab-ai" data-room-panel="ai">
 {% if not summary.captions %}
   <div class="room-card room-empty">
     <h2>This room doesn't use captions or AI</h2>
@@ -250,6 +250,16 @@
           </select>
         </div>
       </details>
+      {% if not uses_ai %}
+      {# A room with captions but no AI language has no translator settings, so the glossary switch lives here (#1164). #}
+      <input type="hidden" name="floor_ai_vocabulary_toggle" value="1">
+      <label class="rs-toggle">
+        <span class="rs-toggle-text"><span class="rs-toggle-title">Use the glossary</span>
+          <span class="hint">Built-in Whisper, Deepgram and ElevenLabs captions use the terms in the glossary below to spell these words correctly. A change applies the next time captions start.</span>
+        </span>
+        <input type="checkbox" class="rs-switch" role="switch" name="floor_ai_vocabulary_enabled" id="floor_ai_vocabulary_enabled" {% if room.floor_ai_vocabulary_enabled %}checked{% endif %}>
+      </label>
+      {% endif %}
     </div>
 
     {% if uses_ai %}
@@ -295,7 +305,7 @@
         </div>
         <label class="rs-toggle">
           <span class="rs-toggle-text"><span class="rs-toggle-title">Use the glossary</span>
-            <span class="hint">Translate the terms below the way your glossary says.</span>
+            <span class="hint">Translate the terms below the way your glossary says. Built-in Whisper, Deepgram and ElevenLabs captions also use them to spell these words correctly. A caption change applies the next time captions start.</span>
           </span>
           <input type="checkbox" class="rs-switch" role="switch" name="floor_ai_vocabulary_enabled" id="floor_ai_vocabulary_enabled" {% if room.floor_ai_vocabulary_enabled %}checked{% endif %}>
         </label>
@@ -344,12 +354,15 @@
     </div>
   </form>
 
-  {% if uses_ai %}
   <section class="room-card ai-vocabulary-card" aria-labelledby="ai-vocabulary-heading">
     <div class="room-card-head">
       <div>
         <h2 id="ai-vocabulary-heading">Glossary</h2>
+        {% if uses_ai %}
         <p class="room-card-sub">Names and terms the AI should always translate the same way, such as product names.</p>
+        {% else %}
+        <p class="room-card-sub">Names and terms the captions should spell correctly, such as product names.</p>
+        {% endif %}
       </div>
       <a class="btn btn-outline btn-sm" href="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/export">Download as CSV</a>
     </div>
@@ -366,22 +379,24 @@
 
     <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/upload" enctype="multipart/form-data" class="room-upload" id="vocabulary-upload">
       <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
-      <div class='field room-upload-file'>
-        <label for='vocabulary_file'>Glossary file (CSV)</label>
-        <span class='hint' id='vocabulary-drop-hint' hidden>Drop one CSV file here or choose a file below.</span>
-        <input type='file' id='vocabulary_file' name='vocabulary_file' accept='.csv,text/csv' aria-describedby='vocabulary-help vocabulary-drop-hint vocabulary-filename vocabulary-error' required>
+      <div class="field">
+        <label for="vocabulary_file">Glossary file (CSV)</label>
+        <input type="file" id="vocabulary_file" name="vocabulary_file" accept=".csv,text/csv" aria-describedby="vocabulary-drop-hint vocabulary-help vocabulary-filename vocabulary-error" required>
       </div>
-      <div class='field'>
-        <label for='import_mode'>When uploading</label>
-        <select id='import_mode' name='import_mode'>
-          <option value='append'>Add to the current glossary</option>
-          <option value='replace'>Replace the current glossary</option>
+      <div class="field">
+        <label for="import_mode">When uploading</label>
+        <select id="import_mode" name="import_mode">
+          <option value="append">Add to the current glossary</option>
+          <option value="replace">Replace the current glossary</option>
         </select>
       </div>
-      <button type='submit' class='btn btn-primary'>Upload</button>
-      <span class='hint room-upload-filename' id='vocabulary-filename' role='status'></span>
-      <span class='hint room-upload-help' id='vocabulary-help'>A spreadsheet saved as CSV with the columns source_term, target_language and target_term. Up to 2 MB.</span>
-      <div class='alert alert-danger room-upload-error' id='vocabulary-error' role='alert' hidden></div>
+      <button type="submit" class="btn btn-primary">Upload</button>
+      <span class="room-upload-filename" id="vocabulary-filename" role="status"></span>
+      <div class="room-upload-help">
+        <span id="vocabulary-drop-hint" hidden>Drop one CSV file here or use the file picker.</span>
+        <span id="vocabulary-help">A spreadsheet saved as CSV with the columns source_term, target_language and target_term. Up to 2 MB.{% if not uses_ai %} For captions only, use <code>all</code> as target_language and repeat the term as target_term.{% endif %}</span>
+      </div>
+      <div class="alert alert-danger room-upload-error" id="vocabulary-error" role="alert" hidden></div>
     </form>
 
     {% if vocabulary_entries %}
@@ -419,7 +434,6 @@
       <p class="ai-vocabulary-empty">No glossary yet.</p>
     {% endif %}
   </section>
-  {% endif %}
 {% endif %}
 </section>
 
