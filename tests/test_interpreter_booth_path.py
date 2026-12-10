@@ -97,3 +97,40 @@ async def test_signing_in_is_still_asked_first(interpreter):
 
     assert res.status_code == 303
     assert res.headers["location"].startswith("/login?next=")
+
+
+@pytest.mark.anyio
+async def test_redirect_preserves_backslashes_in_query(interpreter):
+    cookies, room_id = interpreter
+
+    async with client(cookies) as c:
+        moved = await c.get(f"/interpreter/PyCon2026/{room_id}/FR?language=A%5CB", follow_redirects=False)
+        raw_moved = await c.get(f"/interpreter/PyCon2026/{room_id}/FR?language=A\\B", follow_redirects=False)
+
+    assert moved.status_code == 308
+    assert moved.headers["location"] == f"/interpreter/pycon2026/{room_id}/fr?language=A%5CB"
+    assert raw_moved.status_code == 308
+    assert raw_moved.headers["location"] == f"/interpreter/pycon2026/{room_id}/fr?language=A%5CB"
+
+
+@pytest.mark.anyio
+async def test_booth_does_not_load_room_from_another_event(interpreter):
+    cookies, _ = interpreter
+    async with get_session() as s:
+        other_event = await create_event(s, slug="other2026", display_name="Other Event")
+        foreign_room = await create_room(
+            s, event_id=other_event.id, display_name="Foreign Secret Room", jitsi_url="https://jitsi.example/foreign"
+        )
+        from portal.database import get_event_by_slug
+
+        pycon = await get_event_by_slug(s, "pycon2026")
+        assert pycon is not None
+        await create_booth(s, event_id=pycon.id, room_id=foreign_room.id, language_code="de", language_name="German")
+        foreign_room_id = foreign_room.id
+
+    async with client(cookies) as c:
+        res = await c.get(f"/interpreter/pycon2026/{foreign_room_id}/de", follow_redirects=False)
+
+    assert res.status_code == 200
+    assert "Foreign Secret Room" not in res.text
+    assert "https://jitsi.example/foreign" not in res.text

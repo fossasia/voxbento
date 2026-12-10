@@ -207,7 +207,7 @@ async def interpreter_booth_by_identity(
             detail="There is no booth at this address. Check the link with the event's owners.",
         )
     if (slug, code) != (event_slug, language_code):
-        query = f"?{request.url.query}" if request.url.query else ""
+        query = f"?{request.url.query.replace('\\', '%5C')}" if request.url.query else ""
         return safe_redirect(
             url=f"/interpreter/{slug}/{room_id}/{code}{query}", status_code=status.HTTP_308_PERMANENT_REDIRECT
         )
