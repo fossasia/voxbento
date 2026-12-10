@@ -410,15 +410,44 @@ function bindEventHandlers() {
   }
 
   if (elements.copyListenerUrl) {
-    elements.copyListenerUrl.addEventListener('click', () => {
+    let copyResetTimer = null
+    elements.copyListenerUrl.addEventListener('click', async () => {
       const url = elements.listenerUrlDisplay.textContent
       if (!url) return
-      navigator.clipboard.writeText(url).then(() => {
-        elements.copyListenerUrl.textContent = 'Copied!'
-        setTimeout(() => {
-          elements.copyListenerUrl.textContent = 'Copy'
-        }, 2000)
-      }).catch(() => {})
+
+      let copied = false
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(url)
+          copied = true
+        } catch {
+          // Fall through to execCommand when clipboard API is blocked.
+        }
+      }
+
+      if (!copied) {
+        const textarea = document.createElement('textarea')
+        textarea.value = url
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.focus()
+        textarea.select()
+        try {
+          copied = document.execCommand('copy')
+        } catch {
+          copied = false
+        } finally {
+          document.body.removeChild(textarea)
+        }
+      }
+
+      elements.copyListenerUrl.textContent = copied ? 'Copied!' : 'Copy failed'
+      if (copyResetTimer) clearTimeout(copyResetTimer)
+      copyResetTimer = setTimeout(() => {
+        elements.copyListenerUrl.textContent = 'Copy'
+        copyResetTimer = null
+      }, 2000)
     })
   }
 
