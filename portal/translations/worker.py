@@ -14,6 +14,7 @@ from portal.transcription.timing import segment_timing, timing_metadata
 from portal.translations.constants import OPENAI_COMPATIBLE_ENDPOINTS, TranslationProviderEnum
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine, TranslationRows
 from portal.translations.keys import get_translation_api_key
+from portal.translations.metrics import FAILED, STALE, TRANSLATED, translation_metrics
 from portal.translations.model_languages import unsupported_languages
 from portal.translations.providers import local as local_provider
 from portal.translations.providers.anthropic import AnthropicProvider
@@ -594,10 +595,19 @@ class TranslationWorker:
 
         if job is None:
             logger.warning(f"[{booth_id_str}] Queue full for {lang_code}. Dropping segment {seq}.")
+            translation_metrics.record(provider, model, room.id, FAILED)
             await tts_manager.broadcast_bundle(
                 room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "pipeline_failed"
             )
             return
+
+        recorded = False
+        start_lag = latency = None
+
+        def record(kind: str) -> None:
+            nonlocal recorded
+            translation_metrics.record(provider, model, room.id, kind, start_lag=start_lag, latency=latency)
+            recorded = True
 
         try:
             # Resolved before waiting for an engine slot: the glossary is optional context, and a
@@ -626,6 +636,7 @@ class TranslationWorker:
             translated_text = None
             nobody_listens = False
             async with job:
+                start_lag = job.waited
                 # Enforce a strict timeout on inference (12s for cloud, 60s for local). Checked once
                 # the segment has its turn, so a download that started while it waited still counts.
                 # A download runs in its own thread and holds no slot, so nothing queues behind it.
@@ -638,28 +649,33 @@ class TranslationWorker:
                     nobody_listens = audience is None
                     synthesize_audio = audience == LISTENERS
                 if not downloading and not nobody_listens:
-                    translated_text = await self._infer_holding_slot(
-                        job,
-                        timeout_val,
-                        booth_id_str,
-                        provider,
-                        model,
-                        api_key,
-                        text,
-                        lang_code,
-                        lang_name,
-                        source_lang_code,
-                        source_lang_name,
-                        room,
-                        vocabulary_entries,
-                        event_id=event.id,
-                    )
+                    started = time.monotonic()
+                    try:
+                        translated_text = await self._infer_holding_slot(
+                            job,
+                            timeout_val,
+                            booth_id_str,
+                            provider,
+                            model,
+                            api_key,
+                            text,
+                            lang_code,
+                            lang_name,
+                            source_lang_code,
+                            source_lang_name,
+                            room,
+                            vocabulary_entries,
+                            event_id=event.id,
+                        )
+                    finally:
+                        latency = time.monotonic() - started
 
             if nobody_listens:
                 logger.info("[%s] Nobody listens to %s any more. Skipping segment %s.", booth_id_str, lang_code, seq)
                 return
 
             if downloading:
+                record(FAILED)
                 # Told after the slot is free, so the next segment does not wait for this broadcast.
                 await self._drop_while_downloading(room.id, lang_code, booth_id_str, model, uuid_segment_id, seq, text)
                 return
@@ -675,15 +691,18 @@ class TranslationWorker:
                 seq,
                 target_booth_id,
                 synthesize_audio,
-                job.close,
+                lambda: (record(FAILED if translated_text is None else TRANSLATED), job.close()),
             )
 
         except StaleTranslationJob as stale:
+            translation_metrics.record(provider, model, room.id, STALE, start_lag=stale.waited)
             await self._drop_stale(room.id, lang_code, booth_id_str, uuid_segment_id, seq, text, stale.waited)
         except Exception as e:
             logger.error(
                 f"[{booth_id_str}] Translation failed for {lang_code}: {e} (api_key is None? {api_key is None})"
             )
+            if not recorded:
+                record(FAILED)
             await tts_manager.broadcast_bundle(
                 room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "pipeline_failed"
             )
@@ -834,10 +853,28 @@ class TranslationWorker:
 
         # Every local segment (even with one listener) uses this source-stream queue. A batch
         # takes one engine slot, and all its languages share the same bounded segment budget.
+        recorded: set[str] = set()
+        start_lag = latency = None
+
+        def record(code: str, kind: str, waited: float | None = None) -> None:
+            if code in recorded:
+                return
+            recorded.add(code)
+            translation_metrics.record(
+                resolved.provider,
+                resolved.model,
+                resolved.room.id,
+                kind,
+                start_lag=start_lag if waited is None else waited,
+                latency=None if kind == STALE else latency,
+            )
+
         job = scheduler_for(resolved.provider, resolved.model, resolved.event.id).admit(
             resolved.room.id, f"{booth_id_str}:batch", arrived_at=arrived_at
         )
         if job is None:
+            for target in targets:
+                record(target.code, FAILED)
             await asyncio.gather(*(notify_target(target) for target in targets))
             return
         try:
@@ -872,6 +909,7 @@ class TranslationWorker:
 
             rows = None
             async with job:
+                start_lag = job.waited
                 # A listener may have left while this batch waited for the engine.
                 targets = [
                     _BatchTarget(t.code, t.name, t.booth_id, audience == LISTENERS)
@@ -896,6 +934,7 @@ class TranslationWorker:
                             api_key=resolved.api_key,
                         )
                     )
+                    started = time.monotonic()
                     try:
                         rows = await asyncio.wait_for(asyncio.shield(call), timeout)
                     except asyncio.TimeoutError:
@@ -909,11 +948,14 @@ class TranslationWorker:
                             _count_batch_translation(resolved, targets, call.result(), text)
                         raise
                     finally:
+                        latency = time.monotonic() - started
                         if not call.done():
                             call.cancel()
                             job.keep_slot_until(call)
                     _count_batch_translation(resolved, targets, rows, text)
             if timeout is None:
+                for target in targets:
+                    record(target.code, FAILED)
                 await asyncio.gather(*(notify_target(target, downloading=True) for target in targets))
                 return
             if rows is not None and (len(rows) != 1 or len(rows[0]) != len(targets)):
@@ -929,6 +971,7 @@ class TranslationWorker:
                 ready = asyncio.get_running_loop().create_future()
 
                 def delivered_target() -> None:
+                    record(target.code, FAILED if rows is None or rows[0][index] is None else TRANSLATED)
                     delivered(target.code)
                     if not ready.done():
                         ready.set_result(None)
@@ -959,6 +1002,7 @@ class TranslationWorker:
                     await delivery
                 except Exception as exc:
                     logger.warning("Batch delivery failed for %s (%s)", target.code, type(exc).__name__)
+                    record(target.code, FAILED)
                     delivered(target.code)
                     # Once the caption was delivered, an audio failure must not relabel it.
                     if not ready.done():
@@ -974,6 +1018,8 @@ class TranslationWorker:
             await asyncio.gather(*(deliver_target(i, target) for i, target in enumerate(targets)))
 
         except StaleTranslationJob as stale:
+            for target in targets:
+                record(target.code, STALE, stale.waited)
             await asyncio.gather(
                 *(
                     self._drop_stale(resolved.room.id, t.code, booth_id_str, uuid_segment_id, seq, text, stale.waited)
@@ -983,6 +1029,8 @@ class TranslationWorker:
             )
         except Exception as exc:
             logger.warning("Batch translation failed for room %s (%s)", resolved.room.id, type(exc).__name__)
+            for target in targets:
+                record(target.code, FAILED)
             await asyncio.gather(*(notify_target(target) for target in targets))
         finally:
             job.close()

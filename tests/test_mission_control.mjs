@@ -3,10 +3,12 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { createBackoff, finalCloseMessage } from '../portal/static/js/booth-reconnect.js'
+import { TRANSLATION_STATES, translationSummary } from '../portal/static/js/translation-health.js'
 
 const source = readFileSync(new URL('../portal/static/js/mission-control.js', import.meta.url), 'utf8')
   .replace(/^import .* from '\.\/booth-reconnect\.js';\n/m, '')
   .replace(/^import .* from '\.\/confirm-dialog\.js';\n/m, '')
+  .replace(/^import .* from '\.\/translation-health\.js';\n/m, '')
 
 const BOOTH = 'conf-1-fr'
 const A = 'aaaa'
@@ -56,6 +58,8 @@ function harness({ confirmAnswer = true, holdConfirm = false } = {}) {
     // 0.5 gives a 0.75 jitter factor, so a backoff that skips jitter fails the delay checks.
     createBackoff: () => createBackoff({ random: () => 0.5 }),
     finalCloseMessage,
+    TRANSLATION_STATES,
+    translationSummary,
     confirmChange: (message) => {
       confirms.push(message)
       if (holdConfirm) return new Promise((resolve) => pendingConfirms.push(resolve))
