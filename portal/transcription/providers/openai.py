@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import difflib
 import json
 import logging
+import re
+from collections.abc import Sequence
 
+import numpy as np
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 from portal.globals import get_http_client
@@ -13,8 +18,10 @@ from portal.transcription.providers.base import (
     ProviderConfig,
     TranscriptionProvider,
     is_retryable_transcription_error,
+    load_glossary_terms,
     pcm_to_wav,
 )
+from portal.translations.vocabulary import MAX_KEYTERMS, fit_speech_terms
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +33,181 @@ REALTIME_TRANSCRIPTION_URL = "wss://api.openai.com/v1/realtime?intent=transcript
 
 # These take the expected languages as a list and reject the singular `language` alongside it.
 LANGUAGES_LIST_MODELS = frozenset({"gpt-live-transcribe"})
+
+# OpenAI gives whisper-1 prompts a 224-token limit and doesn't say what happens past it (other
+# Whisper servers refuse the whole request). Each Whisper token is at least one byte, so a prompt
+# of at most 224 UTF-8 bytes fits in any script without a tokenizer.
+MAX_PROMPT_BYTES = 224
+PROMPT_PREFIX = "Glossary: "
+# What the terms may use once the prefix and the closing "." are in.
+PROMPT_TERM_BUDGET = MAX_PROMPT_BYTES - len(PROMPT_PREFIX) - len(".")
+# With a prompt, Whisper answers a chunk with no sound with a stock line ("Thank you for
+# watching!") that would become a caption, so such a chunk is not sent. A 100 ms frame above
+# this level (about -55 dBFS) counts as sound. It is kept this low so a quiet microphone still
+# gets captions: at the realtime path's 500, speech at -42 dBFS was dropped entirely. Room noise
+# and hum above it are sent, and the plain answer decides what was said in them.
+SILENCE_RMS = 60.0
+# The prompt is only meant to fix spellings, but Whisper reads it as words already said. On real
+# speech cut into 3 s chunks it finishes sentences nobody finished ("... 1.3 million, we're going to
+# be able to do that."), drops speech ("The" for "about VoxBento, MediaMTX and Jitsi") and copies the
+# glossary in. So each spoken chunk is also sent without the prompt, and the caption is the plain
+# text with only the glossary terms taken from the prompted one: a term replaces the plain words it
+# lines up with when their letters are this alike, and they are at most this many words longer.
+# Measured on a real earnings call, a far-field meeting recording, a talk read in a room and
+# synthetic speech in four languages, this had fewer word errors than no prompt on every one.
+MIN_TERM_LIKENESS = 0.6
+MAX_EXTRA_WORDS = 2
+# A chunk waits for the slower of its two answers, and the 3 s chunks queue up behind it: on a slow
+# Whisper host the worker started dropping audio. So the prompted answer gets this long after the
+# plain one, and the plain text is the caption without it.
+PROMPTED_GRACE_SECONDS = 1.0
+# Chinese, Japanese and Thai don't put spaces between words, so each of their letters is a word here
+# (a Thai letter with its vowel and tone marks); otherwise a term inside a sentence could never be found.
+_UNSPACED = "\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff"
+# Those letters, Latin words, runs of other scripts and numbers.
+_TOKEN = re.compile(
+    r"[\u0e01-\u0e30\u0e32\u0e33\u0e40-\u0e46][\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]*"
+    r"|[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]"
+    rf"|[A-Za-z]+|[^\W\d_A-Za-z{_UNSPACED}]+|\d+"
+)
+
+# A symbol a term can end in, like the + of C++ or the # of C#. Punctuation and separators such
+# as - and / are left out, so the text around a term stays.
+_SYMBOL = r"[+#*]"
+
+
+def prompt_term_cost(term: str) -> int:
+    # The term's bytes and the ", " before it; the first term has none, so this never undercounts.
+    return len(term.encode()) + 2
+
+
+def prompt_terms(terms: Sequence[str]) -> list[str]:
+    """The terms that fit in Whisper's prompt, most important first."""
+    # Whisper has no limit on the number of terms; the byte budget ends the list long before 100.
+    return fit_speech_terms(terms, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost)
+
+
+def glossary_prompt(terms: Sequence[str]) -> str | None:
+    """The terms as Whisper's prompt, in the form the live demo uses; None without terms."""
+    kept = prompt_terms(terms)
+    return f"{PROMPT_PREFIX}{', '.join(kept)}." if kept else None
+
+
+def has_speech(pcm: bytes, sample_rate: int) -> bool:
+    """Whether any 100 ms of this 16-bit PCM is louder than silence."""
+    samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float64)
+    if not samples.size:
+        return False
+    # Every 100 ms stretch, wherever it starts, so a word at the end of a short chunk isn't averaged away.
+    window = min(sample_rate // 10, samples.size)
+    energy = np.concatenate(([0.0], np.cumsum(samples * samples)))
+    return float(np.sqrt(np.max(energy[window:] - energy[:-window]) / window)) >= SILENCE_RMS
+
+
+def _letters(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text.casefold())
+
+
+def _words(text: str) -> list[re.Match[str]]:
+    return [m for m in _TOKEN.finditer(text) if _letters(m.group())]
+
+
+def _ends(term: str) -> tuple[int, int]:
+    """How many symbols the term has before its first word and after its last, like the ++ of C++."""
+    term_words = _words(term)
+    return term_words[0].start(), len(term) - term_words[-1].end()
+
+
+def _span(text: str, words: list[re.Match[str]], a: int, b: int, terms: Sequence[str]) -> tuple[int, int, str | None]:
+    """Where words ``a`` to ``b`` are in the text and the first of ``terms`` written there.
+
+    A term with symbols at its ends, like C++, only counts when the symbols are there too, and the
+    span then takes them in. Such terms are tried first and the longest first, so a glossary with C,
+    C+ and C++ finds C++.
+    """
+    start, end = words[a].start(), words[b - 1].end()
+    for term in sorted(terms, key=lambda term: (not any(_ends(term)), -len(term))):
+        lead, trail = _ends(term)
+        if not (lead or trail):
+            return start, end, term
+        if start >= lead and text[start - lead : end + trail].casefold() == term.casefold():
+            return start - lead, end + trail, term
+    return start, end, None
+
+
+def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
+    """The plain text, with each glossary term of the prompted text in place of the plain words that stand for it."""
+    wanted = {_letters(term) for term in terms} - {""}
+    # Words only: punctuation would line up by itself and pull the words out of place.
+    p, q = _words(prompted), _words(plain)
+    if not wanted or not q:
+        return plain.strip()
+    pk, qk = [_letters(m.group()) for m in p], [_letters(m.group()) for m in q]
+    longest = max(len(_words(term)) for term in terms)
+    # The plain tokens each prompted token lines up with.
+    lines_up = [(0, 0)] * len(p)
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, qk, pk, autojunk=False).get_opcodes():
+        for j in range(j1, j2):
+            lines_up[j] = (i1 + j - j1, i1 + j - j1 + 1) if tag == "equal" else (i1, i2)
+    swaps = []
+    j = 0
+    while j < len(p):
+        size = next(
+            (n for n in range(min(longest, len(p) - j), 0, -1) if "".join(pk[j : j + n]) in wanted),
+            0,
+        )
+        if not size:
+            j += 1
+            continue
+        term_key = "".join(pk[j : j + size])
+        most_words = size + MAX_EXTRA_WORDS
+        lo, hi = lines_up[j][0], lines_up[j + size - 1][1]
+        if re.fullmatch(f"[{_UNSPACED}]+", term_key):
+            # Letter by letter the alignment is exact, and a shorter run would score higher by leaving
+            # out the misheard letter, so the term takes the plain letters it lines up with.
+            runs = [(lo, hi)] if lo < hi <= lo + most_words else []
+        else:
+            runs = [(a, b) for a in range(lo, hi) for b in range(a + 1, hi + 1) if b - a <= most_words]
+        # The run of plain words that looks most like the term.
+        best = max(
+            ((difflib.SequenceMatcher(None, "".join(qk[a:b]), term_key).ratio(), a, b) for a, b in runs),
+            default=None,
+        )
+        same_key = [term for term in terms if _letters(term) == term_key]
+        # The glossary's own spelling: Whisper can write the term in another case.
+        spelling = _span(prompted, p, j, j + size, same_key)[2]
+        if spelling and best and best[0] >= MIN_TERM_LIKENESS:
+            plain_start, plain_end, found = _span(plain, q, best[1], best[2], same_key)
+            if found and found != spelling and any(_ends(found)):
+                # The plain text already has another glossary term here, like C# for C++, heard without the prompt.
+                j += size
+                continue
+            # Symbols the plain text put where the term has its own, like the # of C#, are replaced with
+            # the term, or C# would become C++#. Punctuation around it stays.
+            lead, trail = _ends(spelling) if found != spelling else (0, 0)
+            if lead:
+                plain_start -= len(re.search(f"{_SYMBOL}*$", plain[:plain_start]).group())
+            if trail:
+                plain_end += re.match(f"{_SYMBOL}*", plain[plain_end:]).end()
+            if plain[plain_start:plain_end] != spelling:
+                swaps.append((plain_start, plain_end, spelling))
+        j += size
+    out, at = [], 0
+    for start, end, text in sorted(swaps):
+        if start < at:
+            continue
+        out += [plain[at:start], text]
+        at = end
+    out.append(plain[at:])
+    return "".join(out).strip()
+
+
+async def load_prompt_terms(config: ProviderConfig, room_id: int | None) -> list[str]:
+    """The prompt's terms from the config (the live demo) or else the room's glossary."""
+    return prompt_terms(
+        config.keyterms
+        or await load_glossary_terms(room_id, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost)
+    )
 
 
 class OpenAIProvider(TranscriptionProvider):
@@ -44,10 +226,32 @@ class OpenAIProvider(TranscriptionProvider):
         if not api_key:
             logger.error("OpenAI API key missing")
             return ""
-        wav_data = pcm_to_wav(chunk, sample_rate=self.sample_rate)
-        headers = {"Authorization": f"Bearer {api_key}"}
-        files = {"file": ("audio.wav", wav_data, "audio/wav")}
+        if config.prompt and not has_speech(chunk, self.sample_rate):
+            return ""
+        files = {"file": ("audio.wav", pcm_to_wav(chunk, sample_rate=self.sample_rate), "audio/wav")}
         data = {"model": model_variant, "language": language_code}
+        if not config.prompt:
+            return await self._transcribe(api_key, files, data)
+        prompted_call = asyncio.ensure_future(self._transcribe(api_key, files, {**data, "prompt": config.prompt}))
+        try:
+            # The prompted text alone can hold words nobody said, so a failed plain request fails the
+            # chunk as it does without a glossary, and the worker counts it.
+            plain = await self._transcribe(api_key, files, data)
+            try:
+                prompted = await asyncio.wait_for(prompted_call, PROMPTED_GRACE_SECONDS)
+            except TimeoutError:
+                logger.debug("OpenAI text with the glossary prompt is late; using the plain text")
+                return plain
+            except Exception:
+                # Already logged by _transcribe; the plain text is the caption, as without a glossary.
+                return plain
+        finally:
+            prompted_call.cancel()
+            await asyncio.gather(prompted_call, return_exceptions=True)
+        return with_glossary_terms(prompted, plain, config.keyterms)
+
+    async def _transcribe(self, api_key: str, files: dict, data: dict) -> str:
+        headers = {"Authorization": f"Bearer {api_key}"}
         client = get_http_client()
         try:
             async for attempt in AsyncRetrying(
@@ -78,6 +282,18 @@ class OpenAIProvider(TranscriptionProvider):
         room_id: int | None = None,
     ) -> None:
         if model_variant in ("whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"):
+            terms = await load_prompt_terms(config, room_id)
+            prompt = glossary_prompt(terms)
+            if prompt:
+                logger.info(
+                    "[%s] OpenAI %s prompted with the glossary (%d bytes)",
+                    booth_id,
+                    model_variant,
+                    len(prompt.encode()),
+                )
+            # Each chunk is its own request, so the prompt and its terms ride on the config to process_chunk.
+            # They are always the fitted ones: a caller's own prompt (the live demo's) could be over the limit.
+            config = dataclasses.replace(config, prompt=prompt, keyterms=tuple(terms))
             await super().run_stream(
                 process, language_code, model_variant, config, broadcast_callback, booth_id, room_id
             )
@@ -101,7 +317,6 @@ class OpenAIProvider(TranscriptionProvider):
             try:
                 import base64
 
-                import numpy as np
                 import websockets
 
                 async with websockets.connect(url, additional_headers=headers) as ws:
