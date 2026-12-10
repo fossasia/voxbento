@@ -22,12 +22,13 @@ from starlette.datastructures import FormData
 from portal.config import settings
 from portal.database import create_booth, delete_booth, list_booths_for_room
 from portal.models import DBBooth, Event, Room, RoomTranslationLanguage
+from portal.program_relay import RELAY_MODE, RTMPS_MODE, WHIP_MODE
 from portal.roles import INTERPRETER
 from portal.transcription.constants import ALLOWED_MODELS, ProviderEnum
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import supported_languages, unsupported_languages
 from portal.tts.constants import DEEPGRAM_VOICE_MAPPING, ELEVENLABS_SUPPORTED_LANGS, SUPERTONIC_SUPPORTED_LANGS
-from portal.utils import _make_jitsi_url
+from portal.utils import _make_jitsi_url, default_meeting_name
 
 AI_VOICE = "ai_voice"
 AI_TEXT = "ai_text"
@@ -138,6 +139,15 @@ class EngineCatalog:
         return {engine.provider: sorted(voice_languages_for(engine.provider)) for engine in self.voice}
 
     @property
+    def locked_voice_support(self) -> dict[str, list[str]]:
+        """Languages spoken by keyed voice services that aren't unlocked on this event yet."""
+        return {
+            _BRANDS[provider]: sorted(voice_languages_for(provider))
+            for provider in ("elevenlabs", "deepgram")
+            if self.find("voice", provider) is None and _BRANDS[provider] in self.locked
+        }
+
+    @property
     def translation_support(self) -> dict[str, list[str]]:
         """The languages of each translation service that has a fixed list, for the setup form.
 
@@ -211,6 +221,7 @@ SPEECH_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
         ("gpt-4o-mini-transcribe", "GPT-4o mini transcribe"),
         ("gpt-4o-transcribe", "GPT-4o transcribe, more accurate"),
         ("gpt-realtime-whisper", "Realtime Whisper, lowest delay"),
+        ("gpt-live-transcribe", "GPT live transcribe, streaming"),
     ),
     "atlascloud": (("bytedance/seed-asr-2.0", "Seed ASR 2.0"),),
     "nvidia": (("parakeet-rnnt", "Parakeet RNNT"), ("parakeet-ctc", "Parakeet CTC")),
@@ -223,6 +234,7 @@ SPEECH_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
         ("large-v3", "Large v3, the most accurate and the slowest"),
     ),
 }
+
 
 def booth_speech_models() -> dict[str, tuple[tuple[str, str], ...]]:
     """The caption models a booth can save: the room's list limited to what a booth accepts."""
@@ -547,9 +559,8 @@ class ApplyResult:
     kept_live_booths: tuple[str, ...]
 
 
-def default_jitsi_url(event_slug: str, display_name: str) -> str:
-    clean_name = re.sub("[^a-zA-Z0-9]+", "", display_name)
-    return _make_jitsi_url(settings.effective_jitsi_base_url, f"Voxbento-{event_slug}-{clean_name}")
+def default_jitsi_url(event_slug: str, room_id: int, display_name: str) -> str:
+    return _make_jitsi_url(settings.effective_jitsi_base_url, default_meeting_name(event_slug, room_id, display_name))
 
 
 async def apply_plan(
@@ -693,13 +704,37 @@ def summarize(room: Room, snapshot: RoomSnapshot) -> RoomSummary:
 
 # ── Room audio ───────────────────────────────────────────────────────────
 
+AUDIO_YOUTUBE = "youtube"
 AUDIO_MEETING = "meeting"
 AUDIO_ENCODER = "encoder"
 AUDIO_DESK = "desk"
 
+# How video reaches YouTube, in the "From a YouTube stream" guide (#1087, plan 007).
+YOUTUBE_ROUTE_MULTI = "multi"  # the streaming tool also sends VoxBento an RTMPS copy; YouTube is independent
+YOUTUBE_ROUTE_FORWARD = "forward"  # the encoder sends to VoxBento, which forwards to YouTube
+YOUTUBE_ROUTE_TAB = "tab"  # a browser tab plays the stream and the sender shares its sound
+
 
 def room_audio_choice(room: Room) -> str:
-    """Which way VoxBento hears the room today, so the Room audio tab opens on it ('' if none yet)."""
+    """Which way VoxBento hears the room today, so the Room audio tab opens on it ('' if none yet).
+
+    Only saved room state counts. A room forwarding to YouTube, or hearing a YouTube-linked room through
+    one of the guide's routes (an RTMPS copy or the browser sender), opens on the YouTube guide, which holds
+    those same controls. A WHIP encoder has no route there, so it stays on the streaming-software card.
+    """
+    if room.floor_source == "program_ingest":
+        route = youtube_route(room)
+        if route == YOUTUBE_ROUTE_FORWARD or (route and room.youtube_broadcast_id):
+            return AUDIO_YOUTUBE
+    return floor_feed_choice(room) or (AUDIO_YOUTUBE if room.youtube_broadcast_id else "")
+
+
+def floor_feed_choice(room: Room) -> str:
+    """What feeds the room floor today: the desk, an encoder or the meeting ('' if none yet).
+
+    Unlike ``room_audio_choice`` this never answers the YouTube guide, so the booth's floor label names
+    the real feed, an encoder, for a room forwarding to YouTube.
+    """
     if room.floor_source == "program_ingest":
         if room.program_session_secret_hash:
             return AUDIO_DESK
@@ -707,4 +742,19 @@ def room_audio_choice(room: Room) -> str:
             return AUDIO_ENCODER
     if room.meeting_agent_enabled:
         return AUDIO_MEETING
+    return ""
+
+
+def youtube_route(room: Room) -> str:
+    """The YouTube guide's route that matches the room's saved source ('' until one is set up)."""
+    if room.floor_source != "program_ingest":
+        return ""
+    if room.program_ingest_mode == RELAY_MODE:
+        return YOUTUBE_ROUTE_FORWARD
+    if room.program_key_hash and room.program_ingest_mode == RTMPS_MODE:
+        return YOUTUBE_ROUTE_MULTI
+    # Starting the sender switches the room to WHIP and keeps an earlier WHIP token, so a session counts
+    # whether or not one is there.
+    if room.program_session_secret_hash and room.program_ingest_mode == WHIP_MODE:
+        return YOUTUBE_ROUTE_TAB
     return ""

@@ -1,4 +1,4 @@
-"""A booth's language code can't change while the booth is in use (#1312)."""
+"""A booth's language code can't change while it is in use (#1312); its transcript keeps its language (#1366)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,14 @@ from unittest.mock import Mock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from fastapi_app import app
 from portal.auth import create_user_token
 from portal.booth_identity import make_booth_id, make_mediamtx_path, parse_booth_id
 from portal.database import configure, create_booth, create_event, create_room, dispose, get_session, init_db
 from portal.globals import booths
-from portal.models import DBBooth, Event, User
+from portal.models import DBBooth, Event, TranscriptSegment, TranscriptTranslation, User
 from portal.roles import INTERPRETER
 from portal.routers import admin
 from portal.transcription.worker import active_workers
@@ -184,3 +185,78 @@ async def test_code_change_on_a_deleted_event_is_not_found(booth):
     resp = await _edit(booth, {"language_code": "de"})
     assert resp.status_code == 404
     assert (await _saved(booth))[0] == "es"
+
+
+async def _record(booth, language_code: str, text: str) -> int:
+    async with get_session() as s:
+        segment = TranscriptSegment(
+            room_id=booth["room"], booth_id=booth["booth"], language_code=language_code, text=text
+        )
+        s.add(segment)
+        await s.flush()
+        s.add(TranscriptTranslation(segment_id=segment.id, language_code="en", text=f"en: {text}"))
+        return segment.id
+
+
+async def _segments(booth) -> list[tuple[int | None, str, str, int]]:
+    """Every segment in the room as (booth_id, language, text, translation count)."""
+    async with get_session() as s:
+        rows = []
+        for segment in await s.scalars(select(TranscriptSegment).order_by(TranscriptSegment.id)):
+            translations = (
+                await s.scalars(select(TranscriptTranslation).where(TranscriptTranslation.segment_id == segment.id))
+            ).all()
+            rows.append((segment.booth_id, segment.language_code, segment.text, len(translations)))
+        return rows
+
+
+async def _transcript(booth, language_code: str) -> list[str]:
+    url = f"/api/admin/events/{booth['event']}/rooms/{booth['room']}/transcripts/{language_code}"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        resp = await c.get(url, cookies=booth["cookies"])
+    assert resp.status_code == 200
+    return [row["text"] for row in resp.json()]
+
+
+async def test_changing_the_code_keeps_the_transcript_under_its_old_language(booth):
+    await _record(booth, "es", "Día 1: buenos días.")
+    resp = await _edit(booth, {"language_code": "de", "language_name": "German"})
+    assert resp.status_code == 303
+    assert await _saved(booth) == ("de", "German")
+    # Unlinked from the relabelled booth in the same save, still filed under Spanish.
+    assert await _segments(booth) == [(None, "es", "Día 1: buenos días.", 1)]
+    assert await _transcript(booth, "es") == ["Día 1: buenos días."]
+
+    await _record(booth, "de", "Tag 2: guten Morgen.")
+    assert await _transcript(booth, "de") == ["Tag 2: guten Morgen."]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        deleted = await c.post(
+            booth["url"].removesuffix("/edit") + "/delete",
+            headers=ORIGIN,
+            cookies=booth["cookies"],
+            follow_redirects=False,
+        )
+    assert deleted.status_code == 303
+    async with get_session() as s:
+        assert await s.get(DBBooth, booth["booth"]) is None
+    # Deleting the German booth never removes the Spanish transcript it no longer shows.
+    assert [row[1:] for row in await _segments(booth)] == [
+        ("es", "Día 1: buenos días.", 1),
+        ("de", "Tag 2: guten Morgen.", 1),
+    ]
+
+
+async def test_keeping_the_code_keeps_the_transcript_linked(booth):
+    await _record(booth, "es", "Hola.")
+    resp = await _edit(booth, {"language_code": "ES", "language_name": "Español"})
+    assert resp.status_code == 303
+    assert await _segments(booth) == [(booth["booth"], "es", "Hola.", 1)]
+
+
+async def test_a_refused_code_change_keeps_the_transcript_linked(booth):
+    await _record(booth, "es", "Hola.")
+    await _join(booth)
+    resp = await _edit(booth, {"language_code": "de"})
+    assert resp.status_code == 409
+    assert await _segments(booth) == [(booth["booth"], "es", "Hola.", 1)]
