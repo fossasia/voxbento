@@ -343,10 +343,10 @@ def fresh_hotwords_cache():
     local._hotwords.cache_clear()
 
 
-def run_inference(monkeypatch, *args, model=None):
+def run_inference(monkeypatch, terms=(), model=None):
     model = model or FakeModel()
     monkeypatch.setattr("portal.transcription.providers.local.get_model", lambda _size: model)
-    LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, *args)
+    LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, terms=terms)
     return model.calls[0]
 
 
@@ -406,7 +406,7 @@ def test_the_glossary_gets_one_pass_without_temperature_fallback(monkeypatch):
     model = FakeModel(results=[[segment("Welcome to MediaMTX")]])
     monkeypatch.setattr("portal.transcription.providers.local.get_model", lambda _size: model)
 
-    text = LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, ("MediaMTX",))
+    text = LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, terms=("MediaMTX",))
 
     assert text == "Welcome to MediaMTX"
     assert len(model.calls) == 1
@@ -428,7 +428,9 @@ def test_a_chunk_whisper_rejects_with_the_glossary_is_transcribed_without_it(mon
     monkeypatch.setattr("portal.transcription.providers.local.get_model", lambda _size: model)
 
     with caplog.at_level("INFO", logger="portal.transcription.providers.local"):
-        text = LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, ("流媒体服务器1",))
+        text = LocalProvider()._run_inference(
+            np.zeros(16000, dtype=np.float32), "en", "base", None, terms=("流媒体服务器1",)
+        )
 
     assert text == "Welcome to the streaming server"
     with_terms, without_terms = model.calls
@@ -441,7 +443,7 @@ def test_silence_with_the_glossary_is_not_transcribed_again(monkeypatch):
     model = FakeModel(results=[[segment("", avg_logprob=-1.5, no_speech_prob=0.9)]])
     monkeypatch.setattr("portal.transcription.providers.local.get_model", lambda _size: model)
 
-    LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, ("MediaMTX",))
+    LocalProvider()._run_inference(np.zeros(16000, dtype=np.float32), "en", "base", None, terms=("MediaMTX",))
 
     assert len(model.calls) == 1
 
@@ -450,7 +452,7 @@ def test_silence_with_the_glossary_is_not_transcribed_again(monkeypatch):
 async def test_process_chunk_hands_the_config_terms_to_whisper(monkeypatch):
     seen = {}
 
-    def fake_inference(self, audio, language, model, booth_state, terms=(), prompt=None, overlap_seconds=1.0):
+    def fake_inference(self, audio, language, model, booth_state, prompt=None, overlap_seconds=1.0, terms=()):
         seen["terms"] = terms
         return ""
 

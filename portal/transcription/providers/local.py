@@ -193,9 +193,9 @@ class LocalProvider(TranscriptionProvider):
             language_code,
             model_variant,
             booth_state,
-            config.terms,
             prompt,
             overlap_seconds,
+            terms=config.terms,
         )
 
     def _run_inference(
@@ -204,9 +204,9 @@ class LocalProvider(TranscriptionProvider):
         language_code: str,
         model_size: str,
         booth_state: BoothTranscriptionState | None,
-        terms: tuple[str, ...] = (),
         prompt: str | None = None,
         overlap_seconds: float = 1.0,
+        terms: tuple[str, ...] = (),
     ) -> str:
         model = get_model(model_size)
         options = {
