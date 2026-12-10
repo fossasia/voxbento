@@ -435,6 +435,9 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .mc-people { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .mc-person { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.9rem; }
 .mc-person.is-active .mc-person-name { font-weight: 700; color: var(--color-primary); }
+.mc-person-side { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.mc-make-live { padding: 2px 10px; font-size: 0.75rem; }
+.mc-booth-closed { grid-column: 1 / -1; margin: 0; font-size: 0.8125rem; color: var(--vb-color-danger-text); }
 .mc-person-tag { margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: #dbeafe; color: #1e40af; font-size: 0.6875rem; font-weight: 700; text-transform: uppercase; }
 .mc-listen-head { display: flex; align-items: center; justify-content: space-between; }
 .mc-volume { width: 100%; }
@@ -1755,6 +1758,10 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .room-header h1 { margin: 0 0 4px; }
 .room-header .meta-text { margin: 0; }
 .room-header-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* .page-header stacks the title and actions below 768px; keep them on the left there, not at the flex-end. */
+@media (max-width: 768px) {
+  .room-header { align-items: flex-start; }
+}
 .room-tabs { display: flex; gap: 4px; margin: 8px 0 24px; border-bottom: 1px solid var(--color-border-strong, var(--color-border)); overflow-x: auto; overflow-y: hidden; }
 .room-tabs[hidden] { display: none; }
 .room-tab { padding: 12px 16px; margin-bottom: -1px; border: 0; border-bottom: 3px solid transparent; background: none; color: var(--color-text-secondary); font: inherit; font-size: .95rem; font-weight: 500; white-space: nowrap; cursor: pointer; }
@@ -1911,7 +1918,7 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .room-lang .room-booth-links { justify-content: flex-end; font-size: 0.875rem; }
 .room-caption-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.92rem; }
 .room-caption-label { color: var(--color-text-secondary); }
-.audio-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.audio-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .audio-choice { position: relative; display: block; cursor: pointer; }
 .audio-choice input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
 .audio-choice span { display: flex; flex-direction: column; gap: 4px; height: 100%; padding: 14px 16px; border: 1.5px solid var(--color-border-strong); border-radius: var(--radius-md); background: var(--color-surface); }
@@ -1925,6 +1932,8 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .room-save-bar { display: flex; justify-content: flex-end; margin-top: 4px; }
 .room-ai-form > .room-save-bar { margin: 0 0 24px; }
 .room-model { margin: 0; max-width: 420px; }
+/* The AI panel is full width, so its model fields follow the service fields above them (#1444). */
+#room-panel-ai .room-model { max-width: none; }
 .room-upload { padding: 16px 18px; border: 1px dashed var(--color-border-strong); border-radius: var(--radius-md); margin-bottom: 16px; }
 
 @media (max-width: 720px) {

@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 
 import { initLangPicker, matchLanguages } from '../portal/static/js/lang-picker.js';
-import { syncModelOptions } from '../portal/static/js/model-filter.js';
+import { bindModelFilter, syncModelOptions } from '../portal/static/js/model-filter.js';
 
 // A just-enough DOM for the picker: elements, children, events and class toggles.
 class FakeElement {
@@ -75,11 +75,16 @@ assert.deepEqual(matchLanguages(LANGUAGES, new Set(), 'zzz'), [], 'no match');
   assert.equal(els.tagsEl.children[0].children[1].attributes['aria-label'], 'Remove English');
 }
 
-// A saved code the list does not know is still submitted, just without a tag.
+// A saved code the list does not know is still submitted, and its tag shows the code and removes it.
 {
-  const els = createPicker(['en', 'xx']);
+  const els = createPicker(['en', 'pt-BR']);
+  assert.deepEqual(tagLabels(els), ['English (en)', 'pt-BR']);
+  assert.deepEqual(hiddenCodes(els), ['en', 'pt-BR']);
+  const removeUnknown = els.tagsEl.children[1].children[1];
+  assert.equal(removeUnknown.attributes['aria-label'], 'Remove pt-BR');
+  removeUnknown.handlers.click();
   assert.deepEqual(tagLabels(els), ['English (en)']);
-  assert.deepEqual(hiddenCodes(els), ['en', 'xx']);
+  assert.deepEqual(hiddenCodes(els), ['en'], 'a removed unknown code is no longer submitted');
 }
 
 // Typing suggests languages; choosing one adds it and closes the list.
@@ -185,6 +190,20 @@ assert.deepEqual(matchLanguages(LANGUAGES, new Set(), 'zzz'), [], 'no match');
 
   syncModelOptions(options, 'unknown', 'provider');
   assert.ok(options.every((o) => o.hidden && o.disabled), 'a provider without models hides all');
+}
+
+// bindModelFilter reports the visible models after the first sync and after each change.
+{
+  const option = (provider) => ({ dataset: { provider }, selected: false, hidden: false, disabled: false });
+  const handlers = {};
+  const providerSelect = { value: 'local', addEventListener(type, handler) { handlers[type] = handler; } };
+  const reported = [];
+  bindModelFilter(providerSelect, { options: [option('local'), option('openai'), option('openai')] }, 'provider',
+    (visible) => reported.push(visible.length));
+  assert.deepEqual(Object.keys(handlers), ['change'], 'the filter listens for change, which keyboard selection also fires');
+  providerSelect.value = 'openai';
+  handlers.change();
+  assert.deepEqual(reported, [1, 2]);
 }
 
 console.log('lang-picker and model-filter tests passed');

@@ -2723,6 +2723,22 @@ class TestBoothCRUD:
         assert '<option value="anthropic" selected>Anthropic — add its API key to keep using it</option>' in html
 
     @pytest.mark.anyio
+    async def test_booth_detail_marks_a_shut_down_openai_realtime_model_as_retired(self, admin_cookie, seed_event):
+        from portal.models import DBBooth
+
+        event, room, booth = seed_event
+        await _update_row(
+            DBBooth, booth.id, transcription_provider="openai", transcription_model="gpt-4o-realtime-preview"
+        )
+        async with _client() as c:
+            html = (
+                await c.get(f"/admin/events/{event.id}/rooms/{room.id}/booths/{booth.id}/", cookies=admin_cookie)
+            ).text
+        assert 'data-provider="openai" selected>gpt-4o-realtime-preview (retired)' in html
+        assert 'value="gpt-live-transcribe" data-provider="openai"' in html
+        assert 'value="gpt-4o-mini-realtime-preview"' not in html
+
+    @pytest.mark.anyio
     async def test_retired_translation_models_are_not_offered_and_cannot_be_saved(self, admin_cookie, seed_event):
         from portal.models import DBBooth
         from portal.translations.constants import RETIRED_TRANSLATION_MODELS, TRANSLATION_MODELS
@@ -3400,6 +3416,8 @@ class TestBoothCRUD:
         async with _client() as c:
             page = await c.get(f"/interpreter/{event.slug}/{room.id}/en", cookies=session_cookie)
         assert resolve_relay_attr(page.text) != "", "relay was never configured, so nothing is proven"
+        # Interpreters listening to the relay booth are not listeners (#1166).
+        assert resolve_relay_attr(page.text).endswith("/whep?monitor=1")
 
         async with _client() as c:
             resp = await c.post(

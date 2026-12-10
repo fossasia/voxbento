@@ -29,7 +29,7 @@ from portal.database import (
     list_rooms_for_event,
 )
 from portal.globals import _JS_CACHE_BUST, asset_version_context
-from portal.join_code_limit import JoinCodeThrottled, verify_join_code
+from portal.join_code_limit import JoinCodeThrottled, join_codes_match, verify_join_code
 from portal.overlay_channels import overlay_channels
 from portal.utils import _ensure_mediamtx_path
 
@@ -175,8 +175,8 @@ async def listen_event_page(request: Request, event_slug: str, code: str | None 
             "share_url": f"{settings.public_base_url}/listener/{ev.slug}",
         },
     )
-    if code and code == ev.listener_join_code:
-        _set_listener_code_cookie(request, response, event_slug, code)
+    if code and join_codes_match(code, ev.listener_join_code):
+        _set_listener_code_cookie(request, response, event_slug, ev.listener_join_code)
     return response
 
 
@@ -230,10 +230,13 @@ async def subtitle_overlay(
 
     token = create_listener_token(event_slug=ev.slug)
     if request.url.path.endswith("/session"):
-        return JSONResponse(
+        response = JSONResponse(
             {"token": token, "booth_id": booth_id},
             headers={"Cache-Control": "no-store, private", "Referrer-Policy": "no-referrer"},
         )
+        if code and join_codes_match(code, ev.listener_join_code):
+            _set_listener_code_cookie(request, response, event_slug, ev.listener_join_code)
+        return response
     response = templates.TemplateResponse(
         request=request,
         name="overlay.html",
@@ -245,8 +248,8 @@ async def subtitle_overlay(
             "Content-Security-Policy": "frame-ancestors 'self'",
         },
     )
-    if code and code == ev.listener_join_code:
-        _set_listener_code_cookie(request, response, event_slug, code)
+    if code and join_codes_match(code, ev.listener_join_code):
+        _set_listener_code_cookie(request, response, event_slug, ev.listener_join_code)
     return response
 
 
