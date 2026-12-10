@@ -467,8 +467,8 @@ async def create_event_booth(
                 session.add(room)
                 await session.flush()
                 room.jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
-            elif room.display_name != display_name:
-                room.display_name = display_name
+            elif body.room_name and room.display_name != body.room_name:
+                room.display_name = body.room_name
                 await session.flush()
 
         await _verify_event_access(
