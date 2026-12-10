@@ -84,7 +84,8 @@ Jitsi Meet Floor Conference
 | `portal/transcription/stable_prefix.py` | Bounded agreement/holdback ledger for revisable STT hypotheses; maps committed boundaries through source edits without replay |
 | `portal/transcription/realtime_turns.py` | Orders OpenAI transcript items by committed-audio predecessor IDs before releasing partials/finals |
 | `portal/transcription/providers/base.py` | `TranscriptionProvider` ABC, `ProviderConfig`, `BoothTranscriptionState`, `pcm_to_wav`, `get_api_key` |
-| `portal/transcription/providers/local.py` | `LocalProvider` — faster-whisper CPU; model cache + LRU eviction |
+| `portal/transcription/vocabulary.py` | Glossary source terms for recognition (`select_terms`, `load_vocabulary_terms`); read once per worker start into `ProviderConfig.terms` (#1164) |
+| `portal/transcription/providers/local.py` | `LocalProvider` — faster-whisper CPU; model cache + LRU eviction; passes `config.terms` as `hotwords` |
 | `portal/transcription/providers/openai.py` | `OpenAIProvider` — whisper-1 (REST) + gpt-4o-realtime (WebSocket) |
 | `portal/transcription/providers/atlascloud.py` | `AtlasCloudProvider` — Seed ASR 2.0 async Audio API |
 | `portal/transcription/providers/deepgram.py` | `DeepgramProvider` — nova-3/nova-2 WebSocket streaming; glossary source terms (`speech_keyterms` in `portal/translations/vocabulary.py`, read once per stream, honours `floor_ai_vocabulary_enabled`) sent as nova-3 `keyterm`s or nova-2 `keywords=term:2`; settled chunks collected until `speech_final`/`UtteranceEnd` |
@@ -92,6 +93,7 @@ Jitsi Meet Floor Conference
 | `portal/transcription/providers/elevenlabs.py` | `ElevenLabsProvider` — scribe_v2_realtime WebSocket; glossary source terms (`load_glossary_terms` with ElevenLabs' 100-term / 1,000-character limits, read once per stream, honours `floor_ai_vocabulary_enabled`) sent as repeated `keyterms`; reconnects without them if refused |
 | `portal/translations/worker.py` | `TranslationWorker`: per-language translation dispatch (or one multi-target batch for capable registered models), timeouts and delivery; `ENGINES` maps each provider to its `TranslationEngine`; `scheduler_for` gives each local model, the self-hosted server and each event on a hosted provider one shared `TranslationScheduler` |
 | `portal/translations/scheduler.py` | `TranslationScheduler`: at most `max_concurrency` engine calls in flight; rooms take turns, then languages, and a room below its fair share of slots goes first; per-language limits (2 running, 15 admitted in all, waiting or running). Batched worker segments use one shared source-stream channel (same 2-running/15-admitted bounds) rather than one queue entry per language.; listeners are rechecked on engine admission and stale jobs obey the configured lag budget. The live demo's local translations use it too |
+| `portal/translations/metrics.py` | `translation_metrics` (#1194): in-memory outcomes of the last 5 minutes (`translated`, `failed`, `stale`) per provider, model and room, with start lag and inference time. The worker records each segment once, and each language of a batched segment once; `by_model()` feeds the Admin **Translation health** section and `room()` the Mission Control status (`idle` / `healthy` / `lagging` / `failing`). Keeps at most 100,000 outcomes and reports `complete=False` while that cap cuts into the window. Resets when the portal restarts |
 | `portal/translations/engine.py` | `TranslationEngine` interface (`translate_batch`, `translate_text`, append-only `translate_stream`), `Language`, `TranslationContext` (persona/style/glossary and rolling source fields), `EngineKind`; batch-only engines emit one completed streaming result |
 | `portal/translations/stream_http.py` | Hosted translation SSE framing and text-only deltas for OpenAI-compatible, Anthropic and Gemini APIs; completion markers required, no retry after output |
 | `portal/translations/rolling_context.py` | Immutable bounded previous-source/lookahead snapshot passed via task context to LLM prompts |
@@ -220,6 +222,17 @@ deleted rooms are not offered.
 - `_active_booths_per_model` — ref count per model size.
 - Eviction loop: runs every 15 minutes; evicts model if `refs == 0` and `last_used > 1 hour ago`.
 - `WhisperModel(model_size, device="cpu", compute_type="int8")` — uses int8 quantisation.
+
+---
+
+## Glossary biasing (#1164)
+
+- For the `local` provider only, `TranscriptionWorkerSession._run_loop` calls `load_vocabulary_terms(event_slug, room_id, language_code)` **once**, before the ffmpeg retry loop, and stores the result in `config.terms` (a copy via `dataclasses.replace`; the caller's `ProviderConfig` is untouched, and the config is left alone when there are no terms).
+- Scope: event-wide + room + the booth's own entries (the floor has no booth row, so it gets event + room). Independent of target language and of what is said; ordering matches the translation resolver (priority >= 90 first, then booth > room > event, then priority). Terms are de-duplicated case-insensitively, cleaned to one plain line and capped at `MAX_TERMS_CHARS` (400) when joined; a term too long for what is left is skipped, not the end of the list.
+- Skipped when `room.floor_ai_vocabulary_enabled` is off. A database error or a lookup slower than `VOCABULARY_LOOKUP_TIMEOUT` (2 s) gives no terms; the worker never fails because of the glossary.
+- `LocalProvider._run_inference` adds `hotwords` to `WhisperModel.transcribe` only when there are terms. `_hotwords(model_size, terms)` joins them and drops whole terms from the end until the string fits the `max_length // 2 - 1` (223) tokens faster-whisper keeps (`WhisperModel.get_prompt`), counted with `model.hf_tokenizer`; it logs a warning when it drops any, and is cached per model and term list. The call with `hotwords` runs once at `temperature=0.0` (no fallback ladder); if any segment fails faster-whisper's own fallback checks (`_needs_fallback`: compression ratio above 2.4, or average log-prob below -1.0 unless it is silence), the chunk is transcribed again with the plain call, without terms. This stops a long non-Latin glossary that makes Whisper loop on the hotwords from stalling a chunk for 20 s or more.
+- Only `local` reads `config.terms`. Deepgram and ElevenLabs have their own lookups and read `config.keyterms` (see their rows above). OpenAI does not use the glossary yet (#1168).
+- Changes to the glossary apply the next time a worker starts; there is no mid-session refresh.
 
 ---
 
