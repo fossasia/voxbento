@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from html.parser import HTMLParser
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -27,6 +28,7 @@ from portal.database import (
     set_event_membership,
     set_room_membership,
 )
+from portal.meeting_source import validate_meeting_url
 from portal.models import Event, InviteToken, Room, RoomTranslationLanguage, User
 from portal.roles import EVENT_OWNER, ROOM_COORDINATOR
 from portal.room_setup import (
@@ -300,8 +302,8 @@ def test_captions_only_room_is_allowed():
 
 
 def test_unsupported_local_translation_is_explained():
-    _, errors = _parse(languages=["az"], delivery_az=AI_TEXT)
-    assert any("The built-in translator doesn't support Azerbaijani" in error for error in errors)
+    _, errors = _parse(languages=["br"], delivery_br=AI_TEXT)
+    assert any("The built-in translator doesn't support Breton" in error for error in errors)
 
 
 def test_local_translation_support_is_checked_by_language_code():
@@ -309,8 +311,8 @@ def test_local_translation_support_is_checked_by_language_code():
     _, errors = _parse(spoken_language="el", languages=["fr", "zh"], delivery_fr=AI_TEXT, delivery_zh=AI_TEXT)
     assert not errors
 
-    _, errors = _parse(spoken_language="az", languages=["fr", "no"], delivery_fr=AI_TEXT, delivery_no=AI_TEXT)
-    assert any("The built-in translator doesn't support Azerbaijani, Norwegian" in error for error in errors), errors
+    _, errors = _parse(spoken_language="br", languages=["fr", "no"], delivery_fr=AI_TEXT, delivery_no=AI_TEXT)
+    assert any("The built-in translator doesn't support Breton, Norwegian" in error for error in errors), errors
 
 
 def test_unsupported_ai_voice_is_explained_per_language():
@@ -358,6 +360,8 @@ def test_elevenlabs_voice_needs_its_key():
     catalog = engine_catalog(_event(encrypted_deepgram_api_key=encrypt_val("k")))
     assert catalog.find("voice", "elevenlabs") is None
     assert "ElevenLabs" in catalog.locked
+    assert "th" in catalog.locked_voice_support["ElevenLabs"]
+    assert "Deepgram" not in catalog.locked_voice_support
 
 
 @pytest.mark.anyio
@@ -428,6 +432,68 @@ async def test_workspace_setup_is_owner_only(event_room):
             assert response.headers["location"].startswith("/workspace/")
 
 
+# ── The meeting a new room gets ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("one", "other"), [("主会场", "会议室"), ("Main Hall", "Main-Hall"), ("Hall A", "Hall-A")])
+def test_rooms_of_one_event_get_meetings_of_their_own(one, other):
+    """#1485: only the ASCII letters and digits of a room's name are kept, so these pairs were one meeting."""
+    assert room_setup.default_jitsi_url("qa", 1, one) != room_setup.default_jitsi_url("qa", 2, other)
+
+
+def test_the_default_meeting_is_named_after_the_event_what_is_left_of_the_rooms_name_and_its_id():
+    base = settings.effective_jitsi_base_url.rstrip("/")
+    assert room_setup.default_jitsi_url("qa", 7, "Main Hall") == f"{base}/Voxbento-qa-MainHall--7"
+    assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa---8"
+
+
+def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_the_event_keeps():
+    """Before #1485 a room named "7" was given Voxbento-<event>-7, and it keeps that link."""
+    older_rooms_link = f"{settings.effective_jitsi_base_url.rstrip('/')}/Voxbento-qa-7"
+    assert room_setup.default_jitsi_url("qa", 7, "主会场") != older_rooms_link
+
+
+def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_another_event_keeps():
+    """An event slug may hold hyphens: the room "130" of "summit-hall" keeps Voxbento-summit-hall-130."""
+    older_rooms_link = f"{settings.effective_jitsi_base_url.rstrip('/')}/Voxbento-summit-hall-130"
+    assert room_setup.default_jitsi_url("summit", 130, "hall") != older_rooms_link
+
+
+def test_the_default_meeting_of_a_long_room_name_is_a_link_the_meeting_source_takes():
+    """A room name may be 200 characters and an event slug 64; a meeting link's last part may be 200."""
+    url = room_setup.default_jitsi_url("e" * 64, 123456, "Hall" * 50)
+    name = url.rsplit("/", 1)[1]
+    assert len(name) == 200 and name.endswith("--123456")
+    assert validate_meeting_url(url) == url
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "fields"),
+    [
+        ("rooms/new", {"spoken_language": "en", "languages": ["es"], "delivery_es": INTERPRETER}),
+        ("rooms/", {}),
+        ("setup/rooms", {}),
+    ],
+)
+async def test_two_rooms_added_with_non_latin_names_do_not_share_a_meeting(admin_cookie, event_room, path, fields):
+    event, _ = event_room
+    async with _client() as c:
+        for name in ("主会场", "会议室"):
+            resp = await c.post(
+                f"/admin/events/{event.id}/{path}",
+                data={"display_name": name, **fields},
+                headers=ORIGIN,
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+            assert resp.status_code == 303, resp.text
+    async with get_session() as session:
+        rooms = list(await session.scalars(select(Room).where(Room.display_name.in_(["主会场", "会议室"]))))
+    assert len(rooms) == 2
+    assert all(room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-{event.slug}---{room.id}") for room in rooms)
+
+
 # ── Pages and saving ───────────────────────────────────────────────────────
 
 
@@ -495,7 +561,7 @@ async def test_creating_a_mixed_room(admin_cookie, event_room):
     room = await _room(room_id)
     assert room.display_name == "Track B"
     assert room.floor_language_code == "de"
-    assert room.jitsi_url and "Voxbento-setupcon-TrackB" in room.jitsi_url
+    assert room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-setupcon-TrackB--{room_id}")
     assert await _booth_codes(room_id) == ["es"]
     assert await _ai_codes(room_id) == {"fr", "ja"}
     assert await _voice_codes(room_id) == {"fr"}
@@ -1096,6 +1162,8 @@ async def test_room_page_uses_the_setup_words_and_offers_only_usable_services(ad
     for words in ("Room audio", "AI settings", "How will VoxBento hear this room?", "Glossary", "Female voice 2"):
         assert words in html
     assert 'delivery-tag--ai_text">AI captions<' in html
+    # The AI settings panel is not held to the narrow room-panel width (#1444).
+    assert 'class="room-panel room-panel--wide rs" id="room-panel-ai"' in html
     for jargon in ("TTS", "Direct Push", "LLM", "Floor Audio", "Floor source", "AI text"):
         assert jargon not in html, jargon
     # Only services the event can use are offered.
@@ -1213,14 +1281,168 @@ async def test_a_captions_only_room_can_upload_and_see_its_glossary(admin_cookie
 @pytest.mark.parametrize(
     ("fields", "choice"),
     [
+        (
+            {"floor_source": "program_ingest", "program_key_hash": "k", "program_session_secret_hash": "s"},
+            room_setup.AUDIO_DESK,
+        ),
         ({}, ""),
         ({"meeting_agent_enabled": True}, room_setup.AUDIO_MEETING),
         ({"floor_source": "program_ingest", "program_key_hash": "k"}, room_setup.AUDIO_ENCODER),
         ({"floor_source": "program_ingest", "program_session_secret_hash": "s"}, room_setup.AUDIO_DESK),
+        # Forwarding to YouTube opens the YouTube guide, which holds the forwarding controls (#1087).
+        ({"floor_source": "program_ingest", "program_ingest_mode": "rtmps_relay", "program_key_hash": "k"}, "youtube"),
+        ({"floor_source": "program_ingest", "program_ingest_mode": "rtmps_relay"}, "youtube"),
+        # A linked broadcast heard through streaming software or the browser sender.
+        (
+            {
+                "floor_source": "program_ingest",
+                "program_ingest_mode": "rtmps",
+                "program_key_hash": "k",
+                "youtube_broadcast_id": "Broadcast01",
+            },
+            "youtube",
+        ),
+        (
+            {"floor_source": "program_ingest", "program_session_secret_hash": "s", "youtube_broadcast_id": "B"},
+            "youtube",
+        ),
+        # The browser sender keeps an earlier WHIP token: still the tab route.
+        (
+            {
+                "floor_source": "program_ingest",
+                "program_key_hash": "k",
+                "program_session_secret_hash": "s",
+                "youtube_broadcast_id": "B",
+            },
+            "youtube",
+        ),
+        # A WHIP encoder has no route in the guide, so it stays on the streaming-software card.
+        ({"floor_source": "program_ingest", "program_key_hash": "k", "youtube_broadcast_id": "B"}, "encoder"),
+        # A linked broadcast with no source yet.
+        ({"youtube_broadcast_id": "Broadcast01"}, "youtube"),
+        # Without a broadcast, an extra destination is still streaming software.
+        ({"floor_source": "program_ingest", "program_ingest_mode": "rtmps", "program_key_hash": "k"}, "encoder"),
+        # The meeting wins over a broadcast that is merely linked.
+        ({"meeting_agent_enabled": True, "youtube_broadcast_id": "Broadcast01"}, room_setup.AUDIO_MEETING),
+        # A relay mode left behind after switching back to the meeting does not reopen YouTube.
+        ({"program_ingest_mode": "rtmps_relay"}, ""),
     ],
 )
 def test_room_audio_tab_opens_on_the_source_in_use(fields, choice):
-    room = Room(event_id=1, display_name="Hall", floor_source="jitsi_bot", meeting_agent_enabled=False)
+    room = Room(
+        event_id=1,
+        display_name="Hall",
+        floor_source="jitsi_bot",
+        program_ingest_mode="whip",
+        meeting_agent_enabled=False,
+    )
     for key, value in fields.items():
         setattr(room, key, value)
     assert room_setup.room_audio_choice(room) == choice
+
+
+@pytest.mark.parametrize(
+    ("fields", "feed"),
+    [
+        ({}, ""),
+        ({"meeting_agent_enabled": True, "youtube_broadcast_id": "B"}, room_setup.AUDIO_MEETING),
+        # Forwarding to YouTube or a linked broadcast: the booth still hears the encoder or the desk.
+        ({"floor_source": "program_ingest", "program_ingest_mode": "rtmps_relay", "program_key_hash": "k"}, "encoder"),
+        (
+            {
+                "floor_source": "program_ingest",
+                "program_ingest_mode": "rtmps",
+                "program_key_hash": "k",
+                "youtube_broadcast_id": "B",
+            },
+            "encoder",
+        ),
+        ({"floor_source": "program_ingest", "program_session_secret_hash": "s", "youtube_broadcast_id": "B"}, "desk"),
+        ({"youtube_broadcast_id": "B"}, ""),
+    ],
+)
+def test_floor_feed_names_the_source_not_the_youtube_guide(fields, feed):
+    room = Room(
+        event_id=1,
+        display_name="Hall",
+        floor_source="jitsi_bot",
+        program_ingest_mode="whip",
+        meeting_agent_enabled=False,
+    )
+    for key, value in fields.items():
+        setattr(room, key, value)
+    assert room_setup.floor_feed_choice(room) == feed
+
+
+@pytest.mark.parametrize(
+    ("fields", "route"),
+    [
+        ({}, ""),
+        ({"floor_source": "program_ingest", "program_ingest_mode": "rtmps_relay"}, room_setup.YOUTUBE_ROUTE_FORWARD),
+        ({"floor_source": "program_ingest", "program_ingest_mode": "rtmps", "program_key_hash": "k"}, "multi"),
+        ({"floor_source": "program_ingest", "program_session_secret_hash": "s"}, room_setup.YOUTUBE_ROUTE_TAB),
+        (
+            {"floor_source": "program_ingest", "program_key_hash": "k", "program_session_secret_hash": "s"},
+            room_setup.YOUTUBE_ROUTE_TAB,
+        ),
+        ({"floor_source": "program_ingest", "program_ingest_mode": "whip", "program_key_hash": "k"}, ""),
+        ({"floor_source": "jitsi_bot", "program_ingest_mode": "rtmps_relay"}, ""),
+    ],
+)
+def test_youtube_guide_opens_on_the_route_in_use(fields, route):
+    room = Room(event_id=1, display_name="Hall", floor_source="jitsi_bot", program_ingest_mode="whip")
+    for key, value in fields.items():
+        setattr(room, key, value)
+    assert room_setup.youtube_route(room) == route
+
+
+@pytest.mark.anyio
+async def test_room_page_offers_the_youtube_guide_over_the_existing_controls(admin_cookie, event_room):
+    event, _ = event_room
+    room_id = await _create_ai_room(admin_cookie, event)
+    async with _client() as c:
+        page = await c.get(f"/admin/events/{event.id}/rooms/{room_id}/", cookies=admin_cookie)
+    html = page.text
+    assert 'value="youtube"' in html
+    assert 'data-audio-panel="youtube"' in html
+    assert "From a YouTube stream" in html
+    assert "/static/js/youtube-source.js" in html
+    page_tree = _PageTree()
+    page_tree.feed(html)
+    # The guide reuses the streaming-software card and the YouTube block: each exists exactly once.
+    for element_id in ("program-ingest", "youtube-source", "program-mode-relay"):
+        assert page_tree.ids.count(element_id) == 1, element_id
+    # The forwarding route states the outage trade-off, and the tab route links the sender on the tab source.
+    assert "a VoxBento outage also interrupts your YouTube stream" in html
+    assert f"/rooms/{room_id}/sender/?source=tab" in html
+    # No inline script anywhere in the guide: only module files.
+    assert page_tree.guide_scripts == []
+
+
+class _PageTree(HTMLParser):
+    """Element ids on the page, and any inline script inside the YouTube guide."""
+
+    def __init__(self):
+        super().__init__()
+        self.ids: list[str] = []
+        self.guide_scripts: list[dict] = []
+        self._guide_depth = 0  # open elements inside #youtube-source, 0 outside it
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if "id" in values:
+            self.ids.append(values["id"])
+        if self._guide_depth:
+            if tag == "script" and not values.get("src"):
+                self.guide_scripts.append(values)
+            if tag not in _VOID_TAGS:
+                self._guide_depth += 1
+        elif values.get("id") == "youtube-source":
+            self._guide_depth = 1
+
+    def handle_endtag(self, tag):
+        if self._guide_depth and tag not in _VOID_TAGS:
+            self._guide_depth -= 1
+
+
+_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}

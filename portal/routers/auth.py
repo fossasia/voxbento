@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import re
 import secrets
 import urllib.parse
 from datetime import timedelta
@@ -22,11 +21,15 @@ from unilimit.integrations.fastapi import RateLimit
 
 from portal.auth import (
     ADMIN_CSRF_COOKIE,
+    DISPLAY_NAME_MAX,
+    INVALID_DISPLAY_NAME,
     PASSWORD_TOO_LONG_MESSAGE,
+    clean_display_name,
     create_participant_token,
     create_token,
     create_user_token,
     decode_token,
+    display_name_left_blank,
     generate_admin_csrf_token,
     get_current_user,
     hash_password,
@@ -201,10 +204,32 @@ async def join_via_invite(request: Request, token: str) -> RedirectResponse:
     return response
 
 
+async def read_json_body(request: Request) -> dict[str, object]:
+    """Return the JSON object in the request body, answering 400 instead of a 500 for anything else."""
+    try:
+        data = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be valid JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be a JSON object")
+    return data
+
+
+def read_string_field(data: dict[str, object], field: str) -> str:
+    """Return a string field from a JSON object, or answer 400 when its type is invalid."""
+    value = data.get(field, "")
+    if not isinstance(value, str):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{field} must be a string",
+        )
+    return value
+
+
 @router.post("/api/auth/check-email")
 async def check_email_api(request: Request):
-    data = await request.json()
-    email = data.get("email", "").strip().lower()
+    data = await read_json_body(request)
+    email = read_string_field(data, "email").strip().lower()
     if not email:
         raise HTTPException(status_code=422, detail="Email required")
     # Do not turn this unauthenticated endpoint into an account-enumeration
@@ -231,6 +256,7 @@ def render_registration(
             "errors": errors or [],
             "email": email,
             "display_name": display_name,
+            "display_name_max": DISPLAY_NAME_MAX,
             "turnstile_enabled": settings.registration_turnstile_enabled,
             "turnstile_site_key": settings.turnstile_site_key,
         },
@@ -255,7 +281,8 @@ async def register_submit(request: Request):
         return render_registration(request, errors=[exc.detail], status_code=exc.status_code, headers=exc.headers)
     form = await request.form()
     email = form.get("email", "").strip().lower()
-    display_name = form.get("display_name", "").strip()
+    raw_display_name = form.get("display_name", "")
+    display_name = clean_display_name(raw_display_name)
     password_raw = form.get("password", "")
     password = password_raw.strip()
     password_confirm = form.get("password_confirm", "")
@@ -263,8 +290,11 @@ async def register_submit(request: Request):
     errors = []
     if not email or "@" not in email:
         errors.append("Valid email is required.")
-    if not display_name:
+    if not str(raw_display_name).strip():
         errors.append("Display name is required.")
+    elif display_name is None:
+        errors.append(INVALID_DISPLAY_NAME)
+    display_name = display_name or str(raw_display_name).strip()
     if password_raw and not password:
         errors.append("Password cannot be blank or only whitespace.")
     elif password_raw and len(password_raw) < 8:
@@ -475,11 +505,34 @@ async def get_auth_status(request: Request):
     return {"authenticated": False}
 
 
+# Per-IP limit for the routes that send an email, on top of the per-email one.
+# Without it one client can rotate addresses and send mail to every one of them.
+EMAIL_REQUESTS_PER_IP = 30
+EMAIL_REQUESTS_IP_WINDOW_SECONDS = 600
+
+
+def limit_email_requests_per_ip(request: Request, action: str) -> None:
+    # Same peer address as limit_registration: forwarded headers are handled by the trusted proxy setup.
+    client_ip = request.client.host if request.client else "unknown"
+    if not check_rate_limit(
+        f"{action}_ip",
+        client_ip,
+        max_requests=EMAIL_REQUESTS_PER_IP,
+        window_seconds=EMAIL_REQUESTS_IP_WINDOW_SECONDS,
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests",
+            headers={"Retry-After": str(EMAIL_REQUESTS_IP_WINDOW_SECONDS)},
+        )
+
+
 @router.post("/api/auth/magic-link")
 async def request_magic_link(request: Request):
-    data = await request.json()
-    email = data.get("email", "").strip().lower()
-    next_url = data.get("next_url", "")
+    limit_email_requests_per_ip(request, "magic_link")
+    data = await read_json_body(request)
+    email = read_string_field(data, "email").strip().lower()
+    next_url = read_string_field(data, "next_url")
 
     if not check_rate_limit("magic_link", email, max_requests=5, window_seconds=3600):
         raise HTTPException(status_code=429, detail="Too many requests")
@@ -596,8 +649,9 @@ async def redeem_magic_link(request: Request, token: str, next: str | None = Non
 
 @router.post("/api/auth/forgot-password")
 async def forgot_password_request(request: Request):
-    data = await request.json()
-    email = data.get("email", "").strip().lower()
+    limit_email_requests_per_ip(request, "forgot_password")
+    data = await read_json_body(request)
+    email = read_string_field(data, "email").strip().lower()
 
     if not check_rate_limit("forgot_password", email, max_requests=5, window_seconds=3600):
         raise HTTPException(status_code=429, detail="Too many requests")
@@ -743,8 +797,6 @@ ACCOUNT_NOTICES = {
     "password_set": "Your password was set. You can now sign in with it or with an email link.",
     "password_removed": "Your password was removed. Sign in with a link sent to your email from now on.",  # nosec B105 # UI notice
 }
-DISPLAY_NAME_MAX = 200
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @router.get("/account")
@@ -792,9 +844,8 @@ async def update_profile(request: Request):
         return safe_redirect(url="/login", status_code=status.HTTP_303_SEE_OTHER)
 
     form = await request.form()
-    raw = form.get("display_name")
-    display_name = " ".join(raw.split()) if isinstance(raw, str) else ""
-    if not display_name or len(display_name) > DISPLAY_NAME_MAX or _CONTROL_CHARS.search(display_name):
+    display_name = clean_display_name(form.get("display_name"))
+    if display_name is None:
         return safe_redirect(url="/account?error=display_name", status_code=status.HTTP_303_SEE_OTHER)
 
     async with get_session() as session:
@@ -903,9 +954,9 @@ async def submit_hosting_request(request: Request):
 @router.post("/api/auth/set-password")
 async def set_password_api(request: Request):
     user_token = await require_user(request)
-    data = await request.json()
-    password = data.get("password", "") if isinstance(data, dict) else ""
-    current_password = data.get("current_password", "") if isinstance(data, dict) else ""
+    data = await read_json_body(request)
+    password = data.get("password", "")
+    current_password = data.get("current_password", "")
 
     if not isinstance(password, str) or len(password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
@@ -936,8 +987,8 @@ async def set_password_api(request: Request):
 @router.post("/api/auth/remove-password")
 async def remove_password_api(request: Request):
     user_token = await require_user(request)
-    data = await request.json()
-    password = data.get("password", "") if isinstance(data, dict) else ""
+    data = await read_json_body(request)
+    password = data.get("password", "")
 
     async with get_session() as session:
         user = await get_user_by_id(session, int(user_token["sub"]))
@@ -1071,7 +1122,10 @@ async def invite_accept_submit(request: Request, token: str):
                     raise HTTPException(status_code=400, detail="Invalid password.")
             else:
                 raw_confirm = form.get("password_confirm", "")
-                display_name = form.get("display_name", "").strip()
+                raw_display_name = form.get("display_name", "")
+                display_name = clean_display_name(raw_display_name)
+                if not display_name_left_blank(raw_display_name) and display_name is None:
+                    raise HTTPException(status_code=400, detail=INVALID_DISPLAY_NAME)
                 if len(submitted_password) < 8:
                     raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
                 if password_too_long(submitted_password):

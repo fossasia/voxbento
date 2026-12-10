@@ -129,6 +129,8 @@ class Room(Base):
     display_name: Mapped[str] = mapped_column(String(200))
     eventyay_room_id: Mapped[str | None] = mapped_column(String(200), nullable=True, default=None)
     jitsi_url: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+    monitor_floor_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
+    monitor_meeting_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
     relay_booth_id: Mapped[int | None] = mapped_column(
         ForeignKey("booths.id", ondelete="SET NULL"), nullable=True, default=None
     )
@@ -159,6 +161,9 @@ class Room(Base):
     # The YouTube broadcast this room streams to, and the stream bound to it in YouTube Studio.
     youtube_broadcast_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     youtube_stream_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Which captions go to the broadcast's CC track (plan 006): None = off, "floor" = the spoken language,
+    # otherwise one of the room's translation language codes.
+    youtube_captions_language: Mapped[str | None] = mapped_column(String(20), nullable=True)
     floor_caption_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # Translation Settings
@@ -235,6 +240,8 @@ class DBBooth(Base):
     translation_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     translation_provider: Mapped[str | None] = mapped_column(String(50), nullable=True, default=None)
     translation_model: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    # Last caption sequence published for this booth; survives handovers, reconnects and restarts (#1365).
+    caption_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -292,11 +299,17 @@ class DBBooth(Base):
 
 class TranscriptSegment(Base):
     __tablename__ = "transcript_segments"
+    # The export filters on room + language and orders by (created_at, id). booth_id is cleared,
+    # not cascaded, when the booth is removed, so its transcript stays readable (#1364).
+    __table_args__ = (
+        Index("ix_transcript_segments_room_language_created", "room_id", "language_code", "created_at", "id"),
+        Index("ix_transcript_segments_booth_id", "booth_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
     booth_id: Mapped[int | None] = mapped_column(
-        ForeignKey("booths.id", ondelete="CASCADE"), nullable=True, default=None
+        ForeignKey("booths.id", ondelete="SET NULL"), nullable=True, default=None
     )
     language_code: Mapped[str] = mapped_column(String(10))
     text: Mapped[str] = mapped_column(Text)
@@ -760,6 +773,60 @@ class UsageMetric(Base):
 
     def __repr__(self) -> str:
         return f"<UsageMetric event={self.event_id} metric={self.metric_name!r} value={self.value}>"
+
+
+class UsageRecord(Base):
+    """How much of one service an event used in one hour (#1166).
+
+    Written in batches by ``portal.usage`` (never on the live path): each save adds to the
+    row for its hour, room, service, provider, model and language. ``quantity`` is in
+    ``unit`` (seconds, characters or connections), so rows of one service add up.
+    """
+
+    __tablename__ = "usage_records"
+    __table_args__ = (
+        Index(
+            "uq_usage_records_bucket",
+            "event_id",
+            "period_start",
+            "room_id",
+            "service",
+            "provider",
+            "model",
+            "language_code",
+            unique=True,
+        ),
+        # The index above never matches two NULL room ids, so usage without a room gets its own.
+        Index(
+            "uq_usage_records_bucket_no_room",
+            "event_id",
+            "period_start",
+            "service",
+            "provider",
+            "model",
+            "language_code",
+            unique=True,
+            sqlite_where=sa.text("room_id IS NULL"),
+            postgresql_where=sa.text("room_id IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
+    # A plain value, not a foreign key: usage stays after a room is removed.
+    room_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    service: Mapped[str] = mapped_column(String(20))
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    model: Mapped[str] = mapped_column(String(100), default="")
+    language_code: Mapped[str] = mapped_column(String(10), default="")
+    unit: Mapped[str] = mapped_column(String(16))
+    quantity: Mapped[float] = mapped_column(sa.Float, default=0.0)
+    # Start of the UTC hour the usage happened in.
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    def __repr__(self) -> str:
+        return f"<UsageRecord event={self.event_id} service={self.service!r} quantity={self.quantity}>"
 
 
 # ---------------------------------------------------------------------------
