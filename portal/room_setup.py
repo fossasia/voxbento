@@ -28,7 +28,7 @@ from portal.transcription.constants import ALLOWED_MODELS, ProviderEnum
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import supported_languages, unsupported_languages
 from portal.tts.constants import DEEPGRAM_VOICE_MAPPING, ELEVENLABS_SUPPORTED_LANGS, SUPERTONIC_SUPPORTED_LANGS
-from portal.utils import _make_jitsi_url
+from portal.utils import _make_jitsi_url, default_meeting_name
 
 AI_VOICE = "ai_voice"
 AI_TEXT = "ai_text"
@@ -137,6 +137,15 @@ class EngineCatalog:
     def voice_support(self) -> dict[str, list[str]]:
         """The languages each available voice service can speak, for the setup form."""
         return {engine.provider: sorted(voice_languages_for(engine.provider)) for engine in self.voice}
+
+    @property
+    def locked_voice_support(self) -> dict[str, list[str]]:
+        """Languages spoken by keyed voice services that aren't unlocked on this event yet."""
+        return {
+            _BRANDS[provider]: sorted(voice_languages_for(provider))
+            for provider in ("elevenlabs", "deepgram")
+            if self.find("voice", provider) is None and _BRANDS[provider] in self.locked
+        }
 
     @property
     def translation_support(self) -> dict[str, list[str]]:
@@ -550,9 +559,8 @@ class ApplyResult:
     kept_live_booths: tuple[str, ...]
 
 
-def default_jitsi_url(event_slug: str, display_name: str) -> str:
-    clean_name = re.sub("[^a-zA-Z0-9]+", "", display_name)
-    return _make_jitsi_url(settings.effective_jitsi_base_url, f"Voxbento-{event_slug}-{clean_name}")
+def default_jitsi_url(event_slug: str, room_id: int, display_name: str) -> str:
+    return _make_jitsi_url(settings.effective_jitsi_base_url, default_meeting_name(event_slug, room_id, display_name))
 
 
 async def apply_plan(

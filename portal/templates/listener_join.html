@@ -23,7 +23,7 @@
       {% if request.query_params.get('lang') %}<input type="hidden" name="lang" value="{{ request.query_params.get('lang') }}">{% endif %}
       <div>
         <label for="code" class="join-label">Join Code</label>
-        <input type="text" id="code" name="code" required class="join-input" placeholder="Enter code here">
+        <input type="text" id="code" name="code" required class="join-input" placeholder="Enter code here" autocapitalize="characters" autocomplete="off">
       </div>
 
       <button type="submit" class="join-button">
