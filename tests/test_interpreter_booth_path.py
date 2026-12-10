@@ -31,7 +31,9 @@ async def interpreter():
         await create_booth(s, event_id=event.id, room_id=room.id, language_code="fr", language_name="French")
         await s.flush()
         await set_event_membership(s, user_id=user.id, event_id=event.id, role=INTERPRETER)
-        yield {"user_token": create_user_token(user_id=user.id, email=user.email)}, room.id
+        token = create_user_token(user_id=user.id, email=user.email)
+        room_id = room.id
+    yield {"user_token": token}, room_id
     await dispose()
 
 
@@ -41,7 +43,15 @@ def client(cookies: dict[str, str]) -> AsyncClient:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "path", ["pycon2026/{room}/french", "pycon2026/{room}/zz", "py con/{room}/fr", "pycon_2026/{room}/fr"]
+    "path",
+    [
+        "pycon2026/{room}/french",
+        "pycon2026/{room}/zz",
+        "py con/{room}/fr",
+        "pycon_2026/{room}/fr",
+        "pycon2026/-1/fr",
+        "PyCon2026/-1/FR",
+    ],
 )
 async def test_a_booth_address_that_cannot_exist_is_not_found(interpreter, path):
     cookies, room_id = interpreter
