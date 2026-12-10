@@ -200,6 +200,7 @@ from portal.translations.constants import (
     TRANSLATION_MODELS,
     TranslationProviderEnum,
 )
+from portal.translations.metrics import translation_metrics
 from portal.translations.model_languages import language_support_error
 from portal.translations.vocabulary import (
     VocabularyOverlapIndex,
@@ -733,6 +734,11 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
             event_booths.append(state)
         # One section per room the person may control, even before it has booths, with what
         # the floor-caption control needs. Program ingest starts captions on its own.
+        translating_rooms = set(
+            await session.scalars(
+                select(DBBooth.room_id).where(DBBooth.event_id == event.id, DBBooth.translation_enabled.is_(True))
+            )
+        )
         mc_rooms = [
             {
                 "id": room.id,
@@ -740,6 +746,7 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
                 "floor_captions": room.has_floor_captions,
                 "floor_source": room.floor_source or "jitsi_bot",
                 "reports": _mission_control_reports(event, room.id, principal, is_admin),
+                "translation": room.floor_translation_enabled or room.id in translating_rooms,
             }
             for room in await list_rooms_for_event(session, event.id)
             if allowed_room_ids is None or room.id in allowed_room_ids
@@ -1044,12 +1051,9 @@ async def admin_setup_add_room(request: Request, event_id: int):
     if display_name:
         async with get_session() as session:
             ev = await get_event_by_id(session, event_id)
-            jitsi_url = None
+            room = await create_room(session, event_id=event_id, display_name=display_name)
             if ev:
-                clean_name = re.sub("[^a-zA-Z0-9]+", "", display_name)
-                room_id_str = f"Voxbento-{ev.slug}-{clean_name}"
-                jitsi_url = _make_jitsi_url(settings.effective_jitsi_base_url, room_id_str)
-            await create_room(session, event_id=event_id, display_name=display_name, jitsi_url=jitsi_url)
+                room.jitsi_url = default_jitsi_url(ev.slug, room.id, display_name)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/setup/rooms"),
         status_code=status.HTTP_303_SEE_OTHER,
@@ -1217,12 +1221,9 @@ async def admin_room_setup_create(request: Request, event_id: int):
                 from_setup=from_setup,
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        room = await create_room(
-            session,
-            event_id=event_id,
-            display_name=plan.display_name,
-            jitsi_url=default_jitsi_url(event.slug, plan.display_name),
-        )
+        room = await create_room(session, event_id=event_id, display_name=plan.display_name)
+        # The meeting is named after the room's id, which exists only now.
+        room.jitsi_url = default_jitsi_url(event.slug, room.id, plan.display_name)
         await apply_plan(session, event, room, plan, catalog)
         room_id = room.id
     target = f"events/{event_id}/setup/rooms" if from_setup else f"events/{event_id}/rooms/{room_id}/?created=1"
@@ -1599,8 +1600,9 @@ async def admin_create_room(request: Request, event_id: int):
         )
     async with get_session() as session:
         ev = await get_event_by_id(session, event_id)
-        jitsi_url = default_jitsi_url(ev.slug, display_name) if ev else None
-        await create_room(session, event_id=event_id, display_name=display_name, jitsi_url=jitsi_url)
+        room = await create_room(session, event_id=event_id, display_name=display_name)
+        if ev:
+            room.jitsi_url = default_jitsi_url(ev.slug, room.id, display_name)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/rooms/"), status_code=status.HTTP_303_SEE_OTHER
     )
@@ -2438,6 +2440,19 @@ async def api_floor_transcription_status(room_id: int):
     # the managed lifecycle is reported separately in "state".
     body["bot_reachable"], body["stage"], body["running"] = await meeting_source.bot_stage(event.slug, room.id)
     return body
+
+
+@router.get("/api/rooms/{room_id}/translation-health", dependencies=[Depends(require_room_event_access)])
+async def api_room_translation_health(room_id: int):
+    health = translation_metrics.room(room_id, settings.translation_max_lag_seconds or None)
+    return {
+        "state": health.state,
+        "translated": health.translated,
+        "failed": health.failed,
+        "stale": health.stale,
+        "window_seconds": int(translation_metrics.window),
+        "complete": translation_metrics.complete,
+    }
 
 
 @router.post(
