@@ -80,7 +80,7 @@ Jitsi Meet Floor Conference
 | `portal/transcription/__init__.py` | Re-exports public API; holds `shared_http_client` (AsyncClient) |
 | `portal/transcription/constants.py` | `ProviderEnum`, `ALLOWED_MODELS` dict |
 | `portal/transcription/worker.py` | `transcription_worker`, `start_transcription_worker`, `stop_transcription_worker`; `active_workers`/`active_processes` dicts |
-| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState` — partial/final merging, forced finalization |
+| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState` — partial/final merging, forced finalization; `RunningTranscript` for providers that resend the whole segment |
 | `portal/transcription/providers/base.py` | `TranscriptionProvider` ABC, `ProviderConfig`, `BoothTranscriptionState`, `pcm_to_wav`, `get_api_key` |
 | `portal/transcription/providers/local.py` | `LocalProvider` — faster-whisper CPU; model cache + LRU eviction |
 | `portal/transcription/providers/openai.py` | `OpenAIProvider` — whisper-1 (REST) + gpt-4o-realtime (WebSocket) |
@@ -90,6 +90,7 @@ Jitsi Meet Floor Conference
 | `portal/transcription/providers/elevenlabs.py` | `ElevenLabsProvider` — scribe_v2_realtime WebSocket; glossary source terms (`load_glossary_terms` with ElevenLabs' 100-term / 1,000-character limits, read once per stream, honours `floor_ai_vocabulary_enabled`) sent as repeated `keyterms`; reconnects without them if refused |
 | `portal/translations/worker.py` | `TranslationWorker`: per-language translation dispatch (or one multi-target batch for capable registered models), timeouts and delivery; `ENGINES` maps each provider to its `TranslationEngine`; `scheduler_for` gives each local model, the self-hosted server and each event on a hosted provider one shared `TranslationScheduler` |
 | `portal/translations/scheduler.py` | `TranslationScheduler`: at most `max_concurrency` engine calls in flight; rooms take turns, then languages, and a room below its fair share of slots goes first; per-language limits (2 running, 15 admitted in all, waiting or running). Batched worker segments use one shared source-stream channel (same 2-running/15-admitted bounds) rather than one queue entry per language.; listeners are rechecked on engine admission and stale jobs obey the configured lag budget. The live demo's local translations use it too |
+| `portal/translations/metrics.py` | `translation_metrics` (#1194): in-memory outcomes of the last 5 minutes (`translated`, `failed`, `stale`) per provider, model and room, with start lag and inference time. The worker records each segment once, and each language of a batched segment once; `by_model()` feeds the Admin **Translation health** section and `room()` the Mission Control status (`idle` / `healthy` / `lagging` / `failing`). Keeps at most 100,000 outcomes and reports `complete=False` while that cap cuts into the window. Resets when the portal restarts |
 | `portal/translations/engine.py` | `TranslationEngine` interface (`translate_batch`, `translate_text`), `Language`, `TranslationContext`, `EngineKind`; the worker calls engines only through it |
 | `portal/translations/providers/` | Backends: `LocalProvider` (NLLB-200, MADLAD-400 and M2M100 through CTranslate2, an engine itself) and the prompt-based cloud providers, wrapped by `ProviderEngine` in `base.py` |
 | `portal/translations/constants.py` | Translation providers and the hosted models offered for each; the self-hosted list comes from the registry |
@@ -160,10 +161,18 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 
 | Method | Input | Behavior |
 |---|---|---|
-| `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Force-finalizes if ≥50 words or ≥15 seconds in same utterance |
+| `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Force-finalizes if ≥50 words or ≥15 seconds in same utterance, and returns whether it did |
 | `handle_final(booth_id, text)` | completed utterance | Broadcasts `{type:"caption", status:"final", text}`; resets state |
 | `handle_chunk(booth_id, text)` | Whisper text chunk | Appends to buffer; splits on sentence boundary (`[.?!]+`); broadcasts `final` for each sentence, `partial` for remainder |
 | `handle_clear(booth_id)` | silence/endpoint | Broadcasts `{type:"caption", status:"clear"}` |
+
+`RunningTranscript` (same module) sits in front of the aggregator for providers whose interim
+text is the whole segment so far (NVIDIA Riva, ElevenLabs): it passes on only the words not yet
+published, so a segment past the limits is split once instead of finalized again on every result.
+In scripts written without spaces (Japanese, Chinese, Thai) the text that grew onto the last
+published token is passed on too, unless it is only punctuation, which would be a caption of its
+own. After a cut a non-empty final decides what follows it: interim words it no longer has are
+dropped, not published.
 
 Final captions on a room's canonical floor feed allocate `seq` atomically from
 `Room.floor_caption_seq` for both Jitsi and program ingest. The counter survives
