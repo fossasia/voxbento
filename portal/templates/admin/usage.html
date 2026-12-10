@@ -1,0 +1,95 @@
+{% extends 'admin/base.html' %}
+{% block title %}Usage — {{ event.display_name }}{% endblock %}
+
+{% block breadcrumb %}
+<nav class='breadcrumb'>
+  <a href='{{ management_prefix }}/'>{{ 'My events' if is_workspace else 'Overview' }}</a> <span>/</span>
+  <a href='{{ management_prefix }}/events/{{ event.id }}/'>{{ event.display_name }}</a> <span>/</span>
+  <span class='breadcrumb-current' aria-current='page'>Usage</span>
+</nav>
+{% endblock %}
+
+{% block content %}
+{% set base = management_prefix ~ '/events/' ~ event.id ~ '/usage/' %}
+<div class='page-header'>
+  <div>
+    <h1>Usage</h1>
+    <p class='meta-text'>{{ event.display_name }} · How much transcription, translation, AI voice and listening this event used</p>
+  </div>
+  <div class='att-actions'>
+    {% if rows %}
+    <a href='{{ base }}export{{ chosen.query() }}' class='btn btn-primary' download>Download CSV</a>
+    {% endif %}
+    <a href='{{ management_prefix }}/events/{{ event.id }}/' class='btn btn-outline'>&larr; Back to event</a>
+  </div>
+</div>
+
+<form class='att-filters' method='get' action='{{ base }}'>
+  <label class='ul-filter-label' for='usage-start'>From</label>
+  <input class='ul-input' id='usage-start' type='date' name='start' value='{{ chosen.start.isoformat() if chosen.start else "" }}' />
+  <label class='ul-filter-label' for='usage-end'>To</label>
+  <input class='ul-input' id='usage-end' type='date' name='end' value='{{ chosen.end.isoformat() if chosen.end else "" }}' />
+  <button type='submit' class='btn btn-sm'>Show</button>
+  {% if has_range %}<a href='{{ base }}' class='btn btn-sm btn-outline'>All dates</a>{% endif %}
+  <span class='att-count'>Dates are UTC days</span>
+</form>
+
+{% if rows %}
+<div class='stat-cards att-stats'>
+  {% for value, label in summary %}
+  <div class='stat-card'>
+    <div class='stat-num'>{{ value }}</div>
+    <div class='stat-name'>{{ label }}</div>
+  </div>
+  {% endfor %}
+</div>
+
+<div class='data-table-container'>
+  <table class='data-table'>
+    <thead>
+      <tr>
+        <th scope='col'>Room</th>
+        <th scope='col'>Service</th>
+        <th scope='col'>Provider</th>
+        <th scope='col'>Model or voice</th>
+        <th scope='col'>Language</th>
+        <th scope='col' class='att-num'>Amount</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.room }}</td>
+        <td>{{ row.service }}</td>
+        <td>{{ row.provider }}</td>
+        <td>{{ row.model }}</td>
+        <td>{{ row.language }}</td>
+        <td class='att-num'>{{ row.amount }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<p class='muted att-footnote'>
+  <strong>Transcription</strong> is the audio read for captions. <strong>Translation</strong> counts the characters
+  sent to the engine, once for each language. <strong>Listening</strong> is how long listeners were connected,
+  checked every 15 seconds, and does not include interpreters or Mission Control listening in. Usage is saved
+  every minute; this page also shows what has not been saved yet. The CSV has one row per UTC day.
+</p>
+{% elif has_range %}
+<div class='empty-state'>
+  <div class='empty-state-title'>Nothing used on these dates</div>
+  <p class='empty-state-text empty-state-text--narrow'>Pick other dates, or show all dates.</p>
+  <a href='{{ base }}' class='btn btn-outline'>All dates</a>
+</div>
+{% else %}
+<div class='empty-state'>
+  <div class='empty-state-title'>Nothing used yet</div>
+  <p class='empty-state-text empty-state-text--narrow'>
+    When a room runs captions, translation or AI voice, or listeners tune in, you will see how much each
+    room used here, by provider.
+  </p>
+</div>
+{% endif %}
+{% endblock %}

@@ -200,6 +200,7 @@ from portal.translations.constants import (
     TRANSLATION_MODELS,
     TranslationProviderEnum,
 )
+from portal.translations.metrics import translation_metrics
 from portal.translations.model_languages import language_support_error
 from portal.translations.vocabulary import (
     VocabularyOverlapIndex,
@@ -733,6 +734,11 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
             event_booths.append(state)
         # One section per room the person may control, even before it has booths, with what
         # the floor-caption control needs. Program ingest starts captions on its own.
+        translating_rooms = set(
+            await session.scalars(
+                select(DBBooth.room_id).where(DBBooth.event_id == event.id, DBBooth.translation_enabled.is_(True))
+            )
+        )
         mc_rooms = [
             {
                 "id": room.id,
@@ -740,6 +746,7 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
                 "floor_captions": room.has_floor_captions,
                 "floor_source": room.floor_source or "jitsi_bot",
                 "reports": _mission_control_reports(event, room.id, principal, is_admin),
+                "translation": room.floor_translation_enabled or room.id in translating_rooms,
             }
             for room in await list_rooms_for_event(session, event.id)
             if allowed_room_ids is None or room.id in allowed_room_ids
@@ -1854,6 +1861,10 @@ async def _translation_form_response(
     return response
 
 
+def _duplicate_booth_language(language_code: str) -> TranslationLanguageError:
+    return TranslationLanguageError(status_code=409, detail=f"Another booth in this room already uses {language_code}.")
+
+
 def _require_translatable(provider: str | None, model: str | None, language_codes: Iterable[str | None]) -> None:
     """Refuse a translation model that cannot handle the language spoken or a language translated into."""
     if model in RETIRED_TRANSLATION_MODELS:
@@ -1942,9 +1953,13 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
             )
         room.floor_translation_provider = translation.provider
         room.floor_translation_model = model
-    if "floor_ai_interpreter_persona" in form:
+    has_translator_settings = "floor_ai_interpreter_persona" in form
+    if has_translator_settings:
         room.floor_ai_interpreter_persona = str(form.get("floor_ai_interpreter_persona", "")).strip() or None
         room.floor_ai_interpretation_style = str(form.get("floor_ai_interpretation_style", "")).strip() or None
+    # A room with captions but no AI language has no translator settings; its glossary switch sends a marker
+    # instead, because an unticked checkbox is simply missing from the form. A form with neither keeps the value.
+    if has_translator_settings or "floor_ai_vocabulary_toggle" in form:
         room.floor_ai_vocabulary_enabled = form.get("floor_ai_vocabulary_enabled") == "on"
 
     voice = catalog.find("voice", str(form.get("floor_tts_provider", "")))
@@ -2447,6 +2462,19 @@ async def api_floor_transcription_status(room_id: int):
     # the managed lifecycle is reported separately in "state".
     body["bot_reachable"], body["stage"], body["running"] = await meeting_source.bot_stage(event.slug, room.id)
     return body
+
+
+@router.get("/api/rooms/{room_id}/translation-health", dependencies=[Depends(require_room_event_access)])
+async def api_room_translation_health(room_id: int):
+    health = translation_metrics.room(room_id, settings.translation_max_lag_seconds or None)
+    return {
+        "state": health.state,
+        "translated": health.translated,
+        "failed": health.failed,
+        "stale": health.stale,
+        "window_seconds": int(translation_metrics.window),
+        "complete": translation_metrics.complete,
+    }
 
 
 @router.post(
@@ -3112,6 +3140,10 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         booth.translation_model,
                         (language_code, *_enabled_codes(booth.translation_languages)),
                     )
+                if language_code != booth.language_code and await _room_has_booth_language(
+                    session, room_id, language_code
+                ):
+                    raise _duplicate_booth_language(language_code)
                 if language_code != booth.language_code:
                     # The transcript so far stays under the language it was spoken in, no longer
                     # tied to this booth, so deleting the relabelled booth can't remove it (#1366).
@@ -3121,7 +3153,11 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         .values(booth_id=None)
                     )
                 booth.language_code = language_code
-            await session.flush()
+            saved_code = booth.language_code
+            try:
+                await session.flush()
+            except IntegrityError:
+                raise _duplicate_booth_language(saved_code)
     except TranslationLanguageError as error:
         return await _translation_form_response(request, error, event_id, room_id, booth_id)
     if old_booth_key is not None:
