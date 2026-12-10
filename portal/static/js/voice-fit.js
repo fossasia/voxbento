@@ -1,11 +1,13 @@
-// Why an AI voice cannot be offered for a language with the voice services an event has, kept apart
-// from the room setup page so it can be tested without a DOM.
+// Why an AI voice cannot be offered for a language with the voice services an event has. The logic lives here,
+// apart from the room setup page, so it can be tested without a DOM.
 
-// "A", "A and B", "A, B and C".
-export function listNames(names) {
-  if (names.length < 2) return names.join('');
-  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-}
+// "an ElevenLabs", "a Deepgram": the article that goes with a service name.
+export const withArticle = (phrase) => (/^[aeiou]/i.test(phrase) ? `an ${phrase}` : `a ${phrase}`);
+
+// The services the event has no key for yet that can speak this language, by name.
+export const lockedVoiceBrandsFor = (lockedSupport, code) => Object.entries(lockedSupport)
+  .filter(([, codes]) => codes.includes(code))
+  .map(([brand]) => brand);
 
 // The warning for one language, or '' when the chosen voice service can speak it.
 //   engines: the voice services the event can use now, as {provider, label}
@@ -14,16 +16,15 @@ export function listNames(names) {
 //   lockedSupport: the languages each service the event has no key for speaks, by name
 export function voiceProblem({ engines, selected, support, lockedSupport, code, name }) {
   const speaks = (provider) => (support[provider] || []).includes(code);
-  // Services the event could add a key for that do speak this language.
-  const addable = Object.keys(lockedSupport).filter((brand) => (lockedSupport[brand] || []).includes(code));
-  const addKey = `${listNames(addable)} can speak ${name}: add ${addable.length > 1 ? 'a key' : 'its key'} on the event's API keys page.`;
-  const captions = `choose AI captions so listeners can read ${name}, or Interpreter`;
-
+  const unlockable = lockedVoiceBrandsFor(lockedSupport, code);
+  const keyHint = unlockable.length
+    ? `add ${withArticle(unlockable.join(' or '))} key on the event's API keys page`
+    : '';
   if (!engines.length) {
-    if (addable.length) {
-      return `AI voice isn't available for this event yet: no voice service is set up. ${addKey} Until then, ${captions}.`;
+    if (keyHint) {
+      return `AI voice isn't available for ${name} yet: no voice service is set up. Choose AI captions, or ${keyHint}.`;
     }
-    return `AI voice isn't available for this event yet: no voice service is set up. Choose AI captions, or add a Deepgram key on the event's API keys page.`;
+    return `AI voice isn't available for this event yet: no voice service is set up. Choose AI captions, or add a Deepgram or ElevenLabs key on the event's API keys page.`;
   }
   const chosen = engines.find((e) => e.provider === selected) || engines[0];
   if (speaks(chosen.provider)) return '';
@@ -31,8 +32,8 @@ export function voiceProblem({ engines, selected, support, lockedSupport, code, 
   if (others.length) {
     return `${chosen.label} can't speak ${name}. Choose AI captions, or switch the voice to ${others[0].label} under AI services in the review step.`;
   }
-  if (addable.length) {
-    return `AI voice for ${name} isn't supported by the voice services set up for this event. ${addKey} Until then, ${captions}.`;
+  if (keyHint) {
+    return `None of this event's voice services can speak ${name}. Add ${withArticle(unlockable.join(' or '))} key on the event's API keys page, or choose AI captions or Interpreter.`;
   }
-  return `AI voice isn't supported for ${name} yet. None of the voice services this server offers can speak it. Choose AI captions so listeners can read ${name}, or Interpreter.`;
+  return `AI voice isn't supported for ${name} yet. None of this event's voice services can speak it. Choose AI captions so listeners can read ${name}, or Interpreter.`;
 }

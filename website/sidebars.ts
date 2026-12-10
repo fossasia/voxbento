@@ -28,6 +28,7 @@ const sidebars: SidebarsConfig = {
             'admin/hosting-access',
             'admin/invite-tokens',
             'admin/attendance',
+            'admin/usage',
             'admin/transcription',
             'admin/ai-interpretation',
             'admin/program-ingest',

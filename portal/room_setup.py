@@ -28,7 +28,7 @@ from portal.transcription.constants import ALLOWED_MODELS, ProviderEnum
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import supported_languages, unsupported_languages
 from portal.tts.constants import DEEPGRAM_VOICE_MAPPING, ELEVENLABS_SUPPORTED_LANGS, SUPERTONIC_SUPPORTED_LANGS
-from portal.utils import _make_jitsi_url
+from portal.utils import _make_jitsi_url, default_meeting_name
 
 AI_VOICE = "ai_voice"
 AI_TEXT = "ai_text"
@@ -132,18 +132,20 @@ class EngineCatalog:
     locked_translation: tuple[str, ...] = ()
     # Why a provider the server can't run is missing, by provider, so a saved booth can say so.
     unavailable_reasons: dict[str, str] = field(default_factory=dict)
-    # The voice services the event has no key for, by provider, so the setup can name one that speaks a language.
-    locked_voice: tuple[str, ...] = ()
-
-    @property
-    def locked_voice_support(self) -> dict[str, list[str]]:
-        """The languages each voice service the event has no key for can speak, by brand name, for the setup form."""
-        return {brand_name(provider): sorted(voice_languages_for(provider)) for provider in self.locked_voice}
 
     @property
     def voice_support(self) -> dict[str, list[str]]:
         """The languages each available voice service can speak, for the setup form."""
         return {engine.provider: sorted(voice_languages_for(engine.provider)) for engine in self.voice}
+
+    @property
+    def locked_voice_support(self) -> dict[str, list[str]]:
+        """Languages spoken by keyed voice services that aren't unlocked on this event yet."""
+        return {
+            _BRANDS[provider]: sorted(voice_languages_for(provider))
+            for provider in ("elevenlabs", "deepgram")
+            if self.find("voice", provider) is None and _BRANDS[provider] in self.locked
+        }
 
     @property
     def translation_support(self) -> dict[str, list[str]]:
@@ -277,7 +279,6 @@ def engine_catalog(event: Event) -> EngineCatalog:
     locked: list[str] = []
     locked_speech: list[str] = []
     locked_translation: list[str] = []
-    locked_voice: list[str] = []
     unavailable: list[str] = []
     unavailable_reasons: dict[str, str] = {}
 
@@ -329,13 +330,11 @@ def engine_catalog(event: Event) -> EngineCatalog:
         voice.append(Engine("deepgram", "aura", "Deepgram Aura", _KEY_ADDED))
     else:
         locked.append(_BRANDS["deepgram"])
-        locked_voice.append("deepgram")
     if event.encrypted_elevenlabs_api_key:
         # Deepgram Aura has no Thai voice; Eleven v4 speaks Thai and 90+ other languages.
         voice.append(Engine("elevenlabs", "eleven_v4", "ElevenLabs v4", _KEY_ADDED))
     else:
         locked.append(_BRANDS["elevenlabs"])
-        locked_voice.append("elevenlabs")
     if find_spec("supertonic") is not None:
         voice.append(Engine("supertonic", "supertonic", "Supertonic (built in)", _SELF_HOSTED))
     else:
@@ -350,7 +349,6 @@ def engine_catalog(event: Event) -> EngineCatalog:
         tuple(locked_speech),
         tuple(locked_translation),
         unavailable_reasons,
-        tuple(locked_voice),
     )
 
 
@@ -561,9 +559,8 @@ class ApplyResult:
     kept_live_booths: tuple[str, ...]
 
 
-def default_jitsi_url(event_slug: str, display_name: str) -> str:
-    clean_name = re.sub("[^a-zA-Z0-9]+", "", display_name)
-    return _make_jitsi_url(settings.effective_jitsi_base_url, f"Voxbento-{event_slug}-{clean_name}")
+def default_jitsi_url(event_slug: str, room_id: int, display_name: str) -> str:
+    return _make_jitsi_url(settings.effective_jitsi_base_url, default_meeting_name(event_slug, room_id, display_name))
 
 
 async def apply_plan(

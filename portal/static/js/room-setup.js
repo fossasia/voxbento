@@ -7,7 +7,7 @@
 // speaker's own words and stay on whenever a language uses AI.
 
 import { syncTranslationOptions } from './translation-fit.js';
-import { listNames, voiceProblem as voiceFit } from './voice-fit.js';
+import { voiceProblem as voiceFit } from './voice-fit.js';
 
 const root = document.getElementById('room-setup');
 const form = document.getElementById('room-setup-form');
@@ -27,7 +27,6 @@ if (root && form) {
   const liveCodes = new Set(readJson(root.dataset.liveCodes || '[]', []));
   const deliveryLabels = readJson(root.dataset.deliveryLabels || '{}', {});
   const voiceSupport = readJson(root.dataset.voiceSupport || '{}', {});
-  // Voice services the event has no key for yet, by name, with the languages each can speak.
   const lockedVoiceSupport = readJson(root.dataset.lockedVoiceSupport || '{}', {});
   const translationSupport = readJson(root.dataset.translationSupport || '{}', {});
 
@@ -76,6 +75,11 @@ if (root && form) {
   const usesAi = () => aiLanguages().length > 0;
   const voiceLanguages = () => languages().filter((l) => l.delivery === 'ai_voice');
   const spokenName = () => selectedText(spokenSelect) || 'the room\'s language';
+
+  function listNames(names) {
+    if (names.length < 2) return names.join('');
+    return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  }
 
   // ── AI voice support ───────────────────────────────────────────────────
 
