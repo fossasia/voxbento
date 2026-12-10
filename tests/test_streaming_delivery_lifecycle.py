@@ -331,8 +331,8 @@ async def test_authorization_database_failure_closes_only_unresolvable_terminal(
         streaming_only=chunked,
     )
     assert not socket.frames
-    assert socket.closed.is_set() is terminal
-    assert setup.has_listeners(1, "fr", "floor") is not terminal
+    assert socket.closed.is_set() is (terminal and chunked)
+    assert setup.has_listeners(1, "fr", "floor") is not (terminal and chunked)
 
 
 @pytest.mark.parametrize("close_failure", ["blocked", "runtime", "io"])
@@ -489,3 +489,98 @@ async def test_stalled_legacy_delivery_retains_channel_admission_without_holding
         for reservation in reservations:
             reservation.close()
         wm.reset_worker_state()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("selection", [None, False])
+@pytest.mark.parametrize("terminal", [{"audio_pending": False}, {"error": "tts_error"}, {"audio_final": True}])
+async def test_legacy_audience_survives_terminal_authorization_database_blip(
+    setup, monkeypatch, enabled, selection, terminal
+):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", enabled)
+    sockets = [Socket() for _ in range(3)]
+    authorizers = [AsyncMock(side_effect=OperationalError("select", {}, OSError("db unavailable"))) for _ in sockets]
+    for socket, authorize in zip(sockets, authorizers):
+        setup.add(socket, 1, "fr", "floor", authorize=authorize)
+    await setup.broadcast_bundle(1, "fr", "floor", b"", "s1", 1, streaming_only=selection, **terminal)
+    assert all(not socket.closed.is_set() and not socket.frames for socket in sockets)
+    assert len(setup.subscriptions()) == 3
+    for authorize in authorizers:
+        authorize.side_effect = None
+    await setup.broadcast_bundle(1, "fr", "floor", b"\x01\x00", "s2", 2, audio_pending=False)
+    assert all(len(socket.frames) == 1 and socket.frames[0][0]["seq"] == 2 for socket in sockets)
+    assert all(authorize.await_count == 2 for authorize in authorizers)
+
+
+@pytest.mark.parametrize("header", [{"audio_final": True}, {"error": "tts_error"}])
+async def test_streaming_terminal_database_failure_closes_only_selected_audience(setup, header):
+    modern, legacy = Socket(), Socket()
+    for socket, chunked in [(modern, True), (legacy, False)]:
+        setup.add(
+            socket,
+            1,
+            "fr",
+            "floor",
+            streaming=chunked,
+            authorize=AsyncMock(side_effect=OperationalError("select", {}, OSError("db unavailable"))),
+        )
+    await setup.broadcast_bundle(1, "fr", "floor", b"", "s1", 1, streaming_only=True, **header)
+    assert modern.closed.is_set() and modern.code == 1011
+    assert not legacy.closed.is_set()
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "error", "timeout"])
+async def test_speech_failure_finishes_early_and_retains_later_caption_update(setup, monkeypatch, failure):
+    modern, legacy = Socket(), Socket()
+    setup.add(modern, 1, "fr", "floor", streaming=True)
+    setup.add(legacy, 1, "fr", "floor")
+    release = asyncio.Event()
+
+    async def source():
+        yield "Bonjour "
+        await release.wait()
+        yield "à tous."
+
+    async def speak(*args):
+        if failure == "error":
+            raise OSError("speech unavailable")
+        if failure == "timeout":
+            raise TimeoutError
+        return False
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    completed = AsyncMock()
+    task = asyncio.create_task(deliver(completed, source()))
+    try:
+        await asyncio.wait_for(modern.terminal.wait(), 1)
+        assert not task.done()
+        assert sum(bool(header.get("audio_final")) for header, _ in modern.frames) == 1
+        release.set()
+        await asyncio.wait_for(task, 1)
+        completed.assert_awaited_once_with("Bonjour à tous.")
+        terminals = [header for header, _ in modern.frames if header.get("audio_final")]
+        assert [header["translation"] for header in terminals] == ["Bonjour ", "Bonjour à tous."]
+        assert legacy.frames[-1][0]["translation"] == "Bonjour à tous."
+        assert legacy.frames[-1][0]["audio_pending"] is False
+    finally:
+        release.set()
+        await stop(task)
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "error", "timeout"])
+async def test_identical_speech_failure_terminal_is_not_broadcast_twice(setup, monkeypatch, failure):
+    modern = Socket()
+    setup.add(modern, 1, "fr", "floor", streaming=True)
+
+    async def speak(room, chunks, language, on_audio):
+        async for _ in chunks:
+            pass
+        if failure == "error":
+            raise OSError("speech unavailable")
+        if failure == "timeout":
+            raise TimeoutError
+        return False
+
+    monkeypatch.setattr(streaming, "synthesize_stream", speak)
+    await deliver()
+    assert sum(bool(header.get("audio_final")) for header, _ in modern.frames) == 1

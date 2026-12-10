@@ -25,6 +25,8 @@ MODELS = ("eleven_v4_turbo", "eleven_v4")
 _REJECTED_STATUSES = {400, 422}
 # Synthesis of one translated phrase; the translation worker sets its own, shorter deadline.
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+# Text-to-Dialogue continuity fields each accept at most 100 characters.
+CONTEXT_CHARS = 100
 
 # Models this server's key was refused for, so later phrases go straight to one that speaks.
 _refused_models: set[str] = set()
@@ -54,28 +56,51 @@ class ElevenLabsTTSProvider(TTSProvider):
         on_audio: AudioCallback,
     ) -> None:
         if settings.streaming_interpretation_enabled:
-            async with aclosing(spoken_phrases(text_chunks)) as phrases:
+            previous_text = ""
+            future_text = ""
+
+            def remember_lookahead(buffer: str) -> None:
+                nonlocal future_text
+                future_text = buffer[:CONTEXT_CHARS]
+
+            async with aclosing(spoken_phrases(text_chunks, on_lookahead=remember_lookahead)) as phrases:
                 async for phrase in phrases:
-                    await self._speak_phrase(phrase.strip(), language_code, on_audio)
+                    await self._speak_phrase(
+                        phrase.strip(), language_code, on_audio, previous_text=previous_text, future_text=future_text
+                    )
+                    previous_text = (previous_text + phrase)[-CONTEXT_CHARS:]
             return
         text = "".join([chunk async for chunk in text_chunks]).strip()
         if not text:
             return
         await self._speak_phrase(text, language_code, on_audio)
 
-    async def _speak_phrase(self, text: str, language_code: str, on_audio: AudioCallback) -> None:
+    async def _speak_phrase(
+        self, text: str, language_code: str, on_audio: AudioCallback, *, previous_text: str = "", future_text: str = ""
+    ) -> None:
         language = language_code.split("-")[0].lower()
         for model in MODELS:
             if model in _refused_models and model != MODELS[-1]:
                 continue
-            refused = await self._stream(model, text, language, on_audio)
+            refused = await self._stream(
+                model, text, language, on_audio, previous_text=previous_text, future_text=future_text
+            )
             if not refused:
                 return
             _refused_models.add(model)
         if settings.streaming_interpretation_enabled:
             raise RuntimeError("ElevenLabs refused the speech models")
 
-    async def _stream(self, model: str, text: str, language: str, on_audio: AudioCallback) -> bool:
+    async def _stream(
+        self,
+        model: str,
+        text: str,
+        language: str,
+        on_audio: AudioCallback,
+        *,
+        previous_text: str = "",
+        future_text: str = "",
+    ) -> bool:
         """Stream one phrase's audio. True when the API refused this model, so the next can try.
 
         Raises ``httpx.HTTPError`` when the stream breaks after audio was sent.
@@ -85,6 +110,10 @@ class ElevenLabsTTSProvider(TTSProvider):
             "model_id": model,
             "language_code": language,
         }
+        if previous_text:
+            body["previous_text"] = previous_text[-CONTEXT_CHARS:]
+        if future_text:
+            body["future_text"] = future_text[:CONTEXT_CHARS]
         leftover = b""
         emitted = False
         try:

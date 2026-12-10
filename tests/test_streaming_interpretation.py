@@ -1090,7 +1090,7 @@ async def test_real_tts_provider_consumes_phrases_before_token_stream_ends(monke
     elif provider_name == "elevenlabs":
         provider = elevenlabs.ElevenLabsTTSProvider("unused")
 
-        async def request(model, text, language, on_audio):
+        async def request(model, text, language, on_audio, **context):
             await on_audio(b"\x01\x00")
             return False
 

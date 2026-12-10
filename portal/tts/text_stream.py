@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
 BOUNDARY = re.compile(r"[。！？、，；：]|[.!?,;:]\s")
 
@@ -24,7 +24,9 @@ def phrase_end(text: str, *, max_words: int = 8, max_chars: int = 96) -> int | N
     return min(candidates) if candidates else None
 
 
-async def spoken_phrases(chunks: AsyncIterator[str], *, max_wait: float = 0.5) -> AsyncIterator[str]:
+async def spoken_phrases(
+    chunks: AsyncIterator[str], *, max_wait: float = 0.5, on_lookahead: Callable[[str], None] | None = None
+) -> AsyncIterator[str]:
     """Release complete words on a deadline without cancelling a provider's token read."""
     iterator = aiter(chunks)
     pending: asyncio.Task | None = None
@@ -46,6 +48,8 @@ async def spoken_phrases(chunks: AsyncIterator[str], *, max_wait: float = 0.5) -
                 if match:
                     phrase, buffer = buffer[: match.end()], buffer[match.end() :]
                     if phrase.strip():
+                        if on_lookahead is not None:
+                            on_lookahead(buffer)
                         yield phrase
                 deadline = loop.time() + max_wait if buffer else None
                 continue
@@ -58,9 +62,13 @@ async def spoken_phrases(chunks: AsyncIterator[str], *, max_wait: float = 0.5) -
             while (end := phrase_end(buffer)) is not None:
                 phrase, buffer = buffer[:end], buffer[end:]
                 if phrase.strip():
+                    if on_lookahead is not None:
+                        on_lookahead(buffer)
                     yield phrase
                 deadline = loop.time() + max_wait if buffer else None
         if buffer.strip():
+            if on_lookahead is not None:
+                on_lookahead("")
             yield buffer
     finally:
         if pending is not None:

@@ -105,7 +105,9 @@ class ConnectionManager:
         """Inject an asynchronous batch membership checker."""
         self.membership_checker = checker
 
-    def set_token_checker(self, checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None) -> None:
+    def set_token_checker(
+        self, checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None
+    ) -> None:
         """Inject an asynchronous batch invite token checker."""
         self.token_checker = checker
 
@@ -452,7 +454,10 @@ class ConnectionManager:
 
             async def _close_stale_tokens(sockets: list[WebSocket]) -> None:
                 await asyncio.gather(
-                    *[self.close_session(ws, code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED) for ws in sockets],
+                    *[
+                        self.close_session(ws, code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED)
+                        for ws in sockets
+                    ],
                     return_exceptions=True,
                 )
 
@@ -743,7 +748,7 @@ class TTSConnectionManager:
                 # Withhold this bundle but keep the socket, as the booth channel does: a database
                 # blip must not disconnect the whole audience. The next bundle rechecks.
                 check_failed = True
-                if audio_final is True or audio_pending is False or error is not None:
+                if streaming_only is True and (audio_final is True or error is not None):
                     # There is no later frame guaranteed to resolve a withheld terminal.
                     await close(ws, 1011)
             except TimeoutError:
@@ -864,9 +869,7 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
     for old_ws in manager.detach_participant(session.booth_id, participant.participant_id, keep=ws):
-        track_task(
-            asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED))
-        )
+        track_task(asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED)))
     session.participant_id = participant.participant_id
     session.language = language
     session.channel_id = channel_id

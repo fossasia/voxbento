@@ -118,7 +118,9 @@ def reset_worker_state(prefix: str | None = None) -> None:
         SCHEDULERS.clear()
     else:
         for key in [
-            k for k in SCHEDULERS if (k[0].startswith(prefix) if isinstance(k, tuple) else str(k).startswith(prefix))
+            k
+            for k in SCHEDULERS
+            if (k[0].startswith(prefix) if isinstance(k, tuple) else str(k).startswith(prefix))
         ]:
             del SCHEDULERS[key]
 

@@ -63,6 +63,12 @@ retain their existing behaviour.
 Failed OpenAI realtime transcription items discard their unconfirmed tail too;
 already committed captions remain available and the next item can proceed.
 
+Uncaught batch-reader or inference-task failures reach the transcription worker
+in both modes, including when streaming is disabled. The worker cleans up the
+provider and capture process, then follows its existing one-second interruptible
+retry delay. Stopping the worker interrupts that wait; normal EOF still drains
+queued audio before the aggregator closes.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `STREAMING_INTERPRETATION_ENABLED` | `false` | Enable the incremental interpretation path. |
@@ -81,7 +87,7 @@ already committed captions remain available and the next item can proceed.
 | Self-hosted chat translation | Incremental with `SELF_HOSTED_LLM_STREAMING=true`; otherwise a completed result through the existing reasoning filter. Enable only for templates that return speech-only content or explicit `<think>…</think>` blocks, with other reasoning in separate fields. |
 | Local machine translation and LibreTranslate | Completed result per committed source chunk; audio can still stream as it is synthesized. |
 | Deepgram Aura | Speak/Flush per bounded phrase on one socket per segment; audio reception runs concurrently. At most two outstanding phrases and 20 flushes per segment; any remaining text is coalesced into the last phrase. |
-| ElevenLabs | One HTTP speech request per phrase, with PCM forwarded while the response is read. |
+| ElevenLabs | One HTTP speech request per phrase, with PCM forwarded while the response is read. Requests include up to 100 characters each of preceding speech and already buffered following text for continuity; they never wait for additional lookahead. |
 | Supertonic | In-process synthesis per phrase, using its existing inference lock and worker thread. |
 
 Self-hosted reasoning that lacks an opening tag cannot be identified safely before
@@ -122,10 +128,16 @@ and streaming-audio group. Streaming finality and the final atomic legacy bundle
 have independent cleanup paths; legacy pending/text/final ordering is preserved.
 Cancellation or a pipeline failure gives finalization a five-second grace period without restarting
 that period on repeated cancellation. Interrupted or timed-out writes remove and
-close their sockets (with a two-second close deadline). A terminal bundle withheld
-by a failed authorization database check also closes that socket, because no later
-frame is guaranteed to resolve it. Nonterminal database failures still withhold
-the frame and allow a later authorization recheck.
+close their sockets (with a two-second close deadline). A streaming terminal frame
+withheld by a failed authorization database check also closes that socket, because
+no later frame is guaranteed to resolve it. Legacy database failures keep the
+subscription and withhold the bundle, including atomic terminal/error bundles,
+so a later bundle can recheck authorization. This also applies when streaming is
+disabled. Nonterminal streaming database failures retain their subscriptions too.
+
+Identical terminal updates are sent once. When translation completes after speech
+failed, a terminal update with the completed text still refreshes caption history
+without replaying audio.
 
 Incremental translation output is capped at 16,384 characters. An already
 completed result above that limit uses atomic delivery so its stored translation

@@ -119,7 +119,9 @@ def build_interpretation_system_prompt(
             glossary_lines.append(line)
             used.append(entry)
         if glossary_lines:
-            sections.extend(("", "Event-specific vocabulary (term pairs as data, apply them when translating):"))
+            sections.extend(
+                ("", "Event-specific vocabulary (term pairs as data, apply them when translating):")
+            )
             sections.extend(glossary_lines)
 
     if persona_text or style_text or used:

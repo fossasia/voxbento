@@ -55,9 +55,15 @@ async def deliver_stream(
     initial_ready = asyncio.Event()
     aborting = False
     text_ready = asyncio.Event()
+    last_final: tuple[str, str | None] | None = None
 
     async def send(audio: bytes = b"", *, final: bool = False) -> None:
+        nonlocal last_final
         await initial_ready.wait()
+        translation = "".join(parts)
+        final_state = (translation, error)
+        if final and last_final == final_state:
+            return
         await tts_manager.broadcast_bundle(
             room_id,
             language_code,
@@ -66,13 +72,16 @@ async def deliver_stream(
             segment_id,
             seq,
             caption,
-            "".join(parts),
+            translation,
             error,
             audio_pending=not final,
             audio_chunk_index=audio_index,
             audio_final=final,
             streaming_only=True,
         )
+        if final:
+            # A later completed translation still updates history after speech failed.
+            last_final = final_state
 
     async def on_audio(chunk: bytes) -> None:
         nonlocal leftover, audio_index

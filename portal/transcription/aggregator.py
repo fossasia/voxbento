@@ -334,7 +334,9 @@ class CaptionAggregator:
         state.current_word_count = len(text.split())
 
         # Check forced finalization rules (15s or 50 words)
-        if finalize_on_limit and (state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0):
+        if finalize_on_limit and (
+            state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0
+        ):
             logger.info(f"[{booth_id}] Forced utterance finalization triggered (words: {state.current_word_count})")
             await self.handle_final(booth_id, text)
             return True
