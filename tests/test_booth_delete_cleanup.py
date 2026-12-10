@@ -439,6 +439,17 @@ async def test_a_booth_still_leaves_memory_when_stopping_its_captions_fails(site
     assert booths.get_booth_sync(ids["es"]) is None
 
 
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_an_interrupted_socket_close_still_clears_the_booth_and_stops_its_captions(site, monkeypatch, failure):
+    """The rows are already deleted: a cancelled or failed socket close must not leave the booth or worker behind."""
+    booth_id = site["booth_ids"]["es"]
+    monkeypatch.setattr(revocation.manager, "close_booth_sessions", AsyncMock(side_effect=failure))
+    with pytest.raises(failure):
+        await revocation.end_deleted_booths([("main", site["hall"], "es")])
+    assert booths.get_booth_sync(booth_id) is None
+    assert booth_id not in active_workers
+
+
 async def _place_stray_booth(site) -> tuple[str, int]:
     """A live booth of the ``other`` event placed in the ``hall`` room of ``main``."""
     async with get_session() as s:
