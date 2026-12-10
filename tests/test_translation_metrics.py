@@ -14,6 +14,7 @@ from portal.database import configure, create_booth, create_event, create_room, 
 from portal.models import Room, User
 from portal.routers import admin as admin_router
 from portal.routers import translation_models as models_router
+from portal.translations import streaming
 from portal.translations import worker as worker_module
 from portal.translations.engine import EngineKind, TranslationEngine
 from portal.translations.metrics import (
@@ -192,7 +193,7 @@ def metrics(monkeypatch):
     return fresh
 
 
-def translate(provider: str, room_id: int = 1, lang: str = "fr"):
+def translate(provider: str, room_id: int = 1, lang: str = "fr", **options):
     return TranslationWorker(MagicMock())._translate_and_broadcast(
         SimpleNamespace(id=1),
         fake_room(room_id),
@@ -208,6 +209,7 @@ def translate(provider: str, room_id: int = 1, lang: str = "fr"):
         f"event-{room_id}-floor",
         "uuid",
         1,
+        **options,
     )
 
 
@@ -510,3 +512,53 @@ async def test_each_language_of_a_batched_segment_is_recorded_once(monkeypatch, 
     assert all(outcome.room_id == 7 and outcome.model == "nllb-200-distilled-600M" for outcome in outcomes)
     assert all(outcome.latency is not None and outcome.latency >= 0.05 for outcome in outcomes)
     assert all(outcome.start_lag is not None for outcome in outcomes)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "outcome", ["success", "empty", "engine_error", "tts_error", "save_error", "downloading", "no_audience"]
+)
+async def test_streamed_translation_participates_in_upstream_health_metrics(monkeypatch, metrics, outcome):
+    monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
+    engine = Engine()
+    engine.kind = EngineKind.LLM_API
+
+    async def deltas(*args, **kwargs):
+        await asyncio.sleep(0.02)
+        if outcome == "engine_error":
+            raise RuntimeError("engine failed")
+        yield "" if outcome == "empty" else "Bonjour"
+
+    async def speech(room, chunks, language, on_audio):
+        async for _ in chunks:
+            pass
+        if outcome == "tts_error":
+            raise OSError("speech failed")
+        await on_audio(b"\x01\x00")
+        return True
+
+    monkeypatch.setattr(engine, "translate_stream", deltas)
+    monkeypatch.setitem(worker_module.ENGINES, "metrics-streaming", engine)
+    monkeypatch.setattr(
+        worker_module,
+        "save_streamed_translation",
+        AsyncMock(side_effect=OSError("save failed") if outcome == "save_error" else None),
+    )
+    monkeypatch.setattr(streaming, "synthesize_stream", speech)
+    if outcome == "downloading":
+        monkeypatch.setattr(worker_module, "_inference_timeout", lambda *args: None)
+    if outcome == "no_audience":
+        monkeypatch.setattr("portal.websockets.manager.tts_manager.has_listeners", lambda *args: False)
+        monkeypatch.setattr("portal.websockets.manager.listener_manager.has_listeners", lambda *args: False)
+    await translate("metrics-streaming", recheck_audience=outcome == "no_audience", target_booth_id="event-1-fr")
+    if outcome == "no_audience":
+        assert metrics.recent() == []
+        return
+    [result] = metrics.recent()
+    expected = FAILED if outcome in {"engine_error", "save_error", "downloading"} else TRANSLATED
+    assert (result.provider, result.model, result.room_id, result.kind) == ("metrics-streaming", "m", 1, expected)
+    assert result.start_lag is not None
+    if outcome == "downloading":
+        assert result.latency is None
+    else:
+        assert result.latency >= 0.02

@@ -8,7 +8,7 @@ from portal import usage
 from portal.crypto import decrypt_val
 from portal.database import get_session
 from portal.models import Event, Room
-from portal.tts.providers.base import TTSProviderEnum, get_tts_provider
+from portal.tts.providers.base import AudioCallback, TTSProviderEnum, get_tts_provider
 
 logger = logging.getLogger(__name__)
 
@@ -120,3 +120,36 @@ async def synthesize(room_id: int, text: str, language_code: str) -> bytes | Non
             language_code=language_code,
         )
     return b"".join(chunks)
+
+
+async def synthesize_stream(
+    room_id: int, text_chunks: AsyncIterator[str], language_code: str, on_audio: AudioCallback
+) -> bool:
+    """Forward each provider PCM chunk immediately; False means speech isn't configured."""
+    cfg = await _load_config_cached(room_id)
+    if not cfg or language_code not in cfg["voice_languages"]:
+        return False
+    provider = cfg["tts_provider"]
+    audio_bytes = 0
+
+    async def counted_audio(chunk: bytes) -> None:
+        nonlocal audio_bytes
+        # The provider made these bytes even if downstream delivery fails or is cancelled.
+        audio_bytes += len(chunk)
+        await on_audio(chunk)
+
+    try:
+        await provider.synthesize_stream(
+            text_chunks=text_chunks, language_code=language_code, voice=cfg["voice"], on_audio=counted_audio
+        )
+    finally:
+        usage.record(
+            usage.SPEECH,
+            audio_bytes / PCM_BYTES_PER_SECOND,
+            event_id=cfg.get("event_id"),
+            room_id=room_id,
+            provider=cfg.get("provider_name", ""),
+            model=provider.voice_for(cfg["voice"], language_code),
+            language_code=language_code,
+        )
+    return True

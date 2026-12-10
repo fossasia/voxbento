@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import numpy as np
 import pytest
 
@@ -278,3 +280,53 @@ async def test_elevenlabs_factory_voice_id_reaches_request(elevenlabs_api, voice
     assert json.loads(requests[0].content)["inputs"][0]["voice_id"] == (
         voice_id or elevenlabs.ELEVENLABS_DEFAULT_VOICE_ID
     )
+
+
+@pytest.mark.anyio
+async def test_elevenlabs_streaming_conditions_phrases_with_available_context(elevenlabs_api, monkeypatch):
+    monkeypatch.setattr(elevenlabs.settings, "streaming_interpretation_enabled", True)
+    requests, answers = elevenlabs_api
+    answers["eleven_v4_turbo"] = (200, (b"\x01\x00",))
+    text = "Bonjour à tous, bienvenue ici. "
+    emitted = await _speak(text, "fr")
+    bodies = [json.loads(request.content) for request in requests]
+    assert [body["inputs"][0]["text"] for body in bodies] == ["Bonjour à tous,", "bienvenue ici."]
+    assert bodies[0]["future_text"] == "bienvenue ici. "
+    assert "previous_text" not in bodies[0]
+    assert bodies[1]["previous_text"] == "Bonjour à tous, "
+    assert "future_text" not in bodies[1]
+    assert emitted == [b"\x01\x00", b"\x01\x00"]
+
+
+@pytest.mark.anyio
+async def test_elevenlabs_context_is_bounded_and_resets_between_segments(elevenlabs_api, monkeypatch):
+    monkeypatch.setattr(elevenlabs.settings, "streaming_interpretation_enabled", True)
+    requests, answers = elevenlabs_api
+    answers["eleven_v4_turbo"] = (200, (b"\x01\x00",))
+    provider = ElevenLabsTTSProvider("xi-secret")
+
+    async def speak(text):
+        await provider.synthesize_stream(text_chunks=_achunks(text), language_code="fr", voice="", on_audio=AsyncMock())
+
+    await speak("mot " * 100)
+    bodies = [json.loads(request.content) for request in requests]
+    assert any(len(body.get("previous_text", "")) == 100 for body in bodies)
+    assert any(len(body.get("future_text", "")) == 100 for body in bodies)
+    assert all(len(body.get(key, "")) <= 100 for body in bodies for key in ("previous_text", "future_text"))
+    spoken = ""
+    for body in bodies:
+        assert body.get("previous_text", "") == spoken[-100:]
+        spoken += body["inputs"][0]["text"] + " "
+    requests.clear()
+    await speak("Un autre segment.")
+    assert "previous_text" not in json.loads(requests[0].content)
+
+
+@pytest.mark.anyio
+async def test_elevenlabs_legacy_request_keeps_atomic_body_without_context(elevenlabs_api, monkeypatch):
+    monkeypatch.setattr(elevenlabs.settings, "streaming_interpretation_enabled", False)
+    requests, answers = elevenlabs_api
+    answers["eleven_v4_turbo"] = (200, (b"\x01\x00",))
+    await _speak("Bonjour, bienvenue.", "fr")
+    assert len(requests) == 1
+    assert set(json.loads(requests[0].content)) == {"inputs", "model_id", "language_code"}

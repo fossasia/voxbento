@@ -221,6 +221,8 @@ class Settings(BaseSettings):
     self_hosted_llm_base_url: str = ""
     self_hosted_llm_api_key: str = Field(default="", repr=False)
     self_hosted_llm_models: str = ""
+    # Enable only when chat content excludes unmarked reasoning.
+    self_hosted_llm_streaming: bool = False
     # Translation requests in flight at once: to the self-hosted server across all rooms, and
     # from each event to a hosted provider (OpenAI, Gemini, ...). Further requests
     # wait, with rooms taking turns. Each local model's limit comes from its CPU threads instead.
@@ -229,6 +231,13 @@ class Settings(BaseSettings):
     # Seconds a segment may wait for its translation engine to start. A segment that would wait
     # longer is dropped as stale, so a backed-up language catches up with the speaker. 0 = never.
     translation_max_lag_seconds: float = Field(default=4.0, ge=0)
+
+    # Opt-in while operators validate their provider/model's streaming behaviour.
+    streaming_interpretation_enabled: bool = False
+    streaming_caption_max_words: int = Field(default=12, ge=4, le=50)
+    streaming_caption_max_seconds: float = Field(default=2.0, ge=0.25, le=15.0)
+    streaming_caption_min_words: int = Field(default=4, ge=1, le=12)
+    streaming_caption_holdback_words: int = Field(default=2, ge=1, le=8)
 
     # LibreTranslate: a self-hosted machine-translation server (https://libretranslate.com).
     # Only the operator sets the URL, so event owners can't aim requests at internal addresses.
