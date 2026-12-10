@@ -9,7 +9,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import joinedload
 
 from portal.auth import get_booth_sessions, is_invite_token_revoked, resolve_booth_role, resolve_session_user
-from portal.booth_identity import make_booth_id, make_mediamtx_path
+from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_event_slug, validate_language_code
 from portal.booth_state import DISPLAY_NAME_MAX_LENGTH
 from portal.config import settings
 from portal.database import (
@@ -20,7 +20,7 @@ from portal.database import (
     list_room_memberships_for_user,
 )
 from portal.globals import _JS_CACHE_BUST, asset_version_context, booths
-from portal.models import DBBooth, Event
+from portal.models import DBBooth, Event, Room
 from portal.program_relay import RTMPS_MODES
 from portal.roles import INTERPRETER, ROLE_RANK, can_go_live, can_set_active, highest_role, role_label
 from portal.room_setup import AUDIO_DESK, AUDIO_ENCODER, AUDIO_MEETING, floor_feed_choice
@@ -197,7 +197,20 @@ async def interpreter_booth_by_identity(
             url=f"/login?next=/interpreter/{event_slug}/{room_id}/{language_code}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
-    booth_id = make_booth_id(event_slug, room_id, language_code)
+    try:
+        slug = validate_event_slug(event_slug)
+        code = validate_language_code(language_code)
+        booth_id = make_booth_id(slug, room_id, code)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="There is no booth at this address. Check the link with the event's owners.",
+        )
+    if (slug, code) != (event_slug, language_code):
+        query = f"?{request.url.query.replace('\\', '%5C')}" if request.url.query else ""
+        return safe_redirect(
+            url=f"/interpreter/{slug}/{room_id}/{code}{query}", status_code=status.HTTP_308_PERMANENT_REDIRECT
+        )
     granted_role = await resolve_booth_role(list(sessions.values()), booth_id)
     if granted_role is None:
         raise HTTPException(
@@ -221,9 +234,11 @@ async def interpreter_booth_by_identity(
         stmt = (
             select(DBBooth)
             .join(Event)
+            .join(Room, DBBooth.room_id == Room.id)
             .options(joinedload(DBBooth.room), joinedload(DBBooth.event))
             .where(Event.slug == event_slug)
             .where(Event.deleted_at.is_(None))
+            .where(Room.event_id == Event.id)
             .where(DBBooth.room_id == room_id)
             .where(DBBooth.language_code == language_code)
         )
