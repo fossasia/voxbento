@@ -23,7 +23,8 @@ from portal.globals import _JS_CACHE_BUST, asset_version_context, booths
 from portal.models import DBBooth, Event
 from portal.program_relay import RTMPS_MODES
 from portal.roles import INTERPRETER, ROLE_RANK, can_go_live, can_set_active, highest_role, role_label
-from portal.room_setup import AUDIO_DESK, AUDIO_ENCODER, AUDIO_MEETING, room_audio_choice
+from portal.room_setup import AUDIO_DESK, AUDIO_ENCODER, AUDIO_MEETING, floor_feed_choice
+from portal.usage import MONITOR_QUERY
 from portal.user_menu import resolve_user_menu, user_menu_context
 from portal.utils import _ensure_mediamtx_path, _make_jitsi_url, safe_redirect
 
@@ -221,7 +222,8 @@ async def interpreter_booth_by_identity(
     display_language = language or language_code.upper()
     await _ensure_mediamtx_path(channel_id)
     whip_url = f"{settings.mediamtx_whip_base}/{mediamtx_path}/whip"
-    whep_url = f"{settings.mediamtx_whip_base}/{mediamtx_path}/whep"
+    # Staff players are marked so listening time leaves them out (#1166).
+    whep_url = f"{settings.mediamtx_whip_base}/{mediamtx_path}/whep?{MONITOR_QUERY}"
     floor_path = make_mediamtx_path(event_slug, room_id, "floor")
     floor_hls_url = None
     offer_floor = False
@@ -247,8 +249,10 @@ async def interpreter_booth_by_identity(
         relay_language_name = None
         if db_booth and db_booth.room:
             room = db_booth.room
-            source = room_audio_choice(room)
-            source_label = {AUDIO_DESK: "audio desk", AUDIO_ENCODER: "encoder", AUDIO_MEETING: "meeting feed"}.get(source)
+            source = floor_feed_choice(room)
+            source_label = {AUDIO_DESK: "audio desk", AUDIO_ENCODER: "encoder", AUDIO_MEETING: "meeting feed"}.get(
+                source
+            )
             if source_label:
                 floor_label = f"Room floor audio ({source_label})"
             program_floor = room.floor_source == "program_ingest"
@@ -262,7 +266,7 @@ async def interpreter_booth_by_identity(
                 relay_b = await get_booth_by_id(session, db_booth.room.relay_booth_id)
                 if relay_b:
                     relay_channel = make_mediamtx_path(event_slug, relay_b.room_id, relay_b.language_code)
-                    relay_whep_url = f"{settings.mediamtx_whip_base}/{relay_channel}/whep"
+                    relay_whep_url = f"{settings.mediamtx_whip_base}/{relay_channel}/whep?{MONITOR_QUERY}"
                     relay_language_name = relay_b.language_name
     default_jitsi_url = _make_jitsi_url(settings.effective_jitsi_base_url, settings.default_jitsi_room)
     final_jitsi_url = room_jitsi_url or default_jitsi_url
@@ -287,7 +291,7 @@ async def interpreter_booth_by_identity(
             "whep_url": whep_url,
             "floor_label": floor_label,
             "floor_hls_url": floor_hls_url,
-            "floor_whep_url": f"{settings.mediamtx_whip_base}/{floor_path}/whep",
+            "floor_whep_url": f"{settings.mediamtx_whip_base}/{floor_path}/whep?{MONITOR_QUERY}",
             "offer_floor": offer_floor,
             "offer_meeting": meeting_monitor_enabled and bool(final_jitsi_url),
             "relay_whep_url": relay_whep_url,
