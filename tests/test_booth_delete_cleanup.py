@@ -325,6 +325,60 @@ async def test_api_v1_booth_delete_ends_the_booth(site):
     _assert_running(ids["fr"], changes)
 
 
+LEGACY_DELETE_PATHS = [
+    "/api/events/main/rooms/{hall}/booths/es",
+    "/api/events/main/eventyay-rooms/hall/booths/es",
+]
+
+
+@pytest.mark.parametrize("path", LEGACY_DELETE_PATHS)
+async def test_legacy_booth_delete_ends_the_booth(site, path):
+    ids = site["booth_ids"]
+    async with _client() as c:
+        resp = await c.delete(path.format(hall=site["hall"]), headers=ORIGIN, cookies=site["cookies"])
+    assert resp.status_code == 204, resp.text
+    changes = await booths.take_changes()
+    await _assert_ended(ids["es"], changes)
+    _assert_running(ids["fr"], changes)
+
+
+@pytest.mark.parametrize("path", LEGACY_DELETE_PATHS)
+async def test_legacy_booth_delete_closes_the_booth_sockets(site, open_socket, path):
+    booth_id = site["booth_ids"]["es"]
+    ws, session = open_socket(booth_id)
+    async with _client() as c:
+        resp = await c.delete(path.format(hall=site["hall"]), headers=ORIGIN, cookies=site["cookies"])
+    assert resp.status_code == 204, resp.text
+    assert ws.closed and session.revoked
+    assert booths.get_booth_sync(booth_id) is None
+
+
+@pytest.mark.parametrize("path", LEGACY_DELETE_PATHS)
+async def test_legacy_booth_delete_closes_sockets_before_clearing_and_stopping(site, monkeypatch, path):
+    order = []
+    real_close = revocation.manager.close_booth_sessions
+    real_remove = booths.remove_booth
+
+    async def close(booth_id):
+        order.append("close")
+        await real_close(booth_id)
+
+    async def remove(*args):
+        order.append("remove")
+        await real_remove(*args)
+
+    async def stop(_booth_id):
+        order.append("stop")
+
+    monkeypatch.setattr(revocation.manager, "close_booth_sessions", close)
+    monkeypatch.setattr(booths, "remove_booth", remove)
+    monkeypatch.setattr(revocation, "stop_transcription_worker", stop)
+    async with _client() as c:
+        resp = await c.delete(path.format(hall=site["hall"]), headers=ORIGIN, cookies=site["cookies"])
+    assert resp.status_code == 204, resp.text
+    assert order == ["close", "remove", "stop"]
+
+
 async def test_api_v1_room_delete_stops_its_captions(site):
     ids = site["booth_ids"]
     async with _client() as c:
@@ -383,6 +437,17 @@ async def test_a_booth_still_leaves_memory_when_stopping_its_captions_fails(site
     with pytest.raises(RuntimeError):
         await revocation.end_deleted_booths([("main", site["hall"], "es")])
     assert booths.get_booth_sync(ids["es"]) is None
+
+
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_an_interrupted_socket_close_still_clears_the_booth_and_stops_its_captions(site, monkeypatch, failure):
+    """The rows are already deleted: a cancelled or failed socket close must not leave the booth or worker behind."""
+    booth_id = site["booth_ids"]["es"]
+    monkeypatch.setattr(revocation.manager, "close_booth_sessions", AsyncMock(side_effect=failure))
+    with pytest.raises(failure):
+        await revocation.end_deleted_booths([("main", site["hall"], "es")])
+    assert booths.get_booth_sync(booth_id) is None
+    assert booth_id not in active_workers
 
 
 async def _place_stray_booth(site) -> tuple[str, int]:

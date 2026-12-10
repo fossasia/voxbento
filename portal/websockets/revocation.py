@@ -101,8 +101,14 @@ async def end_deleted_booths(keys: Iterable[tuple[str, int, str]]) -> None:
     # Close a booth's sockets before dropping it, so none of them can join it back into memory. Clear every
     # booth before any worker's shutdown yields: a booth added back meanwhile keeps its own state, and a stop
     # cut short leaves no saved state behind to restore.
-    for event_slug, room_id, language_code in keys:
-        await manager.close_booth_sessions(make_booth_id(event_slug, room_id, language_code))
-        await booths.remove_booth(event_slug, room_id, language_code)
-    for event_slug, room_id, language_code in keys:
-        await stop_transcription_worker(make_booth_id(event_slug, room_id, language_code))
+    # The rows are already deleted, so a failed or cancelled socket close must not skip dropping the live
+    # state or stopping the worker: both still run, and the error then propagates.
+    try:
+        for event_slug, room_id, language_code in keys:
+            try:
+                await manager.close_booth_sessions(make_booth_id(event_slug, room_id, language_code))
+            finally:
+                await booths.remove_booth(event_slug, room_id, language_code)
+    finally:
+        for event_slug, room_id, language_code in keys:
+            await stop_transcription_worker(make_booth_id(event_slug, room_id, language_code))

@@ -396,6 +396,7 @@ def booth_team(monkeypatch):
 
     monkeypatch.setattr("portal.routers.api.start_transcription_worker", record_start)
     monkeypatch.setattr("portal.routers.api.stop_transcription_worker", record_stop)
+    monkeypatch.setattr("portal.websockets.revocation.stop_transcription_worker", record_stop)
     monkeypatch.setattr(settings, "booth_access_token", "configured-master-token")
     monkeypatch.setattr(settings, "debug", False)
     room_id = None
