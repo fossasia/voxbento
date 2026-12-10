@@ -653,3 +653,24 @@ async def test_api_v1_delete_closes_a_socket_opened_before_the_commit(site, monk
     for ws, session in sockets:
         assert ws.closed and session.revoked
     assert booths.get_booth_sync(booth_id) is None
+
+
+@pytest.mark.parametrize(
+    "path_builder",
+    [
+        lambda site: f"/api/events/main/rooms/{site['hall']}/booths/es",
+        lambda site: "/api/events/main/eventyay-rooms/hall/booths/es",
+    ],
+)
+async def test_legacy_api_booth_delete_closes_sockets_and_clears_state(site, monkeypatch, open_socket, path_builder):
+    """Legacy API booth deletion endpoints must close open booth sockets and clear live booth state."""
+    from portal.routers import api as legacy_api
+
+    monkeypatch.setattr(legacy_api, "_verify_event_access", AsyncMock())
+    booth_id = site["booth_ids"]["es"]
+    ws, session = open_socket(booth_id)
+    async with _client() as c:
+        resp = await c.delete(path_builder(site), headers=ORIGIN)
+    assert resp.status_code == 204, resp.text
+    assert ws.closed and session.revoked
+    assert booths.get_booth_sync(booth_id) is None
