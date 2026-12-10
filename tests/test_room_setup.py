@@ -28,6 +28,7 @@ from portal.database import (
     set_event_membership,
     set_room_membership,
 )
+from portal.meeting_source import validate_meeting_url
 from portal.models import Event, InviteToken, Room, RoomTranslationLanguage, User
 from portal.roles import EVENT_OWNER, ROOM_COORDINATOR
 from portal.room_setup import (
@@ -300,8 +301,8 @@ def test_captions_only_room_is_allowed():
 
 
 def test_unsupported_local_translation_is_explained():
-    _, errors = _parse(languages=["az"], delivery_az=AI_TEXT)
-    assert any("The built-in translator doesn't support Azerbaijani" in error for error in errors)
+    _, errors = _parse(languages=["br"], delivery_br=AI_TEXT)
+    assert any("The built-in translator doesn't support Breton" in error for error in errors)
 
 
 def test_local_translation_support_is_checked_by_language_code():
@@ -309,8 +310,8 @@ def test_local_translation_support_is_checked_by_language_code():
     _, errors = _parse(spoken_language="el", languages=["fr", "zh"], delivery_fr=AI_TEXT, delivery_zh=AI_TEXT)
     assert not errors
 
-    _, errors = _parse(spoken_language="az", languages=["fr", "no"], delivery_fr=AI_TEXT, delivery_no=AI_TEXT)
-    assert any("The built-in translator doesn't support Azerbaijani, Norwegian" in error for error in errors), errors
+    _, errors = _parse(spoken_language="br", languages=["fr", "no"], delivery_fr=AI_TEXT, delivery_no=AI_TEXT)
+    assert any("The built-in translator doesn't support Breton, Norwegian" in error for error in errors), errors
 
 
 def test_unsupported_ai_voice_is_explained_per_language():
@@ -358,6 +359,8 @@ def test_elevenlabs_voice_needs_its_key():
     catalog = engine_catalog(_event(encrypted_deepgram_api_key=encrypt_val("k")))
     assert catalog.find("voice", "elevenlabs") is None
     assert "ElevenLabs" in catalog.locked
+    assert "th" in catalog.locked_voice_support["ElevenLabs"]
+    assert "Deepgram" not in catalog.locked_voice_support
 
 
 @pytest.mark.anyio
@@ -428,6 +431,68 @@ async def test_workspace_setup_is_owner_only(event_room):
             assert response.headers["location"].startswith("/workspace/")
 
 
+# ── The meeting a new room gets ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("one", "other"), [("主会场", "会议室"), ("Main Hall", "Main-Hall"), ("Hall A", "Hall-A")])
+def test_rooms_of_one_event_get_meetings_of_their_own(one, other):
+    """#1485: only the ASCII letters and digits of a room's name are kept, so these pairs were one meeting."""
+    assert room_setup.default_jitsi_url("qa", 1, one) != room_setup.default_jitsi_url("qa", 2, other)
+
+
+def test_the_default_meeting_is_named_after_the_event_what_is_left_of_the_rooms_name_and_its_id():
+    base = settings.effective_jitsi_base_url.rstrip("/")
+    assert room_setup.default_jitsi_url("qa", 7, "Main Hall") == f"{base}/Voxbento-qa-MainHall--7"
+    assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa---8"
+
+
+def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_the_event_keeps():
+    """Before #1485 a room named "7" was given Voxbento-<event>-7, and it keeps that link."""
+    older_rooms_link = f"{settings.effective_jitsi_base_url.rstrip('/')}/Voxbento-qa-7"
+    assert room_setup.default_jitsi_url("qa", 7, "主会场") != older_rooms_link
+
+
+def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_another_event_keeps():
+    """An event slug may hold hyphens: the room "130" of "summit-hall" keeps Voxbento-summit-hall-130."""
+    older_rooms_link = f"{settings.effective_jitsi_base_url.rstrip('/')}/Voxbento-summit-hall-130"
+    assert room_setup.default_jitsi_url("summit", 130, "hall") != older_rooms_link
+
+
+def test_the_default_meeting_of_a_long_room_name_is_a_link_the_meeting_source_takes():
+    """A room name may be 200 characters and an event slug 64; a meeting link's last part may be 200."""
+    url = room_setup.default_jitsi_url("e" * 64, 123456, "Hall" * 50)
+    name = url.rsplit("/", 1)[1]
+    assert len(name) == 200 and name.endswith("--123456")
+    assert validate_meeting_url(url) == url
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "fields"),
+    [
+        ("rooms/new", {"spoken_language": "en", "languages": ["es"], "delivery_es": INTERPRETER}),
+        ("rooms/", {}),
+        ("setup/rooms", {}),
+    ],
+)
+async def test_two_rooms_added_with_non_latin_names_do_not_share_a_meeting(admin_cookie, event_room, path, fields):
+    event, _ = event_room
+    async with _client() as c:
+        for name in ("主会场", "会议室"):
+            resp = await c.post(
+                f"/admin/events/{event.id}/{path}",
+                data={"display_name": name, **fields},
+                headers=ORIGIN,
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+            assert resp.status_code == 303, resp.text
+    async with get_session() as session:
+        rooms = list(await session.scalars(select(Room).where(Room.display_name.in_(["主会场", "会议室"]))))
+    assert len(rooms) == 2
+    assert all(room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-{event.slug}---{room.id}") for room in rooms)
+
+
 # ── Pages and saving ───────────────────────────────────────────────────────
 
 
@@ -495,7 +560,7 @@ async def test_creating_a_mixed_room(admin_cookie, event_room):
     room = await _room(room_id)
     assert room.display_name == "Track B"
     assert room.floor_language_code == "de"
-    assert room.jitsi_url and "Voxbento-setupcon-TrackB" in room.jitsi_url
+    assert room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-setupcon-TrackB--{room_id}")
     assert await _booth_codes(room_id) == ["es"]
     assert await _ai_codes(room_id) == {"fr", "ja"}
     assert await _voice_codes(room_id) == {"fr"}

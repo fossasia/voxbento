@@ -44,6 +44,7 @@ from portal.models import (
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
+from portal.room_setup import default_jitsi_url
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
@@ -753,6 +754,8 @@ async def _create_or_update_base_room(
             _apply_room_settings(room, payload_dict)
             db.add(room)
             await db.flush()
+            # The meeting is named after the room's id, which exists only now.
+            room.jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
     except IntegrityError:
         room_res = await db.execute(
             select(Room).where(Room.event_id == event.id, Room.eventyay_room_id == eventyay_room_id)
