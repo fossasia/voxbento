@@ -2189,13 +2189,10 @@ async def admin_upload_ai_vocabulary(request: Request, event_id: int, room_id: i
     imported = 0
     languages: set[str] = set()
     async with get_session() as session:
-        # Take the write lock before reading entries. PostgreSQL locks the room row,
-        # and SQLite starts a write transaction instead of upgrading a stale read.
-        locked_room_id = await session.scalar(
-            update(Room).where(Room.id == room_id, Room.event_id == event_id).values(id=Room.id).returning(Room.id)
-        )
-        if locked_room_id is None:
-            raise HTTPException(status_code=404, detail="Room not found.")
+        try:
+            await validate_vocabulary_scope(session, event_id, room_id=room_id)
+        except VocabularyScopeError as exc:
+            raise HTTPException(status_code=404, detail="Room not found.") from exc
         existing_entries = list(
             await session.scalars(
                 select(AIVocabularyEntry).where(

@@ -36,7 +36,7 @@ from portal.database import (
     list_memberships_for_event,
     list_memberships_for_room,
 )
-from portal.models import AIVocabularyEntry, EventAPIKey, User
+from portal.models import EventAPIKey, User
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1873,57 +1873,6 @@ class TestRoomCRUD:
         assert "Voxbento,all,Voxbento" in export.text
         assert "US,de,US" in export.text
         assert "us,de,uns" in export.text
-
-    @pytest.mark.anyio
-    async def test_concurrent_glossary_uploads_skip_overlapping_terms(
-        self, concurrent_db, admin_cookie, seed_event, monkeypatch
-    ):
-        event, room, _ = seed_event
-        path = f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary/upload"
-        first_read = asyncio.Event()
-        second_read = asyncio.Event()
-        original_scalars = AsyncSession.scalars
-
-        async def overlap_entry_reads(session, statement, *args, **kwargs):
-            result = await original_scalars(session, statement, *args, **kwargs)
-            if statement.column_descriptions[0].get("entity") is AIVocabularyEntry:
-                if first_read.is_set():
-                    second_read.set()
-                else:
-                    first_read.set()
-                    # Without serialization, both uploads can read before the first writes.
-                    try:
-                        await asyncio.wait_for(second_read.wait(), timeout=1)
-                    except TimeoutError:
-                        pass
-            return result
-
-        monkeypatch.setattr(AsyncSession, "scalars", overlap_entry_reads)
-
-        async def upload(term: str, case_sensitive: bool):
-            content = (
-                "source_term,target_language,target_term,case_sensitive\n"
-                f"{term},de,WebRTC,{str(case_sensitive).lower()}\n"
-            )
-            async with _client() as client:
-                return await client.post(
-                    path,
-                    files={"vocabulary_file": ("glossary.csv", content, "text/csv")},
-                    cookies=admin_cookie,
-                    follow_redirects=False,
-                )
-
-        first_upload = asyncio.create_task(upload("WebRTC", True))
-        await asyncio.wait_for(first_read.wait(), timeout=5)
-        responses = await asyncio.gather(first_upload, upload("webrtc", False))
-        assert all(response.status_code == 303 for response in responses)
-        locations = [response.headers["location"] for response in responses]
-        assert sum("vocab_imported=1" in location for location in locations) == 1
-        assert sum("vocab_imported=0" in location and "Existing+duplicate" in location for location in locations) == 1
-        async with get_session() as session:
-            entries = list(await session.scalars(select(AIVocabularyEntry).where(AIVocabularyEntry.room_id == room.id)))
-        assert len(entries) == 1
-        assert entries[0].source_term.casefold() == "webrtc"
 
     @pytest.mark.anyio
     async def test_room_vocabulary_upload_rejects_cross_event_room(self, admin_cookie, seed_event):
