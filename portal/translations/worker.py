@@ -17,6 +17,7 @@ from portal.translations.constants import OPENAI_COMPATIBLE_ENDPOINTS, Translati
 from portal.translations.delivery import RESOLUTION_ORDER, DeliveryTurn, TranslationDeliveryOrder
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine, TranslationRows
 from portal.translations.keys import get_translation_api_key
+from portal.translations.metrics import FAILED, STALE, TRANSLATED, translation_metrics
 from portal.translations.model_languages import unsupported_languages
 from portal.translations.providers import local as local_provider
 from portal.translations.providers.anthropic import AnthropicProvider
@@ -719,6 +720,22 @@ class TranslationWorker:
             if attempt is None:
                 provider, model, api_key = fallback.provider, fallback.model, fallback.api_key
                 fallback = None
+        recorded = False
+        start_lag = latency = None
+
+        def record(kind: str) -> None:
+            nonlocal recorded
+            translation_metrics.record(provider, model, room.id, kind, start_lag=start_lag, latency=latency)
+            recorded = True
+
+        def leave_primary() -> None:
+            # A segment the primary did not translate counts against the primary in the health
+            # metrics; the fallback's own outcome is then recorded for the fallback.
+            nonlocal recorded, start_lag, latency
+            record(FAILED)
+            recorded = False
+            start_lag = latency = None
+
         # Rooms take turns for the engine, and so do the languages within a room.
         job = scheduler_for(provider, model, event.id).admit(room.id, queue_key, arrived_at=arrived_at)
         if job is None and fallback is not None:
@@ -726,6 +743,7 @@ class TranslationWorker:
             # reached the primary, so the attempt is not scored.
             attempt.finish(None)
             attempt = None
+            leave_primary()
             provider, model, api_key = fallback.provider, fallback.model, fallback.api_key
             fallback = None
             job = scheduler_for(provider, model, event.id).admit(room.id, queue_key, arrived_at=arrived_at)
@@ -737,6 +755,7 @@ class TranslationWorker:
             if attempt is not None:
                 attempt.finish(None)
             logger.warning(f"[{booth_id_str}] Queue full for {lang_code}. Dropping segment {seq}.")
+            record(FAILED)
             if delivery_turn is None:
                 return
             try:
@@ -783,7 +802,7 @@ class TranslationWorker:
                 current_model: str,
                 current_key: str | None,
             ) -> tuple[str | None, bool]:
-                nonlocal nobody_listens, synthesize_audio, primary_stopped_at
+                nonlocal nobody_listens, synthesize_audio, primary_stopped_at, start_lag, latency
                 wait_timeout = (
                     PRIMARY_SLOT_WAIT_TIMEOUT
                     if fallback is not None and (current_provider, current_model) == primary_choice
@@ -793,6 +812,7 @@ class TranslationWorker:
                     remaining = settings.translation_max_lag_seconds - current_job.waited
                     wait_timeout = min(wait_timeout, max(0.001, remaining / 2))
                 async with current_job.slot(wait_timeout=wait_timeout):
+                    start_lag = current_job.waited
                     if recheck_audience and target_booth_id:
                         audience = _audience(room.id, lang_code, booth_id_str, target_booth_id)
                         nobody_listens = audience is None
@@ -807,6 +827,7 @@ class TranslationWorker:
                         return None, True
                     if fallback is not None and not current_key and current_provider not in KEYLESS_PROVIDERS:
                         return None, False
+                    started = time.monotonic()
                     try:
                         value = await self._infer_holding_slot(
                             current_job,
@@ -831,6 +852,8 @@ class TranslationWorker:
                             raise
                         primary_stopped_at = time.monotonic()
                         raise _PrimaryCallFailed from exc
+                    finally:
+                        latency = time.monotonic() - started
                     if attempt is not None and (current_provider, current_model) == primary_choice:
                         primary_stopped_at = time.monotonic()
                     return value, False
@@ -854,6 +877,7 @@ class TranslationWorker:
                     translated_text, downloading = None, False
                 attempt.finish(None if downloading or nobody_listens else translated_text is not None)
                 if translated_text is None and fallback is not None and not nobody_listens:
+                    leave_primary()
                     provider, model, api_key = fallback.provider, fallback.model, fallback.api_key
                     # Once the primary engine has run and given up (it failed or timed out), the
                     # fallback's lag budget counts from then: the primary's own inference timeout
@@ -868,6 +892,7 @@ class TranslationWorker:
                             room.id, queue_key, arrived_at=fallback_arrived_at or arrived_at
                         )
                     if fallback_job is None:
+                        record(FAILED)
                         if delivery_turn is not None:
                             await delivery_turn.wait()
                         await tts_manager.broadcast_bundle(
@@ -886,6 +911,7 @@ class TranslationWorker:
                 return
 
             if downloading:
+                record(FAILED)
                 # Told after the slot is free, so the next segment does not wait for this broadcast.
                 await self._drop_while_downloading(room.id, lang_code, booth_id_str, model, uuid_segment_id, seq, text)
                 return
@@ -893,6 +919,7 @@ class TranslationWorker:
             def delivered() -> None:
                 # Saved and delivered: the segment leaves its language's queue and its delivery
                 # turn, so slow speech synthesis does not hold back new segments.
+                record(FAILED if translated_text is None else TRANSLATED)
                 job.close()
                 if delivery_turn is not None:
                     delivery_turn.close()
@@ -917,11 +944,14 @@ class TranslationWorker:
             )
 
         except StaleTranslationJob as stale:
+            translation_metrics.record(provider, model, room.id, STALE, start_lag=stale.waited)
             if delivery_turn is not None:
                 await delivery_turn.wait()
             await self._drop_stale(room.id, lang_code, booth_id_str, uuid_segment_id, seq, text, stale.waited)
         except Exception as exc:
             logger.warning("[%s] Translation failed for %s (%s)", booth_id_str, lang_code, type(exc).__name__)
+            if not recorded:
+                record(FAILED)
             if not caption_send_started:
                 if delivery_turn is not None:
                     await delivery_turn.wait()
@@ -1100,6 +1130,22 @@ class TranslationWorker:
 
         # Every local segment (even with one listener) uses this source-stream queue. A batch
         # takes one engine slot, and all its languages share the same bounded segment budget.
+        recorded: set[str] = set()
+        start_lag = latency = None
+
+        def record(code: str, kind: str, waited: float | None = None) -> None:
+            if code in recorded:
+                return
+            recorded.add(code)
+            translation_metrics.record(
+                resolved.provider,
+                resolved.model,
+                resolved.room.id,
+                kind,
+                start_lag=start_lag if waited is None else waited,
+                latency=None if kind == STALE else latency,
+            )
+
         job = scheduler_for(resolved.provider, resolved.model, resolved.event.id).admit(
             resolved.room.id, f"{booth_id_str}:batch", arrived_at=arrived_at
         )
@@ -1112,6 +1158,8 @@ class TranslationWorker:
             for target in targets
         }
         if job is None:
+            for target in targets:
+                record(target.code, FAILED)
             try:
                 await asyncio.gather(*(notify_target(target) for target in targets))
             finally:
@@ -1151,6 +1199,7 @@ class TranslationWorker:
 
             rows = None
             async with job:
+                start_lag = job.waited
                 # A listener may have left while this batch waited for the engine.
                 targets = [
                     _BatchTarget(t.code, t.name, t.booth_id, audience == LISTENERS)
@@ -1177,6 +1226,7 @@ class TranslationWorker:
                             api_key=resolved.api_key,
                         )
                     )
+                    started = time.monotonic()
                     try:
                         rows = await asyncio.wait_for(asyncio.shield(call), timeout)
                     except asyncio.TimeoutError:
@@ -1190,11 +1240,14 @@ class TranslationWorker:
                             _count_batch_translation(resolved, targets, call.result(), text)
                         raise
                     finally:
+                        latency = time.monotonic() - started
                         if not call.done():
                             call.cancel()
                             job.keep_slot_until(call)
                     _count_batch_translation(resolved, targets, rows, text)
             if timeout is None:
+                for target in targets:
+                    record(target.code, FAILED)
                 await asyncio.gather(*(notify_target(target, downloading=True) for target in targets))
                 return
             if rows is not None and (len(rows) != 1 or len(rows[0]) != len(targets)):
@@ -1213,6 +1266,7 @@ class TranslationWorker:
                 ready = asyncio.get_running_loop().create_future()
 
                 def delivered_target() -> None:
+                    record(target.code, FAILED if rows is None or rows[0][index] is None else TRANSLATED)
                     delivered(target.code)
                     close_turn(target.code)
                     if not ready.done():
@@ -1244,6 +1298,7 @@ class TranslationWorker:
                     await delivery
                 except Exception as exc:
                     logger.warning("Batch delivery failed for %s (%s)", target.code, type(exc).__name__)
+                    record(target.code, FAILED)
                     delivered(target.code)
                     # Once the caption was delivered, an audio failure must not relabel it.
                     if not ready.done():
@@ -1260,6 +1315,8 @@ class TranslationWorker:
             await asyncio.gather(*(deliver_target(i, target) for i, target in enumerate(targets)))
 
         except StaleTranslationJob as stale:
+            for target in targets:
+                record(target.code, STALE, stale.waited)
             waited = stale.waited
 
             async def drop_stale(target: _BatchTarget) -> None:
@@ -1276,6 +1333,8 @@ class TranslationWorker:
             await asyncio.gather(*(drop_stale(t) for t in targets), return_exceptions=True)
         except Exception as exc:
             logger.warning("Batch translation failed for room %s (%s)", resolved.room.id, type(exc).__name__)
+            for target in targets:
+                record(target.code, FAILED)
             await asyncio.gather(*(notify_target(target) for target in targets))
         finally:
             job.close()

@@ -205,6 +205,7 @@ from portal.translations.fallback_settings import (
     fallback_configuration_error,
     lock_event_translation_settings,
 )
+from portal.translations.metrics import translation_metrics
 from portal.translations.model_languages import language_support_error, unsupported_languages
 from portal.translations.vocabulary import (
     VocabularyOverlapIndex,
@@ -738,6 +739,11 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
             event_booths.append(state)
         # One section per room the person may control, even before it has booths, with what
         # the floor-caption control needs. Program ingest starts captions on its own.
+        translating_rooms = set(
+            await session.scalars(
+                select(DBBooth.room_id).where(DBBooth.event_id == event.id, DBBooth.translation_enabled.is_(True))
+            )
+        )
         mc_rooms = [
             {
                 "id": room.id,
@@ -745,6 +751,7 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
                 "floor_captions": room.has_floor_captions,
                 "floor_source": room.floor_source or "jitsi_bot",
                 "reports": _mission_control_reports(event, room.id, principal, is_admin),
+                "translation": room.floor_translation_enabled or room.id in translating_rooms,
             }
             for room in await list_rooms_for_event(session, event.id)
             if allowed_room_ids is None or room.id in allowed_room_ids
@@ -1049,12 +1056,9 @@ async def admin_setup_add_room(request: Request, event_id: int):
     if display_name:
         async with get_session() as session:
             ev = await get_event_by_id(session, event_id)
-            jitsi_url = None
+            room = await create_room(session, event_id=event_id, display_name=display_name)
             if ev:
-                clean_name = re.sub("[^a-zA-Z0-9]+", "", display_name)
-                room_id_str = f"Voxbento-{ev.slug}-{clean_name}"
-                jitsi_url = _make_jitsi_url(settings.effective_jitsi_base_url, room_id_str)
-            await create_room(session, event_id=event_id, display_name=display_name, jitsi_url=jitsi_url)
+                room.jitsi_url = default_jitsi_url(ev.slug, room.id, display_name)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/setup/rooms"),
         status_code=status.HTTP_303_SEE_OTHER,
@@ -1222,12 +1226,9 @@ async def admin_room_setup_create(request: Request, event_id: int):
                 from_setup=from_setup,
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        room = await create_room(
-            session,
-            event_id=event_id,
-            display_name=plan.display_name,
-            jitsi_url=default_jitsi_url(event.slug, plan.display_name),
-        )
+        room = await create_room(session, event_id=event_id, display_name=plan.display_name)
+        # The meeting is named after the room's id, which exists only now.
+        room.jitsi_url = default_jitsi_url(event.slug, room.id, plan.display_name)
         await apply_plan(session, event, room, plan, catalog)
         room_id = room.id
     target = f"events/{event_id}/setup/rooms" if from_setup else f"events/{event_id}/rooms/{room_id}/?created=1"
@@ -1625,8 +1626,9 @@ async def admin_create_room(request: Request, event_id: int):
         )
     async with get_session() as session:
         ev = await get_event_by_id(session, event_id)
-        jitsi_url = default_jitsi_url(ev.slug, display_name) if ev else None
-        await create_room(session, event_id=event_id, display_name=display_name, jitsi_url=jitsi_url)
+        room = await create_room(session, event_id=event_id, display_name=display_name)
+        if ev:
+            room.jitsi_url = default_jitsi_url(ev.slug, room.id, display_name)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/rooms/"), status_code=status.HTTP_303_SEE_OTHER
     )
@@ -1906,6 +1908,10 @@ async def _translation_form_response(
     return response
 
 
+def _duplicate_booth_language(language_code: str) -> TranslationLanguageError:
+    return TranslationLanguageError(status_code=409, detail=f"Another booth in this room already uses {language_code}.")
+
+
 def _require_translatable(provider: str | None, model: str | None, language_codes: Iterable[str | None]) -> None:
     """Refuse a translation model that cannot handle the language spoken or a language translated into."""
     if model in RETIRED_TRANSLATION_MODELS:
@@ -2072,9 +2078,13 @@ def _apply_ai_settings(
                 status_code=400,
                 detail="Choose a primary translator different from the fallback, or turn the fallback off.",
             )
-    if "floor_ai_interpreter_persona" in form:
+    has_translator_settings = "floor_ai_interpreter_persona" in form
+    if has_translator_settings:
         room.floor_ai_interpreter_persona = str(form.get("floor_ai_interpreter_persona", "")).strip() or None
         room.floor_ai_interpretation_style = str(form.get("floor_ai_interpretation_style", "")).strip() or None
+    # A room with captions but no AI language has no translator settings; its glossary switch sends a marker
+    # instead, because an unticked checkbox is simply missing from the form. A form with neither keeps the value.
+    if has_translator_settings or "floor_ai_vocabulary_toggle" in form:
         room.floor_ai_vocabulary_enabled = form.get("floor_ai_vocabulary_enabled") == "on"
 
     voice = catalog.find("voice", str(form.get("floor_tts_provider", "")))
@@ -2582,6 +2592,19 @@ async def api_floor_transcription_status(room_id: int):
     # the managed lifecycle is reported separately in "state".
     body["bot_reachable"], body["stage"], body["running"] = await meeting_source.bot_stage(event.slug, room.id)
     return body
+
+
+@router.get("/api/rooms/{room_id}/translation-health", dependencies=[Depends(require_room_event_access)])
+async def api_room_translation_health(room_id: int):
+    health = translation_metrics.room(room_id, settings.translation_max_lag_seconds or None)
+    return {
+        "state": health.state,
+        "translated": health.translated,
+        "failed": health.failed,
+        "stale": health.stale,
+        "window_seconds": int(translation_metrics.window),
+        "complete": translation_metrics.complete,
+    }
 
 
 @router.post(
@@ -3253,6 +3276,10 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         booth.translation_model,
                         (language_code, *_enabled_codes(booth.translation_languages)),
                     )
+                if language_code != booth.language_code and await _room_has_booth_language(
+                    session, room_id, language_code
+                ):
+                    raise _duplicate_booth_language(language_code)
                 if language_code != booth.language_code:
                     # The transcript so far stays under the language it was spoken in, no longer
                     # tied to this booth, so deleting the relabelled booth can't remove it (#1366).
@@ -3262,11 +3289,15 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         .values(booth_id=None)
                     )
                 booth.language_code = language_code
+            saved_code = booth.language_code
+            try:
+                await session.flush()
+            except IntegrityError:
+                raise _duplicate_booth_language(saved_code)
             fallback_room = await get_room_by_id(session, room_id)
             error = await fallback_configuration_error(session, fallback_room)
             if error:
                 raise TranslationLanguageError(status_code=400, detail=error)
-            await session.flush()
     except TranslationLanguageError as error:
         return await _translation_form_response(request, error, event_id, room_id, booth_id)
     if old_booth_key is not None:

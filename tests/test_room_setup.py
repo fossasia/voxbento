@@ -28,6 +28,7 @@ from portal.database import (
     set_event_membership,
     set_room_membership,
 )
+from portal.meeting_source import validate_meeting_url
 from portal.models import Event, InviteToken, Room, RoomTranslationLanguage, User
 from portal.roles import EVENT_OWNER, ROOM_COORDINATOR
 from portal.room_setup import (
@@ -40,6 +41,7 @@ from portal.room_setup import (
 )
 from portal.routers import admin
 from portal.transcription.constants import ALLOWED_MODELS, ProviderEnum
+from portal.transcription.vocabulary import load_vocabulary_terms
 
 # These tests are not about CSRF; their requests carry the token a real page would send.
 pytestmark = pytest.mark.usefixtures("auto_csrf")
@@ -358,6 +360,8 @@ def test_elevenlabs_voice_needs_its_key():
     catalog = engine_catalog(_event(encrypted_deepgram_api_key=encrypt_val("k")))
     assert catalog.find("voice", "elevenlabs") is None
     assert "ElevenLabs" in catalog.locked
+    assert "th" in catalog.locked_voice_support["ElevenLabs"]
+    assert "Deepgram" not in catalog.locked_voice_support
 
 
 @pytest.mark.anyio
@@ -428,6 +432,68 @@ async def test_workspace_setup_is_owner_only(event_room):
             assert response.headers["location"].startswith("/workspace/")
 
 
+# ── The meeting a new room gets ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("one", "other"), [("主会场", "会议室"), ("Main Hall", "Main-Hall"), ("Hall A", "Hall-A")])
+def test_rooms_of_one_event_get_meetings_of_their_own(one, other):
+    """#1485: only the ASCII letters and digits of a room's name are kept, so these pairs were one meeting."""
+    assert room_setup.default_jitsi_url("qa", 1, one) != room_setup.default_jitsi_url("qa", 2, other)
+
+
+def test_the_default_meeting_is_named_after_the_event_what_is_left_of_the_rooms_name_and_its_id():
+    base = settings.effective_jitsi_base_url.rstrip("/")
+    assert room_setup.default_jitsi_url("qa", 7, "Main Hall") == f"{base}/Voxbento-qa-MainHall--7"
+    assert room_setup.default_jitsi_url("qa", 8, "主会场") == f"{base}/Voxbento-qa---8"
+
+
+def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_the_event_keeps():
+    """Before #1485 a room named "7" was given Voxbento-<event>-7, and it keeps that link."""
+    older_rooms_link = f"{settings.effective_jitsi_base_url.rstrip('/')}/Voxbento-qa-7"
+    assert room_setup.default_jitsi_url("qa", 7, "主会场") != older_rooms_link
+
+
+def test_a_new_rooms_default_meeting_is_not_one_an_older_room_of_another_event_keeps():
+    """An event slug may hold hyphens: the room "130" of "summit-hall" keeps Voxbento-summit-hall-130."""
+    older_rooms_link = f"{settings.effective_jitsi_base_url.rstrip('/')}/Voxbento-summit-hall-130"
+    assert room_setup.default_jitsi_url("summit", 130, "hall") != older_rooms_link
+
+
+def test_the_default_meeting_of_a_long_room_name_is_a_link_the_meeting_source_takes():
+    """A room name may be 200 characters and an event slug 64; a meeting link's last part may be 200."""
+    url = room_setup.default_jitsi_url("e" * 64, 123456, "Hall" * 50)
+    name = url.rsplit("/", 1)[1]
+    assert len(name) == 200 and name.endswith("--123456")
+    assert validate_meeting_url(url) == url
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "fields"),
+    [
+        ("rooms/new", {"spoken_language": "en", "languages": ["es"], "delivery_es": INTERPRETER}),
+        ("rooms/", {}),
+        ("setup/rooms", {}),
+    ],
+)
+async def test_two_rooms_added_with_non_latin_names_do_not_share_a_meeting(admin_cookie, event_room, path, fields):
+    event, _ = event_room
+    async with _client() as c:
+        for name in ("主会场", "会议室"):
+            resp = await c.post(
+                f"/admin/events/{event.id}/{path}",
+                data={"display_name": name, **fields},
+                headers=ORIGIN,
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+            assert resp.status_code == 303, resp.text
+    async with get_session() as session:
+        rooms = list(await session.scalars(select(Room).where(Room.display_name.in_(["主会场", "会议室"]))))
+    assert len(rooms) == 2
+    assert all(room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-{event.slug}---{room.id}") for room in rooms)
+
+
 # ── Pages and saving ───────────────────────────────────────────────────────
 
 
@@ -495,7 +561,7 @@ async def test_creating_a_mixed_room(admin_cookie, event_room):
     room = await _room(room_id)
     assert room.display_name == "Track B"
     assert room.floor_language_code == "de"
-    assert room.jitsi_url and "Voxbento-setupcon-TrackB" in room.jitsi_url
+    assert room.jitsi_url and room.jitsi_url.endswith(f"/Voxbento-setupcon-TrackB--{room_id}")
     assert await _booth_codes(room_id) == ["es"]
     assert await _ai_codes(room_id) == {"fr", "ja"}
     assert await _voice_codes(room_id) == {"fr"}
@@ -1113,6 +1179,103 @@ async def test_ai_settings_tab_explains_a_room_without_ai(admin_cookie, event_ro
         "This room doesn&#39;t use captions or AI" in page.text or "This room doesn't use captions or AI" in page.text
     )
     assert 'id="room_ai_form"' not in page.text
+
+
+async def _captions_only_room(room_id: int) -> None:
+    async with get_session() as s:
+        room = await s.get(Room, room_id)
+        room.floor_transcription_enabled = True
+        room.floor_translation_enabled = False
+
+
+@pytest.mark.anyio
+async def test_a_captions_only_room_can_manage_its_glossary(admin_cookie, event_room):
+    """The glossary also spells captions correctly (#1164), so a room without AI languages needs it too."""
+    event, room = event_room
+    await _captions_only_room(room.id)
+    async with _client() as c:
+        html = (await c.get(f"/admin/events/{event.id}/rooms/{room.id}/", cookies=admin_cookie)).text
+
+    assert 'id="ai-vocabulary-heading"' in html
+    assert "Names and terms the captions should spell correctly" in html
+    assert "For captions only, use <code>all</code> as target_language" in html
+    assert "/ai-vocabulary/upload" in html
+    # One switch, in the Captions card, with the marker that lets an unticked box be saved.
+    assert html.count('id="floor_ai_vocabulary_enabled"') == 1
+    assert 'name="floor_ai_vocabulary_toggle"' in html
+    assert "Instructions for the AI translator" not in html
+
+
+@pytest.mark.anyio
+async def test_a_room_with_ai_keeps_its_glossary_switch_with_the_translator_instructions(admin_cookie, event_room):
+    event, _ = event_room
+    room_id = await _create_ai_room(admin_cookie, event)
+    async with _client() as c:
+        html = (await c.get(f"/admin/events/{event.id}/rooms/{room_id}/", cookies=admin_cookie)).text
+
+    assert "Names and terms the AI should always translate the same way" in html
+    assert "Names and terms the captions should spell correctly" not in html
+    assert "Instructions for the AI translator" in html
+    assert html.count('id="floor_ai_vocabulary_enabled"') == 1
+    assert 'name="floor_ai_vocabulary_toggle"' not in html
+
+
+@pytest.mark.anyio
+async def test_the_glossary_switch_of_a_captions_only_room_is_saved(admin_cookie, event_room):
+    event, room = event_room
+    await _captions_only_room(room.id)
+    url = f"/admin/events/{event.id}/rooms/{room.id}/edit"
+    base = {
+        "form_section": "ai",
+        "floor_transcription_provider": "local",
+        "floor_transcription_model": "tiny",
+        "floor_ai_vocabulary_toggle": "1",
+    }
+    async with _client() as c:
+        # An unticked checkbox is missing from the form; the marker says the switch was part of it.
+        await c.post(url, data=base, headers=ORIGIN, cookies=admin_cookie, follow_redirects=False)
+        assert (await _room(room.id)).floor_ai_vocabulary_enabled is False
+
+        await c.post(
+            url,
+            data={**base, "floor_ai_vocabulary_enabled": "on"},
+            headers=ORIGIN,
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        assert (await _room(room.id)).floor_ai_vocabulary_enabled is True
+
+        # A form that does not carry the switch leaves it alone.
+        await c.post(
+            url,
+            data={"form_section": "ai", "floor_transcription_provider": "local", "floor_transcription_model": "tiny"},
+            headers=ORIGIN,
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        assert (await _room(room.id)).floor_ai_vocabulary_enabled is True
+
+
+@pytest.mark.anyio
+async def test_a_captions_only_room_can_upload_and_see_its_glossary(admin_cookie, event_room):
+    event, room = event_room
+    await _captions_only_room(room.id)
+    csv_content = "source_term,target_language,target_term\nEventyay,all,Eventyay\nMediaMTX,all,MediaMTX\n"
+    async with _client() as c:
+        upload = await c.post(
+            f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary/upload",
+            data={"import_mode": "append"},
+            files={"vocabulary_file": ("glossary.csv", csv_content, "text/csv")},
+            headers=ORIGIN,
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        assert upload.status_code == 303
+        page = await c.get(upload.headers["location"], cookies=admin_cookie)
+
+    assert "Added 2 terms" in page.text
+    assert "Eventyay" in page.text and "MediaMTX" in page.text
+    assert set(await load_vocabulary_terms(event.slug, room.id, "floor")) == {"Eventyay", "MediaMTX"}
 
 
 @pytest.mark.parametrize(
