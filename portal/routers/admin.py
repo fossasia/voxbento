@@ -6,6 +6,7 @@ import logging
 import math
 import re
 import secrets
+import unicodedata
 import urllib.parse
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -45,7 +46,13 @@ from portal.auth import (
     resolve_principal,
     resolve_request_principal,
 )
-from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_event_slug, validate_language_code
+from portal.booth_identity import (
+    EVENT_SLUG_MAX_LENGTH,
+    make_booth_id,
+    make_mediamtx_path,
+    validate_event_slug,
+    validate_language_code,
+)
 from portal.config import settings
 from portal.crypto import encrypt_val
 from portal.database import (
@@ -222,6 +229,7 @@ from portal.workspace_routing import management_template_context, management_url
 _BASE_DIR = Path(__file__).resolve().parent.parent
 
 logger = logging.getLogger(__name__)
+_MAX_GENERATED_SLUG_ATTEMPTS = 100
 templates = Jinja2Templates(
     directory=str(_BASE_DIR / "templates"),
     context_processors=[management_template_context, user_menu_context, asset_version_context],
@@ -606,8 +614,52 @@ async def admin_email_test(
 
 def _slugify(text: str) -> str:
     """Derive a URL-safe event slug from free text."""
-    slug = re.sub(r"[^a-z0-9]+", "-", text.strip().lower())
-    return slug.strip("-")
+    normalized_text = unicodedata.normalize("NFKD", text)
+    ascii_chars: list[str] = []
+    for char in normalized_text:
+        if char.isascii():
+            ascii_chars.append(char)
+        elif not unicodedata.category(char).startswith("M"):
+            ascii_chars.append(" ")
+    ascii_text = "".join(ascii_chars)
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_text.strip().lower()).strip("-")
+    if len(slug) > EVENT_SLUG_MAX_LENGTH:
+        truncated = slug[:EVENT_SLUG_MAX_LENGTH]
+        if truncated.endswith("-"):
+            slug = truncated.rstrip("-")
+        elif slug[EVENT_SLUG_MAX_LENGTH] == "-":
+            slug = truncated
+        else:
+            last_boundary = truncated.rfind("-")
+            slug = truncated[:last_boundary] if last_boundary >= 0 else truncated
+    return slug or f"event-{secrets.token_hex(4)}"
+
+
+def _generated_slug_candidate(base_slug: str, attempt: int) -> str:
+    suffix = "" if attempt == 1 else f"-{attempt}"
+    prefix = base_slug[: EVENT_SLUG_MAX_LENGTH - len(suffix)].rstrip("-")
+    return f"{prefix}{suffix}"
+
+
+async def _event_slug_exists(session: AsyncSession, slug: str) -> bool:
+    return await session.scalar(select(Event.id).where(Event.slug == slug)) is not None
+
+
+def _render_event_setup_error(
+    request: Request,
+    display_name: str,
+    slug: str,
+    message: str,
+    *,
+    slug_error: bool = True,
+    status_code: int = status.HTTP_400_BAD_REQUEST,
+) -> Response:
+    return templates.TemplateResponse(
+        request=request,
+        name="admin/wizard_event.html",
+        context={"error": message, "display_name": display_name, "slug": slug, "slug_error": slug_error},
+        status_code=status_code,
+    )
 
 
 async def _room_has_booth_language(session: AsyncSession, room_id: int, language_code: str) -> bool:
@@ -951,53 +1003,49 @@ async def admin_setup_create_event(request: Request, principal: dict = Depends(r
     display_name = form.get("display_name", "").strip()
     raw_slug = form.get("slug", "").strip()
     if not display_name:
-        return templates.TemplateResponse(
-            request=request,
-            name="admin/wizard_event.html",
-            context={"error": "Please enter an event name.", "slug": raw_slug},
-            status_code=status.HTTP_400_BAD_REQUEST,
+        return _render_event_setup_error(
+            request, display_name, raw_slug, "Please enter an event name.", slug_error=False
         )
+    generated_slug = not raw_slug
     candidate = raw_slug or _slugify(display_name)
     try:
-        slug = validate_event_slug(candidate)
-    except ValueError:
-        return templates.TemplateResponse(
-            request=request,
-            name="admin/wizard_event.html",
-            context={
-                "error": "That URL slug isn't valid. Use lowercase letters, numbers and hyphens.",
-                "display_name": display_name,
-                "slug": candidate,
-            },
-            status_code=status.HTTP_400_BAD_REQUEST,
-        )
+        candidate = validate_event_slug(candidate)
+    except ValueError as exc:
+        return _render_event_setup_error(request, display_name, candidate, str(exc))
+
+    max_attempts = _MAX_GENERATED_SLUG_ATTEMPTS if generated_slug else 1
     async with get_session() as session:
-        # Read-only slug pre-check before consuming rate limit
-        if await get_event_by_slug(session, slug) is not None:
-            return templates.TemplateResponse(
-                request=request,
-                name="admin/wizard_event.html",
-                context={
-                    "error": f"An event with the slug '{slug}' already exists. Choose another.",
-                    "display_name": display_name,
-                    "slug": slug,
-                },
-                status_code=status.HTTP_400_BAD_REQUEST,
+        for attempt in range(1, max_attempts + 1):
+            slug = _generated_slug_candidate(candidate, attempt) if generated_slug else candidate
+            if not await _event_slug_exists(session, slug):
+                break
+            if not generated_slug:
+                return _render_event_setup_error(
+                    request=request,
+                    display_name=display_name,
+                    slug=slug,
+                    message=f"An event with the slug '{slug}' already exists. Choose another.",
+                )
+        else:
+            return _render_event_setup_error(
+                request,
+                display_name,
+                candidate,
+                "Could not generate an available URL slug. Please enter a custom slug.",
             )
 
-        client_ip = get_client_ip(request)
-        if not check_rate_limit("event_create", client_ip, max_requests=10, window_seconds=60):
-            return templates.TemplateResponse(
-                request=request,
-                name="admin/wizard_event.html",
-                context={
-                    "error": "Rate limit exceeded. Please wait a moment before creating another event.",
-                    "display_name": display_name,
-                    "slug": slug,
-                },
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            )
+    client_ip = get_client_ip(request)
+    if not check_rate_limit("event_create", client_ip, max_requests=10, window_seconds=60):
+        return _render_event_setup_error(
+            request,
+            display_name,
+            slug,
+            "Rate limit exceeded. Please wait a moment before creating another event.",
+            slug_error=False,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
 
+    async with get_session() as session:
         event = await create_event_with_owner(
             session,
             slug=slug,
