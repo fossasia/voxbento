@@ -41,6 +41,7 @@ from portal.globals import booths
 from portal.models import DBBooth, Event, Room
 from portal.rate_limit import check_rate_limit
 from portal.roles import INTERPRETER, Permission, can_set_active, has_permission
+from portal.room_setup import default_jitsi_url
 from portal.schemas.booth import CreateBoothRequest
 from portal.transcription import ProviderConfig, ProviderEnum, get_api_key
 from portal.transcription.worker import start_transcription_worker, stop_transcription_worker
@@ -455,6 +456,7 @@ async def create_event_booth(
                 room = Room(event_id=event.id, display_name=body.room_name or "Main Room")
                 session.add(room)
                 await session.flush()
+                room.jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
         else:
             room_query = await session.execute(select(Room).where(Room.event_id == event.id, Room.id == room_id))
             room = room_query.scalar_one_or_none()
@@ -464,6 +466,7 @@ async def create_event_booth(
                 # Don't force id=room_id to avoid unique constraint violations
                 session.add(room)
                 await session.flush()
+                room.jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
             elif room.display_name != display_name:
                 room.display_name = display_name
                 await session.flush()

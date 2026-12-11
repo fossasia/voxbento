@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import secrets
 import time
 from datetime import datetime, timezone
 
@@ -23,7 +22,7 @@ from portal.auth import (
     user_session_is_valid,
 )
 from portal.database import get_booth_language_name, get_session, get_user_by_id
-from portal.join_code_limit import JoinCodeThrottled
+from portal.join_code_limit import JoinCodeThrottled, join_codes_match
 from portal.websockets.booth_protocol import BOOTH_HANDLERS, release_participant
 from portal.websockets.manager import (
     REASON_ACCOUNT_DEACTIVATED,
@@ -44,6 +43,17 @@ _monotonic = time.monotonic
 router = APIRouter()
 
 
+async def _refuse(websocket: WebSocket, code: int, reason: str = "") -> None:
+    """Refuse a booth socket with *code* in a way the browser can read.
+
+    A close before ``accept()`` becomes an HTTP 403 handshake failure that
+    browsers report as 1006, so clients would retry a session that can never
+    succeed instead of telling the user why.
+    """
+    await websocket.accept()
+    await websocket.close(code=code, reason=reason)
+
+
 @router.websocket("/ws/booth/{booth_id}")
 async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
     """Handle WebSocket connections for booth coordination."""
@@ -53,7 +63,7 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         return
 
     if is_listener_token(payload):
-        await websocket.close(code=4003)
+        await _refuse(websocket, 4003)
         return
 
     user_id: int | None = None
@@ -82,14 +92,14 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         async with get_session() as db_session:
             user = await get_user_by_id(db_session, user_id)
         if user is None or not user.is_active:
-            await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_ACCOUNT_DEACTIVATED)
+            await _refuse(websocket, WS_CLOSE_REVOKED, REASON_ACCOUNT_DEACTIVATED)
             return
 
     token_epoch = (0, 0)
     if token_id is not None:
         token_epoch = manager.token_revocation_epoch(token_id, booth_id)
         if await is_invite_token_revoked(token_id):
-            await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED)
+            await _refuse(websocket, WS_CLOSE_REVOKED, REASON_INVITE_REVOKED)
             return
 
     ws_granted_role = await resolve_booth_role(payload, booth_id)
@@ -115,12 +125,9 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         issued_at=issued_at or (datetime.min.replace(tzinfo=timezone.utc) if user_id is not None else utc_now()),
     )
     if user_id is not None and manager.revocation_epoch(user_id, booth_id) != revocation_epoch:
-        # Authorization changed after the check above; the revocation sweep ran
-        # before this socket was registered, so it must not register now.
         try:
             await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_AUTH_REVOKED)
         except (WebSocketDisconnect, RuntimeError, OSError):
-            # The socket was already closing; not registering it is what matters.
             _log.debug("Revoked booth socket was already closing", exc_info=True)
         return
 
@@ -131,7 +138,8 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
             _log.debug("Revoked invite booth socket was already closing", exc_info=True)
         return
 
-    manager.add(websocket, session)
+    if ws_granted_role is not None:
+        manager.add(websocket, session)
     last_role_check = _monotonic()
     # Set when the server ends the session over access, so the participant does not wait to reconnect.
     access_ended = False
@@ -262,9 +270,7 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
                 if not is_authorized:
                     submitted = websocket.query_params.get("code") or websocket.cookies.get(f"listener_code_{booth_event}")
                     try:
-                        is_authorized = verify_join_code(
-                            websocket.client.host if websocket.client else "unknown", submitted, ev.listener_join_code,
-                        )
+                        is_authorized = verify_join_code(websocket.client.host if websocket.client else "unknown", submitted, ev.listener_join_code)
                     except JoinCodeThrottled:
                         reject_code = 1008
                 if not is_authorized:
@@ -361,7 +367,7 @@ async def _authorize_tts(
         token_lang = payload.get("language_code", "")
         token_room = payload.get("room_id")
         if token_event and token_lang:
-            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0):
+            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0, raise_on_error=True):
                 raise WSAuthError("Invitation revoked.")
             if (
                 token_event != event_slug
@@ -414,7 +420,7 @@ async def _authorize_tts(
         token_lang = payload.get("language_code", "")
         token_room = payload.get("room_id")
         if token_event and token_lang:
-            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0):
+            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0, raise_on_error=True):
                 raise WSAuthError("Invitation revoked.")
             if (
                 token_event != event_slug
@@ -436,7 +442,7 @@ async def _authorize_tts(
         if recheck:
             # The connection was accepted with this code, so a recheck only confirms it is still the
             # event's code. It is not a guess: other clients' bad guesses from the same IP must not close it.
-            if not secrets.compare_digest(cookie_code.encode(), ev.listener_join_code.encode()):
+            if not join_codes_match(cookie_code, ev.listener_join_code):
                 raise WSAuthError("Invalid listener join code.")
             return
         try:
@@ -464,6 +470,11 @@ async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_i
         # A throttled join code clears on its own, so it gets 1008 (retry) as on /ws/captions.
         await websocket.accept()
         await websocket.close(code=1008 if isinstance(exc.__cause__, JoinCodeThrottled) else 4003)
+        return
+    except SQLAlchemyError:
+        _log.exception("TTS authorization database lookup failed")
+        await websocket.accept()
+        await websocket.close(code=1011)
         return
 
     async def authorize() -> None:

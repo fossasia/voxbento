@@ -609,6 +609,8 @@ class TTSConnectionManager:
         self._authorized_at: dict[WebSocket, float] = {}
         # Keeps a large audience from taking every pooled DB connection at once.
         self._authorization_slots = asyncio.Semaphore(max_concurrent_authorizations)
+        # What each socket listens to and since when, for listening time (#1166).
+        self._subscribed: dict[WebSocket, tuple[int, str, str, datetime]] = {}
 
     def _get_key(self, room_id: int, language_code: str, booth_id: str) -> str:
         return f"{room_id}-{language_code}-{booth_id}"
@@ -624,12 +626,14 @@ class TTSConnectionManager:
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         self._rooms.setdefault(key, set()).add(ws)
+        self._subscribed[ws] = (room_id, language_code, booth_id, datetime.now(tz=timezone.utc))
         if authorize is not None:
             self._authorizers[ws] = authorize
 
     def remove(self, ws: WebSocket, room_id: int, language_code: str, booth_id: str) -> None:
         self._authorizers.pop(ws, None)
         self._authorized_at.pop(ws, None)
+        self._subscribed.pop(ws, None)
         key = self._get_key(room_id, language_code, booth_id)
         room = self._rooms.get(key, set())
         room.discard(ws)
@@ -639,6 +643,10 @@ class TTSConnectionManager:
     def has_listeners(self, room_id: int, language_code: str, booth_id: str) -> bool:
         key = self._get_key(room_id, language_code, booth_id)
         return bool(self._rooms.get(key, set()))
+
+    def subscriptions(self) -> list[tuple[WebSocket, int, str, str, datetime]]:
+        """Every subscribed socket as ``(socket, room_id, language_code, booth_id, connected_at)``."""
+        return [(ws, *subscription) for ws, subscription in self._subscribed.items()]
 
     async def broadcast_bundle(
         self,
@@ -732,8 +740,8 @@ async def broadcast_transcription(booth_id: str, payload: str | dict):
         # Legacy support and error handling
         text = payload
         if text.startswith("[Server overloaded") or text.startswith("[Transcription provider failed"):
+            # Captions failing does not stop the interpreter's audio: ingest_status stays as it is.
             await manager.broadcast(booth_id, {"type": "booth:error", "message": text})
-            await booths.mark_ingest_overloaded(booth_id)
         else:
             msg = {"type": "caption", "status": "final", "text": text}
             await listener_manager.broadcast(booth_id, msg)

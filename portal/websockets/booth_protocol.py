@@ -24,11 +24,12 @@ from portal.booth_publish import (
     stop_booth_publish,
     take_booth_publishers,
     take_departed_publishers,
+    take_replaced_publishers,
 )
-from portal.booth_state import Participant
+from portal.booth_state import ANY_ACTIVE, Participant
 from portal.config import settings
 from portal.globals import booths
-from portal.roles import INTERPRETER, can_set_active
+from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
 from portal.websockets.manager import REASON_SUPERSEDED, WS_CLOSE_SUPERSEDED, Session, manager
@@ -214,19 +215,71 @@ async def handle_chat(ws: WebSocket, session: Session, data: dict) -> None:
 
 
 async def handle_set_active(ws: WebSocket, session: Session, data: dict) -> None:
-    if not session.participant_id:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "Join the booth first."}))
-        return
+    """Choose who is live, from inside the booth or from Mission Control.
+
+    Mission Control watches without joining, so a socket that has not joined is
+    allowed when the role the server granted it can set active. An optional
+    ``expected_active_id`` (a participant ID, or null for nobody) refuses the
+    change if someone else changed who is live first.
+    """
     target_id = data.get("target_id")
-    if not isinstance(target_id, str) or not target_id:
+    if not target_id or not isinstance(target_id, str):
         await ws.send_text(json.dumps({"type": "booth:error", "message": "Missing target_id."}))
         return
-    try:
-        await booths.set_active_interpreter(
-            session.booth_id, session.participant_id, target_id, session.language, session.channel_id
+    expected_active_id = data.get("expected_active_id", ANY_ACTIVE)
+    if (
+        expected_active_id is not ANY_ACTIVE
+        and expected_active_id is not None
+        and not isinstance(expected_active_id, str)
+    ):
+        await ws.send_text(
+            json.dumps({"type": "booth:error", "message": "expected_active_id must be a string or null."})
         )
+        return
+
+    async def reply(state: dict) -> None:
+        # Answer the requester directly too: the broadcast skips sockets whose
+        # membership check fails, and it would wait with no reply. Sent from the
+        # booth's delivery queue, so it cannot reach the socket after a newer state.
+        await ws.send_text(json.dumps({"type": "booth:state", "state": state}))
+
+    try:
+        if session.participant_id:
+            state = await booths.set_active_interpreter(
+                session.booth_id,
+                session.participant_id,
+                target_id,
+                session.language,
+                session.channel_id,
+                expected_active_id,
+                before_delivery=reply,
+            )
+        else:
+            state = await booths.observer_set_active(
+                session.booth_id, session.granted_role, target_id, expected_active_id, before_delivery=reply
+            )
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+        return
+    # End the audio of whoever was taken off air, even if their socket is down.
+    await end_publishers(take_replaced_publishers(session.booth_id, state.get("active_interpreter_id")))
+
+
+async def handle_get_state(ws: WebSocket, session: Session, _data: dict) -> None:
+    """Send this socket the booth's current state.
+
+    Mission Control watches without joining, so it never gets ``booth:joined``;
+    it asks for this after (re)connecting so a change it missed while offline
+    does not leave it acting on an old view of who is live.
+    """
+    if session.granted_role not in ALL_ROLES:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "You can't view this booth."}))
+        return
+    # Never create the booth here: nobody has joined, so there is nothing to
+    # choose between, and a booth made now could keep a missing language.
+    state = await booths.get_booth(session.booth_id)
+    if state is not None:
+        await ws.send_text(json.dumps({"type": "booth:state", "state": state}))
 
 
 async def handle_update_state(ws: WebSocket, session: Session, data: dict) -> None:
@@ -361,6 +414,7 @@ BOOTH_HANDLERS: dict[str, BoothHandler] = {
     "booth:leave": handle_leave,
     "booth:chat": handle_chat,
     "booth:set-active": handle_set_active,
+    "booth:get-state": handle_get_state,
     "booth:update-state": handle_update_state,
     "booth:request-publish-ticket": handle_request_publish_ticket,
     "booth:set-broadcast-unlocked": handle_set_broadcast_unlocked,

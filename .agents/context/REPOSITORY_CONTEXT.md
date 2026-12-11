@@ -139,7 +139,8 @@ Client → Server messages:
 | `booth:join` | `handle_join` | Adds participant; first interpreter auto-assigned active |
 | `booth:leave` | `handle_leave` | Removes participant; triggers handoff if active leaves; ends the WHIP session they opened |
 | `booth:chat` | `handle_chat` | Appends message; broadcasts `booth:chat` + `booth:state` |
-| `booth:set-active` | `handle_set_active` | Changes active interpreter (room_coordinator/current-active only) |
+| `booth:set-active` | `handle_set_active` | Changes active interpreter (coordinator roles, or the current active interpreter); works without joining for Mission Control; optional `expected_active_id`; replies to the requester and broadcasts `booth:state` |
+| `booth:get-state` | `handle_get_state` | Replies `booth:state` to this socket only (any role in the booth); Mission Control asks after (re)connecting |
 | `booth:update-state` | `handle_update_state` | Updates mic_active / ingest_connected flags |
 | `booth:request-publish-ticket` | `handle_request_publish_ticket` | Replies `booth:publish-ticket` with a single-use WHIP ticket (active interpreter, broadcast unlocked) |
 | `booth:initiate-handoff` | `handle_initiate_handoff` | Initiates interpreter handoff |
