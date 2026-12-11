@@ -3,7 +3,7 @@ name: CI Failure Comic Relief
 on:
   workflow_run:
     # These must match the `name:` values of the workflows to monitor.
-    workflows: ["CI", "Code Quality (Lint & Format)"]
+    workflows: ["CI"]
     types: [completed]
 
 permissions:
