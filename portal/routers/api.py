@@ -44,7 +44,7 @@ from portal.roles import INTERPRETER, Permission, can_set_active, has_permission
 from portal.room_setup import default_jitsi_url
 from portal.schemas.booth import CreateBoothRequest
 from portal.transcription import ProviderConfig, ProviderEnum, get_api_key
-from portal.transcription.worker import start_transcription_worker, stop_transcription_worker
+from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.utils import (
     _check_mediamtx,
     _ensure_mediamtx_path,
@@ -809,6 +809,7 @@ async def api_transcription_start(
     language_code: str,
     request: Request,
     token: str = Query(""),
+    participant_id: str | None = Query(None),
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
 ):
     """Start the transcription worker for the specified booth if enabled.
@@ -870,12 +871,30 @@ async def api_transcription_start(
         if provider_enum != ProviderEnum.LOCAL and (not api_key):
             raise HTTPException(status_code=400, detail=f"{provider} API key missing. Cannot start transcription.")
         config = ProviderConfig(api_key=api_key)
+    if participant_id is not None and not await booths.can_start_transcription(booth_id, participant_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Booth is no longer live for this participant.",
+        )
     try:
-        await start_transcription_worker(
+        started = await start_transcription_worker(
             event_slug, language_code, booth_id, broadcast_transcription, provider, model_size, config, room_id=room_id
         )
     except ValueError as e:
         raise HTTPException(status_code=429, detail=str(e))
+    started_session = active_workers.get(booth_id) if started else None
+    if participant_id is not None:
+        eligible, should_stop = await booths.check_stale_transcription_start(booth_id, participant_id)
+        if not eligible:
+            if started and should_stop:
+                if started_session is not None:
+                    await stop_transcription_worker(booth_id, expected_session=started_session)
+                else:
+                    await stop_transcription_worker(booth_id)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Booth is no longer live for this participant.",
+            )
     logger.info("Transcription worker running for booth %s (provider: %s)", booth_id, provider)
     return {"status": "started", "provider": provider, "model": model_size}
 

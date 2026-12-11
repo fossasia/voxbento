@@ -112,6 +112,15 @@ let micAnalyser = null
 let loopbackRecorder = null
 let loopbackAudio = null
 
+const _TRANSCRIPTION_MAX_RETRIES = 4
+const _TRANSCRIPTION_RETRY_BASE_MS = 1000
+const _TRANSCRIPTION_RETRY_MAX_DELAY_MS = 30000
+const _TRANSCRIPTION_START_TIMEOUT_MS = 15000
+let transcriptionEpoch = 0
+let transcriptionRetryTimer = null
+let transcriptionRequestTimer = null
+let transcriptionAbortController = null
+
 
 boot().catch((error) => {
   const msg = error instanceof Error ? error.message : String(error)
@@ -194,6 +203,7 @@ function connectWebSocket() {
       state.wsConnected = false
       state.ws = null
       state.joined = false
+      cancelTranscriptionStart()
       render()
       if (state.stopReconnecting) return
       const finalMessage = finalCloseMessage(event.code)
@@ -249,6 +259,7 @@ function reconcileIngestAfterRejoin() {
   if (!state.ingestConnected || state.relayingOut) return
   if (state.activeInterpreterId === state.participantId && state.broadcastUnlocked) {
     wsSend({ type: 'booth:update-state', mic_active: currentMicActive(), ingest_connected: true })
+    startTranscription()
   } else {
     stopLiveIngest().catch((error) => console.warn('Could not finish stopping previous booth audio:', error))
   }
@@ -600,6 +611,7 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
   const lostPublishingRights = lostActivePublisher || lockedWhilePublishing
 
   if (lostPublishingRights) {
+    cancelTranscriptionStart()
     state.relayingOut = true
     if (state.micStream) {
       state.micStream.getAudioTracks().forEach((t) => { t.enabled = false })
@@ -1308,18 +1320,168 @@ async function startLiveIngest() {
   renderMicControls()
 }
 
-async function startTranscription() {
-  try {
-    const response = await fetch(`/api/events/${portal.dataset.eventSlug}/rooms/${portal.dataset.roomId}/booths/${portal.dataset.languageCode}/transcription/start`, { method: 'POST', headers: authHeaders() })
-    if (!response.ok) {
-      console.warn('Failed to start transcription worker:', response.status)
-    }
-  } catch (err) {
-    console.warn('Failed to start transcription worker:', err)
+function canStartTranscription() {
+  return Boolean(
+    portal.dataset.eventSlug
+    && portal.dataset.roomId
+    && portal.dataset.languageCode
+    && state.joined
+    && state.participantId
+    && state.ingestConnected
+    && !state.relayingOut
+    && !state.stopReconnecting
+    && state.activeInterpreterId === state.participantId
+    && state.broadcastUnlocked
+  )
+}
+
+function shouldStopOrphanedTranscription() {
+  return Boolean(
+    portal.dataset.eventSlug
+    && portal.dataset.roomId
+    && portal.dataset.languageCode
+    && (
+      state.stopReconnecting
+      || state.relayingOut
+      || !state.ingestConnected
+      || !state.broadcastUnlocked
+      || !state.participantId
+      || state.activeInterpreterId !== state.participantId
+    )
+  )
+}
+
+function cancelTranscriptionStart() {
+  transcriptionEpoch += 1
+  if (transcriptionRetryTimer !== null) {
+    clearTimeout(transcriptionRetryTimer)
+    transcriptionRetryTimer = null
+  }
+  if (transcriptionRequestTimer !== null) {
+    clearTimeout(transcriptionRequestTimer)
+    transcriptionRequestTimer = null
+  }
+  if (transcriptionAbortController) {
+    transcriptionAbortController.abort()
+    transcriptionAbortController = null
   }
 }
 
+function parseRetryAfterMs(response) {
+  const raw = response?.headers?.get?.('Retry-After')
+  if (!raw) return null
+  const trimmed = String(raw).trim()
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(Number(trimmed) * 1000, _TRANSCRIPTION_RETRY_MAX_DELAY_MS)
+  }
+  const targetMs = Date.parse(trimmed)
+  if (!Number.isNaN(targetMs)) {
+    return Math.max(0, Math.min(targetMs - Date.now(), _TRANSCRIPTION_RETRY_MAX_DELAY_MS))
+  }
+  return null
+}
+
+function isRetryableTranscriptionStatus(status) {
+  return status === 408 || status === 429 || status >= 500
+}
+
+async function stopOrphanedTranscription() {
+  // Only stop if the booth itself stopped/locked or we are still active; never stop a replacement interpreter's worker.
+  if (state.broadcastUnlocked && state.activeInterpreterId !== null && state.activeInterpreterId !== state.participantId) {
+    return
+  }
+  try {
+    await fetch(
+      `/api/events/${portal.dataset.eventSlug}/rooms/${portal.dataset.roomId}/booths/${portal.dataset.languageCode}/transcription/stop`,
+      { method: 'POST', headers: authHeaders() },
+    )
+  } catch (err) {
+    console.warn('Failed to stop stale transcription worker:', err)
+  }
+}
+
+function scheduleTranscriptionRetry(epoch, attempt, retryAfterMs) {
+  if (epoch !== transcriptionEpoch || attempt >= _TRANSCRIPTION_MAX_RETRIES || !canStartTranscription()) {
+    return
+  }
+  const backoffMs = Math.min(_TRANSCRIPTION_RETRY_BASE_MS * (2 ** attempt), _TRANSCRIPTION_RETRY_MAX_DELAY_MS)
+  const delayMs = retryAfterMs !== null ? retryAfterMs : backoffMs
+  transcriptionRetryTimer = setTimeout(() => {
+    transcriptionRetryTimer = null
+    if (epoch === transcriptionEpoch && canStartTranscription()) {
+      runTranscriptionStartAttempt(epoch, attempt + 1)
+    }
+  }, delayMs)
+}
+
+async function runTranscriptionStartAttempt(epoch, attempt) {
+  if (epoch !== transcriptionEpoch || !canStartTranscription()) return
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  transcriptionAbortController = controller
+  let timedOut = false
+  const requestTimer = controller
+    ? setTimeout(() => {
+        if (transcriptionRequestTimer === requestTimer) {
+          transcriptionRequestTimer = null
+        }
+        timedOut = true
+        controller.abort()
+      }, _TRANSCRIPTION_START_TIMEOUT_MS)
+    : null
+  transcriptionRequestTimer = requestTimer
+  const url = `/api/events/${portal.dataset.eventSlug}/rooms/${portal.dataset.roomId}/booths/${portal.dataset.languageCode}/transcription/start?participant_id=${encodeURIComponent(state.participantId)}`
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: authHeaders(),
+      ...(controller ? { signal: controller.signal } : {}),
+    })
+    if (requestTimer !== null) {
+      clearTimeout(requestTimer)
+      if (transcriptionRequestTimer === requestTimer) {
+        transcriptionRequestTimer = null
+      }
+    }
+    if (transcriptionAbortController === controller) {
+      transcriptionAbortController = null
+    }
+    if (epoch !== transcriptionEpoch || !canStartTranscription()) {
+      if (response.ok && shouldStopOrphanedTranscription()) {
+        await stopOrphanedTranscription()
+      }
+      return
+    }
+    if (!response.ok) {
+      console.warn('Failed to start transcription worker:', response.status)
+      if (isRetryableTranscriptionStatus(response.status)) {
+        scheduleTranscriptionRetry(epoch, attempt, parseRetryAfterMs(response))
+      }
+    }
+  } catch (err) {
+    if (requestTimer !== null) {
+      clearTimeout(requestTimer)
+      if (transcriptionRequestTimer === requestTimer) {
+        transcriptionRequestTimer = null
+      }
+    }
+    if (transcriptionAbortController === controller) {
+      transcriptionAbortController = null
+    }
+    if (err && err.name === 'AbortError' && !timedOut) return
+    console.warn('Failed to start transcription worker:', err)
+    scheduleTranscriptionRetry(epoch, attempt, null)
+  }
+}
+
+async function startTranscription() {
+  cancelTranscriptionStart()
+  const epoch = transcriptionEpoch
+  if (!canStartTranscription()) return
+  await runTranscriptionStartAttempt(epoch, 0)
+}
+
 async function stopLiveIngest() {
+  cancelTranscriptionStart()
   if (state.ingestConnected || state.whipResourceUrl) {
     const deleteUrl = state.whipResourceUrl
       || (state.whipBase && state.channelId
