@@ -451,8 +451,8 @@ async def test_the_models_page_shows_the_configured_memory_budget(monkeypatch, w
         monkeypatch.setattr(models_router, "loaded_model_ids", lambda: [])
         empty_html = (await c.get("/admin/translation-models/")).text
 
-    assert "About 600 MB in total (of 2048 MB budget)." in loaded_html
-    assert "None. A model loads when a room first translates with it (budget: 2048 MB)." in empty_html
+    assert "About 600 MB in total (of 2048 MB per-process budget)." in loaded_html
+    assert "None. A model loads when a room first translates with it (per-process budget: 2048 MB)." in empty_html
 
 
 @pytest.mark.anyio
