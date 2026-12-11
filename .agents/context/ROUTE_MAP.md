@@ -159,6 +159,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | GET/POST | `/admin/events/{event_id}/setup/rooms` | `admin/wizard_rooms.html` | Rooms & languages step; GET links to guided room creation, legacy POST still creates a room |
 | GET/POST | `/admin/events/{event_id}/setup/booths` | — | Legacy GET redirects to Rooms & languages; legacy POST still creates a booth in this event and redirects there |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/` | `admin/room_detail.html` | Room + booths |
+| GET | `/admin/events/by-slug/{event_slug}/rooms/{room_id}/`, `…/rooms/by-eventyay/{eventyay_room_id}/` | — | Redirects a room link by event slug or display name (also under `/workspace`). The handler checks access after the lookup, since the event is only known then: Admins and event owners go to the room page in the link's namespace; room coordinators go to the `/admin` room page, or to Mission Control from a `/workspace` link. Signed out gets 403 (a browser goes to `/login`); anyone else gets the same 403 for real, deleted and unknown events (#1476). |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/edit` | — | Updates jitsi_url + relay_booth_id |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/upload` | — | Upload CSV glossary entries for room AI interpretation |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/export` | — | Export room AI interpretation glossary as CSV |

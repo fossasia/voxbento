@@ -18,13 +18,14 @@ import pkgutil
 import re
 from pathlib import Path
 
+from fastapi.routing import APIRoute
+
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
 import pytest
-from fastapi.routing import APIRoute
 from sqlalchemy import Update, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -422,7 +423,8 @@ async def test_admin_mutation_routes_require_csrf():
 async def test_management_routes_turn_away_signed_out_visitors():
     """No management route answers a signed-out visitor with anything but 401/403 or a sign-in redirect (#1476)."""
     management_prefixes = ("/admin", "/api/admin", "/workspace", "/api/workspace", "/mission-control")
-    # A valid CSRF token for the signed-out session, so a passing CSRF check can't hide a missing sign-in check.
+    # A valid CSRF token for the signed-out session and a same-origin Origin header, so a passing CSRF
+    # or origin check can't hide a missing sign-in check.
     csrf_token = generate_admin_csrf_token("anonymous")
     checked = 0
     answered = []
@@ -443,7 +445,7 @@ async def test_management_routes_turn_away_signed_out_visitors():
                     response = await client.request(
                         method,
                         url,
-                        headers={"accept": "application/json", "X-CSRF-Token": csrf_token},
+                        headers={"accept": "application/json", "Origin": "http://test", "X-CSRF-Token": csrf_token},
                         follow_redirects=False,
                     )
                     checked += 1

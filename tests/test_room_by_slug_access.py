@@ -8,14 +8,14 @@ a real event as for one that doesn't exist, so the link can't be used to find ev
 from __future__ import annotations
 
 import os
-
-os.environ["BOOTH_ACCESS_TOKEN"] = ""
-
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
+
+os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
 from fastapi_app import app
 from portal.auth import create_user_token
@@ -43,6 +43,7 @@ class Seed:
     other_room_id: int
     twin_event_id: int
     twin_room_id: int
+    gone_room_id: int
     tokens: dict[str, str]
 
 
@@ -67,6 +68,10 @@ async def seed() -> Seed:
         await create_room(s, event_id=first_twin.id, display_name="Hall")
         twin_room = await create_room(s, event_id=twin.id, display_name="Hall")
         other_event = await create_event(s, slug="elsewhere", display_name="Elsewhere")
+        # Deleted (as the Eventyay API does it): the links treat it as an event that doesn't exist.
+        gone = await create_event(s, slug="gone", display_name="Gone")
+        gone_room = await create_room(s, event_id=gone.id, display_name="Hall")
+        gone.deleted_at = datetime.now(timezone.utc)
 
         admin = await create_user(s, email="admin@example.com", display_name="Admin", is_admin=True)
         owner = await create_user(s, email="owner@example.com", display_name="Owner")
@@ -79,13 +84,14 @@ async def seed() -> Seed:
         await set_event_membership(s, user_id=owner.id, event_id=event.id, role="event_owner")
         await set_event_membership(s, user_id=twin_owner.id, event_id=twin.id, role="event_owner")
         await set_event_membership(s, user_id=organizer.id, event_id=other_event.id, role="event_owner")
+        await set_event_membership(s, user_id=owner.id, event_id=gone.id, role="event_owner")
         await set_room_membership(s, user_id=coordinator.id, room_id=room.id, role="room_coordinator")
         users = (admin, owner, coordinator, twin_owner, outsider, organizer)
         tokens = {
             user.email.split("@")[0]: create_user_token(user_id=user.id, email=user.email, is_admin=user.is_admin)
             for user in users
         }
-        return Seed(event.id, room.id, other_room.id, twin.id, twin_room.id, tokens)
+        return Seed(event.id, room.id, other_room.id, twin.id, twin_room.id, gone_room.id, tokens)
 
 
 def _client(token: str | None = None) -> AsyncClient:
@@ -113,6 +119,10 @@ def _real_links(seed: Seed) -> list[str]:
         # Not plain digits: "²".isdigit() is True but int("²") fails.
         "/workspace/events/by-slug/testcon/rooms/²?by=id",
         "/workspace/events/by-slug/testcon/rooms/²",
+        # Too large for a room id: past PostgreSQL's integer, SQLite's, and int()'s digit limit.
+        f"/workspace/events/by-slug/testcon/rooms/{2**31}?by=id",
+        f"/workspace/events/by-slug/testcon/rooms/{2**63}",
+        f"/workspace/events/by-slug/testcon/rooms/{'9' * 5000}",
     ]
 
 
@@ -121,6 +131,7 @@ def _unknown_links() -> list[str]:
         "/workspace/events/by-slug/no-such-event/rooms/1",
         "/workspace/events/by-slug/no-such-event/rooms/by-eventyay/42",
         "/admin/events/by-slug/no-such-event/rooms/1/",
+        f"/workspace/events/by-slug/no-such-event/rooms/{2**63}",
     ]
 
 
@@ -170,12 +181,16 @@ async def test_coordinator_reaches_their_room_only(seed):
             f"/workspace/events/by-slug/testcon/rooms/{seed.room_id}",
             "/workspace/events/by-slug/TestCon 2026/rooms/by-eventyay/42",
         ):
+            # Workspace room pages are for event owners, so coordinators go to Mission Control.
             response = await _get(client, path)
             assert response.status_code == 303, path
-            assert response.headers["location"] == f"/workspace/events/{seed.event_id}/rooms/{seed.room_id}/"
+            assert response.headers["location"] == "/mission-control/testcon/"
+        mission_control = await client.get(response.headers["location"])
+        assert mission_control.status_code == 200
 
         # Under /admin the link stays in /admin, where coordinators can open the room page.
         response = await _get(client, f"/admin/events/by-slug/testcon/rooms/{seed.room_id}")
+        assert response.status_code == 303
         assert response.headers["location"] == f"/admin/events/{seed.event_id}/rooms/{seed.room_id}/"
         room_page = await client.get(response.headers["location"])
         assert room_page.status_code == 200
@@ -203,7 +218,11 @@ async def test_owner_reaches_rooms_of_their_event_only(seed):
             assert response.headers["location"] == f"/workspace/events/{seed.event_id}/rooms/{room_id}/"
 
         # An owner's /admin links are moved to /workspace first, so follow that.
-        for path in (f"/workspace/events/by-slug/meetup-two/rooms/{seed.twin_room_id}", *_unknown_links()):
+        for path in (
+            f"/workspace/events/by-slug/meetup-two/rooms/{seed.twin_room_id}",
+            f"/workspace/events/by-slug/gone/rooms/{seed.gone_room_id}",
+            *_unknown_links(),
+        ):
             response = await client.get(path, headers={"accept": "application/json"}, follow_redirects=True)
             assert (response.status_code, response.json()) == (403, {"detail": NO_ACCESS}), path
 
@@ -212,11 +231,13 @@ async def test_owner_reaches_rooms_of_their_event_only(seed):
 async def test_admin_reaches_any_room_and_is_told_about_unknown_events(seed):
     async with _client(seed.tokens["admin"]) as client:
         response = await _get(client, f"/workspace/events/by-slug/testcon/rooms/{seed.room_id}")
+        assert response.status_code == 303
         assert response.headers["location"] == f"/workspace/events/{seed.event_id}/rooms/{seed.room_id}/"
         response = await _get(client, "/admin/events/by-slug/testcon/rooms/by-eventyay/42")
+        assert response.status_code == 303
         assert response.headers["location"] == f"/admin/events/{seed.event_id}/rooms/{seed.room_id}/"
 
-        for path in _unknown_links():
+        for path in (*_unknown_links(), f"/workspace/events/by-slug/gone/rooms/{seed.gone_room_id}"):
             response = await _get(client, path)
             assert (response.status_code, response.json()) == (404, {"detail": "Event not found."}), path
 
@@ -231,4 +252,5 @@ async def test_shared_display_name_finds_the_event_that_has_the_room(seed):
 
     async with _client(seed.tokens["admin"]) as client:
         response = await _get(client, f"/workspace/events/by-slug/Meetup/rooms/{seed.twin_room_id}")
+        assert response.status_code == 303
         assert response.headers["location"] == f"/workspace/events/{seed.twin_event_id}/rooms/{seed.twin_room_id}/"
