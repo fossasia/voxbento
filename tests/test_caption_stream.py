@@ -207,13 +207,33 @@ def test_restore_without_start_time_uses_clock(stream, clock):
 # ── configuration ─────────────────────────────────────────────────────────────
 
 
-def test_limits_are_configurable(clock):
-    stream = CaptionStream(clock=clock, min_sentence_words=1, max_words=3, max_seconds=2.0)
-    assert isinstance(stream.chunk("Hi. there")[0], FinalCaption)
-    assert isinstance(stream.chunk("one two three")[0], FinalCaption)
-    stream.chunk("x")
+def _configured(clock, **limits) -> CaptionStream:
+    ids = (f"seg-{n}" for n in itertools.count(1))
+    return CaptionStream(clock=clock, new_segment_id=lambda: next(ids), **limits)
+
+
+def test_configured_sentence_minimum(clock):
+    assert _configured(clock, min_sentence_words=1).chunk("Hi. there")[0] == FinalCaption("Hi.", "seg-1", clock.now)
+
+
+def test_configured_word_limit_is_exact(clock):
+    stream = _configured(clock, max_words=3)
+    assert stream.chunk("one two") == [PartialCaption("one two", "seg-1")]
+    assert stream.chunk("three") == [FinalCaption("one two three", "seg-1", clock.now)]
+
+
+def test_configured_time_limit(clock):
+    stream = _configured(clock, max_seconds=2.0)
+    assert stream.chunk("x") == [PartialCaption("x", "seg-1")]
     clock.now += 2.0
-    assert isinstance(stream.chunk("y")[0], FinalCaption)
+    assert stream.chunk("y") == [FinalCaption("x y", "seg-1", clock.now - 2.0)]
+
+
+def test_full_sentence_leaves_no_start_time(stream):
+    stream.chunk("This is a full sentence.")
+    assert stream.utterance_start_time == 0.0
+    event = stream.finish("Next")
+    assert event is not None and event.started_at == 0.0
 
 
 def test_events_are_immutable(stream):

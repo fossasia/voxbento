@@ -164,8 +164,9 @@ class CaptionStream:
             if final:
                 events.append(final)
             # The remainder opens a new caption, so it does not inherit the finished sentence's age.
+            # With no remainder the caption stays empty, so a later finish() reports no start time.
             self.current_utterance = remainder
-            self.utterance_start_time = self._clock()
+            self.utterance_start_time = self._clock() if remainder else 0.0
 
         if self.current_utterance:
             if self._is_over_limit():

@@ -161,12 +161,16 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 
 Caption splitting and side effects are separate layers:
 
-- `CaptionStream` (`caption_stream.py`) is synchronous and pure. Each method (`partial`, `interim`,
-  `chunk`, `clear`, `finish`) updates the booth's state and returns the events it produced. Limits
-  (5-word sentence minimum, 50 words, 15 seconds) are constructor arguments. Test it without a DB.
-- `CaptionAggregator` keeps the public `handle_*` API used by providers and the live demo, feeds
-  the stream, and turns its events into I/O in order. Change splitting rules in `CaptionStream`;
-  change what happens to a caption in `CaptionAggregator`.
+- `CaptionStream` (`caption_stream.py`) is synchronous and pure. `partial`, `chunk` and `clear`
+  update the booth's pending text and return a list of events. `interim` returns a preview only and
+  never changes pending text. `finish` returns one `FinalCaption`, or `None` when nothing is pending.
+  `restore` reopens a final whose publication failed. Limits (5-word sentence minimum, 50 words,
+  15 seconds) are constructor arguments. Test it without a DB.
+- `CaptionAggregator` keeps the public `handle_*` API used by providers and the live demo and feeds
+  the stream. It publishes finals in the order the stream produced them. Once a final has been
+  published, the rest of the batch shows the stream's current state (pending words or a clear)
+  instead of forwarding the older partial or clear it emitted. Change splitting rules in
+  `CaptionStream`; change what happens to a caption in `CaptionAggregator`.
 
 | Method | Input | Behavior |
 |---|---|---|
