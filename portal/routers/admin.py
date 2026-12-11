@@ -1608,79 +1608,86 @@ async def admin_create_room(request: Request, event_id: int):
     )
 
 
+def internal_room_id(room_id: str) -> int | None:
+    """The internal room id a by-slug link gives, or None if it isn't plain digits.
+
+    ``str.isdigit()`` alone also accepts characters such as "²" that ``int()`` rejects.
+    """
+    return int(room_id) if room_id.isascii() and room_id.isdigit() else None
+
+
+async def find_linked_room(session: AsyncSession, event_id: int, room_id: str, lookup_type: str | None) -> Room | None:
+    """The room of this event that a by-slug link names, by internal id, Eventyay room id or either."""
+    internal_id = internal_room_id(room_id)
+    by_internal_id = (
+        select(Room).where(Room.id == internal_id, Room.event_id == event_id) if internal_id is not None else None
+    )
+    by_eventyay_id = select(Room).where(Room.eventyay_room_id == room_id, Room.event_id == event_id)
+    if lookup_type in ("eventyay", "external"):
+        queries = [by_eventyay_id]
+    elif lookup_type in ("id", "internal", "pk"):
+        queries = [by_internal_id]
+    else:
+        # No lookup type given: a number is tried as an internal id first, then as an Eventyay room id.
+        queries = [by_internal_id, by_eventyay_id]
+    for query in queries:
+        if query is None:
+            continue
+        room = (await session.scalars(query)).first()
+        if room is not None:
+            return room
+    return None
+
+
 @router.get("/admin/events/by-slug/{event_slug}/rooms/{room_id}/")
 @router.get("/admin/events/by-slug/{event_slug}/rooms/{room_id}")
 @router.get("/workspace/events/by-slug/{event_slug}/rooms/{room_id}/")
 @router.get("/workspace/events/by-slug/{event_slug}/rooms/{room_id}")
 async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id: str, id_type: str | None = None):
-    """Redirect by-slug room URL to canonical workspace room page."""
-    from fastapi import HTTPException
-    from sqlalchemy import select
+    """Redirect a by-slug room link to the room's management page.
 
-    from portal.database import get_session
-    from portal.models import Event, Room
-
+    Only Admins, owners of the event and coordinators of the room are sent on. Anyone else
+    gets the same 403 whether or not the event exists, so the link can't be used to find
+    events or read their ids (#1476).
+    """
     lookup_type = id_type or request.query_params.get("by") or request.query_params.get("type")
 
     async with get_session() as session:
-        event = (await session.execute(select(Event).where(Event.slug == event_slug))).scalars().first()
-        if not event:
-            event = (await session.execute(select(Event).where(Event.display_name == event_slug))).scalars().first()
-        if not event:
-            raise HTTPException(status_code=404, detail="Event not found")
+        # Signed out: 403, before anything is looked up (a browser is sent to /login).
+        principal = await resolve_principal(request, session)
 
-        room = None
-        if lookup_type in ("eventyay", "external"):
-            room = (
-                (
-                    await session.execute(
-                        select(Room).where(Room.eventyay_room_id == str(room_id), Room.event_id == event.id)
-                    )
-                )
-                .scalars()
-                .first()
+        # Slugs are unique, display names are not: try every event with the name.
+        events = list((await session.scalars(select(Event).where(Event.slug == event_slug))).all())
+        if not events:
+            events = list(
+                (await session.scalars(select(Event).where(Event.display_name == event_slug).order_by(Event.id))).all()
             )
-        elif lookup_type in ("id", "internal", "pk"):
-            if room_id.isdigit():
-                room = (
-                    (await session.execute(select(Room).where(Room.id == int(room_id), Room.event_id == event.id)))
-                    .scalars()
-                    .first()
-                )
-        else:
-            # Disambiguate when no explicit lookup type is provided
-            if not room_id.isdigit():
-                room = (
-                    (
-                        await session.execute(
-                            select(Room).where(Room.eventyay_room_id == str(room_id), Room.event_id == event.id)
-                        )
-                    )
-                    .scalars()
-                    .first()
-                )
-            else:
-                internal_room = (
-                    (await session.execute(select(Room).where(Room.id == int(room_id), Room.event_id == event.id)))
-                    .scalars()
-                    .first()
-                )
-                ext_room = (
-                    (
-                        await session.execute(
-                            select(Room).where(Room.eventyay_room_id == str(room_id), Room.event_id == event.id)
-                        )
-                    )
-                    .scalars()
-                    .first()
-                )
-                room = internal_room or ext_room
 
-        target_room_id = room.id if room else room_id
+        allowed_event: Event | None = None
+        for event in events:
+            room = await find_linked_room(session, event.id, room_id, lookup_type)
+            if not (
+                principal["is_admin"]
+                or event.id in principal["owned_event_ids"]
+                or (room is not None and coordinates_room(principal, room.id, event.id))
+            ):
+                continue
+            if room is not None:
+                return safe_redirect(
+                    url=management_url(request, f"events/{event.id}/rooms/{room.id}/"),
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
+            allowed_event = allowed_event or event
+
+    if allowed_event is not None:
+        # An Admin or owner of the event, but no such room: the room page reports it.
         return safe_redirect(
-            url=f"/workspace/events/{event.id}/rooms/{target_room_id}/",
+            url=management_url(request, f"events/{allowed_event.id}/rooms/{room_id}/"),
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    if principal["is_admin"]:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have access to this event.")
 
 
 @router.get("/admin/events/by-slug/{event_slug}/rooms/by-eventyay/{eventyay_room_id}/")

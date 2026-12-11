@@ -11,8 +11,10 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
+import pkgutil
 import re
 from pathlib import Path
 
@@ -22,10 +24,12 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
 import pytest
+from fastapi.routing import APIRoute
 from sqlalchemy import Update, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from portal.auth import create_user_token, decode_token, hash_password
+import portal.routers
+from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token, hash_password
 from portal.database import (
     configure,
     dispose,
@@ -412,6 +416,44 @@ async def test_admin_mutation_routes_require_csrf():
 
     assert checked > 60, "The route inventory looks empty; the check would pass without checking anything."
     assert not missing, "Mutation routes missing route-level CSRF dependency:\n" + "\n".join(missing)
+
+
+@pytest.mark.anyio
+async def test_management_routes_turn_away_signed_out_visitors():
+    """No management route answers a signed-out visitor with anything but 401/403 or a sign-in redirect (#1476)."""
+    management_prefixes = ("/admin", "/api/admin", "/workspace", "/api/workspace", "/mission-control")
+    # A valid CSRF token for the signed-out session, so a passing CSRF check can't hide a missing sign-in check.
+    csrf_token = generate_admin_csrf_token("anonymous")
+    checked = 0
+    answered = []
+
+    async with _raw_client() as client:
+        client.cookies.set(ADMIN_CSRF_COOKIE, csrf_token)
+        for module_info in pkgutil.iter_modules(portal.routers.__path__):
+            router = getattr(importlib.import_module(f"portal.routers.{module_info.name}"), "router", None)
+            for route in getattr(router, "routes", []):
+                if not isinstance(route, APIRoute):
+                    continue
+                if not any(
+                    route.path == prefix or route.path.startswith(f"{prefix}/") for prefix in management_prefixes
+                ):
+                    continue
+                url = re.sub(r"\{[^}]+\}", "1", route.path)
+                for method in sorted((route.methods or set()) - {"HEAD", "OPTIONS"}):
+                    response = await client.request(
+                        method,
+                        url,
+                        headers={"accept": "application/json", "X-CSRF-Token": csrf_token},
+                        follow_redirects=False,
+                    )
+                    checked += 1
+                    location = response.headers.get("location", "")
+                    if response.status_code in (401, 403) or (response.is_redirect and location.startswith("/login")):
+                        continue
+                    answered.append(f"{method} {route.path} -> {response.status_code} {location}")
+
+    assert checked > 100, "The route inventory looks empty; the check would pass without checking anything."
+    assert not answered, "Management routes answered a signed-out visitor:\n" + "\n".join(answered)
 
 
 @pytest.mark.anyio
