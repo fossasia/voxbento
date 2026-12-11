@@ -16,6 +16,7 @@ function harness({
   fetchImpl = null,
   realLifecycle = false,
   onBeforeStopLiveIngest = null,
+  abortController = AbortController,
 } = {}) {
   const timers = new Map()
   const sockets = []
@@ -32,7 +33,7 @@ function harness({
     message(data) { this.handlers.message({ data: JSON.stringify(data) }) }
   }
   const context = vm.createContext({
-    console, URL, Promise, AbortController, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
+    console, URL, Promise, AbortController: abortController, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
     fetch: async (url, init = {}) => {
       const entry = { url, init, aborted: Boolean(init?.signal?.aborted) }
       if (init?.signal && typeof init.signal.addEventListener === 'function') {
@@ -193,8 +194,9 @@ for (let attempt = 0; attempt < 3; attempt++) {
     fetchImpl = null,
     realLifecycle = false,
     onBeforeStopLiveIngest = null,
+    abortController = AbortController,
   } = {}) {
-    const h = harness({ languageCode, fetchImpl, realLifecycle, onBeforeStopLiveIngest })
+    const h = harness({ languageCode, fetchImpl, realLifecycle, onBeforeStopLiveIngest, abortController })
     h.state.joinRequested = true
     if (jwt) h.state.jwt = jwt
     const opening = h.connectWebSocket()
@@ -262,13 +264,90 @@ for (let attempt = 0; attempt < 3; attempt++) {
     assert.equal(pending.fetches[0].aborted, true, 'locking booth aborts in-flight transcription/start')
 
     // Even if the server response resolves after lock, compensating stop runs.
+    const stopCountBeforeResolve = pending.fetches.filter((f) => f.url.includes('/transcription/stop')).length
     resolveStart({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
     await new Promise((resolve) => setImmediate(resolve))
+    const stopRequestsAfterResolve = pending.fetches.filter((f) => f.url.includes('/transcription/stop'))
+    assert.equal(
+      stopRequestsAfterResolve.length,
+      stopCountBeforeResolve + 1,
+      'late 200 response on locked booth triggers an additional compensating stop',
+    )
     assert.equal(
       pending.fetches.at(-1).url,
       '/api/events/test/rooms/1/booths/en/transcription/stop',
       'late 200 response on locked booth triggers compensating stop',
     )
+  }
+
+  // Transient socket disconnect while /transcription/start is in flight (e.g. without AbortController):
+  // temporary loss of state.joined must NOT trigger /transcription/stop while ingest stays live for the active interpreter.
+  {
+    let resolveStart
+    const transient = await rejoinAfterRestart({
+      realLifecycle: true,
+      abortController: undefined,
+      fetchImpl: (url) => {
+        if (url.includes('/transcription/start')) {
+          return new Promise((resolve) => { resolveStart = resolve })
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'stopped' }) })
+      },
+    })
+    assert.equal(transient.fetches.length, 1)
+    transient.sockets[1].close(1012)
+    assert.equal(transient.state.joined, false)
+    assert.equal(transient.state.ingestConnected, true)
+    assert.equal(transient.state.broadcastUnlocked, true)
+    assert.equal(transient.state.activeInterpreterId, 'ana')
+    resolveStart({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(
+      transient.fetches.some((f) => f.url.includes('/transcription/stop')),
+      false,
+      'transient socket disconnect does not stop the worker while WHIP ingest remains live',
+    )
+  }
+
+  // Hanging /transcription/start request times out, aborts fetch, and schedules bounded retry.
+  {
+    let attemptNum = 0
+    const timedOutStart = await rejoinAfterRestart({
+      realLifecycle: true,
+      fetchImpl: (url, init) => {
+        if (!url.includes('/transcription/start')) {
+          return Promise.resolve({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'stopped' }) })
+        }
+        attemptNum += 1
+        if (attemptNum === 1) {
+          return new Promise((_, reject) => {
+            init.signal.addEventListener('abort', () => {
+              const abortErr = new Error('The operation was aborted.')
+              abortErr.name = 'AbortError'
+              reject(abortErr)
+            })
+          })
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: new Map(), json: async () => ({ status: 'started' }) })
+      },
+    })
+    const hangingFetch = timedOutStart.fetches[0]
+    assert.equal(timedOutStart.timers.size, 1, 'hanging /transcription/start schedules a request timeout timer')
+    const reqTimer = [...timedOutStart.timers.values()][0]
+    assert.ok(reqTimer.delay > 0, 'request timeout uses a positive bounded delay')
+    assert.equal(hangingFetch.aborted, false)
+    timedOutStart.timers.clear()
+    reqTimer.fn()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(hangingFetch.aborted, true, 'request timeout aborts hanging /transcription/start')
+    assert.equal(timedOutStart.timers.size, 1, 'timed-out start schedules bounded retry while still eligible')
+    const retryAfterTimeout = [...timedOutStart.timers.values()][0]
+    assert.equal(retryAfterTimeout.delay, 1000, 'first retry after timeout uses base 1000ms backoff')
+    timedOutStart.timers.clear()
+    await retryAfterTimeout.fn()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(timedOutStart.fetches.length, 2, 'retry succeeds after hanging request times out')
+    assert.equal(timedOutStart.timers.size, 0, 'no timers remain after retry succeeds')
   }
 
   // Stale in-flight start when ownership moves to a new active interpreter (production applyBoothState + stopLiveIngest):

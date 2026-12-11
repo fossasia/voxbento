@@ -6,6 +6,7 @@ import json
 import logging
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -804,3 +805,65 @@ def test_transcription_start_rejects_stale_or_locked_participant(booth_team, mon
         )
         assert takeover_resp.status_code == 409, takeover_resp.text
         assert calls == ["start"]
+
+
+def test_transcription_start_stale_cleanup_preserves_replacement_session(booth_team, monkeypatch):
+    from portal.transcription import worker as worker_mod
+
+    user_ids, room_id, _, _ = booth_team
+    booth_key = make_booth_id("team-event", room_id, "es")
+    channel_id = f"team-event/{room_id}/es"
+    cookies = _user_cookies(user_ids, "interpreter")
+
+    with ExitStack() as stack:
+        live_id = _join_booth(stack, room_id, cookies, "Live")
+        standby_id = _join_booth(stack, room_id, _user_cookies(user_ids, "standby"), "Standby")
+        anyio.run(booths.set_broadcast_unlocked, booth_key, True, "Spanish", channel_id)
+
+        stopped_sessions = []
+
+        def make_fake_session(name):
+            async def wait_until_stopped():
+                return None
+
+            return SimpleNamespace(
+                session_id=name,
+                room_id=None,
+                language_code="es",
+                stop=lambda: stopped_sessions.append(name),
+                wait_until_stopped=wait_until_stopped,
+            )
+
+        session_a = make_fake_session("session-a")
+        session_b = make_fake_session("session-b")
+
+        async def start_a(*args, **kwargs):
+            worker_mod.active_workers[booth_key] = session_a
+            await booths.set_broadcast_unlocked(booth_key, False, "Spanish", channel_id)
+            return True
+
+        orig_check = booths.check_stale_transcription_start
+
+        async def takeover_before_cleanup(b_id, p_id):
+            result = await orig_check(b_id, p_id)
+            # Simulate a replacement interpreter starting session_b before stale cleanup acquires the worker lock.
+            await booths.set_broadcast_unlocked(booth_key, True, "Spanish", channel_id)
+            await booths.set_active_interpreter(booth_key, live_id, standby_id, "Spanish", channel_id)
+            worker_mod.active_workers[booth_key] = session_b
+            return result
+
+        monkeypatch.setattr("portal.routers.api.start_transcription_worker", start_a)
+        monkeypatch.setattr("portal.routers.api.stop_transcription_worker", worker_mod.stop_transcription_worker)
+        monkeypatch.setattr(booths, "check_stale_transcription_start", takeover_before_cleanup)
+
+        try:
+            resp = client.post(
+                f"/api/events/team-event/rooms/{room_id}/booths/es/transcription/start?participant_id={live_id}",
+                cookies=cookies,
+                headers=SAME_ORIGIN,
+            )
+            assert resp.status_code == 409, resp.text
+            assert stopped_sessions == []
+            assert worker_mod.active_workers.get(booth_key) is session_b
+        finally:
+            worker_mod.active_workers.pop(booth_key, None)

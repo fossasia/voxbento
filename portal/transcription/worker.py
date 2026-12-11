@@ -295,11 +295,14 @@ async def wait_for_worker_start(booth_id: str, timeout: float = 3.0) -> bool:
     return session.start_error is None
 
 
-async def stop_transcription_worker(booth_id: str):
+async def stop_transcription_worker(
+    booth_id: str, expected_session: TranscriptionWorkerSession | None = None
+):
     session = None
     async with active_workers_lock:
-        session = active_workers.get(booth_id)
-        if session:
+        candidate = active_workers.get(booth_id)
+        if candidate and (expected_session is None or candidate is expected_session):
+            session = candidate
             session.stop()
 
     # We dropped the lock so we don't hold it across an await.

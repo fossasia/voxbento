@@ -115,8 +115,10 @@ let loopbackAudio = null
 const _TRANSCRIPTION_MAX_RETRIES = 4
 const _TRANSCRIPTION_RETRY_BASE_MS = 1000
 const _TRANSCRIPTION_RETRY_MAX_DELAY_MS = 30000
+const _TRANSCRIPTION_START_TIMEOUT_MS = 15000
 let transcriptionEpoch = 0
 let transcriptionRetryTimer = null
+let transcriptionRequestTimer = null
 let transcriptionAbortController = null
 
 
@@ -1333,11 +1335,31 @@ function canStartTranscription() {
   )
 }
 
+function shouldStopOrphanedTranscription() {
+  return Boolean(
+    portal.dataset.eventSlug
+    && portal.dataset.roomId
+    && portal.dataset.languageCode
+    && (
+      state.stopReconnecting
+      || state.relayingOut
+      || !state.ingestConnected
+      || !state.broadcastUnlocked
+      || !state.participantId
+      || state.activeInterpreterId !== state.participantId
+    )
+  )
+}
+
 function cancelTranscriptionStart() {
   transcriptionEpoch += 1
   if (transcriptionRetryTimer !== null) {
     clearTimeout(transcriptionRetryTimer)
     transcriptionRetryTimer = null
+  }
+  if (transcriptionRequestTimer !== null) {
+    clearTimeout(transcriptionRequestTimer)
+    transcriptionRequestTimer = null
   }
   if (transcriptionAbortController) {
     transcriptionAbortController.abort()
@@ -1396,6 +1418,17 @@ async function runTranscriptionStartAttempt(epoch, attempt) {
   if (epoch !== transcriptionEpoch || !canStartTranscription()) return
   const controller = typeof AbortController === 'function' ? new AbortController() : null
   transcriptionAbortController = controller
+  let timedOut = false
+  const requestTimer = controller
+    ? setTimeout(() => {
+        if (transcriptionRequestTimer === requestTimer) {
+          transcriptionRequestTimer = null
+        }
+        timedOut = true
+        controller.abort()
+      }, _TRANSCRIPTION_START_TIMEOUT_MS)
+    : null
+  transcriptionRequestTimer = requestTimer
   const url = `/api/events/${portal.dataset.eventSlug}/rooms/${portal.dataset.roomId}/booths/${portal.dataset.languageCode}/transcription/start?participant_id=${encodeURIComponent(state.participantId)}`
   try {
     const response = await fetch(url, {
@@ -1403,11 +1436,17 @@ async function runTranscriptionStartAttempt(epoch, attempt) {
       headers: authHeaders(),
       ...(controller ? { signal: controller.signal } : {}),
     })
+    if (requestTimer !== null) {
+      clearTimeout(requestTimer)
+      if (transcriptionRequestTimer === requestTimer) {
+        transcriptionRequestTimer = null
+      }
+    }
     if (transcriptionAbortController === controller) {
       transcriptionAbortController = null
     }
     if (epoch !== transcriptionEpoch || !canStartTranscription()) {
-      if (response.ok && !canStartTranscription()) {
+      if (response.ok && shouldStopOrphanedTranscription()) {
         await stopOrphanedTranscription()
       }
       return
@@ -1419,10 +1458,16 @@ async function runTranscriptionStartAttempt(epoch, attempt) {
       }
     }
   } catch (err) {
+    if (requestTimer !== null) {
+      clearTimeout(requestTimer)
+      if (transcriptionRequestTimer === requestTimer) {
+        transcriptionRequestTimer = null
+      }
+    }
     if (transcriptionAbortController === controller) {
       transcriptionAbortController = null
     }
-    if (err && err.name === 'AbortError') return
+    if (err && err.name === 'AbortError' && !timedOut) return
     console.warn('Failed to start transcription worker:', err)
     scheduleTranscriptionRetry(epoch, attempt, null)
   }

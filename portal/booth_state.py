@@ -883,6 +883,28 @@ class BoothRegistry:
                 and booth.active_interpreter_id == participant_id
             )
 
+    async def check_stale_transcription_start(self, booth_id: str, participant_id: str) -> tuple[bool, bool]:
+        """Atomically check participant eligibility and whether a stale worker must stop.
+
+        Returns ``(eligible, should_stop)`` under one registry lock acquisition so
+        a stale caller only stops an orphaned worker when the booth is gone, locked,
+        has no active interpreter, or has no active ingest for a replacement.
+        """
+        async with self._lock:
+            booth = self._booths.get(booth_id)
+            eligible = (
+                booth is not None
+                and booth.broadcast_unlocked
+                and booth.active_interpreter_id == participant_id
+            )
+            should_stop = (not eligible) and (
+                booth is None
+                or not booth.broadcast_unlocked
+                or booth.active_interpreter_id is None
+                or (booth.active_interpreter_id != participant_id and booth.ingest_status != "connected")
+            )
+            return eligible, should_stop
+
     async def list_booths_for_event(self, event_slug: str) -> list[dict]:
         """Return public snapshots of all booths belonging to *event_slug*."""
         async with self._lock:
