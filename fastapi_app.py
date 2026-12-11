@@ -330,7 +330,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
             )
         if exc.status_code == 404:
             return templates.TemplateResponse(
-                request, "404.html", {"request": request, "detail": detail_msg}, status_code=404
+                request, "404.html", {"request": request, "detail": detail_msg}, status_code=404, headers=headers
             )
         if exc.status_code == 429:
             return templates.TemplateResponse(

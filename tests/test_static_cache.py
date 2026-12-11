@@ -40,7 +40,9 @@ def test_js_modules_are_revalidated(client, module):
 
 
 def test_versioned_entry_script_is_revalidated_too(client):
-    assert client.get("/static/js/interpreter-booth.js?v=abc123").headers["cache-control"] == "no-cache"
+    response = client.get("/static/js/interpreter-booth.js?v=abc123")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
 
 
 def test_unchanged_module_revalidates_to_304_with_the_same_policy(client):
@@ -63,6 +65,23 @@ def test_changed_module_with_identical_size_and_mtime_is_not_a_304(tmp_path):
     os.utime(module, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
     response = client.get("/static/js/dep.js", headers={"If-None-Match": old_etag})
+    assert response.status_code == 200
+    assert response.content == b"export const b = 2\n"
+
+
+def test_changed_module_is_not_a_304_by_date_alone(tmp_path):
+    """Only the content ETag decides a module's 304; an unchanged date must not keep old bytes."""
+    module = tmp_path / "js" / "dep.js"
+    module.parent.mkdir()
+    module.write_bytes(b"export const a = 1\n")
+    client = _client(tmp_path)
+    last_modified = client.get("/static/js/dep.js").headers["last-modified"]
+
+    stat = module.stat()
+    module.write_bytes(b"export const b = 2\n")
+    os.utime(module, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    response = client.get("/static/js/dep.js", headers={"If-Modified-Since": last_modified})
     assert response.status_code == 200
     assert response.content == b"export const b = 2\n"
 
@@ -93,7 +112,9 @@ def test_every_shared_module_imported_by_another_script_is_covered(client):
     }
     assert imported, "expected the static scripts to import shared modules"
     for module in sorted(imported):
-        assert client.get(f"/static/js/{module}").headers["cache-control"] == "no-cache", module
+        response = client.get(f"/static/js/{module}")
+        assert response.status_code == 200, module
+        assert response.headers["cache-control"] == "no-cache", module
 
 
 def test_portal_app_serves_static_with_revalidation():
@@ -105,5 +126,12 @@ def test_portal_app_serves_static_with_revalidation():
 def test_portal_app_keeps_cache_control_on_a_missing_module():
     """The portal's own 404 handler must pass the header through for script requests."""
     response = TestClient(portal_app).get("/static/js/not-deployed-yet.js", headers={"Accept": "*/*"})
+    assert response.status_code == 404
+    assert response.headers["cache-control"] == "no-cache"
+
+
+def test_portal_app_keeps_cache_control_on_a_missing_module_html_404():
+    """A browser-style request gets the HTML 404 page, which must keep the header too."""
+    response = TestClient(portal_app).get("/static/js/not-deployed-yet.js", headers={"Accept": "text/html"})
     assert response.status_code == 404
     assert response.headers["cache-control"] == "no-cache"
