@@ -17,6 +17,7 @@ import os
 import pkgutil
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi.routing import APIRoute
 
@@ -449,10 +450,10 @@ async def test_management_routes_turn_away_signed_out_visitors():
                         follow_redirects=False,
                     )
                     checked += 1
-                    location = response.headers.get("location", "")
-                    if response.status_code in (401, 403) or (response.is_redirect and location.startswith("/login")):
+                    location = urlsplit(response.headers.get("location", ""))
+                    if response.status_code in (401, 403) or (response.is_redirect and location.path == "/login"):
                         continue
-                    answered.append(f"{method} {route.path} -> {response.status_code} {location}")
+                    answered.append(f"{method} {route.path} -> {response.status_code} {location.geturl()}")
 
     assert checked > 100, "The route inventory looks empty; the check would pass without checking anything."
     assert not answered, "Management routes answered a signed-out visitor:\n" + "\n".join(answered)

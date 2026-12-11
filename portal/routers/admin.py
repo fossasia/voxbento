@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, sta
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, false, func, or_, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1616,11 +1616,15 @@ MAX_ROOM_ID = 2**31 - 1
 def internal_room_id(room_id: str) -> int | None:
     """The internal room id a by-slug link gives, or None if it isn't one.
 
-    ``str.isdigit()`` alone also accepts characters such as "²" that ``int()`` rejects.
+    ``str.isdigit()`` alone also accepts characters such as "²" that ``int()`` rejects. Leading
+    zeros are kept meaningless ("007" is room 7), as ``int()`` always read them.
     """
-    if not (room_id.isascii() and room_id.isdigit()) or len(room_id) > len(str(MAX_ROOM_ID)):
+    if not (room_id.isascii() and room_id.isdigit()):
         return None
-    value = int(room_id)
+    digits = room_id.lstrip("0") or "0"
+    if len(digits) > len(str(MAX_ROOM_ID)):
+        return None
+    value = int(digits)
     return value if value <= MAX_ROOM_ID else None
 
 
@@ -1634,7 +1638,8 @@ async def find_linked_rooms(
     """
     internal_id = internal_room_id(room_id)
     by_internal_id = internal_id is not None and lookup_type not in ("eventyay", "external")
-    by_eventyay_id = lookup_type not in ("id", "internal", "pk")
+    # PostgreSQL text can't hold NUL, so binding one would raise for a real event only.
+    by_eventyay_id = "\x00" not in room_id and lookup_type not in ("id", "internal", "pk")
     matches = []
     if by_internal_id:
         matches.append(Room.id == internal_id)
@@ -1670,6 +1675,9 @@ async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id
         # Deleted events are left out, like everywhere else. Slugs are unique, display names
         # are not: try every event with the name.
         live = Event.deleted_at.is_(None)
+        if "\x00" in event_slug:
+            # PostgreSQL text can't hold NUL: no event has this name.
+            live = false()
         by_slug = select(Event).where(Event.slug == event_slug, live)
         events = list((await session.scalars(by_slug)).all())
         if not events:
@@ -1697,9 +1705,13 @@ async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id
         return safe_redirect(url=target, status_code=status.HTTP_303_SEE_OTHER)
 
     if allowed_event is not None:
-        # An Admin or owner of the event, but no such room: the room page reports it.
+        # An Admin or owner of the event, but no such room. The room page reports an id it
+        # can look up; anything else (not a number, or past the id range) is answered here.
+        internal_id = internal_room_id(room_id)
+        if internal_id is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found.")
         return safe_redirect(
-            url=management_url(request, f"events/{allowed_event.id}/rooms/{room_id}/"),
+            url=management_url(request, f"events/{allowed_event.id}/rooms/{internal_id}/"),
             status_code=status.HTTP_303_SEE_OTHER,
         )
     if principal["is_admin"]:

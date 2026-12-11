@@ -30,6 +30,7 @@ from portal.database import (
     set_event_membership,
     set_room_membership,
 )
+from portal.routers.admin import find_linked_rooms, internal_room_id
 
 SIGN_IN_REQUIRED = "Sign-in required."
 NO_ACCESS = "You don't have access to this event."
@@ -123,6 +124,8 @@ def _real_links(seed: Seed) -> list[str]:
         f"/workspace/events/by-slug/testcon/rooms/{2**31}?by=id",
         f"/workspace/events/by-slug/testcon/rooms/{2**63}",
         f"/workspace/events/by-slug/testcon/rooms/{'9' * 5000}",
+        # NUL can't be bound as PostgreSQL text.
+        "/workspace/events/by-slug/testcon/rooms/by-eventyay/%00",
     ]
 
 
@@ -132,6 +135,7 @@ def _unknown_links() -> list[str]:
         "/workspace/events/by-slug/no-such-event/rooms/by-eventyay/42",
         "/admin/events/by-slug/no-such-event/rooms/1/",
         f"/workspace/events/by-slug/no-such-event/rooms/{2**63}",
+        "/workspace/events/by-slug/%00/rooms/1",
     ]
 
 
@@ -168,10 +172,10 @@ async def test_organizer_of_another_event_learns_nothing(seed):
         for path in _real_links(seed) + _unknown_links():
             response = await client.get(path, headers={"accept": "application/json"}, follow_redirects=True)
             assert (response.status_code, response.json()) == (403, {"detail": NO_ACCESS}), path
+            # /admin links are first moved to /workspace (307); that hop names only the link itself.
+            assert [hop.status_code for hop in response.history] == ([307] if path.startswith("/admin/") else []), path
             for hop in response.history:
-                # /admin links are first moved to /workspace (307); that hop names only the link itself.
-                assert hop.status_code == 307, path
-                assert not EVENT_ID_IN_URL.search(hop.headers["location"]), path
+                assert hop.headers["location"] == "/workspace/" + path.removeprefix("/admin/"), path
 
 
 @pytest.mark.anyio
@@ -217,7 +221,30 @@ async def test_owner_reaches_rooms_of_their_event_only(seed):
             assert response.status_code == 303, path
             assert response.headers["location"] == f"/workspace/events/{seed.event_id}/rooms/{room_id}/"
 
+        # Leading zeros don't change the room, as int() always read them.
+        response = await _get(client, f"/workspace/events/by-slug/testcon/rooms/{seed.room_id:011d}")
+        assert response.status_code == 303
+        assert response.headers["location"] == f"/workspace/events/{seed.event_id}/rooms/{seed.room_id}/"
+
+        # No such room in their event: a number goes to the room page, which reports it; anything
+        # it can't look up (not a number, or past the id range) gets a 404 here, never a 500.
+        response = await _get(client, "/workspace/events/by-slug/testcon/rooms/9999")
+        assert (response.status_code, response.headers["location"]) == (
+            303,
+            f"/workspace/events/{seed.event_id}/rooms/9999/",
+        )
+        for room in ("nope", str(2**31), str(2**63), "%00"):
+            response = await _get(client, f"/workspace/events/by-slug/testcon/rooms/{room}")
+            assert (response.status_code, response.json()) == (404, {"detail": "Room not found."}), room
+
         # An owner's /admin links are moved to /workspace first, so follow that.
+        response = await client.get(
+            "/admin/events/by-slug/no-such-event/rooms/1/",
+            headers={"accept": "application/json"},
+            follow_redirects=True,
+        )
+        assert [hop.status_code for hop in response.history] == [307]
+        assert (response.status_code, response.json()) == (403, {"detail": NO_ACCESS})
         for path in (
             f"/workspace/events/by-slug/meetup-two/rooms/{seed.twin_room_id}",
             f"/workspace/events/by-slug/gone/rooms/{seed.gone_room_id}",
@@ -254,3 +281,24 @@ async def test_shared_display_name_finds_the_event_that_has_the_room(seed):
         response = await _get(client, f"/workspace/events/by-slug/Meetup/rooms/{seed.twin_room_id}")
         assert response.status_code == 303
         assert response.headers["location"] == f"/workspace/events/{seed.twin_event_id}/rooms/{seed.twin_room_id}/"
+
+
+class _NoQuery:
+    async def scalars(self, statement):
+        raise AssertionError(f"queried: {statement}")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("lookup_type", [None, "eventyay"])
+async def test_a_nul_room_id_is_never_sent_to_the_database(lookup_type):
+    """PostgreSQL text can't hold NUL: binding one would answer 500 for a real event only (SQLite takes it)."""
+    assert await find_linked_rooms(_NoQuery(), [1], "\x00", lookup_type) == {}
+
+
+@pytest.mark.anyio
+async def test_internal_room_ids_keep_leading_zeros_meaningless_and_stay_in_range():
+    assert internal_room_id("00000000007") == 7
+    assert internal_room_id("0") == 0
+    assert internal_room_id(str(2**31 - 1)) == 2**31 - 1
+    for room_id in (str(2**31), "0" + str(2**31), "9" * 5000, "²", "-1", "1e3", ""):
+        assert internal_room_id(room_id) is None, room_id
