@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import sys
 import threading
+import time
 import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,6 +15,7 @@ import pytest
 from huggingface_hub.utils import LocalEntryNotFoundError
 from pydantic import ValidationError
 
+from portal import live_demo
 from portal.config import Settings
 from portal.translations.engine import EngineKind, Language, TranslationContext
 from portal.translations.providers import local
@@ -80,6 +83,8 @@ def isolated_model_cache(monkeypatch):
     with (
         patch.dict(local._loaded_models, {}, clear=True),
         patch.dict(local._active_translations_per_model, {}, clear=True),
+        patch.dict(local._in_flight_translators, {}, clear=True),
+        patch.dict(local._retiring_memory_mb, {}, clear=True),
         patch.dict(local._refusal_logged, {}, clear=True),
     ):
         saved_fallbacks = set(local._cpu_fallback_models)
@@ -291,17 +296,27 @@ def test_real_registry_entries_enforce_budget_and_lru_eviction(monkeypatch):
 # ── Single & Batch Inference Refusal + Throttled Logging ───────────────────
 
 
-def test_single_inference_logs_refusal_throttles_repeats_and_resets_after_load(caplog):
+def test_single_inference_logs_refusal_throttles_repeats_and_resets_after_load(monkeypatch, caplog):
     provider = LocalProvider()
     _seed("model-a", 1.0)
     local.increment_model_ref("model-a")
     _seed("model-b", 2.0)
     local.increment_model_ref("model-b")
 
+    refs_during_refusal: list[int] = []
+    real_log_refused = local.log_refused_load
+
+    def spy_log_refused(model_size: str, error: ModelMemoryBudgetError) -> None:
+        refs_during_refusal.append(local._active_translations_per_model.get(model_size, 0))
+        real_log_refused(model_size, error)
+
+    monkeypatch.setattr(local, "log_refused_load", spy_log_refused)
+
     with caplog.at_level(logging.ERROR):
         for _ in range(3):
             assert provider._run_inference("Hello", "eng_Latn", "fra_Latn", "model-c") is None
 
+    assert refs_during_refusal == [1, 1, 1]
     assert caplog.text.count("Cannot load model model-c") == 1
     assert "Not enough memory to load model-c" in caplog.text
     assert local._active_translations_per_model.get("model-c", 0) == 0
@@ -326,6 +341,15 @@ async def test_multi_target_batch_inference_logs_refusal_and_releases_reference(
     _seed(NLLB, 1.0)
     local.increment_model_ref(NLLB)
 
+    refs_during_refusal: list[int] = []
+    real_log_refused = local.log_refused_load
+
+    def spy_log_refused(model_size: str, error: ModelMemoryBudgetError) -> None:
+        refs_during_refusal.append(local._active_translations_per_model.get(model_size, 0))
+        real_log_refused(model_size, error)
+
+    monkeypatch.setattr(local, "log_refused_load", spy_log_refused)
+
     with caplog.at_level(logging.ERROR):
         rows = await LocalProvider().translate_batch(
             Language("en", "English"),
@@ -335,6 +359,7 @@ async def test_multi_target_batch_inference_logs_refusal_and_releases_reference(
             model=M2M_LARGE,
         )
 
+    assert refs_during_refusal == [1]
     assert rows == [[None, None], ["", ""]]
     assert f"Cannot load model {M2M_LARGE}" in caplog.text
     assert local._active_translations_per_model.get(M2M_LARGE, 0) == 0
@@ -361,8 +386,8 @@ def test_uses_gpu_when_present_and_cpu_otherwise(
 
     fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: cuda_count, Translator=fake_translator)
     fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
-    monkeypatch.setattr(local, "ctranslate2", fake_ct2)
-    monkeypatch.setattr(local, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
 
     folder = str(tmp_path)
     model, _ = get_model_and_tokenizer(folder)
@@ -383,8 +408,8 @@ def test_falls_back_to_cpu_when_cuda_probe_or_load_fails_and_remembers_fallback(
 
     fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=failing_gpu_translator)
     fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
-    monkeypatch.setattr(local, "ctranslate2", fake_ct2)
-    monkeypatch.setattr(local, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
 
     folder = str(tmp_path)
     with caplog.at_level(logging.WARNING):
@@ -413,8 +438,8 @@ def test_falls_back_to_cpu_when_cuda_device_count_probe_raises(monkeypatch, tmp_
 
     fake_ct2 = SimpleNamespace(get_cuda_device_count=broken_probe, Translator=fake_translator)
     fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
-    monkeypatch.setattr(local, "ctranslate2", fake_ct2)
-    monkeypatch.setattr(local, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
 
     with caplog.at_level(logging.WARNING):
         get_model_and_tokenizer(str(tmp_path))
@@ -458,8 +483,8 @@ def test_runtime_cuda_failure_releases_cuda_model_before_cpu_allocation_and_keep
 
     fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
     fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
-    monkeypatch.setattr(local, "ctranslate2", fake_ct2)
-    monkeypatch.setattr(local, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
 
     provider = LocalProvider()
     with (
@@ -469,33 +494,45 @@ def test_runtime_cuda_failure_releases_cuda_model_before_cpu_allocation_and_keep
         first = provider._run_inference("Hello", "eng_Latn", "fra_Latn", NLLB)
         second = provider._run_inference("Hello again", "eng_Latn", "fra_Latn", NLLB)
 
-    assert first == "Bonjour"
-    assert second == "Bonjour"
-    assert created_devices == [("cuda", "auto"), ("cpu", "int8")]
-    assert cuda_freed_before_cpu_alloc == [True]
-    assert cpu_translator.calls == 2
-    assert local._loaded_models[NLLB].device == "cpu"
-    assert "model-a" in local._loaded_models
-    assert "CUDA inference failed for translation model nllb-200-distilled-600M, reloading on CPU" in caplog.text
-    # A missing CUDA runtime library disables CUDA process-wide so other models go straight to CPU.
-    assert local._cuda_unavailable is True
-    created_devices.clear()
-    get_model_and_tokenizer(M2M_SMALL)
-    assert created_devices == [("cpu", "int8")]
+        assert first == "Bonjour"
+        assert second == "Bonjour"
+        assert created_devices == [("cuda", "auto"), ("cpu", "int8")]
+        assert cuda_freed_before_cpu_alloc == [True]
+        assert cpu_translator.calls == 2
+        assert local._loaded_models[NLLB].device == "cpu"
+        assert "model-a" in local._loaded_models
+        assert "CUDA inference failed for translation model nllb-200-distilled-600M, reloading on CPU" in caplog.text
+        # A missing CUDA runtime library disables CUDA process-wide so other models go straight to CPU.
+        assert local._cuda_unavailable is True
+        created_devices.clear()
+        get_model_and_tokenizer(M2M_SMALL)
+        assert created_devices == [("cpu", "int8")]
 
 
 def test_concurrent_runtime_cuda_failures_both_recover_on_shared_cpu_fallback(monkeypatch):
-    """When two concurrent calls fail on the same CUDA translator, neither loses the CPU fallback."""
-    barrier = threading.Barrier(2)
+    """When thread 2 fails after thread 1 already swapped to CPU, thread 2 still recovers via the cached CPU model."""
+    call_lock = threading.Lock()
+    entered = 0
+    second_entered = threading.Event()
+    cpu_ran = threading.Event()
     cpu_creations = 0
 
     class BrokenCudaTranslator:
         def translate_batch(self, sources, **options):
-            barrier.wait(timeout=5.0)
+            nonlocal entered
+            with call_lock:
+                entered += 1
+                idx = entered
+            if idx == 1:
+                assert second_entered.wait(timeout=5.0)
+            else:
+                second_entered.set()
+                assert cpu_ran.wait(timeout=5.0)
             raise RuntimeError("CUDA out of memory")
 
     class WorkingCpuTranslator:
         def translate_batch(self, sources, **options):
+            cpu_ran.set()
             prefixes = options.get("target_prefix", [["fra_Latn"]] * len(sources))
             return [SimpleNamespace(hypotheses=[[*prefix, "Bonjour"]]) for prefix in prefixes]
 
@@ -508,8 +545,8 @@ def test_concurrent_runtime_cuda_failures_both_recover_on_shared_cpu_fallback(mo
 
     fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
     fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
-    monkeypatch.setattr(local, "ctranslate2", fake_ct2)
-    monkeypatch.setattr(local, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
 
     provider = LocalProvider()
     with patch("huggingface_hub.snapshot_download", return_value="/cache/nllb"):
@@ -550,8 +587,8 @@ async def test_runtime_cuda_failure_during_multi_target_batch_and_target_tag_rel
 
     fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
     fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
-    monkeypatch.setattr(local, "ctranslate2", fake_ct2)
-    monkeypatch.setattr(local, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
 
     with patch("huggingface_hub.snapshot_download", return_value="/cache/model"):
         provider = LocalProvider()
@@ -577,3 +614,152 @@ async def test_runtime_cuda_failure_during_multi_target_batch_and_target_tag_rel
     assert madlad_single == "ok"
     assert local._loaded_models[NLLB].device == "cpu"
     assert local._loaded_models[MADLAD].device == "cpu"
+
+
+def test_memory_error_falls_back_to_cpu_and_restores_evicted_idle_models(monkeypatch):
+    """MemoryError during CUDA load falls back to CPU; MemoryError on CPU restores evicted models."""
+    monkeypatch.setattr(local.settings, "local_translation_memory_mb", 1200)
+    _seed("model-a", 1.0)
+    created: list[tuple[str, str]] = []
+    fail_cpu_too = False
+
+    def make_translator(path, *, device, compute_type, **kwargs):
+        created.append((device, path))
+        if device == "cuda" or fail_cpu_too:
+            raise MemoryError("host/device alloc failed")
+        return SimpleNamespace(device=device)
+
+    fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
+    fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=lambda repo_id, **kw: f"/cache/{repo_id}"):
+        model, _ = get_model_and_tokenizer("model-d")
+        assert model.device == "cpu"
+        assert "model-a" not in local._loaded_models
+        assert ("cuda", "/cache/test/model-d") in created
+
+        del local._loaded_models["model-d"]
+        fail_cpu_too = True
+        _seed("model-a", 1.0, model_path="/cache/test/model-a")
+        fail_cpu_too = False
+        _seed("model-b", 2.0, model_path="/cache/test/model-b")
+
+        def cpu_oom_for_d(path, *, device, compute_type, **kwargs):
+            if "model-d" in path:
+                raise MemoryError("cannot allocate model-d")
+            return SimpleNamespace(device=device)
+
+        fake_ct2.Translator = cpu_oom_for_d
+        with pytest.raises(MemoryError, match="cannot allocate model-d"):
+            get_model_and_tokenizer("model-d")
+
+    assert set(local._loaded_models) == {"model-a", "model-b"}
+
+
+def test_model_specific_cuda_error_keeps_cuda_enabled_for_other_models(monkeypatch):
+    """Per-model non-library CUDA errors fall back only for that model without disabling GPU process-wide."""
+    created: list[tuple[str, str]] = []
+
+    def make_translator(path, *, device, compute_type, **kwargs):
+        created.append((path, device))
+        if device == "cuda" and "model-a" in path:
+            raise RuntimeError("Unsupported compute type for this model quantization")
+        return SimpleNamespace(device=device)
+
+    fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
+    fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=lambda repo_id, **kw: f"/cache/{repo_id}"):
+        model_a, _ = get_model_and_tokenizer("model-a")
+        model_b, _ = get_model_and_tokenizer("model-b")
+
+    assert model_a.device == "cpu"
+    assert model_b.device == "cuda"
+    assert local._cuda_unavailable is False
+    assert "model-a" in local._cpu_fallback_models
+    assert "model-b" not in local._cpu_fallback_models
+
+
+def test_in_flight_retiring_cuda_translator_counts_against_cpu_reload_budget(monkeypatch):
+    """A CUDA translator still running in another thread stays in budget until that call exits."""
+    monkeypatch.setattr(local.settings, "local_translation_memory_mb", 1000)
+
+    in_flight_entered = threading.Event()
+    release_in_flight = threading.Event()
+    call_lock = threading.Lock()
+    entered = 0
+
+    class BrokenCudaTranslator:
+        def translate_batch(self, sources, **options):
+            nonlocal entered
+            with call_lock:
+                entered += 1
+                idx = entered
+            if idx == 1:
+                in_flight_entered.set()
+                assert release_in_flight.wait(timeout=5.0)
+                raise RuntimeError("CUDA out of memory")
+            assert in_flight_entered.wait(timeout=5.0)
+            raise RuntimeError("CUDA out of memory")
+
+    class WorkingCpuTranslator:
+        def translate_batch(self, sources, **options):
+            prefixes = options.get("target_prefix", [["fra_Latn"]] * len(sources))
+            return [SimpleNamespace(hypotheses=[[*prefix, "Bonjour"]]) for prefix in prefixes]
+
+    def make_translator(path, *, device, compute_type, **kwargs):
+        return BrokenCudaTranslator() if device == "cuda" else WorkingCpuTranslator()
+
+    fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
+    fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    provider = LocalProvider()
+    with patch("huggingface_hub.snapshot_download", return_value="/cache/nllb"):
+        get_model_and_tokenizer(NLLB)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(provider._run_inference, "Hello", "eng_Latn", "fra_Latn", NLLB)
+            assert in_flight_entered.wait(timeout=5.0)
+            # While Thread 1 still holds BrokenCudaTranslator inside translate_batch, NLLB (600 MB) +
+            # retiring CUDA (600 MB) = 1200 MB > 1000 MB, so Thread 2 refuses the overlapping CPU alloc.
+            f2 = pool.submit(provider._run_inference, "World", "eng_Latn", "fra_Latn", NLLB)
+            assert f2.result(timeout=5.0) is None
+            release_in_flight.set()
+            assert f1.result(timeout=5.0) == "Bonjour"
+
+    assert local._in_flight_translators == {}
+    assert local._retiring_memory_mb == {}
+    assert local._loaded_models[NLLB].device == "cpu"
+
+
+def test_evict_idle_models_uses_monotonic_timestamps():
+    now = time.monotonic()
+    _seed("idle-old", now - 3700)
+    _seed("idle-fresh", now - 60)
+    _seed("busy-old", now - 3700)
+    local.increment_model_ref("busy-old")
+
+    evicted = local.evict_idle_models(now)
+
+    assert evicted == ["idle-old"]
+    assert set(local._loaded_models) == {"idle-fresh", "busy-old"}
+
+
+@pytest.mark.anyio
+async def test_live_demo_warm_up_refuses_over_budget_before_downloading(monkeypatch):
+    monkeypatch.setattr(local.settings, "local_translation_memory_mb", 300)
+    monkeypatch.setattr(local.settings, "live_demo_translation_model", NLLB)
+    downloads: list[str] = []
+    monkeypatch.setattr(live_demo, "get_download_progress", lambda _model: {})
+    monkeypatch.setattr(live_demo, "trigger_download", downloads.append)
+
+    demo = SimpleNamespace(ai_source="local", whisper_model=None, voice=False)
+    with pytest.raises(ModelMemoryBudgetError, match=r"nllb-200-distilled-600M.*300 MB"):
+        await live_demo.warm_up(demo)
+
+    assert downloads == []
