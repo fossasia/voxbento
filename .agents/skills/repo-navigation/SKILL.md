@@ -106,6 +106,6 @@ grep -rn "DBBooth\|InviteToken\|BoothMembership" portal/
 
 1. **Routes are split into sub-modules in `portal/routers/`.
 2. **Admin routes** all start with `/admin/` and use `dependencies=[Depends(require_admin)]`.
-3. **WebSocket handlers** are `_handle_join`, `_handle_leave`, `_handle_chat`, `_handle_set_active`, `_handle_update_state` — all in `portal/websockets/handlers.py`.
+3. **WebSocket handlers** are `handle_join`, `handle_leave`, `handle_chat`, `handle_set_active`, `handle_update_state`, etc. — all in `portal/websockets/booth_protocol.py`, dispatched from `portal/websockets/handlers.py` via `BOOTH_HANDLERS`.
 4. **The in-memory `booths` variable** is a module-level `BoothRegistry()` instance in `portal/booth_state.py` — the only source of live booth state.
 5. **Templates inherit from** `portal/templates/base.html` (user pages) or `portal/templates/admin/base.html` (admin pages).
