@@ -46,6 +46,11 @@ const state = {
   /** Handoff protocol state from server */
   handoffState: 'idle',       // 'idle' | 'offered' | 'requested'
   handoffInitiatorId: null,
+  /** Live operational signals from server (#1523) */
+  activeAlert: null,
+  coordinatorNotice: null,
+  dismissedNoticeId: null,
+  signalPanelOpen: false,
   /** Track whether booth audio WHEP has been auto-started for passive */
   boothAudioAutoStarted: false,
   /** A booth reconnect keeps the selected floor monitor playing. */
@@ -102,6 +107,19 @@ const elements = {
   muteLabel: document.getElementById('mute-label'),
   preflightRetry: document.getElementById('preflight-retry'),
   checkMicPermission: document.getElementById('check-mic-permission'),
+  coordinatorNoticeBanner: document.getElementById('coordinator-notice-banner'),
+  coordinatorNoticeMeta: document.getElementById('coordinator-notice-meta'),
+  coordinatorNoticeBody: document.getElementById('coordinator-notice-body'),
+  coordinatorNoticeDismiss: document.getElementById('coordinator-notice-dismiss'),
+  signalCoordinatorBtn: document.getElementById('signal-coordinator-btn'),
+  signalCoordinatorLabel: document.getElementById('signal-coordinator-label'),
+  signalCoordinatorPanel: document.getElementById('signal-coordinator-panel'),
+  signalPanelClose: document.getElementById('signal-panel-close'),
+  signalNoteInput: document.getElementById('signal-note-input'),
+  boothAlertBar: document.getElementById('booth-alert-bar'),
+  boothAlertStatus: document.getElementById('booth-alert-status'),
+  boothAlertDetail: document.getElementById('booth-alert-detail'),
+  boothAlertClear: document.getElementById('booth-alert-clear'),
 }
 
 // ── Audio context state ───────────────────────────────────────────────────────
@@ -422,10 +440,64 @@ function bindEventHandlers() {
     })
   }
 
+  if (elements.coordinatorNoticeDismiss) {
+    elements.coordinatorNoticeDismiss.addEventListener('click', () => {
+      if (state.coordinatorNotice?.notice_id) {
+        state.dismissedNoticeId = state.coordinatorNotice.notice_id
+        renderCoordinatorNotice()
+      }
+    })
+  }
+
+  if (elements.signalCoordinatorBtn) {
+    elements.signalCoordinatorBtn.addEventListener('click', () => {
+      if (!state.joined || !state.participantId) return
+      state.signalPanelOpen = !state.signalPanelOpen
+      renderSignalControls()
+    })
+  }
+
+  if (elements.signalPanelClose) {
+    elements.signalPanelClose.addEventListener('click', () => {
+      state.signalPanelOpen = false
+      renderSignalControls()
+    })
+  }
+
+  if (elements.signalCoordinatorPanel) {
+    elements.signalCoordinatorPanel.querySelectorAll('[data-alert-reason]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!state.joined || !state.participantId) return
+        const reason = btn.getAttribute('data-alert-reason')
+        if (!reason) return
+        const note = elements.signalNoteInput ? elements.signalNoteInput.value.trim() : ''
+        if (wsSend({ type: 'booth:raise-alert', reason, note })) {
+          if (elements.signalNoteInput) elements.signalNoteInput.value = ''
+          state.signalPanelOpen = false
+          renderSignalControls()
+        }
+      })
+    })
+  }
+
+  if (elements.boothAlertClear) {
+    elements.boothAlertClear.addEventListener('click', () => {
+      if (!state.joined || !state.participantId) return
+      wsSend({ type: 'booth:clear-alert' })
+    })
+  }
+
   document.addEventListener('keydown', (event) => {
     if (event.code !== 'Space') return
     const tag = document.activeElement?.tagName?.toLowerCase()
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') return
+    if (
+      tag === 'input' ||
+      tag === 'textarea' ||
+      tag === 'select' ||
+      document.activeElement?.closest('#signal-coordinator-panel')
+    ) {
+      return
+    }
     event.preventDefault()
     toggleMicMute().catch(() => {})
   })
@@ -559,6 +631,11 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
   state.handoffState = payload.handoff_state || 'idle'
   state.handoffInitiatorId = payload.handoff_initiator_id || null
   state.broadcastUnlocked = payload.broadcast_unlocked || false
+  state.activeAlert = payload.active_alert || null
+  state.coordinatorNotice = payload.coordinator_notice || null
+  if (!state.coordinatorNotice) {
+    state.dismissedNoticeId = null
+  }
 
   // Ensure non-active interpreters are always muted locally
   if (state.participantId && state.activeInterpreterId !== state.participantId) {
@@ -1462,6 +1539,8 @@ function render() {
   renderMicControls()
   renderHandoverButton()
   renderLiveBadge()
+  renderCoordinatorNotice()
+  renderSignalControls()
 }
 
 /**
@@ -1475,6 +1554,7 @@ function renderRoleControls() {
 
   if (elements.handoverBtn) elements.handoverBtn.style.display = canGo ? '' : 'none'
   if (elements.toggleMic) elements.toggleMic.style.display = canGo ? '' : 'none'
+  if (elements.signalCoordinatorBtn) elements.signalCoordinatorBtn.style.display = canGo ? '' : 'none'
 }
 
 function renderParticipants() {
@@ -1712,6 +1792,70 @@ function renderLiveBadge() {
     elements.liveBadge.classList.remove('on', 'standby')
     elements.liveBadge.classList.add('off')
     setTextIfChanged(elements.liveBadgeText, 'OFF LIVE')
+  }
+}
+
+/** Show or hide the live coordinator notice banner (#1523). */
+function renderCoordinatorNotice() {
+  const banner = elements.coordinatorNoticeBanner
+  if (!banner) return
+  const notice = state.coordinatorNotice
+  const visible = Boolean(notice && notice.body && notice.notice_id !== state.dismissedNoticeId)
+  banner.classList.toggle('hidden', !visible)
+  if (!visible) return
+  const sentTime = formatTime(notice.sent_at)
+  const sender = notice.sender_name || 'Coordinator'
+  setTextIfChanged(elements.coordinatorNoticeMeta, sentTime ? `from ${sender} · ${sentTime}` : `from ${sender}`)
+  setTextIfChanged(elements.coordinatorNoticeBody, notice.body)
+}
+
+/** Render the Signal Coordinator button, preset picker, and active alert status (#1523). */
+function renderSignalControls() {
+  const btn = elements.signalCoordinatorBtn
+  const panel = elements.signalCoordinatorPanel
+  const bar = elements.boothAlertBar
+  const currentParticipant = state.participants.find((p) => p.participant_id === state.participantId)
+  const canSignal = Boolean(
+    state.wsConnected &&
+    state.joined &&
+    state.participantId &&
+    (currentParticipant ? currentParticipant.can_go_live : portal.dataset.canGoLive === 'true'),
+  )
+  const alert = state.activeAlert
+
+  if (btn) {
+    btn.disabled = !canSignal
+    btn.setAttribute('aria-expanded', String(Boolean(canSignal && state.signalPanelOpen)))
+    btn.classList.toggle('is-alert-active', Boolean(alert && !alert.acknowledged_by))
+    btn.classList.toggle('is-alert-acked', Boolean(alert && alert.acknowledged_by))
+    const label = alert ? (alert.acknowledged_by ? 'ALERT ACKED' : 'ALERT SENT') : 'SIGNAL TECH'
+    setTextIfChanged(elements.signalCoordinatorLabel, label)
+  }
+
+  if (panel) {
+    panel.classList.toggle('hidden', !canSignal || !state.signalPanelOpen)
+  }
+
+  if (bar) {
+    bar.classList.toggle('hidden', !alert)
+    if (alert) {
+      const acked = Boolean(alert.acknowledged_by)
+      bar.classList.toggle('is-acknowledged', acked)
+      const statusText = acked
+        ? `Acknowledged by ${alert.acknowledged_by}:`
+        : 'Coordinator alerted:'
+      const detailParts = [alert.reason_label || alert.reason]
+      if (alert.note) detailParts.push(`— ${alert.note}`)
+      const raisedTime = formatTime(alert.raised_at)
+      if (alert.raised_by_name) {
+        detailParts.push(raisedTime ? `(${alert.raised_by_name} · ${raisedTime})` : `(${alert.raised_by_name})`)
+      }
+      setTextIfChanged(elements.boothAlertStatus, statusText)
+      setTextIfChanged(elements.boothAlertDetail, ` ${detailParts.join(' ')}`)
+      if (elements.boothAlertClear) {
+        elements.boothAlertClear.disabled = !canSignal
+      }
+    }
   }
 }
 
