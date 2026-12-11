@@ -83,12 +83,15 @@ def isolated_model_cache(monkeypatch):
         patch.dict(local._refusal_logged, {}, clear=True),
     ):
         saved_fallbacks = set(local._cpu_fallback_models)
+        saved_cuda_unavailable = local._cuda_unavailable
         local._cpu_fallback_models.clear()
+        local._cuda_unavailable = False
         try:
             yield
         finally:
             local._cpu_fallback_models.clear()
             local._cpu_fallback_models.update(saved_fallbacks)
+            local._cuda_unavailable = saved_cuda_unavailable
 
 
 def _seed(name: str, last_used: float, *, device: str = "cpu", model=None, model_path: str = "/cache/model") -> None:
@@ -474,6 +477,11 @@ def test_runtime_cuda_failure_releases_cuda_model_before_cpu_allocation_and_keep
     assert local._loaded_models[NLLB].device == "cpu"
     assert "model-a" in local._loaded_models
     assert "CUDA inference failed for translation model nllb-200-distilled-600M, reloading on CPU" in caplog.text
+    # A missing CUDA runtime library disables CUDA process-wide so other models go straight to CPU.
+    assert local._cuda_unavailable is True
+    created_devices.clear()
+    get_model_and_tokenizer(M2M_SMALL)
+    assert created_devices == [("cpu", "int8")]
 
 
 def test_concurrent_runtime_cuda_failures_both_recover_on_shared_cpu_fallback(monkeypatch):

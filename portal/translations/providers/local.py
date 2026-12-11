@@ -166,10 +166,26 @@ _loaded_models: dict[str, ModelEntry] = {}
 _active_translations_per_model: dict[str, int] = {}
 _refusal_logged: dict[str, float] = {}
 _cpu_fallback_models: set[str] = set()
+_cuda_unavailable = False
 _thread_state = threading.local()
 _model_lock = threading.Lock()
 _load_lock = threading.Lock()
 REFUSAL_LOG_SECS = 300.0
+
+
+def _is_cuda_oom(exc: Exception) -> bool:
+    """Whether a CUDA failure looks like per-model VRAM exhaustion rather than a broken CUDA runtime."""
+    msg = str(exc).lower()
+    return "out of memory" in msg or "oom" in msg.split()
+
+
+def _record_cuda_failure(model_size: str, exc: Exception) -> None:
+    """Fall back to CPU for ``model_size``, and disable CUDA process-wide on non-OOM runtime/driver errors."""
+    global _cuda_unavailable
+    with _model_lock:
+        _cpu_fallback_models.add(model_size)
+        if not _is_cuda_oom(exc):
+            _cuda_unavailable = True
 
 
 def _current_thread_device() -> str:
@@ -341,12 +357,13 @@ def _create_translator(
     cpu_count = os.cpu_count() or 4
     intra_threads = min(cpu_count, 2)
     with _model_lock:
-        prefer_cpu = force_cpu or model_size in _cpu_fallback_models
+        prefer_cpu = force_cpu or _cuda_unavailable or model_size in _cpu_fallback_models
     use_cuda = False
     if not prefer_cpu:
         try:
             use_cuda = ctranslate2.get_cuda_device_count() > 0
         except (RuntimeError, OSError) as exc:
+            _record_cuda_failure(model_size, exc)
             logger.warning("CUDA device check failed for %s, falling back to CPU: %s", model_size, exc)
     devices: tuple[str, ...] = ("cuda", "cpu") if use_cuda else ("cpu",)
     for device in devices:
@@ -364,8 +381,7 @@ def _create_translator(
         except (RuntimeError, ValueError, OSError) as exc:
             if device == "cpu":
                 raise
-            with _model_lock:
-                _cpu_fallback_models.add(model_size)
+            _record_cuda_failure(model_size, exc)
             logger.warning(
                 "Could not load translation model %s on CUDA, falling back to CPU: %s",
                 model_size,
@@ -427,8 +443,10 @@ def get_model_and_tokenizer(model_size: str):
             return _loaded_models[model_size].model, _loaded_models[model_size].tokenizer
 
 
-def _reload_on_cpu(model_size: str) -> ctranslate2.Translator:
+def _reload_on_cpu(model_size: str, cause: Exception | None = None) -> ctranslate2.Translator:
     """Release a failed CUDA model first, then load its CPU replacement within the memory budget."""
+    if cause is not None:
+        _record_cuda_failure(model_size, cause)
     with _load_lock:
         with _model_lock:
             entry = _loaded_models.get(model_size)
@@ -498,6 +516,7 @@ def _translate_ct2(
         # Detach the traceback so any log handler retaining `exc` in LogRecord.args cannot keep
         # translate_batch's `self` (the failed CUDA translator) alive in memory.
         exc.__traceback__ = None
+        failure = exc
         logger.warning(
             "CUDA inference failed for translation model %s, reloading on CPU: %s",
             model_size,
@@ -507,7 +526,7 @@ def _translate_ct2(
         # translator is freed before its CPU replacement is allocated.
         holder.clear()
 
-    cpu_model = _reload_on_cpu(model_size)
+    cpu_model = _reload_on_cpu(model_size, failure)
     holder.append(cpu_model)
     _thread_state.device = "cpu"
     return cpu_model.translate_batch(sources, **options)
