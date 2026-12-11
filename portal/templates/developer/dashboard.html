@@ -235,6 +235,22 @@
       </div>
     </dialog>
 
+    <!-- Confirm Action Modal -->
+    <dialog id="modal-confirm-action" class="custom-modal-overlay" aria-labelledby="modal-confirm-title">
+      <div class="custom-modal dev-modal--narrow">
+        <div class="custom-modal-header">
+          <span id="modal-confirm-title" class="brand-text brand-text--modal">Confirm Action</span>
+        </div>
+        <div class="custom-modal-body">
+          <p id="modal-confirm-message"></p>
+        </div>
+        <div class="custom-modal-footer">
+          <button class="btn btn-outline" type="button" data-dialog-close>Cancel</button>
+          <button id="modal-confirm-submit" class="btn btn-primary" type="button">Confirm</button>
+        </div>
+      </div>
+    </dialog>
+
     {% if new_client %}
     <!-- New Secret Modal -->
     <dialog id="modal-new-secret" class="custom-modal-overlay" aria-labelledby="modal-new-secret-title">

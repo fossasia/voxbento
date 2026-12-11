@@ -119,6 +119,31 @@ export function initDeveloperDashboard() {
   });
 
   // Handle forms requiring user confirmation and prevent double-submission (e.g. secret rotation, deletion)
+  const confirmDialog = document.getElementById('modal-confirm-action');
+  const confirmMessage = document.getElementById('modal-confirm-message');
+  const confirmSubmitBtn = document.getElementById('modal-confirm-submit');
+  const confirmCancelBtn = confirmDialog?.querySelector('[data-dialog-close]');
+  let pendingConfirmForm = null;
+
+  if (confirmDialog && confirmSubmitBtn && confirmCancelBtn) {
+    wireDialog(confirmDialog);
+    confirmCancelBtn.addEventListener('click', () => {
+      pendingConfirmForm = null;
+    });
+    confirmDialog.addEventListener('close', () => {
+      pendingConfirmForm = null;
+    });
+    confirmSubmitBtn.addEventListener('click', () => {
+      const targetForm = pendingConfirmForm;
+      pendingConfirmForm = null;
+      closeDialog(confirmDialog);
+      if (targetForm) {
+        targetForm.dataset.confirmed = 'true';
+        targetForm.requestSubmit();
+      }
+    });
+  }
+
   document.querySelectorAll('form[data-confirm]').forEach((form) => {
     let submitting = false;
     form.addEventListener('submit', (event) => {
@@ -127,10 +152,16 @@ export function initDeveloperDashboard() {
         return;
       }
       const message = form.dataset.confirm;
-      if (message && !window.confirm(message)) {
+      if (message && form.dataset.confirmed !== 'true') {
         event.preventDefault();
+        if (confirmDialog && confirmMessage) {
+          pendingConfirmForm = form;
+          confirmMessage.textContent = message;
+          openDialog(confirmDialog, confirmCancelBtn);
+        }
         return;
       }
+      delete form.dataset.confirmed;
       submitting = true;
       const submitBtn = form.querySelector('button[type="submit"]');
       if (submitBtn) {
@@ -143,6 +174,7 @@ export function initDeveloperDashboard() {
     window.addEventListener('pageshow', (event) => {
       if (event.persisted) {
         submitting = false;
+        delete form.dataset.confirmed;
         const submitBtn = form.querySelector('button[type="submit"]');
         if (submitBtn) {
           submitBtn.disabled = false;
