@@ -554,4 +554,5 @@ async def test_go_live_check_that_finds_nothing_keeps_a_newer_list_read(monkeypa
             assert await check is False
         finally:
             check.cancel()
+            await asyncio.gather(check, return_exceptions=True)
     assert booth_on_air.live_paths == {"race/2/th"}
