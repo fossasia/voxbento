@@ -769,6 +769,70 @@ async def test_api_spoken_language_change_drops_two_way(world):
 
 
 @pytest.mark.anyio
+async def test_api_spoken_language_change_that_fails_to_save_leaves_the_live_booth_two_way(world, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    await _set_return("th", "en")
+    booth_id = f"{SLUG}-{world['room']}-th"
+    await booths.join_participant(
+        booth_id=booth_id,
+        display_name="Ana",
+        role="interpreter",
+        language="Thai",
+        channel_id=f"{SLUG}/{world['room']}/th",
+        room_id=world["room"],
+        connection_id="ana",
+    )
+    booths.set_return_language_sync(booth_id, "en", "English")
+
+    async def failing_commit(self):
+        raise OperationalError("COMMIT", {}, Exception("disk I/O error"))
+
+    monkeypatch.setattr(AsyncSession, "commit", failing_commit)
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        response = await c.put(f"/api/v1/events/{SLUG}/rooms/main", json={"source_language": "fr"}, headers=_auth())
+    assert response.status_code == 500
+    monkeypatch.undo()
+    assert await _returns(world["room"]) == {"th": "en"}
+    assert booths.get_booth_sync(booth_id).return_language_code == "en"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("kept", "name"), [("ja", "Japanese"), ("th", "Thai")])
+async def test_api_keeps_a_language_any_remaining_booth_returns_into(world, kept, name):
+    """Japanese and Thai both interpret back into English: dropping one still leaves English taken."""
+    async with get_session() as s:
+        await create_booth(
+            s, event_id=world["event"], room_id=world["room"], language_code="ja", language_name="Japanese"
+        )
+    await _set_return("th", "en")
+    await _set_return("ja", "en")
+    async with _client() as c:
+        response = await c.put(
+            f"/api/v1/events/{SLUG}/rooms/main", json={"target_languages": [kept, "en"]}, headers=_auth()
+        )
+    assert response.status_code == 409
+    assert f"The {name} booth interprets back into English" in response.json()["detail"]
+    assert await _returns(world["room"]) == {"th": "en", "ja": "en"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("code", ["EN", " en "])
+async def test_legacy_booth_api_refuses_a_return_language_written_another_way(world, monkeypatch, code):
+    await _set_return("th", "en")
+    monkeypatch.setattr(settings, "booth_access_token", "")
+    monkeypatch.setattr(settings, "debug", True)
+    async with _client() as c:
+        response = await c.post(
+            f"/api/events/{SLUG}/booths", json={"language_code": code, "room_id": world["room"], "language": "English"}
+        )
+    assert response.status_code == 409
+    assert await _returns(world["room"]) == {"th": "en"}
+
+
+@pytest.mark.anyio
 async def test_api_spoken_language_change_refused_while_outputting(world):
     await _set_return("th", "en")
     await _outputting_thai(world)

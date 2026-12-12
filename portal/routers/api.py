@@ -485,7 +485,7 @@ async def create_event_booth(
 
         db_room_id = room.id
         # A two-way booth already interprets into this language's channel (#1397).
-        owner = await return_language_owner(session, db_room_id, body.language_code)
+        owner = await return_language_owner(session, db_room_id, body.language_code.strip().lower())
         if owner is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=return_owner_error(owner))
 

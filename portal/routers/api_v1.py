@@ -936,8 +936,8 @@ async def upsert_room(
         requested_langs = set(payload_dict["target_languages"])
         for code in sorted(requested_langs):
             # A booth that stays two-way into this language already covers it.
-            owner = await return_language_owner(db, room.id, code)
-            if owner is not None and owner.language_code in requested_langs:
+            owner = await return_language_owner(db, room.id, code, among=requested_langs)
+            if owner is not None:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=return_owner_error(owner))
         removed_codes = await _sync_target_languages_and_booths(
             db, event, room, eventyay_room_id, requested_langs, token
@@ -956,11 +956,12 @@ async def upsert_room(
     await db.flush()
 
     returned_booths = await _build_booths_response(db, event.slug, room.id)
+
+    # Commit first, so a failed update leaves the removed booths' sessions, media and transcription running,
+    # and the live booths their two-way setting.
+    await db.commit()
     for code in one_way:
         await note_return_language(make_booth_id(event.slug, room.id, code), None, "")
-
-    # Commit first, so a failed update leaves the removed booths' sessions, media and transcription running.
-    await db.commit()
     # A join before the commit can bring a removed booth back in memory, so clear it again.
     await end_deleted_booths((event_slug, room.id, code) for code in removed_codes)
     return {"status": "success", "room_id": room.id, "booths": returned_booths}

@@ -149,11 +149,14 @@ def return_language_error(
     return None
 
 
-async def return_language_owner(session: AsyncSession, room_id: int, language_code: str) -> DBBooth | None:
-    """The booth in the room that interprets back into *language_code*, if any."""
-    return await session.scalar(
-        select(DBBooth).where(DBBooth.room_id == room_id, DBBooth.return_language_code == language_code)
-    )
+async def return_language_owner(
+    session: AsyncSession, room_id: int, language_code: str, among: Iterable[str] | None = None
+) -> DBBooth | None:
+    """A booth in the room that interprets back into *language_code*, if any; only booths in *among* when given."""
+    query = select(DBBooth).where(DBBooth.room_id == room_id, DBBooth.return_language_code == language_code)
+    if among is not None:
+        query = query.where(DBBooth.language_code.in_(list(among)))
+    return await session.scalar(query)
 
 
 def return_owner_error(owner: DBBooth) -> str:
