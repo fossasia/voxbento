@@ -518,7 +518,7 @@ async def test_shutdown_cancels_go_live_checks_before_the_client_closes(monkeypa
             manager.listener_manager.add(ws, booth)
             try:
                 await manager.broadcast_booth_state(booth, booths.get_booth_sync(booth).as_public_dict())
-                await started.wait()
+                await asyncio.wait_for(started.wait(), 5)
             finally:
                 manager.listener_manager.remove(ws, booth)
     finally:
@@ -547,8 +547,11 @@ async def test_go_live_check_that_finds_nothing_keeps_a_newer_list_read(monkeypa
         monkeypatch.setattr(booth_on_air, "get_http_client", lambda: client)
         booth_on_air.live_paths = frozenset()
         check = asyncio.create_task(booth_on_air.confirm_live_path("race/2/th"))
-        await last_read.wait()
-        await booth_on_air.refresh_live_paths()
-        release.set()
-        assert await check is False
+        try:
+            await asyncio.wait_for(last_read.wait(), 5)
+            await booth_on_air.refresh_live_paths()
+            release.set()
+            assert await check is False
+        finally:
+            check.cancel()
     assert booth_on_air.live_paths == {"race/2/th"}
