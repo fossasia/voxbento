@@ -181,10 +181,25 @@ console.log('\n── Make-before-break timeout ──');
   const floor = clients[0];
   source.setOnAir(true);
   const booth = clients[1];
+  booth.started.onState({ peerConnection: 'connected', audioActive: false });
   advance(SWITCH_TIMEOUT_MS - 1);
   assert(!floor.stopped, 'the floor is kept while the booth stream is not ready');
   advance(1);
-  assert(floor.stopped && booth.audioEl === audioEl, 'after 5 s the floor stops anyway and the booth takes the player');
+  assert(floor.stopped && booth.audioEl === audioEl, 'after 5 s a connected booth takes the player even without audio');
+}
+{
+  const { source, audioEl } = setup();
+  advance(HANDOVER_GUARD_MS);
+  const floor = clients[0];
+  floor.live();
+  source.setOnAir(true);
+  const booth = clients[1];
+  booth.started.onState({ peerConnection: 'failed', audioActive: false, retrying: true });
+  advance(SWITCH_TIMEOUT_MS * 3);
+  assert(!floor.stopped && onPlayer(audioEl)[0] === floor, 'a booth stream that cannot connect leaves the floor playing');
+  assert(timers.size === 1, 'and keeps one switch timer armed');
+  booth.live();
+  assert(floor.stopped && booth.audioEl === audioEl && timers.size === 0, 'it takes over once it connects and has audio');
 }
 
 console.log('\n── Handover under 3 s ──');
@@ -247,7 +262,7 @@ console.log('\n── Flapping ──');
   assert(source.source() === 'floor', 'the last state (off air) wins');
   assert(onPlayer(audioEl).length === 1 && running().length === 1, 'exactly one stream runs afterwards');
   source.setOnAir(true);
-  advance(SWITCH_TIMEOUT_MS);
+  clients.at(-1).live();
   assert(source.source() === 'interpretation' && running().length === 1, 'on air as the last state wins too');
 }
 
@@ -316,6 +331,7 @@ console.log('\n── Listener delay: the old stream plays until the new one fil
   advance(HANDOVER_GUARD_MS);
   const floor = clients[0];
   source.setOnAir(true);
+  clients[1].started.onState({ peerConnection: 'connected', audioActive: false });
   advance(SWITCH_TIMEOUT_MS + 3000 - 1);
   assert(!floor.stopped, 'the switch timeout grows by the listener delay');
   advance(1);
@@ -328,6 +344,65 @@ console.log('\n── Listener delay: the old stream plays until the new one fil
   clients[1].live();
   source.stop();
   assert(timers.size === 0 && running().length === 0, 'stop while the delay fills leaves nothing behind');
+}
+
+{
+  const { source, audioEl } = setup(3000);
+  advance(HANDOVER_GUARD_MS);
+  const floor = clients[0];
+  floor.live();
+  source.setOnAir(true);
+  const booth = clients[1];
+  booth.live();
+  advance(2000);
+  booth.started.onState({ peerConnection: 'disconnected', audioActive: false, retrying: true });
+  advance(1000);
+  assert(!floor.stopped && booth.moves.length === 0, 'a booth stream that drops while filling does not take over at the old deadline');
+  booth.live();
+  advance(2999);
+  assert(!floor.stopped, 'once back it fills the whole delay again');
+  advance(1);
+  assert(floor.stopped && booth.moves.length === 1, 'and then takes over');
+}
+{
+  const { source } = setup(3000);
+  advance(HANDOVER_GUARD_MS);
+  const floor = clients[0];
+  floor.live();
+  source.setOnAir(true);
+  const booth = clients[1];
+  booth.live();
+  advance(1000);
+  source.setAudioDelayMs(0);
+  assert(floor.stopped && booth.moves.length === 1, 'a delay cut to zero while filling switches at once');
+}
+{
+  const { source } = setup(1000);
+  advance(HANDOVER_GUARD_MS);
+  const floor = clients[0];
+  floor.live();
+  source.setOnAir(true);
+  const booth = clients[1];
+  booth.live();
+  advance(500);
+  source.setAudioDelayMs(3000);
+  advance(2999);
+  assert(!floor.stopped, 'a longer delay while filling waits for the new delay line to fill');
+  advance(1);
+  assert(floor.stopped && booth.moves.length === 1, 'and then switches');
+}
+
+console.log('\n── Autoplay blocked on the first stream ──');
+{
+  const { source, audioEl } = setup();
+  advance(HANDOVER_GUARD_MS);
+  const floor = clients[0];
+  audioEl.srcObject = { id: 'floor' };
+  audioEl.paused = true;
+  floor.started.onState({ peerConnection: 'connected', audioActive: false, playbackBlocked: true });
+  source.setOnAir(true);
+  clients[1].live();
+  assert(clients[1].moves[0].autoplay === true, 'a player the browser blocked is not taken for a listener pause');
 }
 
 console.log('\n── Teardown ──');

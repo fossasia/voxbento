@@ -28,7 +28,7 @@ const ChannelSource = {
   /**
    * Plays one of two WHEP streams through `audioEl`, switching make-before-break: the
    * incoming stream starts on a muted standby element and only takes over the player once
-   * it has audio (or after SWITCH_TIMEOUT_MS), so two streams are never audible at once. With a
+   * it has audio (or, once connected, after SWITCH_TIMEOUT_MS), so two streams are never audible at once. With a
    * listener delay the incoming stream first plays for that long, so its delay line is full when
    * it takes over and the switch adds no silence.
    *
@@ -62,7 +62,7 @@ const ChannelSource = {
     }
 
     function startSlot(kind, element) {
-      const slot = { kind, client: opts.createClient(), timer: null, filling: false };
+      const slot = { kind, client: opts.createClient(), timer: null, filling: false, state: null };
       slot.client.start({
         whepUrl: kind === 'interpretation' ? opts.interpretationUrl : opts.floorUrl,
         audioEl: element,
@@ -73,23 +73,46 @@ const ChannelSource = {
     }
 
     function onSlotState(slot, state) {
+      slot.state = state;
       if (slot === incoming) {
-        if (state.peerConnection === 'connected' && state.audioActive && !slot.filling) {
-          slot.filling = true;
-          clearTimeout(slot.timer);
-          if (audioDelayMs > 0) slot.timer = setTimeout(() => promote(slot), audioDelayMs);
-          else promote(slot);
+        if (state.peerConnection === 'connected' && state.audioActive) {
+          if (!slot.filling) fill(slot);
+        } else if (slot.filling) {
+          // It lost its stream before the delay filled, so it waits for audio again.
+          slot.filling = false;
+          armSwitchTimeout(slot);
         }
       } else if (slot === active) {
         opts.onState(state, slot.kind);
       }
     }
 
+    function fill(slot) {
+      slot.filling = true;
+      clearTimeout(slot.timer);
+      if (audioDelayMs > 0) slot.timer = setTimeout(() => promote(slot), audioDelayMs);
+      else promote(slot);
+    }
+
+    function armSwitchTimeout(slot) {
+      clearTimeout(slot.timer);
+      slot.timer = setTimeout(() => {
+        // Connected but silent (a browser that blocks even muted playback) still takes over, and so does
+        // the floor: an off-air booth must leave the player. An interpretation that never connected
+        // would only replace a working floor with nothing, so the floor plays until it connects.
+        const connected = slot.state && slot.state.peerConnection === 'connected';
+        if (connected || slot.kind === 'floor') promote(slot);
+        else armSwitchTimeout(slot);
+      }, ChannelSource.SWITCH_TIMEOUT_MS + audioDelayMs);
+    }
+
     function promote(slot) {
       clearTimeout(slot.timer);
       const previous = active;
-      // A pause the listener chose carries over. A player with nothing loaded counts as playing.
-      const keepPaused = Boolean(audioEl.srcObject) && audioEl.paused;
+      // A pause the listener chose carries over. A player with nothing loaded counts as playing, and so
+      // does one the browser blocked, so the new stream is blocked too and the page offers Tap to listen.
+      const blocked = Boolean(previous.state && previous.state.playbackBlocked);
+      const keepPaused = Boolean(audioEl.srcObject) && audioEl.paused && !blocked;
       incoming = null;
       active = slot;
       previous.client.stop();
@@ -98,9 +121,11 @@ const ChannelSource = {
 
     function dropIncoming() {
       if (!incoming) return;
-      clearTimeout(incoming.timer);
-      incoming.client.stop();
+      const slot = incoming;
+      // Cleared first: the stop reports a closed connection, which must not re-arm its timer.
       incoming = null;
+      clearTimeout(slot.timer);
+      slot.client.stop();
     }
 
     function switchTo(kind) {
@@ -112,7 +137,7 @@ const ChannelSource = {
       }
       const slot = startSlot(kind, standbyEl);
       incoming = slot;
-      slot.timer = setTimeout(() => promote(slot), ChannelSource.SWITCH_TIMEOUT_MS + audioDelayMs);
+      armSwitchTimeout(slot);
     }
 
     function evaluate() {
@@ -147,6 +172,8 @@ const ChannelSource = {
         audioDelayMs = ms;
         if (active) active.client.setAudioDelayMs(ms);
         if (incoming) incoming.client.setAudioDelayMs(ms);
+        // The incoming delay line starts over at the new length, so filling it does too.
+        if (incoming && incoming.filling) fill(incoming);
       },
 
       resume() {

@@ -1428,13 +1428,14 @@ languageSelect.addEventListener("change", function () {
         // Floor audio has no WHIP ingest — start WHEP immediately.
         startWhepAndCaptions(whepUrl, null, selectedAudioDelayMs);
       } else if (sourceData && sourceData.floor_fallback) {
+        currentAudioDelayMs = normalizeAudioDelayMs(selectedAudioDelayMs);
         var standbyEl = document.createElement("audio");
         channelSource = ChannelSource.create({
           interpretationUrl: whepUrl,
           floorUrl: sourceData.floor_fallback.whep_url,
           audioEl: audioEl,
           standbyEl: standbyEl,
-          audioDelayMs: selectedAudioDelayMs,
+          audioDelayMs: currentAudioDelayMs,
           createClient: createWhepClient,
           onState: function (s, kind) {
             channelPlayerState = s;
