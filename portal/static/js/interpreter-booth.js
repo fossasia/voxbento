@@ -111,6 +111,9 @@ let micAudioCtx = null
 let micAnalyser = null
 let loopbackRecorder = null
 let loopbackAudio = null
+let copyResetTimer = null
+let copyAttemptId = 0
+let copyOriginalLabel = null
 
 
 boot().catch((error) => {
@@ -410,15 +413,13 @@ function bindEventHandlers() {
   }
 
   if (elements.copyListenerUrl) {
+    if (copyOriginalLabel === null) {
+      copyOriginalLabel = elements.copyListenerUrl.textContent || 'Copy'
+    }
     elements.copyListenerUrl.addEventListener('click', () => {
-      const url = elements.listenerUrlDisplay.textContent
-      if (!url) return
-      navigator.clipboard.writeText(url).then(() => {
-        elements.copyListenerUrl.textContent = 'Copied!'
-        setTimeout(() => {
-          elements.copyListenerUrl.textContent = 'Copy'
-        }, 2000)
-      }).catch(() => {})
+      copyListenerUrl().catch((error) => {
+        console.error('Unexpected error while copying listener URL', error)
+      })
     })
   }
 
@@ -1759,6 +1760,58 @@ function waitForIceGathering(peerConnection) {
     }
     peerConnection.addEventListener('icegatheringstatechange', onStateChange)
   })
+}
+
+async function copyTextToClipboard(text, returnFocusTo) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch (error) {
+      console.error('navigator.clipboard.writeText rejected, trying execCommand fallback', error)
+    }
+  }
+  if (typeof document.execCommand !== 'function') {
+    console.error('Failed to copy listener URL: clipboard API and execCommand are unavailable')
+    return false
+  }
+  let textarea = null
+  try {
+    textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.focus()
+    textarea.select()
+    const copied = Boolean(document.execCommand('copy'))
+    if (!copied) {
+      console.error('Failed to copy listener URL: execCommand("copy") returned false')
+    }
+    return copied
+  } catch (error) {
+    console.error('Failed to copy listener URL via execCommand', error)
+    return false
+  } finally {
+    textarea?.remove()
+    returnFocusTo?.focus?.()
+  }
+}
+
+async function copyListenerUrl() {
+  const url = elements.listenerUrlDisplay?.textContent?.trim()
+  if (!url) return
+  clearTimeout(copyResetTimer)
+  copyResetTimer = null
+  const attemptId = ++copyAttemptId
+  const copied = await copyTextToClipboard(url, elements.copyListenerUrl)
+  if (attemptId !== copyAttemptId) return
+  elements.copyListenerUrl.textContent = copied ? 'Copied!' : 'Copy failed'
+  copyResetTimer = setTimeout(() => {
+    if (attemptId !== copyAttemptId) return
+    elements.copyListenerUrl.textContent = copyOriginalLabel
+    copyResetTimer = null
+  }, 2000)
 }
 
 function formatTime(timestamp) {
