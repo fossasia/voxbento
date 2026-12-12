@@ -742,8 +742,9 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
             booth_id = make_booth_id(event.slug, db_b.room_id, db_b.language_code)
             return_code = db_b.return_language_code
             return_name = room_language_name(return_code) if return_code else ""
-            # Mission Control shows each two-way booth's direction (#1397).
-            booths.set_return_language_sync(booth_id, return_code, return_name)
+            # Mission Control shows each two-way booth's direction (#1397). A booth this sends back to its
+            # own channel has its return publisher ended and is told, as the edit that changed it would.
+            await note_return_language(booth_id, return_code, return_name)
             in_mem = booths._booths.get(booth_id)
             if in_mem is not None:
                 state = in_mem.as_public_dict()
