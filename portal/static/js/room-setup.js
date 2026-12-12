@@ -26,6 +26,7 @@ if (root && form) {
   const liveCodes = new Set(readJson(root.dataset.liveCodes || '[]', []));
   const deliveryLabels = readJson(root.dataset.deliveryLabels || '{}', {});
   const voiceSupport = readJson(root.dataset.voiceSupport || '{}', {});
+  const lockedVoiceSupport = readJson(root.dataset.lockedVoiceSupport || '{}', {});
   const translationSupport = readJson(root.dataset.translationSupport || '{}', {});
 
   const steps = [...form.querySelectorAll('[data-rs-step]')];
@@ -86,19 +87,34 @@ if (root && form) {
     label: opt.textContent.split(' — ')[0].trim(),
   }));
   const speaks = (provider, code) => (voiceSupport[provider] || []).includes(code);
+  const lockedVoiceBrandsFor = (code) =>
+    Object.entries(lockedVoiceSupport)
+      .filter(([, codes]) => codes.includes(code))
+      .map(([brand]) => brand);
+  const withArticle = (phrase) => (/^[aeiou]/i.test(phrase) ? `an ${phrase}` : `a ${phrase}`);
 
   // Why an AI voice can't be offered for this language with the services chosen, or ''.
   function voiceProblem(code) {
     const engines = voiceEngines();
+    const name = nameOf(code);
+    const unlockable = lockedVoiceBrandsFor(code);
+    const keyHint = unlockable.length
+      ? `add ${withArticle(unlockable.join(' or '))} key on the event's API keys page`
+      : '';
     if (!engines.length) {
-      return `AI voice isn't available for this event yet: no voice service is set up. Choose AI captions, or add a Deepgram key on the event's API keys page.`;
+      if (keyHint) {
+        return `AI voice isn't available for ${name} yet: no voice service is set up. Choose AI captions, or ${keyHint}.`;
+      }
+      return `AI voice isn't available for this event yet: no voice service is set up. Choose AI captions, or add a Deepgram or ElevenLabs key on the event's API keys page.`;
     }
     const chosen = engines.find((e) => e.provider === voiceSelect.value) || engines[0];
     if (speaks(chosen.provider, code)) return '';
-    const name = nameOf(code);
     const others = engines.filter((e) => e !== chosen && speaks(e.provider, code));
     if (others.length) {
       return `${chosen.label} can't speak ${name}. Choose AI captions, or switch the voice to ${others[0].label} under AI services in the review step.`;
+    }
+    if (keyHint) {
+      return `None of this event's voice services can speak ${name}. Add ${withArticle(unlockable.join(' or '))} key on the event's API keys page, or choose AI captions or Interpreter.`;
     }
     return `AI voice isn't supported for ${name} yet. None of this event's voice services can speak it. Choose AI captions so listeners can read ${name}, or Interpreter.`;
   }
