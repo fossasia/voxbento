@@ -1294,13 +1294,15 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
         room = await room_in_event(session, event_id, room_id)
         catalog = engine_catalog(event)
         booth_codes = [b.language_code for b in await list_booths_for_room(session, room_id)]
+        live = _live_booth_codes(event.slug, room_id, booth_codes)
         plan, errors = parse_plan(
             form,
             catalog,
             existing_booth_codes=booth_codes,
             outputting=booths.outputting_into_return(event.slug, room_id),
+            spoken_now=room.floor_language_code,
+            live_booth_codes=live,
         )
-        live = _live_booth_codes(event.slug, room_id, booth_codes)
         if errors:
             admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
             return _room_setup_response(
@@ -1327,6 +1329,9 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
             plan.spoken_language if two_way else None,
             room_language_name(plan.spoken_language) if two_way else "",
         )
+    # A live booth kept out of the plan loses two-way when the spoken language changed.
+    for code in sorted(set(result.kept_live_booths) & set(result.one_way_booths)):
+        await note_return_language(make_booth_id(event.slug, room_id, code), None, "")
     query = {"updated": "1"}
     if result.kept_live_booths:
         query["kept_live"] = ",".join(result.kept_live_booths)

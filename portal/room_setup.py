@@ -594,11 +594,14 @@ def parse_plan(
     *,
     existing_booth_codes: Iterable[str] = (),
     outputting: Iterable[str] = (),
+    spoken_now: str | None = None,
+    live_booth_codes: Iterable[str] = (),
 ) -> tuple[RoomPlan, tuple[str, ...]]:
     """Read the setup form. Always returns a plan (to re-show the form) plus any errors.
 
     *outputting* are the booth languages interpreting into their return language right now,
-    which must stay two-way.
+    the room's spoken language *spoken_now*: they must stay two-way into that same language.
+    *live_booth_codes* are booths the save keeps even if they are no longer chosen.
     """
     errors: list[str] = []
     existing_booths = set(existing_booth_codes)
@@ -645,17 +648,19 @@ def parse_plan(
         for code, delivery in languages
         if delivery == INTERPRETER and str(form.get(f"two_way_{code}", "")) == spoken_language
     )
-    interpreter_codes = [code for code, delivery in languages if delivery in (INTERPRETER, BOTH)]
+    # A live booth stays in the room even when it is no longer chosen.
+    booth_codes = {code for code, delivery in languages if delivery in (INTERPRETER, BOTH)} | set(live_booth_codes)
     for code in two_way:
         error = return_language_error(
             spoken_language,
             booth_language=code,
             spoken_language=spoken_language,
-            other_booth_languages=[other for other in interpreter_codes if other != code],
+            other_booth_languages=booth_codes - {code},
         )
         if error:
             errors.append(error)
-    for code in sorted(set(outputting) - set(two_way)):
+    keeps_return = set(two_way) if spoken_language == spoken_now else set()
+    for code in sorted(set(outputting) - keeps_return):
         errors.append(
             f"The {language_name(code)} booth is interpreting into another language right now. "
             f"Ask its interpreter to switch back to {language_name(code)}, then save again."
@@ -757,8 +762,10 @@ async def apply_plan(
     one_way: list[str] = []
     for booth in await list_booths_for_room(session, room.id):
         if booth.language_code in kept_live:
-            continue
-        return_code = plan.spoken_language if booth.language_code in plan.two_way else None
+            # A kept booth keeps its two-way setting while it still interprets back into the spoken language.
+            return_code = plan.spoken_language if booth.return_language_code == plan.spoken_language else None
+        else:
+            return_code = plan.spoken_language if booth.language_code in plan.two_way else None
         if booth.return_language_code and booth.return_language_code != return_code:
             one_way.append(booth.language_code)
         booth.return_language_code = return_code

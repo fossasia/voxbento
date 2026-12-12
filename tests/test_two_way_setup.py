@@ -191,8 +191,34 @@ def test_parse_plan_keeps_a_booth_two_way_while_it_interprets_into_its_return():
         "The Thai booth is interpreting into another language right now. "
         "Ask its interpreter to switch back to Thai, then save again.",
     )
-    _, errors = parse_plan(_form(**form, two_way_th="en"), catalog, outputting=["th"])
+    _, errors = parse_plan(_form(**form, two_way_th="en"), catalog, outputting=["th"], spoken_now="en")
     assert errors == ()
+
+
+def test_parse_plan_keeps_the_return_language_of_a_booth_interpreting_into_it():
+    """Re-ticking two-way after changing the spoken language would move the live return channel."""
+    catalog = engine_catalog(_event())
+    form = {"display_name": "Hall", "spoken_language": "fr", "languages": ["th"], "delivery_th": INTERPRETER}
+    _, errors = parse_plan(_form(**form, two_way_th="fr"), catalog, outputting=["th"], spoken_now="en")
+    assert errors == (
+        "The Thai booth is interpreting into another language right now. "
+        "Ask its interpreter to switch back to Thai, then save again.",
+    )
+
+
+def test_parse_plan_refuses_two_way_next_to_a_live_booth_the_save_keeps():
+    catalog = engine_catalog(_event())
+    form = {
+        "display_name": "Hall",
+        "spoken_language": "en",
+        "languages": ["th"],
+        "delivery_th": INTERPRETER,
+        "two_way_th": "en",
+    }
+    _, errors = parse_plan(_form(**form), catalog, existing_booth_codes=["en", "th"], live_booth_codes=["en"])
+    assert any("already has its own English booth" in error for error in errors)
+    _, errors = parse_plan(_form(**form), catalog, existing_booth_codes=["en", "th"])
+    assert errors == (), "an English booth the save removes is no reason to refuse"
 
 
 @pytest.mark.anyio
@@ -270,6 +296,100 @@ async def test_room_setup_refuses_while_the_booth_interprets_into_its_return(wor
     assert "The Thai booth is interpreting into another language right now" in response.text
     assert await _returns(world["room"]) == {"th": "en"}
     assert booths.get_booth_sync(booth_id).output_language_code == "en"
+
+
+@pytest.mark.anyio
+async def test_room_setup_refuses_a_new_spoken_language_for_a_booth_interpreting_into_the_old_one(world):
+    await _set_return("th", "en")
+    booth_id = await _outputting_thai(world)
+    url = f"/admin/events/{world['event']}/rooms/{world['room']}/setup"
+    async with _client() as c:
+        response = await c.post(
+            url,
+            data={
+                "display_name": "Main",
+                "spoken_language": "fr",
+                "languages": ["th"],
+                "delivery_th": INTERPRETER,
+                "two_way_th": "fr",
+            },
+            headers=ORIGIN,
+            cookies=world["cookie"],
+        )
+    assert response.status_code == 400
+    assert "The Thai booth is interpreting into another language right now" in response.text
+    assert await _returns(world["room"]) == {"th": "en"}
+    assert booths.get_booth_sync(booth_id).output_language_code == "en"
+
+
+@pytest.mark.anyio
+async def test_room_setup_refuses_two_way_into_a_live_booth_it_keeps(world):
+    async with get_session() as s:
+        await create_booth(
+            s, event_id=world["event"], room_id=world["room"], language_code="en", language_name="English"
+        )
+    booth_id = f"{SLUG}-{world['room']}-en"
+    participant, _ = await booths.join_participant(
+        booth_id=booth_id,
+        display_name="Eve",
+        role="interpreter",
+        language="English",
+        channel_id=f"{SLUG}/{world['room']}/en",
+        room_id=world["room"],
+        connection_id="eve",
+    )
+    await booths.update_participant_state(
+        booth_id, participant.participant_id, "English", f"{SLUG}/{world['room']}/en", ingest_connected=True
+    )
+    url = f"/admin/events/{world['event']}/rooms/{world['room']}/setup"
+    async with _client() as c:
+        response = await c.post(
+            url,
+            data={
+                "display_name": "Main",
+                "spoken_language": "en",
+                "languages": ["th"],
+                "delivery_th": INTERPRETER,
+                "two_way_th": "en",
+            },
+            headers=ORIGIN,
+            cookies=world["cookie"],
+        )
+    assert response.status_code == 400
+    assert "already has its own English booth" in response.text
+    assert await _returns(world["room"]) == {"th": None, "en": None}
+
+
+@pytest.mark.anyio
+async def test_room_setup_drops_two_way_from_a_live_booth_it_keeps(world):
+    """A live Thai booth left out of the plan stays, but not two-way into a language the room no longer speaks."""
+    await _set_return("th", "en")
+    booth_id = f"{SLUG}-{world['room']}-th"
+    participant, _ = await booths.join_participant(
+        booth_id=booth_id,
+        display_name="Ana",
+        role="interpreter",
+        language="Thai",
+        channel_id=f"{SLUG}/{world['room']}/th",
+        room_id=world["room"],
+        connection_id="ana",
+    )
+    await booths.update_participant_state(
+        booth_id, participant.participant_id, "Thai", f"{SLUG}/{world['room']}/th", ingest_connected=True
+    )
+    booths.set_return_language_sync(booth_id, "en", "English")
+    url = f"/admin/events/{world['event']}/rooms/{world['room']}/setup"
+    async with _client() as c:
+        response = await c.post(
+            url,
+            data={"display_name": "Main", "spoken_language": "fr", "languages": ["ja"], "delivery_ja": INTERPRETER},
+            headers=ORIGIN,
+            cookies=world["cookie"],
+        )
+    assert response.status_code == 303
+    assert "kept_live=th" in response.headers["location"]
+    assert await _returns(world["room"]) == {"th": None, "ja": None}
+    assert booths.get_booth_sync(booth_id).return_language_code is None
 
 
 @pytest.mark.anyio
