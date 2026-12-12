@@ -1488,3 +1488,40 @@ async def test_a_restored_booth_holds_the_floor_again():
     registry = BoothRegistry()
     await registry.restore([_record("ev-1-th", "en")])
     assert floor_language.booth_holding(1) == "th", "after a portal restart the floor follows the booth again"
+
+
+@pytest.mark.anyio
+async def test_a_switch_the_floor_translator_cannot_follow_is_refused(room):
+    """The floor follows a booth into the spoken language (#1397 part 3), so NLLB must translate from it."""
+    async with get_session() as session:
+        hall = await session.get(Room, room.id)
+        hall.floor_translation_enabled = True
+        hall.floor_translation_provider, hall.floor_translation_model = "local", "nllb-200-distilled-600M"
+        latin = await create_booth(
+            session, event_id=hall.event_id, room_id=room.id, language_code="la", language_name="Latin"
+        )
+        latin.return_language_code = "en"
+    participant, _ = await booths.join_participant(
+        booth_id=room.booth_id("la"),
+        display_name="Lia",
+        role="interpreter",
+        language="Latin",
+        channel_id=room.path("la"),
+        room_id=room.id,
+        connection_id="lia-socket",
+    )
+    try:
+        [error] = await set_output(room, "la", participant.participant_id, "return")
+        assert error["type"] == "booth:error"
+        assert error["message"].startswith("The floor would be in this booth's language.")
+        assert "doesn't support Latin" in error["message"]
+        assert booths.get_booth_sync(room.booth_id("la")).output_language_code == "la"
+        # Thai it can translate from, and with floor translation off any booth may switch.
+        ana = await join(room, "th", "Ana")
+        assert await set_output(room, "th", ana, "return") == []
+        assert await set_output(room, "th", ana, "primary") == []
+        async with get_session() as session:
+            (await session.get(Room, room.id)).floor_translation_enabled = False
+        assert await set_output(room, "la", participant.participant_id, "return") == []
+    finally:
+        await booths.remove_booth(EVENT, room.id, "la")

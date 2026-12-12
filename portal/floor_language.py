@@ -22,8 +22,9 @@ import math
 import time
 from collections.abc import Iterable
 
+from portal.database import get_session
 from portal.models import DBBooth, Room
-from portal.translations.model_languages import unsupported_languages
+from portal.translations.model_languages import language_support_error, unsupported_languages
 
 DEBOUNCE_SECS = 1.0
 
@@ -104,3 +105,17 @@ def choices(room: Room, booths: Iterable[DBBooth]) -> list[str]:
         return codes
     lacking = set(unsupported_languages(room.floor_translation_provider, room.floor_translation_model, codes))
     return [code for code in codes if code == room.floor_language_code or code not in lacking]
+
+
+async def return_switch_error(room_id: int, language_code: str) -> str | None:
+    """Why a two-way booth can't interpret into the room's spoken language now, or None.
+
+    The floor is then spoken in the booth's language, so with floor translation on, its model
+    must translate from that language, or every AI language stops.
+    """
+    async with get_session() as session:
+        room = await session.get(Room, room_id)
+    if room is None or not room.floor_translation_enabled:
+        return None
+    error = language_support_error(room.floor_translation_provider, room.floor_translation_model, [language_code])
+    return f"The floor would be in this booth's language. {error}" if error else None

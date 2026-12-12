@@ -1279,7 +1279,7 @@ async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> Non
         await ws.send_text(json.dumps({"type": "booth:error", "message": "Send output as 'primary' or 'return'."}))
         return
     # Imported here: room setup imports this module by way of the transcription worker.
-    from portal import room_setup
+    from portal import floor_language, room_setup
 
     # One switch at a time per booth: a switch ends the publishers of the channel it left, which a
     # later switch may have gone back to while this one waited for MediaMTX.
@@ -1290,6 +1290,11 @@ async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> Non
         return_changes = booths.return_changes_sync(session.booth_id)
         try:
             return_language = await room_setup.load_booth_return_language(session.booth_id)
+            refusal = None
+            if return_language is not None and output == RETURN:
+                # A two-way booth's id parsed when its return language was read.
+                _, room_id, language_code = parse_booth_id(session.booth_id)
+                refusal = await floor_language.return_switch_error(room_id, language_code)
         except SQLAlchemyError:
             # Fail closed but keep the socket: a database blip must not disconnect the booth.
             logger.warning("Could not read the return language of booth %s", session.booth_id, exc_info=True)
@@ -1299,6 +1304,9 @@ async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> Non
             return
         if return_language is None:
             await ws.send_text(json.dumps({"type": "booth:error", "message": "This booth is not two-way."}))
+            return
+        if refusal:
+            await ws.send_text(json.dumps({"type": "booth:error", "message": refusal}))
             return
         try:
             state, previous_path = await booths.set_output(
