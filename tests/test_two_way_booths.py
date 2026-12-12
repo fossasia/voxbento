@@ -982,6 +982,22 @@ async def test_an_edit_that_takes_two_way_off_a_live_booth_ends_its_return_publi
 
 
 @pytest.mark.anyio
+async def test_a_join_that_reads_two_way_off_a_live_booth_ends_its_return_publisher(media):
+    """The edit committed but has not told the booth yet when someone joins."""
+    room, client, paths, kicks = media
+    ana = await join(room, "th", "Ana")
+    assert await set_output(room, "th", ana, "return") == []
+    session_id = await go_live(room, client, paths, "th", ana)
+    async with get_session() as s:
+        booth = await s.scalar(select(DBBooth).where(DBBooth.room_id == room.id, DBBooth.language_code == "th"))
+        booth.return_language_code = None
+    session = room.session("th", None, session_key="user:Bo")
+    await _handle_join(MockWebSocket(), session, {"type": "booth:join", "display_name": "Bo", "language": "Thai"})
+    assert booths.get_booth_sync(room.booth_id("th")).output_language_code == "th"
+    assert kicks == [session_id], "the English publisher is ended, as a switch would"
+
+
+@pytest.mark.anyio
 async def test_a_switch_whose_socket_loses_access_while_it_reads_changes_nothing(room, monkeypatch):
     real_load = room_setup.load_booth_return_language
     ana = await join(room, "th", "Ana")
