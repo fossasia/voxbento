@@ -58,6 +58,7 @@ class FakeElement {
 
 function harness({
   relayWhepUrl = '', whepUrl = 'https://media.test/ev/1/th/whep', missing = [], stopGates = [], onAnswer = null,
+  location = null,
 } = {}) {
   const elements = new Map()
   const byId = (id) => {
@@ -103,7 +104,8 @@ function harness({
       fetches.push({ url, method: options.method || 'GET', authorization: options.headers?.Authorization })
       // Each caption stop request waits for its own gate, when the harness was given some.
       if (url.endsWith('/transcription/stop') && stopGates.length) await stopGates.shift()
-      return { ok: true, headers: { get: () => null }, text: async () => 'answer-sdp', json: async () => ({}) }
+      const headers = { get: (name) => (name === 'Location' && options.method === 'POST' ? location : null) }
+      return { ok: true, headers, text: async () => 'answer-sdp', json: async () => ({}) }
     },
     RTCPeerConnection: class {
       constructor() { this.localDescription = { sdp: 'offer-sdp' } }
@@ -253,7 +255,10 @@ async function flush(h) {
   await flush(h)
   assert.equal(h.state.ingestStarting, true)
   // The server switched before the ticket was used: the stale ticket is refused.
-  h.state.outputPath = 'ev/1/en'
+  h.handleServerMessage({
+    type: 'booth:state',
+    state: thai({ broadcast_unlocked: true, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' }),
+  })
   h.handleServerMessage({ type: 'booth:publish-ticket', error: 'Broadcast is stopped by Mission Control.' })
   await flush(h)
   assert.equal(h.sent.filter((m) => m.type === 'booth:request-publish-ticket').length, 2)
@@ -403,7 +408,10 @@ async function flush(h) {
 // ── A switch while the answer is applied publishes again on the new path ───
 {
   let h
-  h = harness({ onAnswer: () => { if (h.state.outputPath === 'ev/1/th') h.state.outputPath = 'ev/1/en' } })
+  const toEnglish = thai({ broadcast_unlocked: true, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' })
+  h = harness({
+    onAnswer: () => { if (h.state.outputPath === 'ev/1/th') h.handleServerMessage({ type: 'booth:state', state: toEnglish }) },
+  })
   h.state.participantId = 'ana'
   h.state.joined = true
   h.applyBoothState(thai({ broadcast_unlocked: true }))
@@ -416,6 +424,84 @@ async function flush(h) {
   await flush(h)
   assert.equal(h.state.ingestConnected, true)
   assert.ok(h.fetches.some((f) => f.url === 'https://media.test/ev/1/en/whip'))
+}
+
+// ── A ticket for the new channel keeps its session ─────────────────────────
+{
+  const h = harness()
+  h.state.participantId = 'ana'
+  h.state.joined = true
+  h.applyBoothState(thai({ broadcast_unlocked: true }))
+  await flush(h)
+  // The switch lands while the ticket is asked for, so the server issues it for English.
+  h.handleServerMessage({
+    type: 'booth:state',
+    state: thai({ broadcast_unlocked: true, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' }),
+  })
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'secret', path: 'ev/1/en' })
+  await flush(h)
+  assert.equal(h.state.ingestConnected, true, 'the session on the new channel is kept')
+  assert.equal(h.sent.filter((m) => m.type === 'booth:request-publish-ticket').length, 1)
+  assert.equal(h.fetches.filter((f) => f.method === 'POST').length, 1)
+}
+
+// ── Switching away and back during the answer still publishes again ────────
+{
+  let h
+  const to = (code) => thai({ broadcast_unlocked: true, output_language_code: code, output_mediamtx_path: `ev/1/${code}` })
+  h = harness({
+    location: '/ev/1/th/whip/old-session',
+    onAnswer: () => {
+      if (h.state.outputSwitches) return
+      h.handleServerMessage({ type: 'booth:state', state: to('en') })
+      h.handleServerMessage({ type: 'booth:state', state: to('th') })
+    },
+  })
+  h.state.participantId = 'ana'
+  h.state.joined = true
+  h.applyBoothState(to('th'))
+  await flush(h)
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'old', path: 'ev/1/th' })
+  await flush(h)
+  // The server ended that session when it switched away, so it is not reported as connected.
+  assert.equal(h.state.ingestConnected, false)
+  assert.ok(h.fetches.some((f) => f.method === 'DELETE' && f.url === 'https://media.test/ev/1/th/whip/old-session'))
+  assert.equal(h.sent.filter((m) => m.type === 'booth:request-publish-ticket').length, 2)
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'new', path: 'ev/1/th' })
+  await flush(h)
+  assert.equal(h.state.ingestConnected, true)
+}
+
+// ── A Stop during a switch does not clear the publish that follows ─────────
+{
+  const releases = []
+  const stopGates = [0, 1].map(() => new Promise((resolve) => releases.push(resolve)))
+  const h = harness({ stopGates })
+  h.state.participantId = 'ana'
+  h.state.joined = true
+  h.state.ingestConnected = true
+  h.applyBoothState(thai({ broadcast_unlocked: true }))
+  const english = (unlocked) =>
+    thai({ broadcast_unlocked: unlocked, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' })
+  // The switch starts a stop, Mission Control's Stop starts another, then Go Live comes back.
+  h.handleServerMessage({ type: 'booth:state', state: english(true) })
+  h.handleServerMessage({ type: 'booth:state', state: english(false) })
+  h.handleServerMessage({ type: 'booth:state', state: english(true) })
+  await flush(h)
+  releases[0]()
+  await flush(h)
+  assert.equal(h.state.ingestStarting, true, 'the first stop ends and publishing starts again')
+  releases[1]()
+  await flush(h)
+  assert.equal(h.state.ingestStarting, true, 'the older stop leaves the new publish alone')
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'secret', path: 'ev/1/en' })
+  await flush(h)
+  assert.equal(h.state.ingestConnected, true)
+  assert.equal(h.sent.filter((m) => m.type === 'booth:request-publish-ticket').length, 1)
+  // A later Stop still stops it.
+  h.handleServerMessage({ type: 'booth:state', state: english(false) })
+  await flush(h)
+  assert.equal(h.state.ingestConnected, false)
 }
 
 console.log('Two-way booth page checks passed')
