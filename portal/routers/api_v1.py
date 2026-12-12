@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from portal import floor_language
 from portal.attendance import csv_text, local_day, rows_for_event, summarize
 from portal.auth import coordinates_room, load_membership_scope, require_oauth_scope
 from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_language_code
@@ -708,7 +709,14 @@ async def _check_translation_languages(db: AsyncSession, payload_dict: dict, roo
     )
     if not proposed[0] or (room is not None and proposed == before):
         return
-    error = language_support_error(proposed[1], proposed[2], (proposed[3], *proposed[4]))
+    # A two-way booth or Mission Control's pick can put another language on the floor right now.
+    # A new spoken language drops the pick, so the pick only counts while the spoken language stays.
+    floor_now = (
+        (room.floor_language_override if proposed[3] == before[3] else None, floor_language.booth_holding(room.id))
+        if room is not None
+        else ()
+    )
+    error = language_support_error(proposed[1], proposed[2], (proposed[3], *floor_now, *proposed[4]))
     if error:
         raise HTTPException(status_code=422, detail=error)
 

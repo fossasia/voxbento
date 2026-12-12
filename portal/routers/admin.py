@@ -2015,8 +2015,12 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
         # Only a changed choice is checked, so a room saved before this rule can still save its other settings.
         changed = (translation.provider, model) != (room.floor_translation_provider, room.floor_translation_model)
         if changed and room.floor_translation_enabled:
+            # A two-way booth or Mission Control's pick can put another language on the floor right now.
+            floor_now = (room.floor_language_override, floor_language.booth_holding(room.id))
             _require_translatable(
-                translation.provider, model, (room.floor_language_code, *_enabled_codes(room.translation_languages))
+                translation.provider,
+                model,
+                (room.floor_language_code, *floor_now, *_enabled_codes(room.translation_languages)),
             )
         room.floor_translation_provider = translation.provider
         room.floor_translation_model = model

@@ -217,6 +217,30 @@ async def test_room_ai_settings_refuse_a_model_that_lacks_the_language_spoken(ad
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("held_by", ["booth", "override"])
+async def test_room_ai_settings_refuse_a_model_that_lacks_the_floor_language_in_use(admin_room, held_by):
+    """A two-way booth or Mission Control's pick puts Breton on the floor, so NLLB would stop translating."""
+    from portal import floor_language
+
+    cookie, event_id, room_id = admin_room
+    await _set_room(room_id, provider="openai", targets=["fr"])
+    if held_by == "booth":
+        floor_language.set_booth_language(room_id, f"ev-{room_id}-br", "br")
+    else:
+        async with get_session() as s:
+            (await s.get(Room, room_id)).floor_language_override = "br"
+    try:
+        res = await _post_room(cookie, event_id, room_id, form_section="ai", floor_translation_provider="local")
+    finally:
+        floor_language.set_booth_language(room_id, f"ev-{room_id}-br", None)
+
+    assert res.status_code == 400
+    assert UNSUPPORTED in res.json()["detail"]
+    room = await _room(room_id)
+    assert room.floor_translation_provider == "openai"
+
+
+@pytest.mark.anyio
 async def test_room_ai_settings_accept_a_model_that_translates_every_language(admin_room):
     """Room ai settings accept a model that translates every language."""
     cookie, event_id, room_id = admin_room
@@ -647,6 +671,36 @@ async def test_api_does_not_create_a_room_whose_model_lacks_a_language(api_event
     assert res.status_code == 422
     assert UNSUPPORTED in res.json()["detail"]
     assert await _api_room() is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("held_by", ["booth", "override", "override, new spoken language"])
+async def test_api_switch_to_the_built_in_model_checks_the_floor_language_in_use(api_event, held_by):
+    """Breton on the floor refuses NLLB, unless a new spoken language drops the pick that put it there."""
+    from portal import floor_language
+
+    assert (
+        await _put_room({**LOCAL_ROOM, "translation_provider": "openai", "translation_model": "gpt-4o-mini"})
+    ).status_code == 200
+    room = await _api_room()
+    if held_by == "booth":
+        floor_language.set_booth_language(room.id, f"apicon-{room.id}-br", "br")
+    else:
+        async with get_session() as s:
+            (await s.get(Room, room.id)).floor_language_override = "br"
+    update = {"translation_provider": "local", "translation_model": NLLB}
+    if held_by.endswith("new spoken language"):
+        update["source_language"] = "de"
+    try:
+        res = await _put_room(update)
+    finally:
+        floor_language.set_booth_language(room.id, f"apicon-{room.id}-br", None)
+
+    if held_by.endswith("new spoken language"):
+        assert res.status_code == 200
+        return
+    assert res.status_code == 422
+    assert UNSUPPORTED in res.json()["detail"]
 
 
 @pytest.mark.anyio
