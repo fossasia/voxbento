@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import uuid
 from enum import Enum
@@ -18,6 +19,7 @@ from portal.transcription.providers.elevenlabs import ElevenLabsProvider
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
 from portal.transcription.providers.openai import OpenAIProvider
+from portal.transcription.vocabulary import VOCABULARY_LOOKUP_TIMEOUT, load_vocabulary_terms
 from portal.webhooks.events import BOOTH_TRANSCRIPTION_STARTED, BOOTH_TRANSCRIPTION_STOPPED
 
 logger = logging.getLogger(__name__)
@@ -142,6 +144,20 @@ class TranscriptionWorkerSession:
         self.loop_entered = True
         retry_count = 0
         try:
+            # Looked up once for the whole session: ffmpeg retries below reuse the same terms.
+            # Only the local Whisper provider reads them. For the others the lookup would just delay
+            # the start of ffmpeg and the captions (more so when the database is busy). The type is
+            # checked, not the name, because an unknown name falls back to local Whisper.
+            terms = (
+                await load_vocabulary_terms(self.event_slug, self.room_id, self.language_code)
+                if isinstance(self.provider, LocalProvider) and self.state != State.STOPPING
+                else ()
+            )
+            if terms:
+                self.config = dataclasses.replace(self.config, terms=terms)
+                logger.info(
+                    "[%s][%s] Using %d glossary terms for recognition", self.booth_id, self.session_id, len(terms)
+                )
             while self.state != State.STOPPING:
                 # Narrow the race window: check STOPPING immediately before spawning ffmpeg
                 if self.state == State.STOPPING:
@@ -315,6 +331,9 @@ async def wait_for_worker_start(booth_id: str, timeout: float = 3.0) -> bool:
     session = active_workers.get(booth_id)
     if session is None:
         return True
+    if isinstance(session.provider, LocalProvider):
+        # Local Whisper reads the glossary before it launches ffmpeg; ffmpeg still gets the full timeout.
+        timeout += VOCABULARY_LOOKUP_TIMEOUT
     try:
         await asyncio.wait_for(session.ready.wait(), timeout=timeout)
     except TimeoutError:
