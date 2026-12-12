@@ -121,6 +121,7 @@ const document = {
 
 async function main() {
   const { createBackoff, finalCloseMessage } = await import('../portal/static/js/booth-reconnect.js');
+  const { TRANSLATION_STATES, translationSummary } = await import('../portal/static/js/translation-health.js');
 
   const context = vm.createContext({
     window,
@@ -128,6 +129,8 @@ async function main() {
     WebSocket: FakeWebSocket,
     createBackoff,
     finalCloseMessage,
+    TRANSLATION_STATES,
+    translationSummary,
     confirmChange: async () => true,
     fetch: () => new Promise(() => {}),
     setTimeout,
@@ -138,7 +141,8 @@ async function main() {
   const source = fs
     .readFileSync(path.join(__dirname, '../portal/static/js/mission-control.js'), 'utf8')
     .replace(/^import .* from '\.\/booth-reconnect\.js';\r?\n/m, '')
-    .replace(/^import .* from '\.\/confirm-dialog\.js';\r?\n/m, '');
+    .replace(/^import .* from '\.\/confirm-dialog\.js';\r?\n/m, '')
+    .replace(/^import .* from '\.\/translation-health\.js';\r?\n/m, '');
   vm.runInContext(source, context);
 
   const slider = byId.get('mc-vol-conf-4-de');
