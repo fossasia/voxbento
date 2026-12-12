@@ -467,6 +467,8 @@ function onState(s, floorFallback) {
     setStatus("Reconnecting...", "recovering");
   } else if (s.peerConnection === "connected") {
     setStatus("Connected — waiting for audio", "waiting");
+    // A pause kept across a silent gap comes back with the player hidden, so show it to press Play.
+    if (audioEl.srcObject && audioEl.paused) showAudioPlayer(true);
   } else if (s.peerConnection === "closed") {
     setStatus("Disconnected", "error");
   }

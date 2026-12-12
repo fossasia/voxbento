@@ -729,6 +729,20 @@ async function run() {
   whepOpts.onState({ peerConnection: 'connected', ice: 'connected', audioActive: false });
   assert(statusText() === 'Connected — waiting for audio', 'a connected peer without playback is not Live');
 
+  // A pause kept across a silent gap: the stream is loaded but paused, and the player was hidden.
+  const player = document.getElementById('audio-player');
+  player.classList.add('hidden');
+  player.removeAttribute('controls');
+  player.srcObject = {};
+  player.paused = true;
+  whepOpts.onState({ peerConnection: 'connected', ice: 'connected', audioActive: false });
+  assert(!player.classList.contains('hidden') && player.getAttribute('controls') === '', 'a paused stream shows the player so Play can be pressed');
+  player.srcObject = null;
+  player.classList.add('hidden');
+  whepOpts.onState({ peerConnection: 'connected', ice: 'connected', audioActive: false });
+  assert(player.classList.contains('hidden'), 'a stream with nothing loaded keeps the player hidden');
+  player.paused = false;
+
   for (const state of ['failed', 'disconnected']) {
     whepOpts.onState({ peerConnection: state, ice: state, audioActive: false });
     assert(statusText() === 'Reconnecting...', state + ' connections show Reconnecting...');
