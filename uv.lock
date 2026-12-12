@@ -243,18 +243,18 @@ wheels = [
 
 [[package]]
 name = "ctranslate2"
-version = "4.9.1"
+version = "4.9.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "pyyaml" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/49/83/3dedbb5edbb7b81d0c45977714f96c4ad247a445e0b86ac250cb65d76d18/ctranslate2-4.9.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:003415a377317a33caed87852c1bcf2a239fe3924990cf9b372548fbb404222d", size = 1662858, upload-time = "2026-11-22T10:06:50.384Z" },
-    { url = "https://files.pythonhosted.org/packages/7a/5f/269c875d37a203a8945fa38d7b2c31397b9f70c41b7c51fd6127617bf303/ctranslate2-4.9.1-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:a0c33f2f9ea5a59c3492ef9482a16e4587eded659899b9c547b431d9f8d6dc5e", size = 12195606, upload-time = "2026-11-22T10:06:52.173Z" },
-    { url = "https://files.pythonhosted.org/packages/75/94/64175f7e7584b10b0e7fab46b2360d1f0ca6c970d563f4991df0d2c7b2ed/ctranslate2-4.9.1-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:79b93b9dbb718d1efd71caecf193bb33149af40c2579a184c196234b84dbdc6f", size = 2114384, upload-time = "2026-11-22T10:06:54.209Z" },
-    { url = "https://files.pythonhosted.org/packages/da/e5/7297a7cbfa55cacb0499b916fd538bd62828fe2bda3b18d59874c4f1aca9/ctranslate2-4.9.1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a336bd1731d0470c0eb40dc37659cec10ff6029d48cfb4fe51f55ef4f0c22c44", size = 28288752, upload-time = "2026-11-22T10:06:56.063Z" },
-    { url = "https://files.pythonhosted.org/packages/4f/5c/ed3c4835ea69da2813a50d3c1b4b1b3c5145703eb615f93f2f4981850e2f/ctranslate2-4.9.1-cp313-cp313-win_amd64.whl", hash = "sha256:cccffe88910e2ca5b8383d5ef323734dc03e200f5d3cf9949ece406b72423312", size = 23105788, upload-time = "2026-11-22T10:06:59.255Z" },
+    { url = "https://files.pythonhosted.org/packages/35/65/01fa5182c13f9a1b6eb1b6e60d2656fd7689618dc753238654c38e0b0597/ctranslate2-4.9.2-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:f92fe653d34d69b24e186927ea938ea39f2a5e8ec99d3ad2c2de38a36ffa65e4", size = 1663381, upload-time = "2026-12-04T16:20:03.434Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/e3/5d29c1164a61524285f72958b07408ffd7e1d09fadb65bf93e27be4a0ade/ctranslate2-4.9.2-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:c33c6eb0fa5205ae29bf4d6d8b2412fdaa5d121786629747d0dbf21327233962", size = 12197404, upload-time = "2026-12-04T16:20:04.751Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/9c/356feacb9af1a650c90ba0e07ec618fb726210061d3a0195d1cbafcaf3d3/ctranslate2-4.9.2-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a53433d28650d0b5a01dd6bb728bdd5662db3a5b837874773b0fb7982dd39f4a", size = 2119115, upload-time = "2026-12-04T16:20:06.348Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/a0/f91d508a020560c90d403e1ef0255612d0dd33b86c7e538c121957c49088/ctranslate2-4.9.2-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:cf093cc49c02c8d16d5d3df12a3034e91d349d0815987d0c064ead6e738e7ee6", size = 28289574, upload-time = "2026-12-04T16:20:08.374Z" },
+    { url = "https://files.pythonhosted.org/packages/22/ff/137ab986daa53b1f6d68b5491562d94a7270c63c1689421e407d69a9dc44/ctranslate2-4.9.2-cp313-cp313-win_amd64.whl", hash = "sha256:14ebf0c7bfbfd7240ee0ea9b11704bdb6bdef9f6f5639cc1ed4241779cdfb13a", size = 23106592, upload-time = "2026-12-04T16:20:12.126Z" },
 ]
 
 [[package]]
@@ -369,7 +369,7 @@ dev = [
 
 [[package]]
 name = "fastapi"
-version = "0.165.1"
+version = "0.165.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
@@ -380,9 +380,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/24/06/01d4248ce9aa478969328411e9028c04b07df549239f720457e0a3e8c7a7/fastapi-0.165.1.tar.gz", hash = "sha256:d8c10e536963d61a40379cc9e7e3dc677b4be27061aa4c8b5332dea7ec30c4a8", size = 558685, upload-time = "2026-12-03T13:11:39.62Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a4/c9/de721ad29209ed50c8a364d119462c02ff49e53c9116f31586f2b8443766/fastapi-0.165.2.tar.gz", hash = "sha256:ffafd88c235d7b710f37f4192ad1cb66ec893ca58dc4af7df7d40914ea703f16", size = 558982, upload-time = "2026-12-05T12:53:15.935Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5f/f7/7b5ee0a6b83e48196f2b7c7f407c917dbaa5996f37e91aa29e4c0f258fe7/fastapi-0.165.1-py3-none-any.whl", hash = "sha256:67064692e45839910709f7d39e1ebaafcc7af022e3b2e1d3a80eea6baceb3c8b", size = 159878, upload-time = "2026-12-03T13:11:38.202Z" },
+    { url = "https://files.pythonhosted.org/packages/47/8b/384714796410f3b953ecd5487ba70d0df8ee5dd9021dd9165e598f962e16/fastapi-0.165.2-py3-none-any.whl", hash = "sha256:152bb705f68001b485d84082cd542b33629515ec6c17038e4bc868581de8a8c1", size = 160295, upload-time = "2026-12-05T12:53:14.663Z" },
 ]
 
 [[package]]
