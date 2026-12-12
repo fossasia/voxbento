@@ -146,7 +146,7 @@
               {# Rendered for the spoken language's own booth too, hidden: changing the spoken language shows it. #}
               <label class="rs-two-way" data-rs-two-way {% if code == plan.spoken_language %}hidden{% endif %}>
                 <input type="checkbox" name="two_way_{{ code }}" value="{{ plan.spoken_language }}" {% if code in plan.two_way %}checked data-rs-was-two-way{% endif %}>
-                <span>Two-way with <span data-rs-two-way-name>{{ language_name(plan.spoken_language) }}</span><small>With an interpreter, the booth can also interpret back into {{ language_name(plan.spoken_language) }}.</small></span>
+                <span>Two-way with <span data-rs-two-way-name>{{ language_name(plan.spoken_language) }}</span><small>With an interpreter, the booth can also interpret back into the room's language.</small></span>
               </label>
               <p class="rs-delivery-error" data-rs-delivery-error role="status" {% if delivery in delivery_labels %}hidden{% endif %}>
                 {%- if delivery == 'both' %}{{ language_name(code) }} used to offer both an interpreter and AI. Choose one way for listeners to get it before saving.
