@@ -117,6 +117,7 @@ from portal.models import (
     BoothMembership,
     BoothTranslationLanguage,
     DBBooth,
+    DeveloperAccount,
     EmailDelivery,
     EmailTemplate,
     Event,
@@ -129,6 +130,7 @@ from portal.models import (
     TranscriptSegment,
     TranscriptTranslation,
     User,
+    WebhookSubscription,
     utc_now,
 )
 from portal.my_events import list_my_events
@@ -4547,8 +4549,6 @@ async def admin_developer_reject(
 ):
     from datetime import datetime, timezone
 
-    from portal.models import DeveloperAccount
-
     account = await db.get(DeveloperAccount, account_id)
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")
@@ -4556,6 +4556,9 @@ async def admin_developer_reject(
     account.status = "rejected"
     account.reviewed_by = int(user["sub"])
     account.reviewed_at = datetime.now(timezone.utc)
+    await db.execute(
+        update(WebhookSubscription).where(WebhookSubscription.developer_account_id == account_id).values(is_active=False)
+    )
     await db.flush()
     account_user = await get_user_by_id(db, account.user_id)
     if account_user is None:

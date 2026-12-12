@@ -10,16 +10,18 @@ import socket
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.auth import require_oauth_scope
 from portal.database import get_db_session
 from portal.models import (
     DeveloperAccount,
+    Event,
     OAuthAuditLog,
     OAuthClient,
     OAuthToken,
+    User,
     WebhookDelivery,
     WebhookSubscription,
 )
@@ -48,6 +50,7 @@ class WebhookResponse(BaseModel):
     event_types: list[str]
     is_active: bool
     secret_key: str | None = None
+    event_id: int | None = None
 
 
 _DEV_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -97,20 +100,50 @@ async def validate_ssrf(url: str) -> list[str] | None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid webhook URL: {e}") from e
 
 
-async def reconcile_subscriptions(db: AsyncSession, developer_account_id: int) -> list[WebhookSubscription]:
-    """Reconcile subscriptions with unsupported event names for a developer account.
+async def _require_active_webhook_context(db: AsyncSession, token: OAuthToken) -> tuple[OAuthClient, Event]:
+    """Verify the token's OAuth client, approved developer account, active user, and non-deleted event."""
+    client = (await db.execute(select(OAuthClient).where(OAuthClient.id == token.client_id))).scalars().first()
+    if not client or client.status != "active" or client.developer_account_id is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid client")
+
+    dev_account = await db.get(DeveloperAccount, client.developer_account_id)
+    if not dev_account or dev_account.status != "approved":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Developer account is not approved")
+
+    user = await db.get(User, token.user_id)
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive")
+
+    if dev_account.user_id != token.user_id:
+        owner_user = await db.get(User, dev_account.user_id)
+        if not owner_user or not owner_user.is_active:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Developer account owner is inactive")
+
+    event = (
+        await db.execute(select(Event).where(Event.id == token.event_id, Event.deleted_at.is_(None)))
+    ).scalars().first()
+    if not event:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    return client, event
+
+
+async def reconcile_subscriptions(
+    db: AsyncSession, developer_account_id: int, *, event_id: int | None = None
+) -> list[WebhookSubscription]:
+    """Reconcile subscriptions with unsupported event names or unscoped legacy rows.
 
     Prunes unsupported event types from pre-existing subscriptions belonging to
-    the specified developer account. If a subscription has no valid event types
-    remaining, it is deactivated (is_active=False) so it stops consuming quota
-    without receiving deliveries.
-
-    Returns the list of matching subscriptions after reconciliation.
+    the specified developer account. Deactivates any legacy unscoped rows
+    (``event_id IS NULL``) or rows with no valid event types remaining so they
+    cannot leak cross-tenant events or exhaust quota.
     """
     if developer_account_id is None:
         return []
 
     stmt = select(WebhookSubscription).where(WebhookSubscription.developer_account_id == developer_account_id)
+    if event_id is not None:
+        stmt = stmt.where(or_(WebhookSubscription.event_id == event_id, WebhookSubscription.event_id.is_(None)))
     result = await db.execute(stmt)
     subs = result.scalars().all()
     modified = False
@@ -123,7 +156,7 @@ async def reconcile_subscriptions(db: AsyncSession, developer_account_id: int) -
             sub.event_types = valid_events
             changed = True
 
-        if not valid_events and sub.is_active:
+        if (not valid_events or sub.event_id is None) and sub.is_active:
             sub.is_active = False
             changed = True
 
@@ -158,31 +191,43 @@ async def create_webhook(
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
-    client_result = await db.execute(select(OAuthClient).where(OAuthClient.id == token.client_id))
-    client = client_result.scalars().first()
-    if not client or client.developer_account_id is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid client")
+    client, event = await _require_active_webhook_context(db, token)
 
-    # Serialize webhook operations per developer account
+    # Serialize webhook operations per developer account and re-verify approval/event state under lock
     is_sqlite = db.get_bind().dialect.name == "sqlite"
-    dev_stmt = select(DeveloperAccount).where(DeveloperAccount.id == client.developer_account_id)
+    dev_stmt = (
+        select(DeveloperAccount)
+        .where(DeveloperAccount.id == client.developer_account_id)
+        .execution_options(populate_existing=True)
+    )
     if not is_sqlite:
         dev_stmt = dev_stmt.with_for_update()
-    await db.execute(dev_stmt)
+    locked_dev = (await db.execute(dev_stmt)).scalars().first()
+    if not locked_dev or locked_dev.status != "approved":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Developer account is not approved")
 
-    # Reconcile pre-existing subscriptions so stale unsupported events do not consume quota
-    await reconcile_subscriptions(db, client.developer_account_id)
+    event_stmt = select(Event).where(Event.id == event.id).execution_options(populate_existing=True)
+    if not is_sqlite:
+        event_stmt = event_stmt.with_for_update()
+    locked_event = (await db.execute(event_stmt)).scalars().first()
+    if not locked_event or locked_event.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    # Reconcile pre-existing subscriptions so stale unsupported/unscoped rows do not consume quota
+    await reconcile_subscriptions(db, client.developer_account_id, event_id=event.id)
 
     from portal.config import settings
 
     max_subs = getattr(settings, "max_webhook_subscriptions", 50)
 
-    # Idempotency Check: if a subscription with the same target_url already exists
-    # for this developer account, update and reactivate it rather than creating duplicates.
+    # Idempotency Check: scoped to (developer_account_id, event_id, target_url) and the calling OAuth client
+    # (or legacy clientless rows) so separate clients on the same event cannot hijack each other's secrets.
     existing_subs_result = await db.execute(
         select(WebhookSubscription)
         .where(
             WebhookSubscription.developer_account_id == client.developer_account_id,
+            or_(WebhookSubscription.oauth_client_id == client.id, WebhookSubscription.oauth_client_id.is_(None)),
+            WebhookSubscription.event_id == event.id,
             WebhookSubscription.target_url == data.target_url,
         )
         .order_by(WebhookSubscription.id.asc())
@@ -196,12 +241,13 @@ async def create_webhook(
             count_result = await db.execute(
                 select(WebhookSubscription).where(
                     WebhookSubscription.developer_account_id == client.developer_account_id,
+                    WebhookSubscription.event_id == event.id,
                     WebhookSubscription.is_active.is_(True),
                 )
             )
             active_subs = count_result.scalars().all()
-            # Account for active duplicates of this target_url that will be pruned
-            active_duplicates_count = sum(1 for s in active_subs if s.target_url == data.target_url)
+            # Account for active duplicates in existing_subs[1:] that pruning will delete
+            active_duplicates_count = sum(1 for s in existing_subs[1:] if s.is_active)
             projected_active_count = len(active_subs) - active_duplicates_count + 1
             if projected_active_count > max_subs:
                 raise HTTPException(
@@ -209,6 +255,7 @@ async def create_webhook(
                 )
 
         sub.event_types = validated_event_types
+        sub.oauth_client_id = client.id
         sub.is_active = True
         sub.consecutive_failures = 0
         if not sub.secret_key:
@@ -227,6 +274,7 @@ async def create_webhook(
         audit = OAuthAuditLog(
             token_id=token.id,
             client_id=client.id,
+            event_id=event.id,
             action="webhook.updated",
             request_path="/api/v1/webhooks",
             status_code=status.HTTP_200_OK,
@@ -243,12 +291,14 @@ async def create_webhook(
             event_types=sub.event_types,
             is_active=sub.is_active,
             secret_key=sub.secret_key,
+            event_id=sub.event_id,
         )
 
-    # Quota Check for newly created webhook subscriptions
+    # Quota Check for newly created webhook subscriptions (per developer account & event)
     count_result = await db.execute(
         select(WebhookSubscription).where(
             WebhookSubscription.developer_account_id == client.developer_account_id,
+            WebhookSubscription.event_id == event.id,
             WebhookSubscription.is_active.is_(True),
         )
     )
@@ -262,6 +312,8 @@ async def create_webhook(
 
     sub = WebhookSubscription(
         developer_account_id=client.developer_account_id,
+        event_id=event.id,
+        oauth_client_id=client.id,
         target_url=data.target_url,
         event_types=validated_event_types,
         secret_key=secret_key,
@@ -274,6 +326,7 @@ async def create_webhook(
     audit = OAuthAuditLog(
         token_id=token.id,
         client_id=client.id,
+        event_id=event.id,
         action="webhook.created",
         request_path="/api/v1/webhooks",
         status_code=status.HTTP_201_CREATED,
@@ -287,6 +340,7 @@ async def create_webhook(
         event_types=sub.event_types,
         is_active=sub.is_active,
         secret_key=sub.secret_key,
+        event_id=sub.event_id,
     )
 
 
@@ -295,18 +349,15 @@ async def list_webhooks(
     token: OAuthToken = Depends(require_webhooks_manage),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """List all webhook subscriptions for the authenticated developer account.
-
-    Performs safe, read-only queries without row locks or database mutations,
-    filtering subscription event types in memory to return only supported events.
-    """
-    client_result = await db.execute(select(OAuthClient).where(OAuthClient.id == token.client_id))
-    client = client_result.scalars().first()
-    if not client or client.developer_account_id is None:
-        return []
+    """List webhook subscriptions for the authenticated developer account and token event."""
+    client, event = await _require_active_webhook_context(db, token)
 
     result = await db.execute(
-        select(WebhookSubscription).where(WebhookSubscription.developer_account_id == client.developer_account_id)
+        select(WebhookSubscription).where(
+            WebhookSubscription.developer_account_id == client.developer_account_id,
+            or_(WebhookSubscription.oauth_client_id == client.id, WebhookSubscription.oauth_client_id.is_(None)),
+            WebhookSubscription.event_id == event.id,
+        )
     )
     subs = result.scalars().all()
 
@@ -317,6 +368,7 @@ async def list_webhooks(
             event_types=sorted({e for e in s.event_types if e in SUPPORTED_EVENT_TYPES}),
             is_active=s.is_active and any(e in SUPPORTED_EVENT_TYPES for e in s.event_types),
             secret_key=None,
+            event_id=s.event_id,
         )
         for s in subs
     ]
@@ -339,18 +391,15 @@ async def delete_webhook(
     token: OAuthToken = Depends(require_webhooks_manage),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """Delete an existing webhook subscription by its ID.
-
-    Requires the webhooks:manage OAuth scope and developer account ownership.
-    """
-    client_result = await db.execute(select(OAuthClient).where(OAuthClient.id == token.client_id))
-    client = client_result.scalars().first()
-    if not client:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    """Delete an existing webhook subscription scoped to the token's developer account and event."""
+    client, event = await _require_active_webhook_context(db, token)
 
     result = await db.execute(
         select(WebhookSubscription).where(
-            WebhookSubscription.id == sub_id, WebhookSubscription.developer_account_id == client.developer_account_id
+            WebhookSubscription.id == sub_id,
+            WebhookSubscription.developer_account_id == client.developer_account_id,
+            or_(WebhookSubscription.oauth_client_id == client.id, WebhookSubscription.oauth_client_id.is_(None)),
+            WebhookSubscription.event_id == event.id,
         )
     )
     sub = result.scalars().first()
@@ -363,6 +412,7 @@ async def delete_webhook(
     audit = OAuthAuditLog(
         token_id=token.id,
         client_id=client.id,
+        event_id=event.id,
         action="webhook.deleted",
         request_path=f"/api/v1/webhooks/{sub_id}",
         status_code=status.HTTP_204_NO_CONTENT,
