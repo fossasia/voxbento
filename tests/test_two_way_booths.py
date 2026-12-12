@@ -483,12 +483,18 @@ async def test_a_switch_back_waits_for_the_switch_before_it(media, monkeypatch):
     monkeypatch.setattr(manager_module, "_ensure_mediamtx_path", slow_path)
     monkeypatch.setattr(manager_module, "broadcast_booth_state", broadcast)
     first = asyncio.create_task(set_output(room, "th", ana, "return"))
-    await asyncio.wait_for(creating.wait(), timeout=5)
-    second = asyncio.create_task(set_output(room, "th", None, "primary", session={"role": "room_coordinator"}))
-    await asyncio.sleep(0.05)
-    assert sent == [], "the switch back waits"
-    gate.set()
-    await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+    second = None
+    try:
+        await asyncio.wait_for(creating.wait(), timeout=5)
+        second = asyncio.create_task(set_output(room, "th", None, "primary", session={"role": "room_coordinator"}))
+        await asyncio.sleep(0.05)
+        assert sent == [], "the switch back waits"
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+    finally:
+        for task in (first, second):
+            if task is not None:
+                task.cancel()
     assert sent == ["en", "th"], "the browser sees both changes, so it publishes again on primary"
     assert kicks == [session_id]
     assert booths.get_booth_sync(room.booth_id("th")).output_language_code == "th"

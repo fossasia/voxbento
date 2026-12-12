@@ -22,7 +22,7 @@ const script = new vm.Script(source + `
     renderRoleControls = () => {}
     stopMicMeter = () => {}
     joinMonitoringFeed = () => events.push('monitor-rejoined')
-    ensureMicStream = async () => { state.micStream = { getAudioTracks: () => [] } }
+    ensureMicStream = async () => { state.micStream = { getAudioTracks: () => micTracks } }
     waitForIceGathering = async () => {}
     startTranscription = () => captionStart()
     showError = (message) => events.push(message)
@@ -58,7 +58,7 @@ class FakeElement {
 
 function harness({
   relayWhepUrl = '', whepUrl = 'https://media.test/ev/1/th/whep', missing = [], stopGates = [], onAnswer = null,
-  location = null, startGate = null,
+  location = null, startGate = null, micTracks = [],
 } = {}) {
   const elements = new Map()
   const byId = (id) => {
@@ -82,7 +82,7 @@ function harness({
   const whep = []
   const documentListeners = {}
   const context = vm.createContext({
-    console, URL, Promise, Error, nope: async () => {}, captionStart: async () => { await startGate },
+    console, URL, Promise, Error, nope: async () => {}, captionStart: async () => { await startGate }, micTracks,
     WebSocket: { OPEN: 1 },
     createBackoff, finalCloseMessage, micIsActive, watchMicTracks, offersChannel, outputShortcut, outputView,
     document: {
@@ -351,7 +351,8 @@ async function flush(h) {
 
 // ── A muted interpreter stays muted when the channel switches ──────────────
 {
-  const h = harness()
+  const track = { enabled: false }
+  const h = harness({ micTracks: [track] })
   h.state.participantId = 'ana'
   h.state.joined = true
   h.state.ingestConnected = true
@@ -366,6 +367,7 @@ async function flush(h) {
   await flush(h)
   assert.equal(h.state.ingestConnected, true, 'it publishes again')
   assert.equal(h.state.micMuted, true)
+  assert.equal(track.enabled, false, 'the track it publishes stays off')
   assert.equal(h.state.keepMicMuted, false)
 }
 
