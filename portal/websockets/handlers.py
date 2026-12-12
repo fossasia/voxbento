@@ -31,13 +31,18 @@ from portal.websockets.manager import (
     WS_CLOSE_REVOKED,
     Session,
     _handle_accept_handoff,
+    _handle_ack_alert,
     _handle_cancel_handoff,
     _handle_chat,
+    _handle_clear_alert,
+    _handle_clear_notice,
     _handle_get_state,
     _handle_initiate_handoff,
     _handle_join,
     _handle_leave,
+    _handle_raise_alert,
     _handle_request_publish_ticket,
+    _handle_send_notice,
     _handle_set_active,
     _handle_set_broadcast_unlocked,
     _handle_update_state,
@@ -123,6 +128,13 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED)
         return
 
+    ws_display_name: str | None = None
+    user_display_name = getattr(user, "display_name", None) if user is not None else None
+    if isinstance(user_display_name, str) and user_display_name.strip():
+        ws_display_name = user_display_name.strip()
+    elif payload and isinstance(payload.get("display_name"), str) and payload["display_name"].strip():
+        ws_display_name = payload["display_name"].strip()
+
     session = Session(
         booth_id=booth_id,
         participant_id=None,
@@ -134,6 +146,7 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         invite_token_id=token_id,
         session_key=booth_session_key(payload),
         issued_at=issued_at or (datetime.min.replace(tzinfo=timezone.utc) if user_id is not None else utc_now()),
+        display_name=ws_display_name,
     )
     if user_id is not None and manager.revocation_epoch(user_id, booth_id) != revocation_epoch:
         try:
@@ -222,6 +235,16 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
                 await _handle_accept_handoff(websocket, session, data)
             elif msg_type == "booth:cancel-handoff":
                 await _handle_cancel_handoff(websocket, session, data)
+            elif msg_type == "booth:raise-alert":
+                await _handle_raise_alert(websocket, session, data)
+            elif msg_type == "booth:ack-alert":
+                await _handle_ack_alert(websocket, session, data)
+            elif msg_type == "booth:clear-alert":
+                await _handle_clear_alert(websocket, session, data)
+            elif msg_type == "booth:send-notice":
+                await _handle_send_notice(websocket, session, data)
+            elif msg_type == "booth:clear-notice":
+                await _handle_clear_notice(websocket, session, data)
             else:
                 await websocket.send_text(
                     json.dumps({"type": "booth:error", "message": f"Unknown message type: {msg_type}"})

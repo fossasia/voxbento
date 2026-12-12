@@ -61,6 +61,17 @@
     <!-- LEFT: Floor monitor + broadcast controls -->
     <main class='booth-stage'>
 
+      <section id='coordinator-notice-banner' class='coordinator-notice hidden' role='status' aria-live='polite'>
+        <div class='coordinator-notice__content'>
+          <div class='coordinator-notice__head'>
+            <span class='coordinator-notice__label'>Coordinator notice</span>
+            <span id='coordinator-notice-meta' class='coordinator-notice__meta'></span>
+          </div>
+          <p id='coordinator-notice-body' class='coordinator-notice__body'></p>
+        </div>
+        <button id='coordinator-notice-dismiss' type='button' class='btn btn-xs coordinator-notice__dismiss' aria-label='Dismiss coordinator notice'>Dismiss</button>
+      </section>
+
       <section class='stage-monitor'>
         <div class='stage-head'>
           <span class='stage-title'>Floor Monitor</span>
@@ -113,6 +124,36 @@
             <svg class='header-btn-icon' viewBox='0 0 24 24' fill='currentColor' aria-hidden='true'><path d='M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28C16.28 17.23 19 14.41 19 11h-1.7z'/></svg>
             <span id='handover-label'>PASS MIC</span>
           </button>
+
+          <button id='signal-coordinator-btn' type='button' class='header-btn header-btn--signal' disabled aria-expanded='false' aria-controls='signal-coordinator-panel' title='Alert Mission Control about an audio or floor issue'>
+            <svg class='header-btn-icon' viewBox='0 0 24 24' fill='currentColor' aria-hidden='true'><path d='M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z'/></svg>
+            <span id='signal-coordinator-label'>SIGNAL TECH</span>
+          </button>
+        </div>
+
+        <div id='booth-alert-bar' class='booth-alert-bar hidden' role='status' aria-live='polite'>
+          <div class='booth-alert-bar__text'>
+            <strong id='booth-alert-status'></strong>
+            <span id='booth-alert-detail'></span>
+          </div>
+          <button id='booth-alert-clear' type='button' class='btn btn-xs'>Clear</button>
+        </div>
+
+        <div id='signal-coordinator-panel' class='signal-panel hidden'>
+          <div class='signal-panel__head'>
+            <span class='signal-panel__title'>Alert Mission Control</span>
+            <button id='signal-panel-close' type='button' class='btn btn-xs'>Close</button>
+          </div>
+          <div class='signal-panel__presets' role='group' aria-label='Alert reasons'>
+            <button type='button' class='btn btn-xs signal-preset-btn' data-alert-reason='floor_audio'>Floor audio issue</button>
+            <button type='button' class='btn btn-xs signal-preset-btn' data-alert-reason='relay_monitor'>Relay / monitor issue</button>
+            <button type='button' class='btn btn-xs signal-preset-btn' data-alert-reason='speaker_pace'>Speaker off-mic / too fast</button>
+            <button type='button' class='btn btn-xs signal-preset-btn' data-alert-reason='need_coordinator'>Need coordinator</button>
+          </div>
+          <div class='signal-panel__note-row'>
+            <label class='sr-only' for='signal-note-input'>Optional detail for coordinator</label>
+            <input id='signal-note-input' class='input input-sm' type='text' maxlength='140' placeholder='Optional detail (e.g. heavy echo on floor)…' />
+          </div>
         </div>
         <span id='handover-announcer' class='sr-only' role='status'></span>
       </section>

@@ -101,6 +101,25 @@ This message designates a new active interpreter in the booth.
 
 Coordinators and interpreters can also utilize the structured handoff flow using `booth:initiate-handoff`, `booth:accept-handoff`, and `booth:cancel-handoff`.
 
+### 6. Live Operational Signals (Alerts & Coordinator Notices)
+Interpreters can alert Mission Control about live audio or floor issues, and coordinators can push live notices to a booth without joining it:
+
+- **`booth:raise-alert`** (joined booth member with `BOOTH_GO_LIVE`):
+  ```json
+  {
+    "type": "booth:raise-alert",
+    "reason": "floor_audio",
+    "note": "Heavy echo on the floor feed"
+  }
+  ```
+  Supported `reason` values: `floor_audio`, `relay_monitor`, `speaker_pace`, `need_coordinator`. `note` is optional (max 140 characters).
+- **`booth:ack-alert`** (roles with `BOOTH_SET_ACTIVE`, including Mission Control observers): marks the booth's active alert as acknowledged (optional `alert_id` guards against stale acknowledgements).
+- **`booth:clear-alert`** (roles with `BOOTH_SET_ACTIVE`, or the joined participant who raised the alert): clears the active alert (optional `alert_id` ensures a stale clear never removes a newer alert).
+- **`booth:send-notice`** (roles with `BOOTH_SET_ACTIVE`): displays a live coordinator notice banner in the booth (`body`, max 240 characters).
+- **`booth:clear-notice`** (roles with `BOOTH_SET_ACTIVE`): clears the active coordinator notice (optional `notice_id` ensures a stale clear never removes a newer notice).
+
+Both `active_alert` and `coordinator_notice` are ephemeral in-memory fields carried on authenticated `booth:state` snapshots and are never sent to public `/ws/captions/{booth_id}` listeners.
+
 ## Inbound Messages (Server to Client)
 
 ### 1. `booth:state` (The Source of Truth)

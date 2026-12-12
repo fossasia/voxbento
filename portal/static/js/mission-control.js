@@ -50,6 +50,19 @@ const HANDOFF_LABELS = {
 /** @type {Map<string, BoothEntry>} */
 const boothMap = new Map();
 
+/** @type {{ mode: 'room' | 'booth', roomId?: number, boothId?: string, label: string } | null} */
+let noticeTarget = null;
+const NOTICE_MAX_LENGTH = 240;
+
+const noticeDialog = document.getElementById('mc-notice-dialog');
+const noticeForm = document.getElementById('mc-notice-form');
+const noticeTitle = document.getElementById('mc-notice-title');
+const noticeTargetDesc = document.getElementById('mc-notice-target-desc');
+const noticeInput = document.getElementById('mc-notice-input');
+const noticeCount = document.getElementById('mc-notice-count');
+const noticeClearBtn = document.getElementById('mc-notice-clear-btn');
+const noticeCancelBtn = document.getElementById('mc-notice-cancel-btn');
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -86,11 +99,27 @@ function init() {
     section.setAttribute('aria-labelledby', `mc-room-title-${room.id}`);
 
     const head = el('div', 'mc-room-head');
+    const titleWrap = el('div', 'mc-room-title-wrap');
     const title = el('h2', 'mc-room-title', room.name);
     title.id = `mc-room-title-${room.id}`;
-    head.appendChild(title);
-    head.appendChild(renderFloorCaptions(room));
-    if (room.translation) head.appendChild(renderTranslationHealth(room));
+    const alertBadge = el('span', 'mc-pill is-problem mc-room-alerts', '');
+    alertBadge.id = `mc-room-alerts-${room.id}`;
+    alertBadge.hidden = true;
+    alertBadge.setAttribute('role', 'status');
+    titleWrap.append(title, alertBadge);
+    head.appendChild(titleWrap);
+
+    const roomTools = el('div', 'mc-room-tools');
+    roomTools.appendChild(renderFloorCaptions(room));
+    if (room.translation) roomTools.appendChild(renderTranslationHealth(room));
+    if (booths.some((b) => b.room_id === room.id)) {
+      const announceBtn = el('button', 'btn btn-sm btn-outline mc-room-announce-btn', 'Announce to room');
+      announceBtn.type = 'button';
+      announceBtn.id = `mc-room-announce-${room.id}`;
+      announceBtn.addEventListener('click', () => openRoomNoticeDialog(room));
+      roomTools.appendChild(announceBtn);
+    }
+    head.appendChild(roomTools);
     section.appendChild(head);
     if (room.reports) section.appendChild(renderReports(room.reports));
 
@@ -118,10 +147,13 @@ function init() {
       confirming: false,
       // Make live waits for a state the server sent on this connection.
       fresh: false,
+      lastStateVersion: Number(b.state_version) || 0,
     });
     renderCard(b.booth_id);
     connectWs(b.booth_id);
   });
+
+  bindNoticeDialog();
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +300,7 @@ function connectWs(boothId) {
 
   ws.onopen = () => {
     entry.backoff.reset();
+    entry.lastStateVersion = 0;
     // Who is live may have changed while this socket was down.
     ws.send(JSON.stringify({ type: 'booth:get-state' }));
     renderCard(boothId);
@@ -278,6 +311,17 @@ function connectWs(boothId) {
     try { data = JSON.parse(e.data); } catch { return; }
 
     if (data.type === 'booth:state') {
+      const incomingVersion = data.state?.state_version;
+      if (
+        typeof incomingVersion === 'number' &&
+        typeof entry.lastStateVersion === 'number' &&
+        incomingVersion < entry.lastStateVersion
+      ) {
+        return;
+      }
+      if (typeof incomingVersion === 'number') {
+        entry.lastStateVersion = incomingVersion;
+      }
       entry.state = { ...data.state, room_name: data.state.room_name ?? entry.state.room_name };
       entry.fresh = true;
       clearSwitching(entry);
@@ -390,6 +434,200 @@ function setBroadcastLive(boothId, goLive) {
 }
 
 // ---------------------------------------------------------------------------
+// Live operational signals — alerts & coordinator notices (#1523)
+// ---------------------------------------------------------------------------
+
+function sendBoothSignal(boothId, payload) {
+  const entry = boothMap.get(boothId);
+  if (!entry || !entry.ws || entry.ws.readyState !== WebSocket.OPEN) {
+    showToast("Can't reach this booth right now. Try again in a moment.", 'error');
+    return false;
+  }
+  try {
+    entry.ws.send(JSON.stringify(payload));
+  } catch (err) {
+    console.warn('Could not send booth signal', boothId, err);
+    showToast("Can't reach this booth right now. Try again in a moment.", 'error');
+    return false;
+  }
+  return true;
+}
+
+function broadcastRoomSignal(roomId, buildPayload) {
+  let sent = 0;
+  let failed = 0;
+  let total = 0;
+  boothMap.forEach((entry, boothId) => {
+    if (entry.state.room_id !== roomId) return;
+    const payload = buildPayload(entry);
+    if (!payload) return;
+    total += 1;
+    if (!entry.ws || entry.ws.readyState !== WebSocket.OPEN) {
+      failed += 1;
+      return;
+    }
+    try {
+      entry.ws.send(JSON.stringify(payload));
+      sent += 1;
+    } catch (err) {
+      failed += 1;
+      console.warn('Could not deliver room signal to booth', boothId, err);
+    }
+  });
+  return { sent, failed, total };
+}
+
+function formatSignalTime(timestamp) {
+  if (!timestamp) return '';
+  const date = new Date(timestamp);
+  return Number.isNaN(date.getTime())
+    ? ''
+    : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function updateRoomAlertBadge(roomId) {
+  const badge = document.getElementById(`mc-room-alerts-${roomId}`);
+  if (!badge) return;
+  let unacked = 0;
+  boothMap.forEach((entry) => {
+    if (entry.state.room_id === roomId && entry.state.active_alert && !entry.state.active_alert.acknowledged_by) {
+      unacked += 1;
+    }
+  });
+  badge.hidden = unacked === 0;
+  badge.textContent = unacked === 1 ? '1 booth alert' : `${unacked} booth alerts`;
+}
+
+function updateNoticeCount() {
+  if (!noticeCount || !noticeInput) return;
+  noticeCount.textContent = `${noticeInput.value.length} / ${NOTICE_MAX_LENGTH}`;
+}
+
+function openRoomNoticeDialog(room) {
+  if (!noticeDialog || !noticeInput) return;
+  const roomEntries = [...boothMap.values()].filter((entry) => entry.state.room_id === room.id);
+  const hasNotice = roomEntries.some((entry) => Boolean(entry.state.coordinator_notice));
+  noticeTarget = { mode: 'room', roomId: room.id, label: room.name };
+  if (noticeTitle) noticeTitle.textContent = `Announce to ${room.name}`;
+  if (noticeTargetDesc) {
+    noticeTargetDesc.textContent = `Display a live banner at the top of every booth in ${room.name} (${roomEntries.length} ${roomEntries.length === 1 ? 'booth' : 'booths'}).`;
+  }
+  if (noticeClearBtn) {
+    noticeClearBtn.hidden = !hasNotice;
+    noticeClearBtn.textContent = 'Clear room notices';
+  }
+  noticeInput.value = '';
+  updateNoticeCount();
+  noticeDialog.showModal();
+  noticeInput.focus();
+}
+
+function openBoothNoticeDialog(boothId) {
+  if (!noticeDialog || !noticeInput) return;
+  const entry = boothMap.get(boothId);
+  if (!entry) return;
+  const label = `${entry.state.language} (${entry.state.language_code})`;
+  noticeTarget = { mode: 'booth', boothId, label };
+  if (noticeTitle) noticeTitle.textContent = `Notice for ${label}`;
+  if (noticeTargetDesc) {
+    noticeTargetDesc.textContent = `Display a live banner at the top of the ${entry.state.language} booth.`;
+  }
+  if (noticeClearBtn) {
+    noticeClearBtn.hidden = !entry.state.coordinator_notice;
+    noticeClearBtn.textContent = 'Clear active notice';
+  }
+  noticeInput.value = entry.state.coordinator_notice?.body || '';
+  updateNoticeCount();
+  noticeDialog.showModal();
+  noticeInput.focus();
+}
+
+function bindNoticeDialog() {
+  if (!noticeDialog || !noticeForm || !noticeInput) return;
+
+  noticeInput.addEventListener('input', updateNoticeCount);
+
+  noticeDialog.querySelectorAll('[data-notice-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      noticeInput.value = btn.getAttribute('data-notice-preset') || '';
+      updateNoticeCount();
+      noticeInput.focus();
+    });
+  });
+
+  noticeCancelBtn?.addEventListener('click', () => {
+    noticeDialog.close();
+  });
+
+  noticeClearBtn?.addEventListener('click', () => {
+    if (!noticeTarget) return;
+    if (noticeTarget.mode === 'booth' && noticeTarget.boothId) {
+      const currentNoticeId = boothMap.get(noticeTarget.boothId)?.state.coordinator_notice?.notice_id;
+      const payload = currentNoticeId
+        ? { type: 'booth:clear-notice', notice_id: currentNoticeId }
+        : { type: 'booth:clear-notice' };
+      if (sendBoothSignal(noticeTarget.boothId, payload)) {
+        showToast(`Cleared notice in ${noticeTarget.label}.`);
+        noticeDialog.close();
+      }
+      return;
+    }
+    if (noticeTarget.mode === 'room' && noticeTarget.roomId !== undefined) {
+      const { sent, failed, total } = broadcastRoomSignal(noticeTarget.roomId, (entry) => {
+        const currentNoticeId = entry.state.coordinator_notice?.notice_id;
+        return currentNoticeId ? { type: 'booth:clear-notice', notice_id: currentNoticeId } : null;
+      });
+      if (total === 0) {
+        noticeDialog.close();
+      } else if (sent === 0) {
+        showToast('No connected booths in this room right now.', 'error');
+      } else {
+        showToast(
+          failed > 0
+            ? `Cleared notices in ${sent} of ${total} booths (${failed} unreachable).`
+            : `Cleared notices in ${noticeTarget.label}.`,
+        );
+        noticeDialog.close();
+      }
+    }
+  });
+
+  noticeForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!noticeTarget) return;
+    const body = noticeInput.value.trim();
+    if (!body) {
+      showToast('Enter a notice message first.', 'error');
+      noticeInput.focus();
+      return;
+    }
+    if (noticeTarget.mode === 'booth' && noticeTarget.boothId) {
+      if (sendBoothSignal(noticeTarget.boothId, { type: 'booth:send-notice', body })) {
+        showToast(`Notice sent to ${noticeTarget.label}.`);
+        noticeDialog.close();
+      }
+      return;
+    }
+    if (noticeTarget.mode === 'room' && noticeTarget.roomId !== undefined) {
+      const { sent, failed, total } = broadcastRoomSignal(noticeTarget.roomId, () => ({
+        type: 'booth:send-notice',
+        body,
+      }));
+      if (sent === 0) {
+        showToast('No connected booths in this room right now.', 'error');
+      } else {
+        showToast(
+          failed > 0
+            ? `Notice sent to ${sent} of ${total} booths (${failed} unreachable).`
+            : `Notice sent to ${sent} ${sent === 1 ? 'booth' : 'booths'} in ${noticeTarget.label}.`,
+        );
+        noticeDialog.close();
+      }
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Audio monitor — lazy WHEP start/stop
 // ---------------------------------------------------------------------------
 
@@ -455,7 +693,11 @@ function renderCard(boothId) {
   entry.pendingFocusId = '';
 
   card.innerHTML = '';
+  const alert = s.active_alert || null;
+  const notice = s.coordinator_notice || null;
   card.classList.toggle('is-on-air', onAir);
+  card.classList.toggle('has-alert', Boolean(alert && !alert.acknowledged_by));
+  card.classList.toggle('has-alert-acked', Boolean(alert && alert.acknowledged_by));
 
   // Header: language and on-air state
   const head = el('div', 'mc-booth-head');
@@ -464,6 +706,72 @@ function renderCard(boothId) {
   head.appendChild(title);
   head.appendChild(el('span', `mc-pill ${onAir ? 'is-on' : 'is-off'}`, onAir ? '● On air' : 'Not on air'));
   card.appendChild(head);
+
+  // Interpreter alert banner (when raised)
+  if (alert) {
+    const acked = Boolean(alert.acknowledged_by);
+    const alertBox = el('div', `mc-alert-box${acked ? ' is-acked' : ''}`);
+    alertBox.setAttribute('role', 'status');
+    const alertTop = el('div', 'mc-alert-top');
+    alertTop.appendChild(
+      el('span', `mc-pill ${acked ? 'is-on' : 'is-problem'}`, acked ? 'Alert acknowledged' : 'Needs attention'),
+    );
+    const raisedTime = formatSignalTime(alert.raised_at);
+    if (raisedTime) alertTop.appendChild(el('span', 'mc-muted', raisedTime));
+    alertBox.appendChild(alertTop);
+    alertBox.appendChild(el('p', 'mc-alert-reason', alert.reason_label || alert.reason));
+    if (alert.note) {
+      alertBox.appendChild(el('p', 'mc-alert-note', alert.note));
+    }
+    const metaParts = [];
+    if (alert.raised_by_name) metaParts.push(`From ${alert.raised_by_name}`);
+    if (acked) metaParts.push(`Acked by ${alert.acknowledged_by}`);
+    if (metaParts.length) {
+      alertBox.appendChild(el('p', 'mc-muted mc-alert-meta', metaParts.join(' · ')));
+    }
+    const alertActions = el('div', 'mc-alert-actions');
+    if (!acked) {
+      const ackBtn = el('button', 'btn btn-sm btn-primary', 'Acknowledge');
+      ackBtn.type = 'button';
+      ackBtn.id = `mc-ack-alert-${boothId}`;
+      ackBtn.disabled = !isWsOpen;
+      ackBtn.addEventListener('click', () => {
+        sendBoothSignal(boothId, { type: 'booth:ack-alert', alert_id: alert.alert_id });
+      });
+      alertActions.appendChild(ackBtn);
+    }
+    const clearAlertBtn = el('button', 'btn btn-sm btn-outline', 'Clear');
+    clearAlertBtn.type = 'button';
+    clearAlertBtn.id = `mc-clear-alert-${boothId}`;
+    clearAlertBtn.disabled = !isWsOpen;
+    clearAlertBtn.addEventListener('click', () => {
+      sendBoothSignal(boothId, { type: 'booth:clear-alert', alert_id: alert.alert_id });
+    });
+    alertActions.appendChild(clearAlertBtn);
+    alertBox.appendChild(alertActions);
+    card.appendChild(alertBox);
+  }
+
+  // Active coordinator notice preview (when set)
+  if (notice && notice.body) {
+    const noticeBox = el('div', 'mc-notice-box');
+    const noticeHead = el('div', 'mc-notice-box-head');
+    const sentTime = formatSignalTime(notice.sent_at);
+    const senderText = notice.sender_name || 'Coordinator';
+    noticeHead.appendChild(
+      el('span', 'mc-notice-box-label', sentTime ? `Live notice · ${senderText} · ${sentTime}` : `Live notice · ${senderText}`),
+    );
+    const clearNoticeBtn = el('button', 'btn btn-sm btn-outline mc-clear-notice', 'Clear');
+    clearNoticeBtn.type = 'button';
+    clearNoticeBtn.id = `mc-clear-notice-${boothId}`;
+    clearNoticeBtn.disabled = !isWsOpen;
+    clearNoticeBtn.addEventListener('click', () => {
+      sendBoothSignal(boothId, { type: 'booth:clear-notice', notice_id: notice.notice_id });
+    });
+    noticeHead.appendChild(clearNoticeBtn);
+    noticeBox.append(noticeHead, el('p', 'mc-notice-box-body', notice.body));
+    card.appendChild(noticeBox);
+  }
 
   // Interpreters
   const people = el('div', 'mc-booth-section');
@@ -527,17 +835,22 @@ function renderCard(boothId) {
   listen.append(listenHead, volInput);
   card.appendChild(listen);
 
-  // Actions: broadcast toggle and open the booth
+  // Actions: broadcast toggle, notice, and open the booth
   const actions = el('div', 'mc-booth-actions');
   const btn = el('button', `btn ${!isWsOpen ? 'btn-outline' : isLive ? 'btn-danger' : 'btn-success'}`);
   btn.type = 'button';
   btn.id = `mc-live-${boothId}`;
   btn.textContent = entry.closedMessage ? 'Unavailable' : !isWsOpen ? 'Connecting…' : isLive ? 'Stop broadcast' : 'Go live';
   btn.disabled = !isWsOpen;
+  const noticeBtn = el('button', 'btn btn-outline', 'Notice');
+  noticeBtn.type = 'button';
+  noticeBtn.id = `mc-notice-${boothId}`;
+  noticeBtn.disabled = !isWsOpen;
+  noticeBtn.addEventListener('click', () => openBoothNoticeDialog(boothId));
   const open = el('a', 'btn btn-outline', 'Open booth');
   open.href = `/interpreter/${encodeURIComponent(config.eventSlug)}/${s.room_id}/${encodeURIComponent(s.language_code)}`;
   open.id = `mc-open-${boothId}`;
-  actions.append(btn, open);
+  actions.append(btn, noticeBtn, open);
   if (entry.closedMessage) {
     const why = el('p', 'mc-booth-closed', entry.closedMessage);
     why.setAttribute('role', 'status');
@@ -559,12 +872,18 @@ function renderCard(boothId) {
   if (!focusTarget && focusedId.startsWith(`mc-make-live-${boothId}-`)) {
     // That interpreter is live now, so their Make live button is gone.
     focusTarget = document.getElementById(`mc-live-${boothId}`);
+  } else if (!focusTarget && focusedId === `mc-ack-alert-${boothId}`) {
+    focusTarget = document.getElementById(`mc-clear-alert-${boothId}`) || document.getElementById(`mc-live-${boothId}`);
+  } else if (!focusTarget && (focusedId === `mc-clear-alert-${boothId}` || focusedId === `mc-clear-notice-${boothId}`)) {
+    focusTarget = document.getElementById(`mc-live-${boothId}`);
   }
   if (focusTarget && !focusTarget.disabled) {
     focusTarget.focus({ preventScroll: true });
   } else if (focusTarget) {
     entry.pendingFocusId = focusedId;
   }
+
+  updateRoomAlertBadge(s.room_id);
 }
 
 // ---------------------------------------------------------------------------
