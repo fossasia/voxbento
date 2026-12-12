@@ -212,5 +212,74 @@ for (const pauseAt of ['enumeration', 'replacement']) {
   assert(context.stream === newer, `stale recovery leaves the newer input intact after ${pauseAt}`)
 }
 
+// The WHIP offer must carry the gathered ICE candidates: the sender does not trickle them.
+const publishCode = senderCode.slice(senderCode.indexOf('async function publish('), senderCode.indexOf('function liveState()'))
+
+function fakePeer({ completes }) {
+  const listeners = new Set()
+  return {
+    iceGatheringState: 'new',
+    localDescription: null,
+    addTrack() {},
+    async createOffer() { return { type: 'offer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' } },
+    async setLocalDescription(description) {
+      this.localDescription = { ...description }
+      this.iceGatheringState = 'gathering'
+      if (!completes) return
+      setTimeout(() => {
+        this.localDescription.sdp += 'a=candidate:1 1 udp 2122260223 192.168.1.20 54321 typ host\r\n'
+        this.iceGatheringState = 'complete'
+        listeners.forEach(listener => listener())
+      }, 5)
+    },
+    async setRemoteDescription() {},
+    addEventListener(type, listener) { if (type === 'icegatheringstatechange') listeners.add(listener) },
+    removeEventListener(type, listener) { if (type === 'icegatheringstatechange') listeners.delete(listener) },
+    close() {},
+    listenerCount: () => listeners.size,
+  }
+}
+
+async function publishWith(peer, timeoutMs) {
+  const posted = []
+  const context = {
+    RTCPeerConnection: function RTCPeerConnection() { return peer },
+    stream: { getAudioTracks: () => [fakeTrack()] },
+    generation: 1,
+    ICE_GATHERING_TIMEOUT_MS: timeoutMs,
+    StaleConnect: class StaleConnect extends Error {},
+    SenderError: class SenderError extends Error {},
+    handleConnectionChange() {},
+    setTimeout,
+    clearTimeout,
+    console,
+    async fetch(url, options) {
+      posted.push(options.body)
+      return { ok: true, headers: { get: () => '/floor/whip/session' }, text: async () => 'v=0\r\n' }
+    },
+  }
+  runInNewContext(publishCode, context)
+  const started = Date.now()
+  await context.publish('/floor/whip', 'sender-secret', 1)
+  return { body: posted[0], elapsed: Date.now() - started, context }
+}
+
+{
+  const peer = fakePeer({ completes: true })
+  const { body, elapsed, context } = await publishWith(peer, 2000)
+  assert(body.includes('a=candidate:'), 'the WHIP offer includes the gathered ICE candidates')
+  assert(elapsed < 1000, 'the sender posts as soon as ICE gathering completes')
+  assert(peer.listenerCount() === 0, 'the ICE gathering listener is removed after gathering completes')
+  assert(context.pc === peer, 'the negotiated peer becomes the active sender connection')
+}
+
+{
+  const peer = fakePeer({ completes: false })
+  const { body, elapsed } = await publishWith(peer, 30)
+  assert(typeof body === 'string' && body.startsWith('v=0'), 'the sender still posts its offer when ICE gathering does not finish')
+  assert(elapsed >= 25, 'the sender waits for the gathering timeout before posting an incomplete offer')
+  assert(peer.listenerCount() === 0, 'the ICE gathering listener is removed after the timeout')
+}
+
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed > 0 ? 1 : 0)

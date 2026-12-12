@@ -35,6 +35,8 @@ const stateLabels = {
 const MAX_RETRY_DELAY_MS = 30000;
 const DISCONNECT_GRACE_MS = 4000;
 const RECORD_MS = 5000;
+// Without STUN servers only host candidates are gathered, which normally takes milliseconds.
+const ICE_GATHERING_TIMEOUT_MS = 2000;
 
 let stream = null;
 // The meter reads a clone so it keeps showing the input while the sent track is muted.
@@ -401,11 +403,13 @@ async function publish(endpoint, secret, gen) {
     stream.getAudioTracks().forEach(track => peer.addTrack(track, stream));
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
+    // WHIP has no trickle here, so the offer must already carry the ICE candidates.
+    await waitForIceGathering(peer, ICE_GATHERING_TIMEOUT_MS);
     if (gen !== generation) throw new StaleConnect();
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: {'Content-Type': 'application/sdp', 'Authorization': `Bearer ${secret}`},
-      body: offer.sdp,
+      body: peer.localDescription.sdp,
     });
     if (response.ok) location = response.headers.get('Location') || null;
     if (gen !== generation) throw new StaleConnect();
@@ -423,6 +427,23 @@ async function publish(endpoint, secret, gen) {
   resourceUrl = location;
   pc.addEventListener('connectionstatechange', handleConnectionChange);
   handleConnectionChange();
+}
+
+/** Resolves once ICE gathering completes, or after timeoutMs with whatever was gathered. */
+function waitForIceGathering(peer, timeoutMs) {
+  if (peer.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      peer.removeEventListener('icegatheringstatechange', onChange);
+      resolve();
+    };
+    const onChange = () => {
+      if (peer.iceGatheringState === 'complete') finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    peer.addEventListener('icegatheringstatechange', onChange);
+  });
 }
 
 function liveState() {
