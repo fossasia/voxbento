@@ -270,7 +270,7 @@ const roomSelect = document.getElementById('room-select');
 roomSelect.innerHTML =
   '<option value="">-- Select Room --</option><option value="1">Main Hall</option><option value="2">Recovery Hall</option>' +
   '<option value="3">Thai Hall</option><option value="4">Two-way Hall</option>' +
-  '<option value="5">Quiet Hall</option>';
+  '<option value="5">Quiet Hall</option><option value="6">Delayed Hall</option>';
 const captionModeSelect = document.getElementById('caption-mode-select');
 captionModeSelect.innerHTML =
   '<option value="original">Original</option><option value="translated">Translated</option>';
@@ -316,7 +316,7 @@ const listenerData = make('script', 'listener-data');
 listenerData.textContent = JSON.stringify({
   eventSlug: 'demo',
   shareUrl: 'https://example.test/listener/demo',
-  rooms: [{ id: 1, floor_tts_enabled: true }, { id: 2, floor_tts_enabled: true }, { id: 3, floor_tts_enabled: false }, { id: 4, floor_tts_enabled: false }, { id: 5, floor_tts_enabled: false }],
+  rooms: [{ id: 1, floor_tts_enabled: true }, { id: 2, floor_tts_enabled: true }, { id: 3, floor_tts_enabled: false }, { id: 4, floor_tts_enabled: false }, { id: 5, floor_tts_enabled: false }, { id: 6, floor_tts_enabled: false }],
   booths: [
     { id: 'floor_1', room_id: 1, language_code: 'floor', language_name: 'Floor Audio', whep_url: 'http://mtx/floor/whep', audio_delay_ms: 0 },
     { id: 2, room_id: 1, language_code: 'es', language_name: 'Spanish', whep_url: 'http://mtx/es/whep', audio_delay_ms: 0 },
@@ -373,6 +373,25 @@ listenerData.textContent = JSON.stringify({
       audio_delay_ms: 0,
       return_whep_url: 'http://mtx/r5/en/whep',
       floor_audio: false,
+    },
+    // Room 6 is room 3 with a 3 s listener delay.
+    {
+      id: 'floor_6',
+      room_id: 6,
+      language_code: 'floor',
+      spoken_language_code: 'en',
+      language_name: 'English (original)',
+      whep_url: 'http://mtx/floor6/whep',
+      audio_delay_ms: 3000,
+    },
+    {
+      id: 60,
+      room_id: 6,
+      language_code: 'th',
+      language_name: 'Thai',
+      whep_url: 'http://mtx/th6/whep',
+      audio_delay_ms: 3000,
+      floor_fallback: { whep_url: 'http://mtx/floor6/whep', booth_id: 'demo-6-floor', channel_id: 'demo/6/floor' },
     },
   ],
 });
@@ -1330,6 +1349,20 @@ async function floorFallbackTests() {
   choose(languageSelect, thai);
   captionsSocket().onclose({ code: 4003 });
   assert(pendingTimers(3000) === 0 && running().length === 0, 'a 4003 close during the guard tears it down');
+  choose(roomSelect, '');
+
+  roomDelayMs = 3000;
+  choose(roomSelect, '6');
+  choose(languageSelect, 'http://mtx/th6/whep');
+  now += 3000;
+  runTimers(3000);
+  const delayedFloor = channelClients.at(-1);
+  assert(delayedFloor.opts.audioDelayMs === 3000, 'the floor starts with the channel delay');
+  roomDelayMs = 0;
+  pollRoomDelay();
+  await flush();
+  await flush();
+  assert(delayedFloor.delays.at(-1) === 0, 'a room delay cut to zero reaches it, got ' + delayedFloor.delays.at(-1));
   choose(roomSelect, '');
 
   console.log('\n── Booths without a floor fallback behave as before ──');
