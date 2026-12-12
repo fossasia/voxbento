@@ -685,6 +685,25 @@ async def test_mission_control_gets_each_booths_direction(world):
     assert '"output_language_code": "en"' in page.text
 
 
+@pytest.mark.anyio
+async def test_mission_control_ending_a_live_return_ends_its_publisher_too(world, monkeypatch):
+    """The page loads after an edit took two-way off and before the edit told the booth."""
+    from portal.websockets import manager as manager_module
+
+    ended = []
+
+    async def end_left_path(booth_id, path):
+        ended.append((booth_id, path))
+
+    monkeypatch.setattr(manager_module, "end_left_path", end_left_path)
+    booth_id = await _outputting_thai(world)
+    await _set_return("th", None)
+    async with _client() as c:
+        assert (await c.get(f"/mission-control/{SLUG}/", cookies=world["cookie"])).status_code == 200
+    assert booths.get_booth_sync(booth_id).output_language_code == "th"
+    assert ended == [(booth_id, f"{SLUG}/{world['room']}/en")], "the English publisher is ended, as a switch would"
+
+
 # ── Booth page monitor ──────────────────────────────────────────────────────
 
 
