@@ -211,8 +211,10 @@ edits and API v1 writes.
 
 The interpreter's browser sends `booth:set-output` over the booth WebSocket. The server
 records the new output in `BoothRegistry`, where one booth at a time may hold a room's
-return channel, then ends the booth's MediaMTX session on the channel it left and
-broadcasts the state. The browser publishes again with a fresh ticket, which the server
+return channel, then ends the booth's MediaMTX session on the channel it left (its source too
+when no session is on record, as after a restart) and broadcasts the state. A booth's
+switches run one at a time, and one is refused when an edit changed the two-way setting
+while it was read. The browser publishes again with a fresh ticket, which the server
 binds to the new path, so listeners hear a short gap. The media auth hook refuses a ticket
 for any other path, and a ticket issued before a switch. Leaving, access revocation,
 reconnect grace expiry, Mission Control Stop and booth, room or event deletion end the
@@ -221,7 +223,7 @@ booth's sessions on both paths and free the return channel. The direction is sav
 
 The floor caption feed (`/ws/captions/{event}-{room}-floor`) carries a listener-safe
 `channel:state` message `{return_on_air, whep_url, language_code}` when a two-way booth
-goes on or off air into the spoken language. On air there uses the same rule as a booth's
+goes on or off air into the spoken language, and to each listener that connects. On air there uses the same rule as a booth's
 `on_air` (unlocked, connected, and a MediaMTX publisher on the return path). While a booth
 outputs into the return channel its own channel reads off air, so its listeners hear the
 floor. The listener page data gives the floor entry a `return_whep_url` when one of the
