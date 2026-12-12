@@ -13,6 +13,9 @@ const ingestSlot = guide?.querySelector('[data-youtube-ingest-slot]');
 const connectSlot = guide?.querySelector('[data-youtube-account-slot]');
 const routes = guide ? [...guide.querySelectorAll('input[name="youtube-route"]')] : [];
 const audioChoices = [...document.querySelectorAll('input[name="audio_choice"]')];
+// The fieldset holding the route options, and the message shown when the server offers none of them.
+const routePicker = guide?.querySelector('.youtube-routes') || null;
+const noRoutesNote = guide?.querySelector('[data-routes-none]') || null;
 
 // The program-ingest mode each route stands for.
 const routeModes = {multi: 'rtmps', forward: 'rtmps_relay'};
@@ -21,6 +24,10 @@ const modeRoutes = {rtmps: 'multi', rtmps_relay: 'forward'};
 let routeChosen = false;
 // The room takes an RTMPS stream (either mode), as of the card's last status check.
 let rtmpsActive = false;
+// Program ingest is on for this server, as of the card's last status check (the browser-tab route needs it).
+let ingestAvailable = true;
+// The server offers no route at all, as of the last availability check.
+let noRoutes = false;
 
 // Comment markers remember where each moved block lives when this guide is closed.
 function placeholder(node, name) {
@@ -52,7 +59,9 @@ function showRoutePanels(route) {
   const blocked = route === 'tab' && rtmpsActive;
   guide.querySelectorAll('[data-route-panel]').forEach(panel => {
     const routes = panel.dataset.routePanel.split(' ');
-    panel.hidden = !(routes.includes(route) || (blocked && routes.includes('multi')));
+    // The "choose how" prompt means nothing when the server offers no route to choose.
+    panel.hidden = !(routes.includes(route) || (blocked && routes.includes('multi'))) ||
+      (noRoutes && panel.dataset.routePanel === '');
   });
   guide.querySelectorAll('[data-tab-blocked]').forEach(note => { note.hidden = !blocked; });
 }
@@ -99,26 +108,33 @@ function applyRoute(route) {
 // Follows each status check of the streaming-software card: until the owner picks a route here, the route
 // is the one the room's saved source uses, the same rule the card applies to its own mode.
 function followStatus(event) {
-  const {enabled, mode} = event.detail || {};
+  const {enabled, mode, available} = event.detail || {};
+  ingestAvailable = available !== false;
   rtmpsActive = Boolean(enabled && modeRoutes[mode]);
   if (!routeChosen && enabled && modeRoutes[mode]) {
     const match = routes.find(route => route.value === modeRoutes[mode]);
     if (match) match.checked = true;
   }
-  showRoutePanels(selectedRoute());
+  syncAvailability();
 }
 
-// A route the server cannot offer (operator has not enabled RTMPS ingest or forwarding) is shown but
-// cannot be picked, mirroring the card's own radios, which its status poll keeps up to date.
+// A route the server cannot offer is not shown: the two RTMPS routes mirror the card's own radios, which its
+// status poll keeps up to date, and the browser-tab route needs program ingest. A route that was chosen
+// and then goes is unchosen, so the guide never shows setup steps for something it does not offer.
 function syncAvailability() {
   routes.forEach(route => {
     const mode = routeModes[route.value];
-    if (!mode) return;
-    const unavailable = Boolean(modeRadio(mode)?.disabled);
+    const unavailable = mode ? Boolean(modeRadio(mode)?.disabled) : !ingestAvailable;
     route.disabled = unavailable;
-    const note = guide.querySelector(`[data-route-unavailable="${route.value}"]`);
-    if (note) note.hidden = !unavailable;
+    const option = route.closest('.program-mode-option');
+    if (option) option.hidden = unavailable;
+    if (unavailable && route.checked) route.checked = false;
   });
+  // With no route on offer the picker would be an empty block, so it goes and a message says why.
+  noRoutes = routes.length > 0 && routes.every(route => route.disabled);
+  routePicker?.classList.toggle('is-empty', noRoutes);
+  if (noRoutesNote) noRoutesNote.hidden = !noRoutes;
+  showRoutePanels(selectedRoute());
 }
 
 if (guide) {
@@ -134,7 +150,10 @@ if (guide) {
   showRoutePanels(selectedRoute());
   ingest?.addEventListener('program-ingest:status', followStatus);
 
-  routes.forEach(route => route.addEventListener('change', () => applyRoute(route.value)));
+  routes.forEach(route => route.addEventListener('change', () => {
+    applyRoute(route.value);
+    syncAvailability();
+  }));
   audioChoices.forEach(choice => choice.addEventListener('change', place));
   place();
   syncAvailability();
