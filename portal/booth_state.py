@@ -125,6 +125,8 @@ class Booth:
     output_language_code: str = ""
     # Language name of another booth interpreting into this booth's return language now, if any.
     return_taken_by: str | None = None
+    # Bumped when the database changes the return language, so a switch can tell its read went stale.
+    return_changes: int = 0
 
     def __post_init__(self) -> None:
         if self.event_slug and self.language_code and self.room_id is not None:
@@ -295,6 +297,11 @@ class BoothRegistry:
             if booth.event_slug == event_slug and booth.room_id == room_id and booth.outputs_into_return
         }
 
+    def return_changes_sync(self, booth_id: str) -> int | None:
+        """The booth's ``return_changes``, or None when it isn't in memory. Safe without the lock."""
+        booth = self._booths.get(booth_id)
+        return booth.return_changes if booth is not None else None
+
     def set_return_language_sync(self, booth_id: str, code: str | None, name: str) -> bool:
         """Record the booth's return language from the database, if the booth is in memory.
 
@@ -306,6 +313,7 @@ class BoothRegistry:
             return False
         booth.return_language_code = code
         booth.return_language = name
+        booth.return_changes += 1
         if booth.outputs_into_return and booth.output_language_code != code:
             self._reset_output(booth)
             self._changed(booth)
@@ -831,11 +839,12 @@ class BoothRegistry:
         can_reassign: bool,
         return_language_code: str,
         return_language: str,
+        return_changes: int | None,
     ) -> tuple[dict, str | None]:
         """Switch a two-way booth between its own channel and its return channel (#1397).
 
         *return_language_code* is the booth's return language, read from the database for
-        this request. Allowed for the active interpreter and, with *can_reassign*, for anyone
+        this request, when the booth's ``return_changes`` was *return_changes*. Allowed for the active interpreter and, with *can_reassign*, for anyone
         who may choose the active interpreter. Only one booth interprets into a return channel
         at a time. Returns the new state and the path the booth published to before, or None
         when it already outputs there.
@@ -849,6 +858,9 @@ class BoothRegistry:
             booth = self._booths.get(booth_id)
             if booth is None:
                 raise ValueError("Join the booth first.")
+            if booth.return_changes != return_changes:
+                # An edit saved meanwhile may have taken two-way off: the read can't be trusted.
+                raise ValueError("The booth's two-way setting just changed. Try again.")
             booth.return_language_code = return_language_code
             booth.return_language = return_language
             self._refresh_taken(booth.event_slug, booth.room_id)

@@ -478,12 +478,19 @@ async def test_list_read_in_flight_keeps_a_newer_go_live(monkeypatch):
         assert booth_on_air.live_paths == frozenset()
 
 
-async def test_shutdown_cancels_go_live_checks_before_the_client_closes(monkeypatch):
+async def test_shutdown_cancels_go_live_checks_before_the_client_closes(monkeypatch, tmp_path):
     import portal.globals as pg
     from fastapi_app import app, lifespan
+    from portal import database
     from portal.config import settings
     from portal.globals import booths
     from portal.websockets import manager
+
+    # The lifespan starts the app's database workers, so they get a database of their own.
+    monkeypatch.setattr(database, "_engine", None)
+    monkeypatch.setattr(database, "_async_session_factory", None)
+    database.configure(f"sqlite+aiosqlite:///{(tmp_path / 'shutdown.db').as_posix()}")
+    await database.init_db()
 
     monkeypatch.setattr(settings, "mediamtx_auth_hook_secret", "test-mediamtx-auth-hook-secret-for-testing-1234567890")
     monkeypatch.setattr("portal.config.Settings.validate_production_secrets", lambda self: None)
@@ -505,13 +512,43 @@ async def test_shutdown_cancels_go_live_checks_before_the_client_closes(monkeypa
     monkeypatch.setattr(manager.manager, "token_checker", manager.manager.token_checker)
     booth = "shutdown-1-th"
     ws = _RecordingWebSocket()
-    async with lifespan(app):
-        await _live_booth(booth)
-        manager.listener_manager.add(ws, booth)
-        try:
-            await manager.broadcast_booth_state(booth, booths.get_booth_sync(booth).as_public_dict())
-            await started.wait()
-        finally:
-            manager.listener_manager.remove(ws, booth)
+    try:
+        async with lifespan(app):
+            await _live_booth(booth)
+            manager.listener_manager.add(ws, booth)
+            try:
+                await manager.broadcast_booth_state(booth, booths.get_booth_sync(booth).as_public_dict())
+                await started.wait()
+            finally:
+                manager.listener_manager.remove(ws, booth)
+    finally:
+        await database.dispose()
     assert client_closed_at_cancel == [False], "the check is cancelled while the shared client is still open"
     assert not manager._go_live_checks
+
+
+async def test_go_live_check_that_finds_nothing_keeps_a_newer_list_read(monkeypatch):
+    """A check whose last read saw no publisher must not drop a path list read that found one since."""
+    release = asyncio.Event()
+    last_read = asyncio.Event()
+    reads = []
+
+    async def handler(request):
+        if "/paths/list" in request.url.path:
+            return httpx.Response(200, json={"items": [{"name": "race/2/th", "source": {"id": "x"}}]})
+        reads.append(request.url.path)
+        if len(reads) == booth_on_air.CONFIRM_ATTEMPTS:
+            last_read.set()
+            await release.wait()
+        return NO_SOURCE
+
+    monkeypatch.setattr(booth_on_air, "CONFIRM_RETRY_SECONDS", 0)
+    async with _media(handler) as client:
+        monkeypatch.setattr(booth_on_air, "get_http_client", lambda: client)
+        booth_on_air.live_paths = frozenset()
+        check = asyncio.create_task(booth_on_air.confirm_live_path("race/2/th"))
+        await last_read.wait()
+        await booth_on_air.refresh_live_paths()
+        release.set()
+        assert await check is False
+    assert booth_on_air.live_paths == {"race/2/th"}

@@ -26,6 +26,8 @@ const state = {
   peerConnection: null,
   whipResourceUrl: null,
   micMuted: true,
+  /** Set while a channel switch publishes again, which keeps the mic as the interpreter left it. */
+  keepMicMuted: false,
   /** The device itself is muted (keyboard key, OS input mute, headset button), as the browser reports it. */
   micDeviceMuted: false,
   ingestConnected: false,
@@ -664,7 +666,8 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
 
   if (!skipAutoStart && shouldStartIngest) {
     state.ingestStarting = true
-    if (state.micMuted) {
+    // A channel switch publishes again as it was: a muted interpreter stays muted.
+    if (state.micMuted && !state.keepMicMuted) {
       state.micMuted = false
       if (state.micStream) {
         state.micStream.getAudioTracks().forEach((t) => { t.enabled = true })
@@ -951,7 +954,7 @@ function startBoothAudioListening() {
   // A two-way booth's teammates hear whichever channel it interprets into now (#1397).
   const switched = state.outputPath && state.outputPath !== state.channelId
   const whepUrl = switched && state.whipBase
-    ? `${state.whipBase}/${state.outputPath}/whep`
+    ? `${state.whipBase}/${state.outputPath}/whep?monitor=1`
     : state.whepUrl || (state.whipBase && state.channelId ? `${state.whipBase}/${encodeURIComponent(state.channelId)}/whep` : '')
   if (!whepUrl || !boothWhep) return
   if (boothListening) return
@@ -1439,6 +1442,8 @@ function attemptRelayStart(attempt) {
       await waitForIceGathering(pc)
       if (!state.whipBase) throw new Error('MEDIAMTX_WHIP_BASE is not configured')
       await doWhipIngest(pc)
+      // The booth switched channel while this one connected: publish again on the new one.
+      if (startedFor !== state.outputPath) throw new Error('The channel changed while connecting.')
       state.ingestConnected = true
       state.ingestStarting = false
       // Start backend transcription worker now that WHIP ingest is live
@@ -1543,10 +1548,14 @@ function renderOutputSwitch() {
 
 /** Publish again on the booth's new channel after the server switched it. */
 function republishOnNewChannel() {
+  // A switch during this one is covered: publishing starts again from the latest state.
+  if (state.relayingOut) return
   state.relayingOut = true
   stopLiveIngest().catch(() => {}).then(() => {
     state.relayingOut = false
+    state.keepMicMuted = true
     if (state.boothState) applyBoothState(state.boothState)
+    state.keepMicMuted = false
     render()
   })
 }

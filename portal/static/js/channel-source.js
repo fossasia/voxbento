@@ -62,21 +62,30 @@ const ChannelSource = {
     let stopped = false;
     // Stands in for the floor's client when the floor has no audio.
     const silent = { stop() {}, setAudioDelayMs() {}, resume() {} };
+    // The listener had paused when the player went silent, so the stream after it starts paused too.
+    let pausedForSilence = false;
 
     function wanted() {
       if (incoming) return incoming.kind;
       return active ? active.kind : null;
     }
 
-    function startSlot(kind, element) {
+    function startSlot(kind, element, autoplay = true) {
       const slot = { kind, client: opts.createClient(), timer: null, filling: false, state: null };
       slot.client.start({
         whepUrl: kind === 'interpretation' ? opts.interpretationUrl : opts.floorUrl,
         audioEl: element,
         audioDelayMs,
+        autoplay,
         onState: (state) => onSlotState(slot, state),
       });
       return slot;
+    }
+
+    /** A pause the listener chose, not a player with nothing loaded or one the browser blocked. */
+    function listenerPaused(slot) {
+      const blocked = Boolean(slot.state && slot.state.playbackBlocked);
+      return Boolean(audioEl.srcObject) && audioEl.paused && !blocked;
     }
 
     function onSlotState(slot, state) {
@@ -118,8 +127,7 @@ const ChannelSource = {
       const previous = active;
       // A pause the listener chose carries over. A player with nothing loaded counts as playing, and so
       // does one the browser blocked, so the new stream is blocked too and the page offers Tap to listen.
-      const blocked = Boolean(previous.state && previous.state.playbackBlocked);
-      const keepPaused = Boolean(audioEl.srcObject) && audioEl.paused && !blocked;
+      const keepPaused = listenerPaused(previous);
       incoming = null;
       active = slot;
       previous.client.stop();
@@ -141,13 +149,14 @@ const ChannelSource = {
       if (kind === 'floor' && !opts.floorUrl) {
         // Nothing to fall back to: stop at once rather than keep a stream that has no audio.
         const previous = active;
+        if (previous) pausedForSilence = listenerPaused(previous);
         active = { kind, client: silent, timer: null };
         if (previous) previous.client.stop();
         if (opts.onSilent) opts.onSilent();
         return;
       }
       if (!active || active.client === silent) {
-        active = startSlot(kind, audioEl);
+        active = startSlot(kind, audioEl, !(active && pausedForSilence));
         return;
       }
       const slot = startSlot(kind, standbyEl);

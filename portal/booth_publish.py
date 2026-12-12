@@ -229,6 +229,18 @@ def take_path_publishers(booth_id: str, path: str) -> list[Publisher]:
     return taken
 
 
+async def end_left_path(booth_id: str, path: str) -> None:
+    """End what the booth publishes to *path*, the channel a two-way booth just left (#1397).
+
+    Its recorded sessions are kicked, and the path's source when none is recorded: after a restart
+    the interpreter's session is only on record again once their browser reconnects.
+    """
+    publishers = take_path_publishers(booth_id, path)
+    await end_publishers(publishers)
+    if not publishers:
+        await _end_unowned_source(booth_id, path)
+
+
 async def _kick_session(path: str, source_type: str, session_id: str) -> None:
     # Imported here, not at the top: program_ingest imports this module (circular import).
     from portal import program_ingest

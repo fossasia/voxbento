@@ -5,6 +5,7 @@ import json
 import logging
 import struct
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -29,6 +30,7 @@ from portal.booth_on_air import (
 )
 from portal.booth_publish import (
     TICKET_TTL_SECS,
+    end_left_path,
     end_publishers,
     issue_ticket,
     publish_path,
@@ -36,7 +38,6 @@ from portal.booth_publish import (
     stop_booth_publish,
     take_booth_publishers,
     take_departed_publishers,
-    take_path_publishers,
     take_replaced_publishers,
 )
 from portal.booth_state import ANY_ACTIVE, OUTPUTS, RETURN
@@ -83,8 +84,6 @@ class Session:
     issued_at: datetime = field(default_factory=utc_now)
     # Names this socket in the registry's participant record (Participant.connection_id).
     connection_id: str = field(default_factory=lambda: uuid4().hex)
-    # The booth's return language as (code, name) when it is two-way (#1397), read at connect.
-    return_language: tuple[str, str] | None = None
 
 
 class ConnectionManager:
@@ -897,6 +896,19 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     if room_id is not None and room_id != booth_room_id:
         await ws.send_text(json.dumps({"type": "booth:error", "message": "room_id does not match this booth."}))
         return
+    # Imported here: room setup imports this module by way of the transcription worker.
+    from portal import room_setup
+
+    # Read at each join, not when the socket opened: the booth's two-way setting may have changed since.
+    seen_changes = booths.return_changes_sync(session.booth_id)
+    try:
+        return_language = await room_setup.load_booth_return_language(session.booth_id)
+        read = True
+    except SQLAlchemyError:
+        # The booth keeps what it has: a database blip while someone joins must not switch a live
+        # two-way booth back to its own channel.
+        logger.warning("Could not read the return language of booth %s", session.booth_id, exc_info=True)
+        return_language, read = None, False
     try:
         participant, state = await booths.join_participant(
             booth_id=session.booth_id,
@@ -916,9 +928,11 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
-    code, name = session.return_language or (None, "")
-    if booths.set_return_language_sync(session.booth_id, code, name):
-        state = booths.get_booth_sync(session.booth_id).as_public_dict()
+    # Skipped too when an edit told the booth its return language while this read was in flight.
+    if read and booths.return_changes_sync(session.booth_id) == (seen_changes or 0):
+        code, name = return_language or (None, "")
+        if booths.set_return_language_sync(session.booth_id, code, name):
+            state = booths.get_booth_sync(session.booth_id).as_public_dict()
     for old_ws in manager.detach_participant(session.booth_id, participant.participant_id, keep=ws):
         track_task(asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED)))
     session.participant_id = participant.participant_id
@@ -1248,6 +1262,10 @@ async def _handle_cancel_handoff(ws: WebSocket, session: Session, _data: dict) -
 # ── Two-way booths (#1397) ───────────────────────────────────────────────
 
 
+# Held while a booth switches channel; weak, so a booth's lock goes once no switch holds it.
+_output_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
 async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> None:
     """Switch a two-way booth between its own channel and the room's spoken language.
 
@@ -1263,36 +1281,46 @@ async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> Non
     # Imported here: room setup imports this module by way of the transcription worker.
     from portal import room_setup
 
-    try:
-        return_language = await room_setup.load_booth_return_language(session.booth_id)
-    except SQLAlchemyError:
-        # Fail closed but keep the socket: a database blip must not disconnect the booth.
-        logger.warning("Could not read the return language of booth %s", session.booth_id, exc_info=True)
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "Could not switch the channel. Try again."}))
-        return
-    if return_language is None:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "This booth is not two-way."}))
-        return
-    try:
-        state, previous_path = await booths.set_output(
-            session.booth_id,
-            session.participant_id,
-            output,
-            can_reassign=can_set_active(session.granted_role),
-            return_language_code=return_language[0],
-            return_language=return_language[1],
-        )
-    except (ValueError, PermissionError) as exc:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
-        return
-    if previous_path is not None:
-        if output == RETURN:
-            await _ensure_mediamtx_path(state["output_mediamtx_path"])
-        await end_publishers(take_path_publishers(session.booth_id, previous_path))
-        # Read again: another switch may have finished while the kick was awaited.
-        booth = booths.get_booth_sync(session.booth_id)
-        state = booth.as_public_dict() if booth is not None else state
-    await broadcast_booth_state(session.booth_id, state)
+    # One switch at a time per booth: a switch ends the publishers of the channel it left, which a
+    # later switch may have gone back to while this one waited for MediaMTX.
+    lock = _output_locks.get(session.booth_id)
+    if lock is None:
+        lock = _output_locks[session.booth_id] = asyncio.Lock()
+    async with lock:
+        return_changes = booths.return_changes_sync(session.booth_id)
+        try:
+            return_language = await room_setup.load_booth_return_language(session.booth_id)
+        except SQLAlchemyError:
+            # Fail closed but keep the socket: a database blip must not disconnect the booth.
+            logger.warning("Could not read the return language of booth %s", session.booth_id, exc_info=True)
+            await ws.send_text(
+                json.dumps({"type": "booth:error", "message": "Could not switch the channel. Try again."})
+            )
+            return
+        if return_language is None:
+            await ws.send_text(json.dumps({"type": "booth:error", "message": "This booth is not two-way."}))
+            return
+        try:
+            state, previous_path = await booths.set_output(
+                session.booth_id,
+                session.participant_id,
+                output,
+                can_reassign=can_set_active(session.granted_role),
+                return_language_code=return_language[0],
+                return_language=return_language[1],
+                return_changes=return_changes,
+            )
+        except (ValueError, PermissionError) as exc:
+            await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+            return
+        if previous_path is not None:
+            if output == RETURN:
+                await _ensure_mediamtx_path(state["output_mediamtx_path"])
+            await end_left_path(session.booth_id, previous_path)
+            # Read again: an edit or a Stop may have changed the booth while the kick was awaited.
+            booth = booths.get_booth_sync(session.booth_id)
+            state = booth.as_public_dict() if booth is not None else state
+        await broadcast_booth_state(session.booth_id, state)
 
 
 async def note_return_language(booth_id: str, code: str | None, name: str) -> None:
@@ -1366,7 +1394,10 @@ async def refresh_channel_states() -> None:
 
 
 async def send_channel_state(ws: WebSocket, booth_id: str) -> None:
-    """Tell a newly connected original-channel listener about a two-way booth already on air there."""
+    """Tell a newly connected original-channel listener whether a two-way booth is on air there.
+
+    Sent even when none is: a listener reconnecting after the booth left still plays its return stream.
+    """
     try:
         event_slug, room_id, language_code = parse_booth_id(booth_id)
     except ValueError:
@@ -1381,5 +1412,5 @@ async def send_channel_state(ws: WebSocket, booth_id: str) -> None:
             # so recording it here can't make that broadcast skip the listeners connected earlier.
             _last_channel_states[floor_id] = current
             await listener_manager.broadcast(floor_id, {"type": "channel:state", "state": current})
-        elif current != _NO_RETURN:
+        else:
             await ws.send_text(json.dumps({"type": "channel:state", "state": current}))

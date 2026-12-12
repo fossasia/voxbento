@@ -503,6 +503,36 @@ console.log('\n── Original channel of a room without floor audio (part 2) �
   assert(clients[1].stopped, 'stop ends it');
 }
 {
+  // Paused, then silent while the booth was off air: the booth coming back stays paused.
+  const { source, audioEl } = setup(0, { startOnFallback: true, floorUrl: null });
+  source.setOnAir(true);
+  assert(clients[0].started.autoplay === true, 'the first stream plays as it arrives');
+  clients[0].live();
+  audioEl.srcObject = {};
+  audioEl.paused = true;
+  source.setOnAir(false);
+  advance(HANDOVER_GUARD_MS);
+  audioEl.srcObject = null;
+  source.setOnAir(true);
+  assert(clients[1].started.autoplay === false, 'a pause before the silence carries over');
+  // Playing before the silence plays again after it.
+  clients[1].live();
+  audioEl.srcObject = {};
+  audioEl.paused = false;
+  source.setOnAir(false);
+  advance(HANDOVER_GUARD_MS);
+  source.setOnAir(true);
+  assert(clients[2].started.autoplay === true, 'a player that was playing plays again');
+  // A blocked player counts as playing, so the page still offers Tap to listen.
+  clients[2].started.onState({ peerConnection: 'connected', audioActive: false, playbackBlocked: true });
+  audioEl.paused = true;
+  source.setOnAir(false);
+  advance(HANDOVER_GUARD_MS);
+  source.setOnAir(true);
+  assert(clients[3].started.autoplay === true, 'a blocked player is not a pause');
+  source.stop();
+}
+{
   const { source } = setup(0, { startOnFallback: true, floorUrl: null });
   source.setAudioDelayMs(100);
   source.resume();

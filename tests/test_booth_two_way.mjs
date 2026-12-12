@@ -56,7 +56,9 @@ class FakeElement {
   click() { (this.listeners.click || []).forEach((fn) => fn()) }
 }
 
-function harness({ relayWhepUrl = '', whepUrl = 'https://media.test/ev/1/th/whep', missing = [] } = {}) {
+function harness({
+  relayWhepUrl = '', whepUrl = 'https://media.test/ev/1/th/whep', missing = [], stopGates = [], onAnswer = null,
+} = {}) {
   const elements = new Map()
   const byId = (id) => {
     if (missing.includes(id)) return null
@@ -99,6 +101,8 @@ function harness({ relayWhepUrl = '', whepUrl = 'https://media.test/ev/1/th/whep
     navigator: { mediaDevices: { addEventListener() {}, getUserMedia: async () => ({ getAudioTracks: () => [] }) } },
     fetch: async (url, options = {}) => {
       fetches.push({ url, method: options.method || 'GET', authorization: options.headers?.Authorization })
+      // Each caption stop request waits for its own gate, when the harness was given some.
+      if (url.endsWith('/transcription/stop') && stopGates.length) await stopGates.shift()
       return { ok: true, headers: { get: () => null }, text: async () => 'answer-sdp', json: async () => ({}) }
     },
     RTCPeerConnection: class {
@@ -107,7 +111,7 @@ function harness({ relayWhepUrl = '', whepUrl = 'https://media.test/ev/1/th/whep
       addEventListener() {}
       async createOffer() { return {} }
       async setLocalDescription() {}
-      async setRemoteDescription() {}
+      async setRemoteDescription() { if (onAnswer) onAnswer() }
       close() {}
     },
     createWhepClient: () => ({
@@ -265,7 +269,8 @@ async function flush(h) {
   h.startBoothAudioListening()
   assert.deepEqual(h.whep.at(-1), ['start', 'https://media.test/ev/1/th/whep'])
   h.applyBoothState(thai({ output_language_code: 'en', output_mediamtx_path: 'ev/1/en' }))
-  assert.deepEqual(h.whep.slice(-2), [['stop'], ['start', 'https://media.test/ev/1/en/whep']])
+  // Marked as staff, like the page's own URL, so it isn't counted as listening.
+  assert.deepEqual(h.whep.slice(-2), [['stop'], ['start', 'https://media.test/ev/1/en/whep?monitor=1']])
 }
 
 // ── The monitor never offers the channel the booth outputs into ────────────
@@ -337,6 +342,80 @@ async function flush(h) {
   await flush(h)
   posts = h.sent.filter((m) => m.type === 'booth:request-publish-ticket').length
   assert.equal(posts, 2)
+}
+
+// ── A muted interpreter stays muted when the channel switches ──────────────
+{
+  const h = harness()
+  h.state.participantId = 'ana'
+  h.state.joined = true
+  h.state.ingestConnected = true
+  h.state.micMuted = true
+  h.applyBoothState(thai({ broadcast_unlocked: true }))
+  h.handleServerMessage({
+    type: 'booth:state',
+    state: thai({ broadcast_unlocked: true, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' }),
+  })
+  await flush(h)
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'secret', path: 'ev/1/en' })
+  await flush(h)
+  assert.equal(h.state.ingestConnected, true, 'it publishes again')
+  assert.equal(h.state.micMuted, true)
+  assert.equal(h.state.keepMicMuted, false)
+}
+
+// ── Going live the first time still unmutes ────────────────────────────────
+{
+  const h = harness()
+  h.state.participantId = 'ana'
+  h.state.joined = true
+  h.state.micMuted = true
+  h.applyBoothState(thai({ broadcast_unlocked: true }))
+  assert.equal(h.state.micMuted, false)
+}
+
+// ── Two switches close together start one publish ──────────────────────────
+{
+  const releases = []
+  const stopGates = [0, 1].map(() => new Promise((resolve) => releases.push(resolve)))
+  const h = harness({ stopGates })
+  h.state.participantId = 'ana'
+  h.state.joined = true
+  h.state.ingestConnected = true
+  h.applyBoothState(thai({ broadcast_unlocked: true }))
+  const to = (code) => thai({ broadcast_unlocked: true, output_language_code: code, output_mediamtx_path: `ev/1/${code}` })
+  h.handleServerMessage({ type: 'booth:state', state: to('en') })
+  h.handleServerMessage({ type: 'booth:state', state: to('th') })
+  await flush(h)
+  // The first stop finishes and publishing starts; a second stop finishing later must not start another.
+  releases[0]()
+  await flush(h)
+  releases[1]()
+  await flush(h)
+  const tickets = h.sent.filter((m) => m.type === 'booth:request-publish-ticket')
+  assert.equal(tickets.length, 1, 'one publish, for the latest channel')
+  assert.equal(h.state.ingestStarting, true)
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'secret', path: 'ev/1/th' })
+  await flush(h)
+  assert.equal(h.state.ingestConnected, true)
+}
+
+// ── A switch while the answer is applied publishes again on the new path ───
+{
+  let h
+  h = harness({ onAnswer: () => { if (h.state.outputPath === 'ev/1/th') h.state.outputPath = 'ev/1/en' } })
+  h.state.participantId = 'ana'
+  h.state.joined = true
+  h.applyBoothState(thai({ broadcast_unlocked: true }))
+  await flush(h)
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'old', path: 'ev/1/th' })
+  await flush(h)
+  assert.equal(h.state.ingestConnected, false, 'connected to the old path is not connected')
+  assert.equal(h.sent.filter((m) => m.type === 'booth:request-publish-ticket').length, 2)
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'new', path: 'ev/1/en' })
+  await flush(h)
+  assert.equal(h.state.ingestConnected, true)
+  assert.ok(h.fetches.some((f) => f.url === 'https://media.test/ev/1/en/whip'))
 }
 
 console.log('Two-way booth page checks passed')
