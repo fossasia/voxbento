@@ -14,6 +14,7 @@ from sqlalchemy import select
 from portal.database import configure, dispose, get_session, init_db
 from portal.models import AIVocabularyEntry, Event, Room
 from portal.translations import worker as worker_module
+from portal.translations.delivery import TranslationDeliveryOrder
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine
 from portal.translations.providers import local
 from portal.translations.providers.local import LocalProvider
@@ -374,6 +375,55 @@ async def test_a_cloud_engine_is_not_batched_for_a_model_name_matching_the_local
     monkeypatch.setattr(worker, "_translate_and_broadcast", one)
     await worker._process_completed_sentence(job, 10, "Hello", "source")
     assert not engine.calls and one.await_count == 2
+
+
+async def test_a_room_with_a_fallback_translates_each_language_on_its_own(worker_env, monkeypatch):
+    worker, job, engine, _, _ = worker_env
+    job.fallback = worker_module.FallbackTranslation("openai", "gpt-4o-mini", "key")
+    one = AsyncMock()
+    monkeypatch.setattr(worker, "_translate_and_broadcast", one)
+    await worker._process_completed_sentence(job, 10, "Hello", "source")
+    assert not engine.calls and one.await_count == 2
+    assert all(call.kwargs["fallback"] == job.fallback for call in one.await_args_list)
+
+
+async def test_a_batch_caption_waits_for_an_earlier_caption_in_its_language(worker_env, monkeypatch):
+    worker, job, _, _, delivery = worker_env
+    monkeypatch.setattr(worker_module, "DELIVERY_ORDER", TranslationDeliveryOrder())
+    earlier = worker_module.DELIVERY_ORDER.reserve((7, "source", "fr"), enabled=True)
+    batch = asyncio.create_task(worker._process_completed_sentence(job, 10, "Hello", "source", "uuid", 2))
+    try:
+        for _ in range(100):
+            await asyncio.sleep(0)
+        assert [call.args[2] for call in delivery.call_args_list] == ["de"]
+        earlier.close()
+        await asyncio.wait_for(asyncio.shield(batch), 1)
+    finally:
+        earlier.close()
+        if not batch.done():
+            batch.cancel()
+            await asyncio.gather(batch, return_exceptions=True)
+    assert [call.args[2] for call in delivery.call_args_list] == ["de", "fr"]
+    assert worker_module.DELIVERY_ORDER.tails == {}
+
+
+async def test_rejected_batch_closes_its_turns_when_cancelled_before_notices_start(worker_env, monkeypatch):
+    worker, job, engine, bundle, _ = worker_env
+    monkeypatch.setattr(worker_module, "DELIVERY_ORDER", TranslationDeliveryOrder())
+    scheduler = TranslationScheduler(1, queue_limit=1)
+    blocker = scheduler.admit(job.room.id, "source:batch")
+    monkeypatch.setitem(worker_module.SCHEDULERS, ("local", NLLB), scheduler)
+    targets = [worker_module._BatchTarget(t.code, t.name, f"booth-{t.code}", True) for t in TARGETS]
+    batch = asyncio.create_task(worker._translate_batch_and_broadcast(job, targets, 10, "Hello", "source", "uuid", 1))
+    try:
+        # One step reserves the turns and starts waiting on the notices, which have not run yet.
+        await asyncio.sleep(0)
+        batch.cancel()
+        await asyncio.gather(batch, return_exceptions=True)
+    finally:
+        blocker.close()
+    assert not engine.calls and not bundle.await_args_list
+    assert worker_module.DELIVERY_ORDER.tails == {}
 
 
 @pytest.mark.parametrize("texts,targets,expected", [([], TARGETS, []), (["Hello"], [], [[]])])

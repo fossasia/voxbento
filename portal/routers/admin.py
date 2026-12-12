@@ -200,8 +200,13 @@ from portal.translations.constants import (
     TRANSLATION_MODELS,
     TranslationProviderEnum,
 )
+from portal.translations.fallback_settings import (
+    booth_translation_codes,
+    fallback_configuration_error,
+    lock_event_translation_settings,
+)
 from portal.translations.metrics import translation_metrics
-from portal.translations.model_languages import language_support_error
+from portal.translations.model_languages import language_support_error, unsupported_languages
 from portal.translations.vocabulary import (
     VocabularyOverlapIndex,
     VocabularyScopeError,
@@ -1265,6 +1270,7 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
     form = await request.form()
     from_setup = form.get("from") == "setup"
     async with room_lock(room_id), get_session() as session:
+        await lock_event_translation_settings(session, event_id)
         event = await get_event_by_id(session, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
@@ -1273,6 +1279,14 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
         booth_codes = [b.language_code for b in await list_booths_for_room(session, room_id)]
         plan, errors = parse_plan(form, catalog, existing_booth_codes=booth_codes)
         live = _live_booth_codes(event.slug, room_id, booth_codes)
+        if plan.ai_languages and room.translation_fallback_provider:
+            error = language_support_error(
+                room.translation_fallback_provider,
+                room.translation_fallback_model,
+                (plan.spoken_language, *plan.ai_languages),
+            )
+            if error:
+                errors = (*errors, error)
         if errors:
             admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
             return _room_setup_response(
@@ -1289,6 +1303,16 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
         result = await apply_plan(session, event, room, plan, catalog, live_booth_codes=live)
+        if (
+            room.floor_translation_enabled
+            and room.translation_fallback_provider
+            and (room.floor_translation_provider, room.floor_translation_model)
+            == (room.translation_fallback_provider, room.translation_fallback_model)
+        ):
+            raise HTTPException(status_code=400, detail="The primary translator and fallback must be different.")
+        error = await fallback_configuration_error(session, room)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
     # The session has committed: drop the old voice settings so AI text languages stop speaking now.
     invalidate_tts_config(room_id)
     await end_deleted_booths((event.slug, room_id, code) for code in result.removed_booths)
@@ -1497,7 +1521,9 @@ async def admin_event_api_settings_post(
     if meeting_analysis_model is not None and len(meeting_analysis_model) > ANALYSIS_MAX_MODEL_LENGTH:
         raise HTTPException(status_code=400, detail="The meeting report model name is too long.")
     if meeting_analysis_model and not _ANALYSIS_MODEL_RE.fullmatch(meeting_analysis_model):
-        raise HTTPException(status_code=400, detail="The meeting report model name has characters a model name can't have.")
+        raise HTTPException(
+            status_code=400, detail="The meeting report model name has characters a model name can't have."
+        )
     async with get_session() as session:
         event = await get_event_by_id(session, event_id)
         if event is None:
@@ -1734,6 +1760,7 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "event": event,
             "room": room,
             "booths": booth_statuses,
+            "has_booth_translation": any(b.translation_enabled for b in db_booths),
             "summary": summarize(room, snapshot),
             "booths_by_code": {bs["db"].language_code: bs for bs in booth_statuses},
             "overlay_urls": {
@@ -1750,6 +1777,26 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "catalog": catalog,
             # Services that cannot translate this room's languages are not offered.
             "translation_unfit": catalog.translation_hidden((room.floor_language_code, *snapshot.plan.ai_languages)),
+            "fallback_translation_unfit": catalog.translation_hidden(
+                (
+                    *(
+                        (room.floor_language_code, *snapshot.plan.ai_languages)
+                        if room.floor_translation_enabled
+                        else ()
+                    ),
+                    *(
+                        code
+                        for booth in db_booths
+                        if booth.translation_enabled
+                        for code in (
+                            booth.language_code,
+                            *(lang.language_code for lang in booth.translation_languages if lang.enabled),
+                        )
+                    ),
+                ),
+                # The fallback picker offers every built-in model, so one that fits keeps the service.
+                {TranslationProviderEnum.LOCAL.value: settings.local_translation_model_list},
+            ),
             "audio_choice": room_audio_choice(room),
             "youtube_route": youtube_route(room),
             # Sign in with YouTube (#1087): only once the operator configures a Google client, and only
@@ -1920,13 +1967,24 @@ def _enabled_codes(translation_languages) -> list[str]:
     return [lang.language_code for lang in translation_languages if lang.enabled]
 
 
-def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> None:
+def _fitting_local_model(language_codes: Sequence[str | None]) -> str | None:
+    """The first built-in model this server offers that translates every one of these languages."""
+    local = TranslationProviderEnum.LOCAL.value
+    models = settings.local_translation_model_list
+    return next((model for model in models if not unsupported_languages(local, model, language_codes)), None)
+
+
+def _apply_ai_settings(
+    room: Room, form: FormData, catalog: EngineCatalog, booth_codes: Sequence[str | None] = ()
+) -> None:
     """Save the room page's AI settings: services, models, voice and translator instructions.
 
     What a room offers (captions on or off, which languages use AI) belongs to the room setup
     form, so this never switches anything on or off. A service the event can't use, or one
-    left out of the form, keeps the room's current choice.
+    left out of the form, keeps the room's current choice. ``booth_codes`` are the languages of
+    the room's translating booths, which a fallback also serves.
     """
+    previous_primary = (room.floor_translation_provider, room.floor_translation_model)
     speech = catalog.find("speech", str(form.get("floor_transcription_provider", "")))
     if speech:
         model = str(form.get("floor_transcription_model", ""))
@@ -1953,6 +2011,73 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
             )
         room.floor_translation_provider = translation.provider
         room.floor_translation_model = model
+    if "translation_fallback_provider" in form:
+        provider = str(form.get("translation_fallback_provider", "")).strip()
+        model = str(form.get("translation_fallback_model", "")).strip()
+        if not provider:
+            room.translation_fallback_provider = None
+            room.translation_fallback_model = None
+        else:
+            fallback = catalog.find("translation", provider)
+            if fallback is None:
+                raise TranslationLanguageError(
+                    status_code=400, detail="The fallback translation service is not available for this event."
+                )
+            if len(model) > 100:
+                raise TranslationLanguageError(status_code=400, detail="The fallback model name is too long.")
+            if provider == TranslationProviderEnum.LOCAL.value:
+                if model and not settings.local_translation_allows(model):
+                    raise TranslationLanguageError(
+                        status_code=400, detail="The fallback built-in model is not offered on this server."
+                    )
+                if not model:
+                    # The picker offers the built-in service when one of its models fits, so its
+                    # default is the first model that does, not just the first one listed.
+                    floor_codes = (
+                        (room.floor_language_code, *_enabled_codes(room.translation_languages))
+                        if room.floor_translation_enabled
+                        else ()
+                    )
+                    model = _fitting_local_model((*floor_codes, *booth_codes)) or fallback.model
+            elif provider == TranslationProviderEnum.SELF_HOSTED.value:
+                if model and not settings.self_hosted_llm_allows(model):
+                    raise TranslationLanguageError(
+                        status_code=400, detail="The fallback self-hosted model is not offered on this server."
+                    )
+                model = model or fallback.model
+            elif provider == TranslationProviderEnum.LIBRETRANSLATE.value:
+                if model and model != LIBRETRANSLATE_MODEL_ID:
+                    raise TranslationLanguageError(
+                        status_code=400, detail="The fallback LibreTranslate model is not offered on this server."
+                    )
+                model = LIBRETRANSLATE_MODEL_ID
+            else:
+                model = model or fallback.model
+            if room.floor_translation_enabled and (provider, model) == (
+                room.floor_translation_provider,
+                room.floor_translation_model,
+            ):
+                raise TranslationLanguageError(
+                    status_code=400, detail="Choose a fallback service or model different from the primary translator."
+                )
+            if room.floor_translation_enabled:
+                _require_translatable(
+                    provider, model, (room.floor_language_code, *_enabled_codes(room.translation_languages))
+                )
+            room.translation_fallback_provider = provider
+            room.translation_fallback_model = model
+    elif room.translation_fallback_provider and (
+        room.floor_translation_enabled
+        or previous_primary != (room.floor_translation_provider, room.floor_translation_model)
+    ):
+        if (room.translation_fallback_provider, room.translation_fallback_model) == (
+            room.floor_translation_provider,
+            room.floor_translation_model,
+        ):
+            raise TranslationLanguageError(
+                status_code=400,
+                detail="Choose a primary translator different from the fallback, or turn the fallback off.",
+            )
     has_translator_settings = "floor_ai_interpreter_persona" in form
     if has_translator_settings:
         room.floor_ai_interpreter_persona = str(form.get("floor_ai_interpreter_persona", "")).strip() or None
@@ -2049,8 +2174,22 @@ def _require_room_form_translatable(room: Room, form: FormData, form_section: st
         after = (enabled, provider, model, before[3], sorted(set(form.getlist("floor_translation_languages"))))
     if saves_source:
         after = (*after[:3], form.get("floor_language_code", "").strip() or None, after[4])
+    if (
+        after[1:3] != before[1:3]
+        and room.translation_fallback_provider
+        and after[1:3] == (room.translation_fallback_provider, room.translation_fallback_model)
+    ):
+        raise TranslationLanguageError(status_code=400, detail="The primary translator and fallback must be different.")
     if after != before and after[0]:
         _require_translatable(after[1], after[2], (after[3], *after[4]))
+        if room.translation_fallback_provider:
+            _require_translatable(
+                room.translation_fallback_provider, room.translation_fallback_model, (after[3], *after[4])
+            )
+            if after[1:3] == (room.translation_fallback_provider, room.translation_fallback_model):
+                raise TranslationLanguageError(
+                    status_code=400, detail="The primary translator and fallback must be different."
+                )
 
 
 def _process_room_translation_section(session: AsyncSession, room: Room, form: FormData, form_section: str) -> None:
@@ -2103,7 +2242,7 @@ async def _process_room_ai_section(session: AsyncSession, room: Room, event_id: 
     event = await get_event_by_id(session, event_id)
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found.")
-    _apply_ai_settings(room, form, engine_catalog(event))
+    _apply_ai_settings(room, form, engine_catalog(event), await booth_translation_codes(session, room))
 
 
 @router.post(
@@ -2117,6 +2256,7 @@ async def admin_edit_room(request: Request, event_id: int, room_id: int):
 
     try:
         async with get_session() as session:
+            await lock_event_translation_settings(session, event_id)
             room = await get_room_by_id(session, room_id)
             if room is None or room.event_id != event_id:
                 raise HTTPException(status_code=404, detail="Room not found.")
@@ -2145,6 +2285,10 @@ async def admin_edit_room(request: Request, event_id: int, room_id: int):
             if form_section == "ai":
                 await _process_room_ai_section(session, room, event_id, form)
 
+            if form_section in ("", "ai", "translation", "transcription"):
+                error = await fallback_configuration_error(session, room)
+                if error:
+                    raise TranslationLanguageError(status_code=400, detail=error)
             await session.flush()
     except TranslationLanguageError as error:
         return await _translation_form_response(request, error, event_id, room_id)
@@ -3021,6 +3165,7 @@ async def admin_booth_translation_settings(
     """Save supported translation settings or return the validation error to the form."""
     try:
         async with get_session() as session:
+            await lock_event_translation_settings(session, event_id)
             await _lock_booth_for_settings(session, booth_id)
             db_booth = await booth_in_room(session, event_id, room_id, booth_id)
             translation_languages = _clean_booth_target_languages(
@@ -3079,6 +3224,10 @@ async def admin_booth_translation_settings(
             for code, lang_model in current_langs.items():
                 if code not in translation_languages:
                     lang_model.enabled = False
+            fallback_room = await get_room_by_id(session, room_id)
+            error = await fallback_configuration_error(session, fallback_room)
+            if error:
+                raise TranslationLanguageError(status_code=400, detail=error)
             await session.flush()
     except TranslationLanguageError as error:
         return await _translation_form_response(request, error, event_id, room_id, booth_id)
@@ -3104,6 +3253,7 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
     old_booth_key: tuple[str, int, str] | None = None
     try:
         async with get_session() as session:
+            await lock_event_translation_settings(session, event_id)
             booth = await booth_in_room(session, event_id, room_id, booth_id)
             if language_name:
                 booth.language_name = language_name
@@ -3144,6 +3294,10 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                 await session.flush()
             except IntegrityError:
                 raise _duplicate_booth_language(saved_code)
+            fallback_room = await get_room_by_id(session, room_id)
+            error = await fallback_configuration_error(session, fallback_room)
+            if error:
+                raise TranslationLanguageError(status_code=400, detail=error)
     except TranslationLanguageError as error:
         return await _translation_form_response(request, error, event_id, room_id, booth_id)
     if old_booth_key is not None:
