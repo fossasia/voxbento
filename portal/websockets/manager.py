@@ -1302,6 +1302,9 @@ async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> Non
                 json.dumps({"type": "booth:error", "message": "Could not switch the channel. Try again."})
             )
             return
+        if session.revoked:
+            # Access ended while this waited: the dispatch loop checks it only before each message.
+            return
         if return_language is None:
             await ws.send_text(json.dumps({"type": "booth:error", "message": "This booth is not two-way."}))
             return

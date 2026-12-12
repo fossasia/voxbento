@@ -1465,6 +1465,8 @@ function attemptRelayStart(attempt) {
       if (portal.dataset.eventSlug && portal.dataset.languageCode) {
         await startTranscription()
       }
+      // A switch while captions started already ended this session and reported the stop.
+      if (state.peerConnection !== pc) return
 
       wsSend({ type: 'booth:update-state', mic_active: currentMicActive(), ingest_connected: true })
       showError('')

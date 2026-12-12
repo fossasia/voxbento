@@ -24,7 +24,7 @@ const script = new vm.Script(source + `
     joinMonitoringFeed = () => events.push('monitor-rejoined')
     ensureMicStream = async () => { state.micStream = { getAudioTracks: () => [] } }
     waitForIceGathering = async () => {}
-    startTranscription = async () => {}
+    startTranscription = () => captionStart()
     showError = (message) => events.push(message)
     var events = []
     state.ws = { readyState: 1, send: recordSend }
@@ -58,7 +58,7 @@ class FakeElement {
 
 function harness({
   relayWhepUrl = '', whepUrl = 'https://media.test/ev/1/th/whep', missing = [], stopGates = [], onAnswer = null,
-  location = null,
+  location = null, startGate = null,
 } = {}) {
   const elements = new Map()
   const byId = (id) => {
@@ -82,7 +82,7 @@ function harness({
   const whep = []
   const documentListeners = {}
   const context = vm.createContext({
-    console, URL, Promise, Error, nope: async () => {},
+    console, URL, Promise, Error, nope: async () => {}, captionStart: async () => { await startGate },
     WebSocket: { OPEN: 1 },
     createBackoff, finalCloseMessage, micIsActive, watchMicTracks, offersChannel, outputShortcut, outputView,
     document: {
@@ -502,6 +502,29 @@ async function flush(h) {
   h.handleServerMessage({ type: 'booth:state', state: english(false) })
   await flush(h)
   assert.equal(h.state.ingestConnected, false)
+}
+
+// ── A switch while captions start does not report the old session ─────────
+{
+  let release
+  const h = harness({ startGate: new Promise((resolve) => { release = resolve }) })
+  h.state.participantId = 'ana'
+  h.state.joined = true
+  h.applyBoothState(thai({ broadcast_unlocked: true }))
+  await flush(h)
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'old', path: 'ev/1/th' })
+  await flush(h)
+  // Connected on Thai and waiting for the caption start; the booth switches to English meanwhile.
+  assert.equal(h.state.ingestConnected, true)
+  h.handleServerMessage({
+    type: 'booth:state',
+    state: thai({ broadcast_unlocked: true, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' }),
+  })
+  await flush(h)
+  release()
+  await flush(h)
+  const updates = h.sent.filter((m) => m.type === 'booth:update-state').map((m) => m.ingest_connected)
+  assert.deepEqual(updates, [false], 'only the stop is reported, not the session it ended')
 }
 
 console.log('Two-way booth page checks passed')

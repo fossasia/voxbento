@@ -964,6 +964,22 @@ async def test_a_join_does_not_undo_an_edit_saved_while_it_read(room, monkeypatc
 
 
 @pytest.mark.anyio
+async def test_a_switch_whose_socket_loses_access_while_it_reads_changes_nothing(room, monkeypatch):
+    real_load = room_setup.load_booth_return_language
+    ana = await join(room, "th", "Ana")
+    session = room.session("th", ana)
+
+    async def revoked_meanwhile(booth_id):
+        session.granted_role = None  # as revoke_session does
+        session.revoked = True
+        return await real_load(booth_id)
+
+    monkeypatch.setattr(room_setup, "load_booth_return_language", revoked_meanwhile)
+    await _handle_set_output(MockWebSocket(), session, {"type": "booth:set-output", "output": "return"})
+    assert booths.get_booth_sync(room.booth_id("th")).output_language_code == "th"
+
+
+@pytest.mark.anyio
 async def test_a_join_does_not_undo_a_switch_made_while_it_read(room, monkeypatch):
     real_load = room_setup.load_booth_return_language
     ana = await join(room, "th", "Ana")
