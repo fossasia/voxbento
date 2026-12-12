@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import os
+import re
 import stat
 from email.utils import formatdate
 
@@ -40,11 +41,16 @@ def _read_snapshot(path: str | os.PathLike[str]) -> tuple[bytes, float]:
         return file.read(), os.fstat(file.fileno()).st_mtime
 
 
+_ETAG_TOKEN = re.compile(r'(?:W/)?"[^"]*"')
+
+
 def _etag_matches(etag: str, if_none_match: str | None) -> bool:
     if not if_none_match:
         return False
-    tags = [tag.strip() for tag in if_none_match.split(",")]
-    return "*" in tags or etag in (tag.removeprefix("W/") for tag in tags)
+    if if_none_match.strip() == "*":
+        return True
+    # Match whole quoted tags so a comma or "*" inside one is not read as a separator or wildcard.
+    return etag in (tag.removeprefix("W/") for tag in _ETAG_TOKEN.findall(if_none_match))
 
 
 class PortalStaticFiles(StaticFiles):

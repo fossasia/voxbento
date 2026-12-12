@@ -52,6 +52,19 @@ def test_unchanged_module_revalidates_to_304_with_the_same_policy(client):
     assert response.headers["cache-control"] == "no-cache"
 
 
+@pytest.mark.parametrize("if_none_match", ['"x,*,y"', '"x", "*"'])
+def test_quoted_star_or_comma_is_not_a_wildcard(client, if_none_match):
+    response = client.get("/static/js/booth-reconnect.js", headers={"If-None-Match": if_none_match})
+    assert response.status_code == 200
+
+
+def test_bare_star_and_weak_tag_in_a_list_still_match(client):
+    etag = client.get("/static/js/booth-reconnect.js").headers["etag"]
+    for header in ("*", f'"other", W/{etag}'):
+        response = client.get("/static/js/booth-reconnect.js", headers={"If-None-Match": header})
+        assert response.status_code == 304
+
+
 def test_changed_module_with_identical_size_and_mtime_is_not_a_304(tmp_path):
     """A deploy that keeps a module's size and timestamp must still serve its new content."""
     module = tmp_path / "js" / "dep.js"
