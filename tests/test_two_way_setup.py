@@ -431,6 +431,22 @@ async def test_room_setup_form_renders_the_two_way_template_row(world):
     assert "data-rs-two-way" in template and "data-rs-two-way-name" in template
 
 
+@pytest.mark.anyio
+async def test_room_setup_renders_a_hidden_two_way_box_for_the_spoken_language_booth(world):
+    """Changing the spoken language from English shows the English booth's box, so it must be on the page."""
+    async with get_session() as s:
+        await create_booth(
+            s, event_id=world["event"], room_id=world["room"], language_code="en", language_name="English"
+        )
+    async with _client() as c:
+        page = await c.get(f"/admin/events/{world['event']}/rooms/{world['room']}/setup", cookies=world["cookie"])
+    row = re.search(r'data-rs-delivery-row="en".*?</li>', page.text, re.S).group(0)
+    assert re.search(r'<label class="rs-two-way" data-rs-two-way\s+hidden>', row)
+    assert 'name="two_way_en" value="en"' in row
+    thai = re.search(r'data-rs-delivery-row="th".*?</li>', page.text, re.S).group(0)
+    assert re.search(r'<label class="rs-two-way" data-rs-two-way\s*>', thai)
+
+
 # ── Room settings form (spoken language) ────────────────────────────────────
 
 
