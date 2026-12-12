@@ -57,7 +57,12 @@ from portal.transcription.worker import PROVIDERS as SPEECH_PROVIDERS
 from portal.translations.constants import TranslationProviderEnum
 from portal.translations.engine import Language, TranslationContext
 from portal.translations.providers.local import LocalProvider as LocalTranslator
-from portal.translations.providers.local import get_download_progress, get_model_and_tokenizer, trigger_download
+from portal.translations.providers.local import (
+    get_download_progress,
+    get_model_and_tokenizer,
+    make_room_for,
+    trigger_download,
+)
 from portal.translations.providers.local import is_model_loaded as translator_loaded
 from portal.translations.registry import NLLB_200_DISTILLED_600M
 from portal.translations.scheduler import StaleTranslationJob
@@ -1046,6 +1051,8 @@ async def warm_up(demo: DemoSettings) -> None:
         if whisper:
             await asyncio.to_thread(get_whisper_model, whisper)
         if nllb:
+            # Refuse before downloading when the demo's model alone exceeds LOCAL_TRANSLATION_MEMORY_MB.
+            await asyncio.to_thread(make_room_for, nllb, evict=False)
             if get_download_progress(nllb).get("status") != "completed":
                 # Loading never downloads an NLLB model; the demo's model is the operator's choice.
                 await asyncio.to_thread(trigger_download, nllb)

@@ -239,6 +239,12 @@ class Settings(BaseSettings):
     # Built-in translation models this server offers to events (#1191), comma-separated; the
     # first is the default. Models are large, so only the operator chooses what may be downloaded.
     local_translation_models: str = "nllb-200-distilled-600M"
+    # Per-process memory budget for loaded built-in translation models, in MB (#1193), counted from
+    # each model's estimated size in the registry (not measured, and not split into RAM and GPU
+    # memory). If multiple portal worker processes run, each process enforces this budget on its own
+    # in-memory model cache. Loading past this evicts the least recently used idle model, or is
+    # refused. 0 = no limit.
+    local_translation_memory_mb: int = Field(default=0, ge=0)
 
     # Supertonic synthesis quality/speed trade-off. Fewer diffusion steps =
     # faster (lower real-time factor) at a small quality cost. 4 keeps CPU
