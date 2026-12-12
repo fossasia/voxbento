@@ -712,6 +712,8 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
             allowed_room_ids = {r.id for r in rooms if coordinates_room(principal, r.id, event.id)}
             if not allowed_room_ids:
                 raise HTTPException(status_code=403, detail="Access denied. Event owner or Room coordinator required.")
+        # Taken before the read, so a booth an edit told something newer since keeps it.
+        seen_changes = booths.return_changes_all()
         db_booths = await list_booths_for_event(session, event.id)
         event_booths = []
         for db_b in db_booths:
@@ -722,7 +724,8 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
             return_name = room_language_name(return_code) if return_code else ""
             # Mission Control shows each two-way booth's direction (#1397). A booth this sends back to its
             # own channel has its return publisher ended and is told, as the edit that changed it would.
-            await note_return_language(booth_id, return_code, return_name)
+            if seen_changes.get(booth_id) == booths.return_changes_sync(booth_id):
+                await note_return_language(booth_id, return_code, return_name)
             in_mem = booths._booths.get(booth_id)
             if in_mem is not None:
                 state = in_mem.as_public_dict()

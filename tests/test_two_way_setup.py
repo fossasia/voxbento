@@ -34,6 +34,7 @@ from portal.globals import booths
 from portal.models import DBBooth, DeveloperAccount, OAuthClient, OAuthToken, Room, User
 from portal.roles import EVENT_OWNER, INTERPRETER
 from portal.room_setup import AI_TEXT, engine_catalog, load_snapshot, parse_plan
+from portal.websockets import manager as manager_module
 
 pytestmark = pytest.mark.usefixtures("auto_csrf")
 
@@ -688,8 +689,6 @@ async def test_mission_control_gets_each_booths_direction(world):
 @pytest.mark.anyio
 async def test_mission_control_ending_a_live_return_ends_its_publisher_too(world, monkeypatch):
     """The page loads after an edit took two-way off and before the edit told the booth."""
-    from portal.websockets import manager as manager_module
-
     ended = []
 
     async def end_left_path(booth_id, path):
@@ -702,6 +701,44 @@ async def test_mission_control_ending_a_live_return_ends_its_publisher_too(world
         assert (await c.get(f"/mission-control/{SLUG}/", cookies=world["cookie"])).status_code == 200
     assert booths.get_booth_sync(booth_id).output_language_code == "th"
     assert ended == [(booth_id, f"{SLUG}/{world['room']}/en")], "the English publisher is ended, as a switch would"
+
+
+@pytest.mark.anyio
+async def test_mission_control_does_not_undo_a_two_way_setting_saved_while_it_read(world, monkeypatch):
+    """The page read Thai as one-way, then an edit made it two-way and Thai switched to English."""
+    from portal.routers import admin
+
+    await _set_return("th", None)
+    booth_id = f"{SLUG}-{world['room']}-th"
+    participant, _ = await booths.join_participant(
+        booth_id=booth_id,
+        display_name="Ana",
+        role="interpreter",
+        language="Thai",
+        channel_id=f"{SLUG}/{world['room']}/th",
+        room_id=world["room"],
+        connection_id="ana",
+    )
+    real_list = admin.list_booths_for_event
+
+    async def edited_while_read(session, event_id):
+        rows = await real_list(session, event_id)
+        await manager_module.note_return_language(booth_id, "en", "English")
+        await booths.set_output(
+            booth_id,
+            participant.participant_id,
+            "return",
+            can_reassign=False,
+            return_language_code="en",
+            return_language="English",
+            return_changes=booths.return_changes_sync(booth_id),
+        )
+        return rows
+
+    monkeypatch.setattr(admin, "list_booths_for_event", edited_while_read)
+    async with _client() as c:
+        assert (await c.get(f"/mission-control/{SLUG}/", cookies=world["cookie"])).status_code == 200
+    assert booths.get_booth_sync(booth_id).output_language_code == "en", "the newer setting and switch are kept"
 
 
 # ── Booth page monitor ──────────────────────────────────────────────────────
