@@ -856,8 +856,11 @@ class BoothRegistry:
             if booth.return_changes != return_changes:
                 # An edit saved meanwhile may have taken two-way off: the read can't be trusted.
                 raise ValueError("The booth's two-way setting just changed. Try again.")
-            booth.return_language_code = return_language_code
-            booth.return_language = return_language
+            if (booth.return_language_code, booth.return_language) != (return_language_code, return_language):
+                # A join that read the setting before this one must not put its older answer back.
+                booth.return_language_code = return_language_code
+                booth.return_language = return_language
+                booth.return_changes += 1
             self._refresh_taken(booth.event_slug, booth.room_id)
             is_active = requester_id is not None and booth.active_interpreter_id == requester_id
             if not is_active and not can_reassign:

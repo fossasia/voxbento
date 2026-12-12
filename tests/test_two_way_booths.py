@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from fastapi_app import app
-from portal import booth_publish, booth_recovery
+from portal import booth_publish, booth_recovery, room_setup
 from portal import program_ingest as ingest
 from portal.attendance import is_interpreting
 from portal.booth_state import BoothRegistry
@@ -508,8 +508,6 @@ async def test_a_switch_ends_an_unrecorded_publisher_on_the_channel_it_left(medi
 @pytest.mark.anyio
 async def test_a_switch_that_read_two_way_before_an_edit_took_it_off_is_refused(media, monkeypatch):
     """The booth edit saves "one-way" while the switch is still reading the old setting."""
-    from portal import room_setup
-
     room, client, paths, kicks = media
     ana = await join(room, "th", "Ana")
     booths.set_return_language_sync(room.booth_id("th"), "en", "English")  # as the booth socket's join does
@@ -929,8 +927,6 @@ async def test_load_booth_return_language_reads_the_database(room):
 async def test_a_failed_read_at_join_keeps_a_live_booths_direction(room, monkeypatch, caplog):
     from sqlalchemy.exc import OperationalError
 
-    from portal import room_setup
-
     ana = await join(room, "th", "Ana")
     assert await set_output(room, "th", ana, "return") == []
 
@@ -952,8 +948,6 @@ async def test_a_failed_read_at_join_keeps_a_live_booths_direction(room, monkeyp
 
 @pytest.mark.anyio
 async def test_a_join_does_not_undo_an_edit_saved_while_it_read(room, monkeypatch):
-    from portal import room_setup
-
     real_load = room_setup.load_booth_return_language
     ana = await join(room, "th", "Ana")
     booths.set_return_language_sync(room.booth_id("th"), "en", "English")
@@ -967,6 +961,25 @@ async def test_a_join_does_not_undo_an_edit_saved_while_it_read(room, monkeypatc
     session = room.session("th", ana, session_key="user:Ana")
     await _handle_join(MockWebSocket(), session, {"type": "booth:join", "display_name": "Ana", "language": "Thai"})
     assert booths.get_booth_sync(room.booth_id("th")).return_language_code is None
+
+
+@pytest.mark.anyio
+async def test_a_join_does_not_undo_a_switch_made_while_it_read(room, monkeypatch):
+    real_load = room_setup.load_booth_return_language
+    ana = await join(room, "th", "Ana")
+
+    async def read_before_the_edit_then_switch(booth_id):
+        # This read saw the room before two-way was saved, and the switch that followed read it after.
+        monkeypatch.setattr(room_setup, "load_booth_return_language", real_load)
+        assert await set_output(room, "th", ana, "return") == []
+        return None
+
+    monkeypatch.setattr(room_setup, "load_booth_return_language", read_before_the_edit_then_switch)
+    session = room.session("th", None, session_key="user:Bo")
+    await _handle_join(MockWebSocket(), session, {"type": "booth:join", "display_name": "Bo", "language": "Thai"})
+    booth = booths.get_booth_sync(room.booth_id("th"))
+    assert booth.return_language_code == "en"
+    assert booth.output_language_code == "en", "the switch is kept"
 
 
 # ── Attendance ──────────────────────────────────────────────────────────────
