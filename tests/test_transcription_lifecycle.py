@@ -248,8 +248,12 @@ async def test_transcription_worker_retry_race(mock_providers):
 
     worker = active_workers[booth_id]
 
-    # Immediately trigger stop while it's attempting to retry
-    await asyncio.sleep(0.01)
+    # Wait for the first crash so the stop lands while the worker is in its retry wait, not
+    # before ffmpeg has spawned: a fixed short sleep races the subprocess launch under load.
+    for _ in range(2000):
+        if run_stream_count:
+            break
+        await asyncio.sleep(0.005)
     await stop_transcription_worker(booth_id)
 
     assert worker.state == State.STOPPED
