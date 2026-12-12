@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from portal.config import settings
+from portal.meeting_analysis import auto
+from portal.transcription import worker as transcription_worker
 from portal.transcription.process import FfmpegProcess
 from portal.transcription.providers.base import ProviderConfig
 from portal.transcription.providers.local import LocalProvider
@@ -167,9 +169,6 @@ async def test_failed_ffmpeg_launch_releases_capacity(monkeypatch):
 
 @pytest.mark.anyio
 async def test_failed_retry_still_schedules_auto_report(monkeypatch, mock_providers):
-    from portal.meeting_analysis import auto
-    from portal.transcription import worker as transcription_worker
-
     booth_id = "event-one-7-fr"
     launches = 0
     scheduled = []
