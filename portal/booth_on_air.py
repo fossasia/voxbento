@@ -166,7 +166,8 @@ async def confirm_live_path(path: str) -> bool:
     finally:
         confirming.discard(path)
     path_get_outage.recovered()
-    if live_paths is None:
+    if live_paths is None or not live:
+        # Finding nothing changes nothing: the path was off the list already, unless a newer read added it.
         return False
-    live_paths = live_paths | {path} if live else live_paths - {path}
-    return live
+    live_paths = live_paths | {path}
+    return True
