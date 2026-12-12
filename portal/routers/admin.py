@@ -731,6 +731,7 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
                     "chat_messages": [],
                     "active_alert": None,
                     "coordinator_notice": None,
+                    "state_version": 0,
                 }
             state["room_name"] = db_b.room.display_name if db_b.room else "Unknown Room"
             event_booths.append(state)

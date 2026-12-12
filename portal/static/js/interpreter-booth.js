@@ -51,6 +51,7 @@ const state = {
   coordinatorNotice: null,
   dismissedNoticeId: null,
   signalPanelOpen: false,
+  lastStateVersion: 0,
   /** Track whether booth audio WHEP has been auto-started for passive */
   boothAudioAutoStarted: false,
   /** A booth reconnect keeps the selected floor monitor playing. */
@@ -197,6 +198,7 @@ function connectWebSocket() {
       clearTimeout(openTimer)
       if (state.ws !== ws || state.stopReconnecting) return
       state.wsConnected = true
+      state.lastStateVersion = 0
       setBadge(elements.connectionStatus, 'Connected', 'success')
       // Once boot() has asked to join, every new socket (re)joins with the same
       // participant ID so the server can give this interpreter back their place.
@@ -482,19 +484,23 @@ function bindEventHandlers() {
 
   if (elements.boothAlertClear) {
     elements.boothAlertClear.addEventListener('click', () => {
-      if (!state.joined || !state.participantId) return
-      wsSend({ type: 'booth:clear-alert' })
+      if (!state.joined || !state.participantId || !state.activeAlert) return
+      wsSend({ type: 'booth:clear-alert', alert_id: state.activeAlert.alert_id })
     })
   }
 
   document.addEventListener('keydown', (event) => {
     if (event.code !== 'Space') return
-    const tag = document.activeElement?.tagName?.toLowerCase()
+    const activeEl = document.activeElement
+    const tag = activeEl?.tagName?.toLowerCase()
     if (
       tag === 'input' ||
       tag === 'textarea' ||
       tag === 'select' ||
-      document.activeElement?.closest('#signal-coordinator-panel')
+      tag === 'button' ||
+      tag === 'a' ||
+      activeEl?.isContentEditable ||
+      activeEl?.closest('#signal-coordinator-panel')
     ) {
       return
     }
@@ -623,6 +629,10 @@ async function fetchIngestReachability() {
 }
 
 function applyBoothState(payload, { skipAutoStart = false } = {}) {
+  if (typeof payload.state_version === 'number') {
+    if (payload.state_version < state.lastStateVersion) return
+    state.lastStateVersion = payload.state_version
+  }
   const previousActiveInterpreterId = state.activeInterpreterId
 
   state.participants = payload.participants || []
@@ -1853,7 +1863,11 @@ function renderSignalControls() {
       setTextIfChanged(elements.boothAlertStatus, statusText)
       setTextIfChanged(elements.boothAlertDetail, ` ${detailParts.join(' ')}`)
       if (elements.boothAlertClear) {
-        elements.boothAlertClear.disabled = !canSignal
+        const canClearAlert = Boolean(
+          canSignal && (currentParticipant?.can_set_active || alert.raised_by_id === state.participantId),
+        )
+        elements.boothAlertClear.hidden = !canClearAlert
+        elements.boothAlertClear.disabled = !canClearAlert
       }
     }
   }

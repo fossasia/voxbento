@@ -1152,6 +1152,14 @@ def session_actor_name(session: Session) -> str:
     return "Coordinator"
 
 
+def canonical_channel_id(booth_id: str, fallback: str) -> str:
+    """Return the booth's canonical MediaMTX channel path, falling back for legacy IDs."""
+    try:
+        return booth_id_to_mediamtx_path(booth_id)
+    except ValueError:
+        return fallback
+
+
 async def _handle_raise_alert(ws: WebSocket, session: Session, data: dict) -> None:
     if not session.participant_id:
         await ws.send_text(json.dumps({"type": "booth:error", "message": "Join the booth first."}))
@@ -1172,7 +1180,7 @@ async def _handle_raise_alert(ws: WebSocket, session: Session, data: dict) -> No
             reason,
             note,
             session.language,
-            session.channel_id,
+            canonical_channel_id(session.booth_id, session.channel_id),
         )
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
@@ -1198,12 +1206,17 @@ async def _handle_ack_alert(ws: WebSocket, session: Session, data: dict) -> None
     await broadcast_booth_state(session.booth_id, state)
 
 
-async def _handle_clear_alert(ws: WebSocket, session: Session, _data: dict) -> None:
+async def _handle_clear_alert(ws: WebSocket, session: Session, data: dict) -> None:
+    alert_id = data.get("alert_id")
+    if alert_id is not None and not isinstance(alert_id, str):
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "alert_id must be a string."}))
+        return
     try:
         state = await booths.clear_alert(
             session.booth_id,
             requester_role=session.granted_role,
             requester_id=session.participant_id,
+            alert_id=alert_id,
         )
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
@@ -1226,7 +1239,7 @@ async def _handle_send_notice(ws: WebSocket, session: Session, data: dict) -> No
             session_actor_name(session),
             body,
             session.language,
-            session.channel_id,
+            canonical_channel_id(session.booth_id, session.channel_id),
         )
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
@@ -1234,9 +1247,17 @@ async def _handle_send_notice(ws: WebSocket, session: Session, data: dict) -> No
     await broadcast_booth_state(session.booth_id, state)
 
 
-async def _handle_clear_notice(ws: WebSocket, session: Session, _data: dict) -> None:
+async def _handle_clear_notice(ws: WebSocket, session: Session, data: dict) -> None:
+    notice_id = data.get("notice_id")
+    if notice_id is not None and not isinstance(notice_id, str):
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "notice_id must be a string."}))
+        return
     try:
-        state = await booths.clear_coordinator_notice(session.booth_id, session.granted_role)
+        state = await booths.clear_coordinator_notice(
+            session.booth_id,
+            session.granted_role,
+            notice_id=notice_id,
+        )
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return

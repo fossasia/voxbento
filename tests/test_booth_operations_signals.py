@@ -147,9 +147,62 @@ async def test_interpreter_cannot_acknowledge_or_send_notices_but_can_clear_own_
     with pytest.raises(PermissionError):
         await registry.clear_alert(BOOTH_ID, requester_role=INTERPRETER, requester_id=None)
 
-    cleared = await registry.clear_alert(BOOTH_ID, requester_role=INTERPRETER, requester_id=bob.participant_id)
+    # Another joined interpreter who did not raise the alert cannot clear it.
+    with pytest.raises(PermissionError, match="who raised this alert"):
+        await registry.clear_alert(BOOTH_ID, requester_role=INTERPRETER, requester_id=bob.participant_id)
+
+    # The raising interpreter can clear their own alert.
+    cleared = await registry.clear_alert(BOOTH_ID, requester_role=INTERPRETER, requester_id=alice.participant_id)
     assert cleared is not None
     assert cleared["active_alert"] is None
+
+
+@pytest.mark.anyio
+async def test_stale_clear_ids_leave_newer_alert_and_notice_intact():
+    registry = BoothRegistry()
+    alice = await _join(registry, "Alice")
+
+    first_alert = (
+        await registry.raise_alert(BOOTH_ID, alice.participant_id, "floor_audio", "v1", LANGUAGE, CHANNEL_ID)
+    )["active_alert"]
+    second_state = await registry.raise_alert(
+        BOOTH_ID, alice.participant_id, "need_coordinator", "v2", LANGUAGE, CHANNEL_ID
+    )
+    second_alert = second_state["active_alert"]
+
+    # Clearing with the old alert_id leaves the replacement alert intact.
+    unchanged = await registry.clear_alert(BOOTH_ID, requester_role=ROOM_COORDINATOR, alert_id=first_alert["alert_id"])
+    assert unchanged is not None
+    assert unchanged["active_alert"]["alert_id"] == second_alert["alert_id"]
+    assert unchanged["state_version"] == second_state["state_version"]
+
+    # Clearing with the current alert_id succeeds and advances state_version.
+    cleared = await registry.clear_alert(BOOTH_ID, requester_role=ROOM_COORDINATOR, alert_id=second_alert["alert_id"])
+    assert cleared is not None
+    assert cleared["active_alert"] is None
+    assert cleared["state_version"] > second_state["state_version"]
+
+    first_notice = (
+        await registry.send_coordinator_notice(BOOTH_ID, ROOM_COORDINATOR, "Ops", "First", LANGUAGE, CHANNEL_ID)
+    )["coordinator_notice"]
+    second_notice_state = await registry.send_coordinator_notice(
+        BOOTH_ID, ROOM_COORDINATOR, "Ops", "Second", LANGUAGE, CHANNEL_ID
+    )
+    second_notice = second_notice_state["coordinator_notice"]
+
+    unchanged_notice = await registry.clear_coordinator_notice(
+        BOOTH_ID, ROOM_COORDINATOR, notice_id=first_notice["notice_id"]
+    )
+    assert unchanged_notice is not None
+    assert unchanged_notice["coordinator_notice"]["notice_id"] == second_notice["notice_id"]
+    assert unchanged_notice["state_version"] == second_notice_state["state_version"]
+
+    cleared_notice = await registry.clear_coordinator_notice(
+        BOOTH_ID, ROOM_COORDINATOR, notice_id=second_notice["notice_id"]
+    )
+    assert cleared_notice is not None
+    assert cleared_notice["coordinator_notice"] is None
+    assert cleared_notice["state_version"] > second_notice_state["state_version"]
 
 
 @pytest.mark.anyio
@@ -321,6 +374,41 @@ async def test_ws_handlers_reject_invalid_types_and_unauthorized_roles(monkeypat
     await _handle_clear_notice(interp_ws, interp_session, {})
     assert interp_ws.decoded()[-1]["type"] == "booth:error"
 
+    await _handle_clear_alert(coord_ws, coord_session, {"alert_id": 123})
+    assert coord_ws.decoded()[-1]["type"] == "booth:error"
+
+    await _handle_clear_notice(coord_ws, coord_session, {"notice_id": ["bad"]})
+    assert coord_ws.decoded()[-1]["type"] == "booth:error"
+
+
+@pytest.mark.anyio
+async def test_observer_send_notice_creates_booth_with_canonical_channel_id(monkeypatch):
+    """Sending a notice before anyone joins must use the canonical MediaMTX path, not '<booth_id>-audio'."""
+    registry = BoothRegistry()
+    conn_mgr = ConnectionManager()
+    list_mgr = ListenerConnectionManager()
+    monkeypatch.setattr(manager_module, "booths", registry)
+    monkeypatch.setattr(manager_module, "manager", conn_mgr)
+    monkeypatch.setattr(manager_module, "listener_manager", list_mgr)
+
+    coord_ws = MockWebSocket()
+    coord_session = Session(
+        booth_id=BOOTH_ID,
+        participant_id=None,
+        language=LANGUAGE,
+        channel_id=f"{BOOTH_ID}-audio",
+        granted_role=ROOM_COORDINATOR,
+        display_name="Ops Lead",
+    )
+    conn_mgr.add(coord_ws, coord_session)
+
+    await _handle_send_notice(coord_ws, coord_session, {"body": "Standby for keynote"})
+    booth = await registry.get_booth(BOOTH_ID)
+    assert booth is not None
+    assert booth["channel_id"] == "pycon2026/14/es"
+    assert booth["mediamtx_path"] == "pycon2026/14/es"
+    assert booth["state_version"] == 1
+
 
 @pytest.mark.anyio
 async def test_ws_booth_dispatches_alert_and_notice_messages(monkeypatch):
@@ -402,3 +490,10 @@ def test_booth_and_mission_control_templates_expose_signal_controls():
     assert 'id="mc-notice-dialog"' in mc_html
     assert 'id="mc-notice-form"' in mc_html
     assert "data-notice-preset=" in mc_html
+
+    css_dir = TEMPLATES_DIR.parent / "static" / "css"
+    admin_css = (css_dir / "admin.css").read_text(encoding="utf-8")
+    assert ".mc-notice-dialog [hidden]" in admin_css
+    assert ".ul-dialog-actions { display: flex; flex-wrap: wrap;" in admin_css
+    interp_css = (css_dir / "interpreter.css").read_text(encoding="utf-8")
+    assert ".booth-alert-bar [hidden]" in interp_css

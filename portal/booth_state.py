@@ -148,6 +148,7 @@ class Booth:
     ingest_status: str = "disconnected"
     active_alert: BoothAlert | None = None
     coordinator_notice: CoordinatorNotice | None = None
+    state_version: int = 0
 
     def __post_init__(self) -> None:
         if self.event_slug and self.language_code and self.room_id is not None:
@@ -209,6 +210,7 @@ class Booth:
             "chat_messages": [asdict(m) for m in self.chat_messages[-100:]],
             "active_alert": asdict(self.active_alert) if self.active_alert is not None else None,
             "coordinator_notice": asdict(self.coordinator_notice) if self.coordinator_notice is not None else None,
+            "state_version": self.state_version,
         }
 
 
@@ -238,6 +240,7 @@ class BoothRegistry:
 
     def _changed(self, booth: Booth) -> None:
         """Record a change to *booth*'s participants or live state. Caller holds the lock."""
+        booth.state_version += 1
         self.attendance.observe(booth)
         self._mark_dirty(booth.booth_id)
 
@@ -914,6 +917,7 @@ class BoothRegistry:
                 raised_by_id=requester_id,
                 raised_by_name=requester.display_name,
             )
+            booth.state_version += 1
             return booth.as_public_dict()
 
     async def acknowledge_alert(
@@ -938,6 +942,7 @@ class BoothRegistry:
                 raise ValueError("That alert has changed. Check the booth and try again.")
             booth.active_alert.acknowledged_by = cleaned_name
             booth.active_alert.acknowledged_at = utc_now_iso()
+            booth.state_version += 1
             return booth.as_public_dict()
 
     async def clear_alert(
@@ -946,18 +951,22 @@ class BoothRegistry:
         *,
         requester_role: str | None = None,
         requester_id: str | None = None,
+        alert_id: str | None = None,
     ) -> dict | None:
         """Clear a booth's active alert.
 
         Coordinators, event owners and Admins may clear alerts in observer mode;
-        interpreters may clear alerts in a booth they have joined.
+        otherwise only the joined participant who raised the alert may clear it.
+        When *alert_id* is given, a stale ID leaves a newer alert intact.
         """
         async with self._lock:
             booth = self._booths.get(booth_id)
             if can_set_active(requester_role):
                 if booth is None:
                     return None
-                booth.active_alert = None
+                if booth.active_alert is not None and (alert_id is None or booth.active_alert.alert_id == alert_id):
+                    booth.active_alert = None
+                    booth.state_version += 1
                 return booth.as_public_dict()
             if not requester_id:
                 raise PermissionError("Join the booth to clear an alert.")
@@ -968,7 +977,13 @@ class BoothRegistry:
                 raise ValueError("Join the booth first.")
             if not can_go_live(participant.role):
                 raise PermissionError("Your role does not permit clearing booth alerts.")
-            booth.active_alert = None
+            if booth.active_alert is None:
+                return booth.as_public_dict()
+            if booth.active_alert.raised_by_id != requester_id:
+                raise PermissionError("Only the interpreter who raised this alert or a coordinator can clear it.")
+            if alert_id is None or booth.active_alert.alert_id == alert_id:
+                booth.active_alert = None
+                booth.state_version += 1
             return booth.as_public_dict()
 
     async def send_coordinator_notice(
@@ -1000,17 +1015,31 @@ class BoothRegistry:
                 body=cleaned_body,
                 sender_name=cleaned_sender,
             )
+            booth.state_version += 1
             return booth.as_public_dict()
 
-    async def clear_coordinator_notice(self, booth_id: str, requester_role: str | None) -> dict | None:
-        """Clear a booth's active coordinator notice without creating an empty booth."""
+    async def clear_coordinator_notice(
+        self,
+        booth_id: str,
+        requester_role: str | None,
+        *,
+        notice_id: str | None = None,
+    ) -> dict | None:
+        """Clear a booth's active coordinator notice without creating an empty booth.
+
+        When *notice_id* is given, a stale ID leaves a newer notice intact.
+        """
         if not can_set_active(requester_role):
             raise PermissionError("Only room coordinators, event owners and Admins can clear booth notices.")
         async with self._lock:
             booth = self._booths.get(booth_id)
             if booth is None:
                 return None
-            booth.coordinator_notice = None
+            if booth.coordinator_notice is not None and (
+                notice_id is None or booth.coordinator_notice.notice_id == notice_id
+            ):
+                booth.coordinator_notice = None
+                booth.state_version += 1
             return booth.as_public_dict()
 
     async def update_participant_state(

@@ -445,6 +445,7 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .mc-notice-box-body { margin: 0; font-size: 0.86rem; color: var(--color-text); word-break: break-word; }
 .mc-clear-notice { padding: 2px 8px; font-size: 0.74rem; }
 .mc-notice-dialog { max-width: 480px; width: calc(100% - 2rem); }
+.mc-notice-dialog [hidden] { display: none; }
 .mc-notice-presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
 .mc-notice-field { display: grid; gap: 6px; margin-bottom: 14px; }
 .mc-notice-textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--color-border-strong); border-radius: var(--radius-sm); font: inherit; font-size: 0.92rem; color: var(--color-text); background: var(--color-surface); resize: vertical; }
@@ -1583,7 +1584,7 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .ul-dialog::backdrop { background: rgba(16, 24, 40, 0.45); }
 .ul-dialog-title { margin: 0 0 8px; font-size: 1.125rem; font-weight: 700; color: var(--color-text); }
 .ul-dialog-text { margin: 0 0 20px; color: var(--color-text-secondary); line-height: 1.5; }
-.ul-dialog-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.ul-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 
 /* User page */
 .ud-breadcrumb { display: flex; gap: 8px; margin: -14px 0 20px; font-size: 0.9375rem; color: var(--color-text-secondary); }

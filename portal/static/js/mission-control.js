@@ -147,6 +147,7 @@ function init() {
       confirming: false,
       // Make live waits for a state the server sent on this connection.
       fresh: false,
+      lastStateVersion: Number(b.state_version) || 0,
     });
     renderCard(b.booth_id);
     connectWs(b.booth_id);
@@ -299,6 +300,7 @@ function connectWs(boothId) {
 
   ws.onopen = () => {
     entry.backoff.reset();
+    entry.lastStateVersion = 0;
     // Who is live may have changed while this socket was down.
     ws.send(JSON.stringify({ type: 'booth:get-state' }));
     renderCard(boothId);
@@ -309,6 +311,17 @@ function connectWs(boothId) {
     try { data = JSON.parse(e.data); } catch { return; }
 
     if (data.type === 'booth:state') {
+      const incomingVersion = data.state?.state_version;
+      if (
+        typeof incomingVersion === 'number' &&
+        typeof entry.lastStateVersion === 'number' &&
+        incomingVersion < entry.lastStateVersion
+      ) {
+        return;
+      }
+      if (typeof incomingVersion === 'number') {
+        entry.lastStateVersion = incomingVersion;
+      }
       entry.state = { ...data.state, room_name: data.state.room_name ?? entry.state.room_name };
       entry.fresh = true;
       clearSwitching(entry);
@@ -430,8 +443,38 @@ function sendBoothSignal(boothId, payload) {
     showToast("Can't reach this booth right now. Try again in a moment.", 'error');
     return false;
   }
-  entry.ws.send(JSON.stringify(payload));
+  try {
+    entry.ws.send(JSON.stringify(payload));
+  } catch (err) {
+    console.warn('Could not send booth signal', boothId, err);
+    showToast("Can't reach this booth right now. Try again in a moment.", 'error');
+    return false;
+  }
   return true;
+}
+
+function broadcastRoomSignal(roomId, buildPayload) {
+  let sent = 0;
+  let failed = 0;
+  let total = 0;
+  boothMap.forEach((entry, boothId) => {
+    if (entry.state.room_id !== roomId) return;
+    const payload = buildPayload(entry);
+    if (!payload) return;
+    total += 1;
+    if (!entry.ws || entry.ws.readyState !== WebSocket.OPEN) {
+      failed += 1;
+      return;
+    }
+    try {
+      entry.ws.send(JSON.stringify(payload));
+      sent += 1;
+    } catch (err) {
+      failed += 1;
+      console.warn('Could not deliver room signal to booth', boothId, err);
+    }
+  });
+  return { sent, failed, total };
 }
 
 function formatSignalTime(timestamp) {
@@ -519,30 +562,30 @@ function bindNoticeDialog() {
   noticeClearBtn?.addEventListener('click', () => {
     if (!noticeTarget) return;
     if (noticeTarget.mode === 'booth' && noticeTarget.boothId) {
-      if (sendBoothSignal(noticeTarget.boothId, { type: 'booth:clear-notice' })) {
+      const currentNoticeId = boothMap.get(noticeTarget.boothId)?.state.coordinator_notice?.notice_id;
+      const payload = currentNoticeId
+        ? { type: 'booth:clear-notice', notice_id: currentNoticeId }
+        : { type: 'booth:clear-notice' };
+      if (sendBoothSignal(noticeTarget.boothId, payload)) {
         showToast(`Cleared notice in ${noticeTarget.label}.`);
         noticeDialog.close();
       }
       return;
     }
     if (noticeTarget.mode === 'room' && noticeTarget.roomId !== undefined) {
-      let sent = 0;
-      let total = 0;
-      boothMap.forEach((entry) => {
-        if (entry.state.room_id !== noticeTarget.roomId) return;
-        total += 1;
-        if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
-          entry.ws.send(JSON.stringify({ type: 'booth:clear-notice' }));
-          sent += 1;
-        }
+      const { sent, failed, total } = broadcastRoomSignal(noticeTarget.roomId, (entry) => {
+        const currentNoticeId = entry.state.coordinator_notice?.notice_id;
+        return currentNoticeId ? { type: 'booth:clear-notice', notice_id: currentNoticeId } : null;
       });
-      if (sent === 0) {
+      if (total === 0) {
+        noticeDialog.close();
+      } else if (sent === 0) {
         showToast('No connected booths in this room right now.', 'error');
       } else {
         showToast(
-          sent === total
-            ? `Cleared notices in ${noticeTarget.label}.`
-            : `Cleared notices in ${sent} of ${total} booths.`,
+          failed > 0
+            ? `Cleared notices in ${sent} of ${total} booths (${failed} unreachable).`
+            : `Cleared notices in ${noticeTarget.label}.`,
         );
         noticeDialog.close();
       }
@@ -566,23 +609,16 @@ function bindNoticeDialog() {
       return;
     }
     if (noticeTarget.mode === 'room' && noticeTarget.roomId !== undefined) {
-      let sent = 0;
-      let total = 0;
-      boothMap.forEach((entry) => {
-        if (entry.state.room_id !== noticeTarget.roomId) return;
-        total += 1;
-        if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
-          entry.ws.send(JSON.stringify({ type: 'booth:send-notice', body }));
-          sent += 1;
-        }
-      });
+      const { sent, failed, total } = broadcastRoomSignal(noticeTarget.roomId, () => ({
+        type: 'booth:send-notice',
+        body,
+      }));
       if (sent === 0) {
         showToast('No connected booths in this room right now.', 'error');
       } else {
-        const offline = total - sent;
         showToast(
-          offline > 0
-            ? `Notice sent to ${sent} of ${total} booths (${offline} offline).`
+          failed > 0
+            ? `Notice sent to ${sent} of ${total} booths (${failed} unreachable).`
             : `Notice sent to ${sent} ${sent === 1 ? 'booth' : 'booths'} in ${noticeTarget.label}.`,
         );
         noticeDialog.close();
@@ -709,7 +745,7 @@ function renderCard(boothId) {
     clearAlertBtn.id = `mc-clear-alert-${boothId}`;
     clearAlertBtn.disabled = !isWsOpen;
     clearAlertBtn.addEventListener('click', () => {
-      sendBoothSignal(boothId, { type: 'booth:clear-alert' });
+      sendBoothSignal(boothId, { type: 'booth:clear-alert', alert_id: alert.alert_id });
     });
     alertActions.appendChild(clearAlertBtn);
     alertBox.appendChild(alertActions);
@@ -730,7 +766,7 @@ function renderCard(boothId) {
     clearNoticeBtn.id = `mc-clear-notice-${boothId}`;
     clearNoticeBtn.disabled = !isWsOpen;
     clearNoticeBtn.addEventListener('click', () => {
-      sendBoothSignal(boothId, { type: 'booth:clear-notice' });
+      sendBoothSignal(boothId, { type: 'booth:clear-notice', notice_id: notice.notice_id });
     });
     noticeHead.appendChild(clearNoticeBtn);
     noticeBox.append(noticeHead, el('p', 'mc-notice-box-body', notice.body));

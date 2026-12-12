@@ -562,6 +562,10 @@ label {
   word-break: break-word;
 }
 
+.booth-alert-bar [hidden] {
+  display: none;
+}
+
 .signal-panel {
   flex-basis: 100%;
   display: grid;
