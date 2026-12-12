@@ -533,6 +533,24 @@ console.log('\n── Original channel of a room without floor audio (part 2) �
   source.stop();
 }
 {
+  // Paused, silent, then back and off air again before the new stream sent a track: the pause still holds.
+  const { source, audioEl } = setup(0, { startOnFallback: true, floorUrl: null });
+  source.setOnAir(true);
+  clients[0].live();
+  audioEl.srcObject = {};
+  audioEl.paused = true;
+  source.setOnAir(false);
+  advance(HANDOVER_GUARD_MS);
+  audioEl.srcObject = null;
+  source.setOnAir(true);
+  assert(clients[1].started.autoplay === false, 'the stream after the silence starts paused');
+  source.setOnAir(false);
+  advance(HANDOVER_GUARD_MS);
+  source.setOnAir(true);
+  assert(clients[2].started.autoplay === false, 'a stream that never loaded keeps the pause for the next one');
+  source.stop();
+}
+{
   const { source } = setup(0, { startOnFallback: true, floorUrl: null });
   source.setAudioDelayMs(100);
   source.resume();
