@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from unittest.mock import AsyncMock, patch
 
@@ -12,12 +13,16 @@ from unittest.mock import AsyncMock, patch
 # so use an unconditional assignment to guarantee a deterministic baseline.
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from fastapi.websockets import WebSocketDisconnect
 
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
+from portal.database import create_booth, create_event, create_room, get_session
+from portal.models import RoomTranslationLanguage
+from portal.websockets.manager import listener_manager, tts_manager
 
 client = TestClient(app)
 
@@ -3627,6 +3632,8 @@ def test_build_embed_context_keys_and_fallbacks():
         "language_code",
         "whep_url",
         "caption_url",
+        "tts_url",
+        "audio_mode",
         "token",
         "theme",
         "primary_color",
@@ -3639,7 +3646,13 @@ def test_build_embed_context_keys_and_fallbacks():
         "postmessage_target_origin",
         "allowed_origins_list",
         "audio_delay_ms",
+        "channels",
+        "session_url",
+        "compact",
+        "initial_channel_key",
     }
+    assert ctx["audio_mode"] == "whep"
+    assert ctx["tts_url"] == ""
     # font is capitalised for display
     assert ctx["font_family"] == "Inter"
     # target_lang=None must fall back to the lower-cased language code
@@ -3647,6 +3660,11 @@ def test_build_embed_context_keys_and_fallbacks():
     assert ctx["captions_enabled"] is True
     assert ctx["audio_delay_ms"] == 250
     assert ctx["custom_css_url"] is None
+    # Widget extension keys default to empty / falsy
+    assert ctx["channels"] == []
+    assert ctx["session_url"] == ""
+    assert ctx["compact"] is False
+    assert ctx["initial_channel_key"] == ""
 
     # An explicit target_lang must win and be lower-cased
     ctx2 = _build_embed_context(
@@ -3684,7 +3702,7 @@ def test_sanitize_embed_theme_allowlist():
 
     # Invalid theme/font/color fall back; non-https custom CSS is dropped.
     theme, font, primary, css = _sanitize_embed_theme("neon", "comic-sans", "not-a-color", "http://insecure/x.css")
-    assert theme == "dark"
+    assert theme == "light"
     assert font == "inter"
     assert primary == _DEFAULT_PRIMARY
     assert css is None
@@ -3728,11 +3746,286 @@ def test_embed_rendered_html_uses_sanitized_theme_values():
     assert res.status_code == 200, res.text
     assert "text/html" in res.headers["content-type"]
     # Invalid primaryColor falls back to the default VoxBento blue in the CSS variable.
-    assert "#3b82f6" in res.text
+    assert "#2563eb" in res.text
     # The embed-config payload still carries the delay after the refactor.
     assert '"audio_delay_ms"' in res.text
     # CSP header is still emitted with the sanitized policy.
     assert "frame-ancestors" in res.headers.get("content-security-policy", "")
+
+
+def _seed_ai_embed_room(
+    event_slug: str = "ai-event",
+    *,
+    lang_code: str = "es",
+    lang_name: str = "Spanish",
+    floor_translation_enabled: bool = True,
+    floor_tts_enabled: bool = True,
+    lang_enabled: bool = True,
+    lang_tts_enabled: bool = True,
+    with_booth: bool = False,
+) -> int:
+    async def setup() -> int:
+        async with get_session() as session:
+            ev = await create_event(session, slug=event_slug, display_name="AI Event")
+            room = await create_room(session, event_id=ev.id, display_name="Main Hall")
+            room.floor_translation_enabled = floor_translation_enabled
+            room.floor_tts_enabled = floor_tts_enabled
+            session.add(
+                RoomTranslationLanguage(
+                    room_id=room.id,
+                    language_code=lang_code,
+                    language_name=lang_name,
+                    enabled=lang_enabled,
+                    tts_enabled=lang_tts_enabled,
+                )
+            )
+            if with_booth:
+                await create_booth(
+                    session,
+                    event_id=ev.id,
+                    room_id=room.id,
+                    language_code=lang_code,
+                    language_name=lang_name,
+                )
+            await session.flush()
+            return room.id
+
+    return anyio.run(setup)
+
+
+def _extract_embed_config(html: str) -> dict:
+    match = re.search(r'<script type="application/json" id="embed-config">(.*?)</script>', html, re.S)
+    assert match, "embed-config JSON block not found"
+    return json.loads(match.group(1))
+
+
+def test_embed_ai_voice_channel_resolves_tts_config():
+    room_id = _seed_ai_embed_room("ai-voice-ev", lang_code="es", floor_tts_enabled=True, lang_tts_enabled=True)
+    token = _embed_listener_token("ai-voice-ev")
+    res = client.get(f"/embed/ai-voice-ev/{room_id}/es?token={token}&captions=true", headers={"accept": "text/html"})
+    assert res.status_code == 200, res.text
+    cfg = _extract_embed_config(res.text)
+    assert cfg["audio_mode"] == "tts"
+    assert cfg["whep_url"] == ""
+    assert cfg["tts_url"].endswith(f"/ws/tts/{room_id}/es/ai-voice-ev-{room_id}-floor")
+    assert cfg["caption_url"].endswith(f"/ws/captions/ai-voice-ev-{room_id}-es")
+    assert cfg["target_lang_code"] == "es"
+    assert cfg["captions_enabled"] is True
+
+
+def test_embed_ai_text_channel_resolves_captions_only():
+    room_id = _seed_ai_embed_room("ai-text-ev", lang_code="de", floor_tts_enabled=True, lang_tts_enabled=False)
+    token = _embed_listener_token("ai-text-ev")
+    res = client.get(f"/embed/ai-text-ev/{room_id}/de?token={token}", headers={"accept": "text/html"})
+    assert res.status_code == 200, res.text
+    cfg = _extract_embed_config(res.text)
+    assert cfg["audio_mode"] == "none"
+    assert cfg["whep_url"] == ""
+    assert cfg["tts_url"] == ""
+    assert cfg["caption_url"].endswith(f"/ws/captions/ai-text-ev-{room_id}-de")
+    assert cfg["captions_enabled"] is True
+
+
+def test_embed_ai_text_caption_ws_delivers_caption():
+    room_id = _seed_ai_embed_room("ai-cap-ev", lang_code="de", floor_tts_enabled=True, lang_tts_enabled=False)
+    token = _embed_listener_token("ai-cap-ev")
+    res = client.get(f"/embed/ai-cap-ev/{room_id}/de?token={token}", headers={"accept": "text/html"})
+    assert res.status_code == 200, res.text
+    cfg = _extract_embed_config(res.text)
+
+    channel = f"ai-cap-ev-{room_id}-de"
+    payload = {"type": "translated_caption", "status": "final", "text": "Hallo Welt"}
+    with client.websocket_connect(f"{cfg['caption_url']}?token={token}") as ws:
+        ws.portal.call(listener_manager.broadcast, channel, payload)
+        received = []
+
+        def read_until_caption() -> None:
+            for _ in range(5):
+                msg = ws.receive_json()
+                received.append(msg)
+                if msg.get("type") == "translated_caption":
+                    return
+
+        reader = threading.Thread(target=read_until_caption, daemon=True)
+        reader.start()
+        reader.join(5.0)
+        assert not reader.is_alive(), "Timed out waiting for caption message"
+        assert any(m == payload for m in received), f"Expected caption payload, got {received}"
+
+
+def test_embed_disabled_ai_language_returns_404():
+    room_id = _seed_ai_embed_room("ai-off-ev", lang_code="fr", lang_enabled=False)
+    token = _embed_listener_token("ai-off-ev")
+    res = client.get(f"/embed/ai-off-ev/{room_id}/fr?token={token}")
+    assert res.status_code == 404
+
+
+def test_embed_booth_takes_precedence_over_ai_language():
+    room_id = _seed_ai_embed_room("both-ev", lang_code="es", with_booth=True)
+    token = _embed_listener_token("both-ev")
+    res = client.get(f"/embed/both-ev/{room_id}/es?token={token}", headers={"accept": "text/html"})
+    assert res.status_code == 200, res.text
+    cfg = _extract_embed_config(res.text)
+    assert cfg["audio_mode"] == "whep"
+    assert cfg["whep_url"].endswith(f"/both-ev/{room_id}/es/whep")
+    assert cfg["tts_url"] == ""
+
+
+def test_embed_legacy_single_room_route_supports_ai_voice():
+    room_id = _seed_ai_embed_room("single-ai-ev", lang_code="es")
+    token = _embed_listener_token("single-ai-ev")
+    res = client.get(f"/embed/single-ai-ev/es?token={token}", headers={"accept": "text/html"})
+    assert res.status_code == 200, res.text
+    cfg = _extract_embed_config(res.text)
+    assert cfg["audio_mode"] == "tts"
+    assert cfg["tts_url"].endswith(f"/ws/tts/{room_id}/es/single-ai-ev-{room_id}-floor")
+
+
+def test_ws_tts_accepts_embed_token_and_rejects_cross_event_embed_token():
+    room_id = _seed_ai_embed_room("embed-tts-ws", lang_code="es")
+    valid_tok = _embed_listener_token("embed-tts-ws")
+    booth_id = f"embed-tts-ws-{room_id}-floor"
+    with client.websocket_connect(f"/ws/tts/{room_id}/es/{booth_id}?token={valid_tok}") as ws:
+        ws.portal.call(
+            lambda: tts_manager.broadcast_bundle(
+                room_id,
+                "es",
+                booth_id,
+                b"\x01\x02\x03\x04",
+                "seg-1",
+                1,
+                translation="Hola",
+            )
+        )
+        frames: list[bytes] = []
+        reader = threading.Thread(target=lambda: frames.append(ws.receive_bytes()), daemon=True)
+        reader.start()
+        reader.join(5.0)
+        assert not reader.is_alive() and len(frames) == 1, "Timed out waiting for TTS bundle"
+        assert b"Hola" in frames[0] and frames[0].endswith(b"\x01\x02\x03\x04")
+
+    other_tok = _embed_listener_token("other-event")
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/tts/{room_id}/es/{booth_id}?token={other_tok}") as ws:
+            _expect_refusal(ws)
+    assert exc_info.value.code == 4003
+
+
+def test_embed_room_scoped_token_enforces_room_on_page_and_ws():
+    from portal.auth import create_embed_token
+
+    async def setup() -> tuple[int, int]:
+        async with get_session() as session:
+            ev = await create_event(session, slug="scoped-ev", display_name="Scoped Event")
+            r1 = await create_room(session, event_id=ev.id, display_name="Room 1")
+            r2 = await create_room(session, event_id=ev.id, display_name="Room 2")
+            r1.floor_translation_enabled = True
+            r2.floor_translation_enabled = True
+            session.add(
+                RoomTranslationLanguage(room_id=r1.id, language_code="de", language_name="German", enabled=True)
+            )
+            session.add(
+                RoomTranslationLanguage(room_id=r2.id, language_code="de", language_name="German", enabled=True)
+            )
+            await session.flush()
+            return r1.id, r2.id
+
+    r1_id, r2_id = anyio.run(setup)
+    scoped_r1 = create_embed_token(event_slug="scoped-ev", room_id=r1_id)
+    unscoped = create_embed_token(event_slug="scoped-ev")
+
+    # Same-room /embed succeeds; cross-room /embed returns 403; unscoped works for both
+    assert client.get(f"/embed/scoped-ev/{r1_id}/de?token={scoped_r1}", headers={"accept": "text/html"}).status_code == 200
+    assert client.get(f"/embed/scoped-ev/{r2_id}/de?token={scoped_r1}", headers={"accept": "text/html"}).status_code == 403
+    assert client.get(f"/embed/scoped-ev/{r1_id}/de?token={unscoped}", headers={"accept": "text/html"}).status_code == 200
+    assert client.get(f"/embed/scoped-ev/{r2_id}/de?token={unscoped}", headers={"accept": "text/html"}).status_code == 200
+
+    # Same-room /ws/captions connects; cross-room /ws/captions closes with 4003; unscoped works for both
+    def _assert_caption_connects(booth_id: str, tok: str) -> None:
+        payload = {"type": "caption", "status": "final", "text": "ok"}
+        with client.websocket_connect(f"/ws/captions/{booth_id}?token={tok}") as ws:
+            ws.portal.call(listener_manager.broadcast, booth_id, payload)
+            got: list[dict] = []
+
+            def read() -> None:
+                for _ in range(5):
+                    msg = ws.receive_json()
+                    got.append(msg)
+                    if msg.get("type") == "caption":
+                        return
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            reader.join(5.0)
+            assert not reader.is_alive() and payload in got
+
+    _assert_caption_connects(f"scoped-ev-{r1_id}-de", scoped_r1)
+
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/captions/scoped-ev-{r2_id}-de?token={scoped_r1}") as ws:
+            _expect_refusal(ws)
+    assert exc_info.value.code == 4003
+
+    _assert_caption_connects(f"scoped-ev-{r2_id}-de", unscoped)
+
+
+def test_ws_tts_expired_embed_token_closes_with_4001_on_connect_and_midstream(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    import jwt
+
+    from portal.auth import LISTENER_TOKEN_KIND
+    from portal.config import settings
+
+    room_id = _seed_ai_embed_room("tts-exp-ev", lang_code="es")
+    booth_id = f"tts-exp-ev-{room_id}-floor"
+
+    expired_tok = jwt.encode(
+        {
+            "sub": "exp-sub",
+            "kind": LISTENER_TOKEN_KIND,
+            "purpose": "embed",
+            "event_slug": "tts-exp-ev",
+            "iat": datetime.now(timezone.utc) - timedelta(hours=1),
+            "exp": datetime.now(timezone.utc) - timedelta(seconds=10),
+        },
+        settings.effective_jwt_secret,
+        algorithm="HS256",
+    )
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(f"/ws/tts/{room_id}/es/{booth_id}?token={expired_tok}") as ws:
+            _expect_refusal(ws)
+    assert exc_info.value.code == 4001
+
+    # Mid-stream expiry during 5s recheck closes with 4001
+    valid_tok = _embed_listener_token("tts-exp-ev")
+    orig_reauth = tts_manager.reauthorize_seconds
+    tts_manager.reauthorize_seconds = 0.0
+    try:
+        with client.websocket_connect(f"/ws/tts/{room_id}/es/{booth_id}?token={valid_tok}") as ws:
+            # Force subsequent decode_token calls to raise ExpiredSignatureError
+            import portal.auth as portal_auth
+
+            def _expired_decode(_token: str):
+                raise jwt.ExpiredSignatureError("Token expired mid-stream")
+
+            monkeypatch.setattr(portal_auth, "decode_token", _expired_decode)
+            ws.portal.call(
+                lambda: tts_manager.broadcast_bundle(
+                    room_id,
+                    "es",
+                    booth_id,
+                    b"\x01\x02",
+                    "seg-exp",
+                    1,
+                    translation="Adios",
+                )
+            )
+            with pytest.raises(WebSocketDisconnect) as mid_exc:
+                _expect_refusal(ws)
+            assert mid_exc.value.code == 4001
+    finally:
+        tts_manager.reauthorize_seconds = orig_reauth
 
 
 def test_unhandled_exception_response_has_security_headers():

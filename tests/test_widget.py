@@ -1,0 +1,247 @@
+"""Tests for the Website Embed Widget (Room & Booth copy-paste embeds)."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from types import SimpleNamespace
+
+import anyio
+import pytest
+from fastapi.testclient import TestClient
+
+from fastapi_app import app
+from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token
+from portal.database import (
+    configure,
+    create_booth,
+    create_event,
+    create_room,
+    create_user,
+    dispose,
+    get_room_by_id,
+    get_session,
+    init_db,
+)
+from portal.models import EventMembership, RoomTranslationLanguage
+from portal.roles import EVENT_OWNER, ROOM_COORDINATOR
+
+client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def setup_db(monkeypatch):
+    """Initialise an in-memory SQLite database before each test, matching the
+    pattern used by test_fastapi_app.py so the widget tests work in CI where
+    there is no pre-existing database."""
+    from portal.config import settings
+
+    monkeypatch.setattr(settings, "debug", True)
+    configure("sqlite+aiosqlite://")
+    anyio.run(init_db)
+    yield
+    anyio.run(dispose)
+
+
+def _seed_widget_fixture(slug_prefix: str) -> SimpleNamespace:
+    slug = f"{slug_prefix}-{uuid.uuid4().hex[:8]}"
+
+    async def setup() -> SimpleNamespace:
+        async with get_session() as session:
+            owner = await create_user(
+                session, email=f"{slug}-owner@example.com", display_name="Owner", email_verified=True
+            )
+            coord = await create_user(
+                session, email=f"{slug}-coord@example.com", display_name="Coord", email_verified=True
+            )
+            ev = await create_event(session, slug=slug, display_name="Widget Conf")
+            session.add(EventMembership(user_id=owner.id, event_id=ev.id, role=EVENT_OWNER))
+            session.add(EventMembership(user_id=coord.id, event_id=ev.id, role=ROOM_COORDINATOR))
+            room = await create_room(session, event_id=ev.id, display_name="Main Hall")
+            room.meeting_agent_enabled = True
+            room.floor_translation_enabled = True
+            room.floor_tts_enabled = True
+            session.add(
+                RoomTranslationLanguage(
+                    room_id=room.id,
+                    language_code="fr",
+                    language_name="French",
+                    enabled=True,
+                    tts_enabled=True,
+                )
+            )
+            other_room = await create_room(session, event_id=ev.id, display_name="Side Hall")
+            booth = await create_booth(
+                session,
+                event_id=ev.id,
+                room_id=room.id,
+                language_code="es",
+                language_name="Spanish",
+            )
+            await session.flush()
+            return SimpleNamespace(
+                event_id=ev.id,
+                event_slug=ev.slug,
+                room_id=room.id,
+                other_room_id=other_room.id,
+                booth_id=booth.id,
+                owner_token=create_user_token(user_id=owner.id, email=owner.email, is_admin=False),
+                coord_token=create_user_token(user_id=coord.id, email=coord.email, is_admin=False),
+            )
+
+    return anyio.run(setup)
+
+
+def _csrf_cookie_and_token(user_token: str, event_id: int, room_id: int) -> tuple[dict[str, str], str]:
+    c = TestClient(app)
+    c.cookies.set("user_token", user_token)
+    page = c.get(f"/workspace/events/{event_id}/rooms/{room_id}/")
+    match = re.search(r'name="csrf_token"\s+value="([^"]+)"', page.text)
+    assert match, "csrf_token not found in room page"
+    return dict(c.cookies), match.group(1)
+
+
+def _extract_embed_config(html: str) -> dict:
+    match = re.search(r'<script type="application/json" id="embed-config">(.*?)</script>', html, re.S)
+    assert match, "embed-config JSON block not found"
+    return json.loads(match.group(1))
+
+
+def test_widget_enable_rotate_disable_and_permissions():
+    fx = _seed_widget_fixture("widget-perm")
+    owner_cookies, csrf = _csrf_cookie_and_token(fx.owner_token, fx.event_id, fx.room_id)
+    coord_csrf = generate_admin_csrf_token(str(decode_token(fx.coord_token)["jti"]))
+    coord_cookies = {"user_token": fx.coord_token, ADMIN_CSRF_COOKIE: coord_csrf}
+
+    # Coordinator cannot enable widget (valid CSRF, rejected by owner permission check)
+    res = client.post(
+        f"/admin/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+        cookies=coord_cookies,
+        data={"csrf_token": coord_csrf},
+        follow_redirects=False,
+    )
+    assert res.status_code == 403
+
+    # Owner can enable via /workspace/...
+    res = client.post(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+        cookies=owner_cookies,
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert res.status_code == 303
+    assert res.headers["location"].endswith(f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/#widget")
+
+    async def read_key() -> str | None:
+        async with get_session() as session:
+            r = await get_room_by_id(session, fx.room_id)
+            return r.widget_key if r else None
+
+    key1 = anyio.run(read_key)
+    assert key1 and len(key1) >= 20
+
+    # Re-enabling without rotate=1 preserves the existing key
+    res = client.post(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+        cookies=owner_cookies,
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert res.status_code == 303
+    assert anyio.run(read_key) == key1
+
+    # Rotating with rotate=1 produces a new key
+    res = client.post(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+        cookies=owner_cookies,
+        data={"csrf_token": csrf, "booth_id": str(fx.booth_id), "rotate": "1"},
+        follow_redirects=False,
+    )
+    assert res.status_code == 303
+    assert res.headers["location"].endswith(f"/booths/{fx.booth_id}/")
+    key2 = anyio.run(read_key)
+    assert key2 and key2 != key1
+
+    # Disabling clears widget_key
+    res = client.post(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/disable",
+        cookies=owner_cookies,
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert res.status_code == 303
+    assert anyio.run(read_key) is None
+
+
+def test_widget_routes_auth_headers_channels_and_session_refresh():
+    fx = _seed_widget_fixture("widget-play")
+    owner_cookies, csrf = _csrf_cookie_and_token(fx.owner_token, fx.event_id, fx.room_id)
+
+    # Disabled by default -> 403
+    assert client.get(f"/widget/{fx.event_slug}/{fx.room_id}?key=anything").status_code == 403
+
+    # Enable widget
+    client.post(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+        cookies=owner_cookies,
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    async def get_key() -> str:
+        async with get_session() as session:
+            r = await get_room_by_id(session, fx.room_id)
+            assert r and r.widget_key
+            return r.widget_key
+
+    key = anyio.run(get_key)
+
+    # Wrong key or cross-room key -> 403
+    assert client.get(f"/widget/{fx.event_slug}/{fx.room_id}?key=wrong").status_code == 403
+    assert client.get(f"/widget/{fx.event_slug}/{fx.other_room_id}?key={key}").status_code == 403
+
+    # Valid room widget -> 200 with multi-language channels, security headers, fresh embed JWT
+    res = client.get(f"/widget/{fx.event_slug}/{fx.room_id}?key={key}&theme=light&captions=true")
+    assert res.status_code == 200, res.text
+    assert res.headers.get("referrer-policy") == "no-referrer"
+    assert res.headers.get("cache-control") == "no-store, private"
+    assert "frame-ancestors" in res.headers.get("content-security-policy", "")
+    assert 'id="embed-channel-select"' in res.text
+
+    cfg = _extract_embed_config(res.text)
+    payload = decode_token(cfg["token"])
+    assert payload["purpose"] == "embed"
+    assert payload["event_slug"] == fx.event_slug
+    assert payload["room_id"] == fx.room_id
+    assert cfg["session_url"] == f"/widget/{fx.event_slug}/{fx.room_id}/session"
+    keys = [c["key"] for c in cfg["channels"]]
+    assert "floor" in keys and "es" in keys and "fr" in keys
+
+    # Single-channel booth widget -> 200 without channel switcher
+    res_booth = client.get(f"/widget/{fx.event_slug}/{fx.room_id}/es?key={key}")
+    assert res_booth.status_code == 200
+    assert 'id="embed-channel-select"' not in res_booth.text
+
+    # Session refresh endpoint mints fresh room-scoped embed JWT
+    res_sess = client.get(f"/widget/{fx.event_slug}/{fx.room_id}/session?key={key}")
+    assert res_sess.status_code == 200
+    refreshed = decode_token(res_sess.json()["token"])
+    assert refreshed["purpose"] == "embed"
+    assert refreshed["event_slug"] == fx.event_slug
+    assert refreshed["room_id"] == fx.room_id
+
+    # Room & Booth detail pages render widget builders
+    room_page = client.get(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/",
+        cookies=owner_cookies,
+    )
+    assert room_page.status_code == 200
+    assert 'id="room-widget-builder"' in room_page.text
+
+    booth_page = client.get(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/booths/{fx.booth_id}/",
+        cookies=owner_cookies,
+    )
+    assert booth_page.status_code == 200
+    assert 'id="booth-widget-builder"' in booth_page.text

@@ -60,6 +60,16 @@ If your browser's autoplay policy prevents audio from starting automatically, a 
 
 Audio starts within a second over WebRTC. You are now listening to live interpretation. Leave this tab open for the duration of the session.
 
+## Embedded Player & AI Channels
+
+Event organizers can embed a compact VoxBento player directly into third-party websites using either a short-lived embed token (`/embed/{event_slug}/{room_id}/{language_code}?token=...`) or a room-scoped website widget (`/widget/{event_slug}/{room_id}?key=...`).
+
+Depending on how the room is configured, the embed player automatically selects the right delivery mode for each language:
+
+- **Interpreter Booth / Floor (WebRTC):** Streams live human audio via WHEP when a booth or floor audio source is active.
+- **AI Voice (TTS):** When a room has AI floor translation and text-to-speech enabled for a language without a human booth, the embed player streams synthesized audio over WebSockets and renders translated captions alongside it (for standalone `/embed/` URLs, translated captions are rendered only when `captions=true` is included).
+- **AI Captions Only:** When AI translation is enabled for a language without TTS or a human booth, the player hides the audio play button, enables live captions automatically, and displays or posts translated captions in real time.
+
 ---
 
 ## Frequently Asked Questions
