@@ -133,6 +133,7 @@ async def _outputting_thai(world) -> str:
         can_reassign=False,
         return_language_code="en",
         return_language="English",
+        return_changes=booths.return_changes_sync(booth_id),
     )
     return booth_id
 
@@ -519,6 +520,7 @@ async def test_booth_page_hides_two_way_without_a_spoken_language(world):
         page = await c.get(
             f"/admin/events/{world['event']}/rooms/{world['room']}/booths/{world['thai']}/", cookies=world["cookie"]
         )
+    assert page.status_code == 200
     assert "Two-way with" not in page.text
 
 

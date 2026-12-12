@@ -397,7 +397,13 @@ async def test_registry_rejects_an_unknown_output():
     registry = BoothRegistry()
     with pytest.raises(ValueError, match="'primary' or 'return'"):
         await registry.set_output(
-            "x-1-th", None, "sideways", can_reassign=True, return_language_code="en", return_language="English"
+            "x-1-th",
+            None,
+            "sideways",
+            can_reassign=True,
+            return_language_code="en",
+            return_language="English",
+            return_changes=None,
         )
 
 
@@ -454,33 +460,72 @@ async def test_switch_while_live_kicks_the_old_path_and_clears_ingest(media, mon
 
 
 @pytest.mark.anyio
-async def test_a_switch_that_finishes_during_a_slow_kick_is_not_undone(media, monkeypatch):
-    """Two sockets switch close together: the slower broadcast still sends the current direction."""
+async def test_a_switch_back_waits_for_the_switch_before_it(media, monkeypatch):
+    """A coordinator switches back while the first switch waits for MediaMTX: the two run in turn.
+
+    Run together, the first switch ended the primary publisher after the booth was back on primary,
+    and both broadcasts said primary, so the interpreter's browser never published again.
+    """
     room, client, paths, kicks = media
     ana = await join(room, "th", "Ana")
-    await go_live(room, client, paths, "th", ana)
-    real_end = manager_module.end_publishers
+    session_id = await go_live(room, client, paths, "th", ana)
     gate = asyncio.Event()
+    creating = asyncio.Event()
     sent = []
 
-    async def slow_end(publishers, **kwargs):
-        if publishers:
-            await gate.wait()
-        await real_end(publishers, **kwargs)
+    async def slow_path(path):
+        creating.set()
+        await gate.wait()
 
     async def broadcast(booth_id, state):
         sent.append(state["output_language_code"])
 
-    monkeypatch.setattr(manager_module, "end_publishers", slow_end)
+    monkeypatch.setattr(manager_module, "_ensure_mediamtx_path", slow_path)
     monkeypatch.setattr(manager_module, "broadcast_booth_state", broadcast)
     first = asyncio.create_task(set_output(room, "th", ana, "return"))
-    await asyncio.sleep(0)
+    await asyncio.wait_for(creating.wait(), timeout=5)
+    second = asyncio.create_task(set_output(room, "th", None, "primary", session={"role": "room_coordinator"}))
     await asyncio.sleep(0.05)
-    await set_output(room, "th", None, "primary", session={"role": "room_coordinator"})
+    assert sent == [], "the switch back waits"
     gate.set()
-    await first
-    assert sent == ["th", "th"]
+    await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+    assert sent == ["en", "th"], "the browser sees both changes, so it publishes again on primary"
+    assert kicks == [session_id]
     assert booths.get_booth_sync(room.booth_id("th")).output_language_code == "th"
+
+
+@pytest.mark.anyio
+async def test_a_switch_ends_an_unrecorded_publisher_on_the_channel_it_left(media):
+    """After a restart the interpreter's session isn't on record, but the switch still ends it."""
+    room, client, paths, kicks = media
+    ana = await join(room, "th", "Ana")
+    session_id = await go_live(room, client, paths, "th", ana)
+    booth_publish._publishers.clear()
+    await set_output(room, "th", None, "return", session={"role": "room_coordinator"})
+    assert kicks == [session_id]
+
+
+@pytest.mark.anyio
+async def test_a_switch_that_read_two_way_before_an_edit_took_it_off_is_refused(media, monkeypatch):
+    """The booth edit saves "one-way" while the switch is still reading the old setting."""
+    from portal import room_setup
+
+    room, client, paths, kicks = media
+    ana = await join(room, "th", "Ana")
+    booths.set_return_language_sync(room.booth_id("th"), "en", "English")  # as the booth socket's join does
+    real_load = room_setup.load_booth_return_language
+
+    async def edited_meanwhile(booth_id):
+        read = await real_load(booth_id)
+        await manager_module.note_return_language(booth_id, None, "")
+        return read
+
+    monkeypatch.setattr(room_setup, "load_booth_return_language", edited_meanwhile)
+    [error] = await set_output(room, "th", ana, "return")
+    assert error == {"type": "booth:error", "message": "The booth's two-way setting just changed. Try again."}
+    booth = booths.get_booth_sync(room.booth_id("th"))
+    assert booth.output_language_code == "th"
+    assert booths.return_claim_owner(EVENT, room.id, "en") is None
 
 
 @pytest.mark.anyio
@@ -729,14 +774,16 @@ async def test_deletion_through_the_api_and_admin_ends_the_return_path(media, mo
         calls.append((booth_id, kwargs))
 
     monkeypatch.setattr(manager, "close_booth_sessions", close)
+    both = {(room.booth_id("th"), "en"), (room.booth_id("ja"), "en")}
     async with get_session() as session:
         thai = await session.scalar(select(DBBooth).where(DBBooth.language_code == "th"))
         await revoke_booths_for_deleted_entity(session, level="booth", target_id=thai.id)
-        await revoke_booths_for_deleted_entity(session, level="room", target_id=room.id)
-        await revoke_booths_for_deleted_entity(session, level="event", target_id=thai.event_id)
-    assert calls[0] == (room.booth_id("th"), {"return_language_code": "en"})
-    assert {booth_id for booth_id, _ in calls[1:]} == {room.booth_id("th"), room.booth_id("ja")}
-    assert all(kwargs == {"return_language_code": "en"} for _, kwargs in calls)
+        assert calls == [(room.booth_id("th"), {"return_language_code": "en"})]
+        for level, target_id in (("room", room.id), ("event", thai.event_id)):
+            calls.clear()
+            await revoke_booths_for_deleted_entity(session, level=level, target_id=target_id)
+            assert len(calls) == 2, level
+            assert {(booth_id, kwargs["return_language_code"]) for booth_id, kwargs in calls} == both, level
 
 
 @pytest.mark.anyio
@@ -851,7 +898,7 @@ async def test_losing_the_return_language_while_idle_resets_the_direction(room):
 @pytest.mark.anyio
 async def test_join_reports_the_return_language(room):
     ws = MockWebSocket()
-    session = room.session("th", None, session_key="user:Ana", return_language=("en", "English"))
+    session = room.session("th", None, session_key="user:Ana")
     await _handle_join(ws, session, {"type": "booth:join", "display_name": "Ana", "language": "Thai"})
     joined = next(m for m in ws.sent if m["type"] == "booth:joined")
     assert joined["state"]["return_language_code"] == "en"
@@ -859,33 +906,30 @@ async def test_join_reports_the_return_language(room):
 
 
 @pytest.mark.anyio
-async def test_booth_socket_loads_the_return_language(room):
-    from portal.websockets.handlers import _booth_return_language
-
-    assert await _booth_return_language(room.booth_id("th")) == ("en", "English")
-    assert await _booth_return_language("malformed") is None
-
-
-@pytest.mark.anyio
-async def test_booth_socket_survives_a_failed_return_language_read(monkeypatch, caplog):
-    from sqlalchemy.exc import OperationalError
-
-    from portal.websockets import handlers
-
-    async def broken(_booth_id):
-        raise OperationalError("select", {}, Exception("down"))
-
-    monkeypatch.setattr(handlers, "load_booth_return_language", broken)
-    with caplog.at_level("WARNING"):
-        assert await handlers._booth_return_language("x-1-th") is None
-    assert "Could not read the return language" in caplog.text
+async def test_a_join_reads_the_two_way_setting_saved_after_the_socket_opened(room):
+    """A coordinator's socket opened while Thai was one-way; Thai is two-way and live into English now."""
+    coordinator = room.session("th", None, "room_coordinator", session_key="user:Bo")
+    ana = await join(room, "th", "Ana")
+    assert await set_output(room, "th", ana, "return") == []
+    await _handle_join(MockWebSocket(), coordinator, {"type": "booth:join", "display_name": "Bo", "language": "Thai"})
+    booth = booths.get_booth_sync(room.booth_id("th"))
+    assert booth.output_language_code == "en", "the live direction is kept"
+    assert booth.return_language_code == "en"
 
 
 @pytest.mark.anyio
-async def test_a_failed_read_on_a_new_socket_keeps_a_live_booths_direction(room, monkeypatch):
+async def test_load_booth_return_language_reads_the_database(room):
+    from portal.room_setup import load_booth_return_language
+
+    assert await load_booth_return_language(room.booth_id("th")) == ("en", "English")
+    assert await load_booth_return_language("malformed") is None
+
+
+@pytest.mark.anyio
+async def test_a_failed_read_at_join_keeps_a_live_booths_direction(room, monkeypatch, caplog):
     from sqlalchemy.exc import OperationalError
 
-    from portal.websockets import handlers
+    from portal import room_setup
 
     ana = await join(room, "th", "Ana")
     assert await set_output(room, "th", ana, "return") == []
@@ -893,15 +937,36 @@ async def test_a_failed_read_on_a_new_socket_keeps_a_live_booths_direction(room,
     async def broken(_booth_id):
         raise OperationalError("select", {}, Exception("down"))
 
-    monkeypatch.setattr(handlers, "load_booth_return_language", broken)
+    monkeypatch.setattr(room_setup, "load_booth_return_language", broken)
     # A coordinator opens the booth during a database blip.
-    return_language = await handlers._booth_return_language(room.booth_id("th"))
     ws = MockWebSocket()
-    session = room.session("th", None, "room_coordinator", session_key="user:Bo", return_language=return_language)
-    await _handle_join(ws, session, {"type": "booth:join", "display_name": "Bo", "language": "Thai"})
+    session = room.session("th", None, "room_coordinator", session_key="user:Bo")
+    with caplog.at_level("WARNING"):
+        await _handle_join(ws, session, {"type": "booth:join", "display_name": "Bo", "language": "Thai"})
+    assert any(m["type"] == "booth:joined" for m in ws.sent)
+    assert "Could not read the return language" in caplog.text
     booth = booths.get_booth_sync(room.booth_id("th"))
     assert booth.output_language_code == "en", "the live direction is kept"
     assert booth.return_language_code == "en"
+
+
+@pytest.mark.anyio
+async def test_a_join_does_not_undo_an_edit_saved_while_it_read(room, monkeypatch):
+    from portal import room_setup
+
+    real_load = room_setup.load_booth_return_language
+    ana = await join(room, "th", "Ana")
+    booths.set_return_language_sync(room.booth_id("th"), "en", "English")
+
+    async def edited_meanwhile(booth_id):
+        read = await real_load(booth_id)
+        booths.set_return_language_sync(booth_id, None, "")
+        return read
+
+    monkeypatch.setattr(room_setup, "load_booth_return_language", edited_meanwhile)
+    session = room.session("th", ana, session_key="user:Ana")
+    await _handle_join(MockWebSocket(), session, {"type": "booth:join", "display_name": "Ana", "language": "Thai"})
+    assert booths.get_booth_sync(room.booth_id("th")).return_language_code is None
 
 
 # ── Attendance ──────────────────────────────────────────────────────────────
@@ -1080,7 +1145,10 @@ async def test_new_original_channel_listener_hears_about_a_return_already_on_air
     listener_manager.add(idle, floor_id)
     await send_channel_state(idle, floor_id)
     listener_manager.remove(idle, floor_id)
-    assert idle.sent == []
+    # Sent with nobody on air too: a listener reconnecting after the booth left must stop playing it.
+    assert idle.sent == [
+        {"type": "channel:state", "state": {"return_on_air": False, "whep_url": None, "language_code": None}}
+    ]
     await set_output(room, "th", ana, "return")
     await go_live(room, client, paths, "th", ana)
     expected = [{"type": "channel:state", "state": floor_channel_state(EVENT, room.id)}]
@@ -1113,7 +1181,13 @@ async def test_a_listener_joining_before_the_broadcast_does_not_hide_it_from_the
         booth = booths.get_booth_sync(room.booth_id("th"))
         for output, on_air in (("return", True), ("primary", False)):
             await booths.set_output(
-                booth.booth_id, ana, output, can_reassign=False, return_language_code="en", return_language="English"
+                booth.booth_id,
+                ana,
+                output,
+                can_reassign=False,
+                return_language_code="en",
+                return_language="English",
+                return_changes=booth.return_changes,
             )
             booth.broadcast_unlocked, booth.ingest_status = True, "connected"
             await send_channel_state(late, floor_id)
@@ -1194,7 +1268,7 @@ async def test_sibling_booths_are_told_when_the_return_channel_is_taken(room, mo
 
 
 @pytest.mark.anyio
-async def test_booth_socket_dispatches_set_output_and_loads_the_return_language(room, monkeypatch):
+async def test_booth_socket_dispatches_set_output(room, monkeypatch):
     from unittest.mock import AsyncMock
 
     from fastapi import WebSocketDisconnect
@@ -1204,7 +1278,7 @@ async def test_booth_socket_dispatches_set_output_and_loads_the_return_language(
     received = []
 
     async def handle(ws, session, data):
-        received.append((session.return_language, data))
+        received.append((session.booth_id, data))
 
     monkeypatch.setattr(handlers, "_handle_set_output", handle)
     monkeypatch.setattr(handlers, "resolve_ws_auth", AsyncMock(return_value={"booth_id": 1, "role": "interpreter"}))
@@ -1215,7 +1289,7 @@ async def test_booth_socket_dispatches_set_output_and_loads_the_return_language(
         side_effect=[json.dumps({"type": "booth:set-output", "output": "return"}), WebSocketDisconnect()]
     )
     await handlers.ws_booth(ws, room.booth_id("th"))
-    assert received == [(("en", "English"), {"type": "booth:set-output", "output": "return"})]
+    assert received == [(room.booth_id("th"), {"type": "booth:set-output", "output": "return"})]
 
 
 # ── On air, by direction (#1397 parts 1 and 2 together) ──────────────────────
