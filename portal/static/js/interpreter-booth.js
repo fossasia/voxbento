@@ -60,6 +60,10 @@ const state = {
   joinRequested: false,
   /** The MediaMTX path the server says this booth outputs into (two-way booths switch it, #1397). */
   outputPath: '',
+  /** Counts the server's channel switches, so a publish can tell one happened even if it switched back. */
+  outputSwitches: 0,
+  /** Counts publish starts, so a stop that began before one does not clear its state. */
+  ingestGeneration: 0,
   /** The last booth:state, for the two-way switch. */
   boothState: null,
 }
@@ -578,6 +582,7 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
   state.boothState = payload
   state.outputPath = payload.output_mediamtx_path || state.channelId
   const switchedChannel = Boolean(previousOutputPath) && state.outputPath !== previousOutputPath
+  if (switchedChannel) state.outputSwitches += 1
 
   state.participants = payload.participants || []
   state.activeInterpreterId = payload.active_interpreter_id || null
@@ -666,6 +671,7 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
 
   if (!skipAutoStart && shouldStartIngest) {
     state.ingestStarting = true
+    state.ingestGeneration += 1
     // A channel switch publishes again as it was: a muted interpreter stays muted.
     if (state.micMuted && !state.keepMicMuted) {
       state.micMuted = false
@@ -1267,9 +1273,13 @@ function settlePublishTicket(data) {
   else reject(new Error(data.error || 'Publish ticket refused'))
 }
 
-/** POST the local SDP offer to MediaMTX with a fresh publish ticket and apply the answer. */
+/**
+ * POST the local SDP offer to MediaMTX with a fresh publish ticket and apply the answer.
+ * Returns the channel switch count when the ticket arrived: the ticket is for the channel at that point.
+ */
 async function doWhipIngest(peerConnection) {
   const { ticket, path } = await requestPublishTicket()
+  const switches = state.outputSwitches
   // The ticket is bound to the path the server chose: a two-way booth's current channel (#1397).
   const whipUrl = path
     ? `${state.whipBase}/${path}/whip`
@@ -1289,6 +1299,7 @@ async function doWhipIngest(peerConnection) {
   }
   const answerSdp = await response.text()
   await peerConnection.setRemoteDescription({ type: 'answer', sdp: answerSdp })
+  return switches
 }
 
 async function startLiveIngest() {
@@ -1366,6 +1377,7 @@ async function startTranscription() {
 }
 
 async function stopLiveIngest() {
+  const generation = state.ingestGeneration
   if (state.ingestConnected || state.whipResourceUrl) {
     const deleteUrl = state.whipResourceUrl
       || (state.whipBase && state.channelId
@@ -1399,8 +1411,11 @@ async function stopLiveIngest() {
       }
     }
   }
-  state.ingestConnected = false
-  state.ingestStarting = false
+  // A publish that started while this stop waited is not this stop's to clear.
+  if (generation === state.ingestGeneration) {
+    state.ingestConnected = false
+    state.ingestStarting = false
+  }
   renderMicControls()
 }
 
@@ -1411,7 +1426,7 @@ const _RELAY_MAX_ATTEMPTS = 8
 function attemptRelayStart(attempt) {
   if (attempt >= _RELAY_MAX_ATTEMPTS) { state.ingestStarting = false; return }
   window.setTimeout(async () => {
-    const startedFor = state.outputPath
+    const startedAt = state.outputSwitches
     if (!state.joined || !state.participantId) { state.ingestStarting = false; return }
     if (state.activeInterpreterId !== state.participantId) { state.ingestStarting = false; return }
     // Broadcast must be unlocked by Mission Control before any ingest can start.
@@ -1441,9 +1456,9 @@ function attemptRelayStart(attempt) {
       await pc.setLocalDescription(offer)
       await waitForIceGathering(pc)
       if (!state.whipBase) throw new Error('MEDIAMTX_WHIP_BASE is not configured')
-      await doWhipIngest(pc)
-      // The booth switched channel while this one connected: publish again on the new one.
-      if (startedFor !== state.outputPath) throw new Error('The channel changed while connecting.')
+      const ticketAt = await doWhipIngest(pc)
+      // The booth switched channel after the ticket was issued: publish again on the new one.
+      if (ticketAt !== state.outputSwitches) throw new Error('The channel changed while connecting.')
       state.ingestConnected = true
       state.ingestStarting = false
       // Start backend transcription worker now that WHIP ingest is live
@@ -1458,9 +1473,11 @@ function attemptRelayStart(attempt) {
         state.peerConnection.close()
         state.peerConnection = null
       }
+      // A session already made on the old channel is ended, not left to time out.
+      if (state.whipResourceUrl) fetch(state.whipResourceUrl, { method: 'DELETE' }).catch(() => {})
       state.whipResourceUrl = null
       // A two-way booth that switched channel mid-handshake retries on its new path.
-      const switched = startedFor !== state.outputPath
+      const switched = startedAt !== state.outputSwitches
       if ((switched || error.message.includes('409')) && attempt < _RELAY_MAX_ATTEMPTS - 1) {
         attemptRelayStart(attempt + 1)
         return

@@ -149,7 +149,8 @@ const ChannelSource = {
       if (kind === 'floor' && !opts.floorUrl) {
         // Nothing to fall back to: stop at once rather than keep a stream that has no audio.
         const previous = active;
-        if (previous) pausedForSilence = listenerPaused(previous);
+        // A stream that never loaded says nothing about a pause, so the last answer stands.
+        if (previous && audioEl.srcObject) pausedForSilence = listenerPaused(previous);
         active = { kind, client: silent, timer: null };
         if (previous) previous.client.stop();
         if (opts.onSilent) opts.onSilent();

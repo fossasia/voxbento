@@ -445,6 +445,9 @@ async def test_room_setup_renders_a_hidden_two_way_box_for_the_spoken_language_b
     assert 'name="two_way_en" value="en"' in row
     thai = re.search(r'data-rs-delivery-row="th".*?</li>', page.text, re.S).group(0)
     assert re.search(r'<label class="rs-two-way" data-rs-two-way\s*>', thai)
+    # The script renames only the heading, so the hint must not name the spoken language.
+    assert "interpret back into the room's language." in row
+    assert "interpret back into English" not in page.text
 
 
 # ── Room settings form (spoken language) ────────────────────────────────────
