@@ -58,6 +58,16 @@ def supersede_captions(booth_id: str) -> None:
         source.superseded = True
 
 
+async def retire_floor_captions(booth_id: str, room_id: int) -> None:
+    """``supersede_captions`` for a room's floor, once a final already taking its number has been sent.
+
+    A final that read "not superseded" and then waits for its number would otherwise use one that
+    listeners never get, and their AI voice queue would wait for it.
+    """
+    async with floor_caption_lock(room_id):
+        supersede_captions(booth_id)
+
+
 def floor_caption_lock(room_id: int) -> asyncio.Lock:
     """Serialize floor allocation and publication without retaining idle room locks."""
     lock = _floor_locks.get(room_id)

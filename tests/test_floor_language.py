@@ -420,6 +420,47 @@ async def test_partial_captions_carry_the_worker_language():
     assert len(sent) == 2 and not any("source_language" in payload for payload in sent)
 
 
+@pytest.mark.anyio
+async def test_retiring_floor_captions_lets_a_final_taking_its_number_finish_first(monkeypatch):
+    """A language switch retires the old worker's captions while one of its finals waits for its number."""
+    from portal.transcription.aggregator import (
+        CaptionAggregator,
+        caption_source,
+        new_caption_source,
+        retire_floor_captions,
+    )
+
+    booth_id = "ev-9-floor"
+    source = new_caption_source(booth_id, "en")
+    numbering, gate = asyncio.Event(), asyncio.Event()
+    published = []
+
+    async def allocate(self, state):
+        numbering.set()
+        await gate.wait()
+        return 7, None
+
+    async def publish(self, booth_id, text, segment_id, seq):
+        published.append((seq, source.superseded))
+
+    monkeypatch.setattr(CaptionAggregator, "_allocate_floor_sequence", allocate)
+    monkeypatch.setattr(CaptionAggregator, "publish_final", publish)
+
+    async def worker_final():
+        caption_source.set(source)
+        await CaptionAggregator(AsyncMock(), room_id=9).handle_final(booth_id, "Hello everyone.")
+
+    final = asyncio.create_task(worker_final())
+    await asyncio.wait_for(numbering.wait(), timeout=2)
+    retire = asyncio.create_task(retire_floor_captions(booth_id, 9))
+    await asyncio.sleep(0.01)
+    assert not source.superseded, "retiring waits for the final that is taking a number"
+    gate.set()
+    await asyncio.wait_for(asyncio.gather(final, retire), timeout=2)
+    assert published == [(7, False)], "the numbered final reaches listeners"
+    assert source.superseded
+
+
 # ── Translation translates from the segment's language ───────────────────
 
 
