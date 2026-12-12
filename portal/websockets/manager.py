@@ -1335,8 +1335,16 @@ async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> Non
 
 
 async def note_return_language(booth_id: str, code: str | None, name: str) -> None:
-    """Tell a booth in memory its return language after it changed in the database."""
+    """Tell a booth in memory its return language after it changed in the database.
+
+    A booth sent back to its own channel has its publisher on the return channel ended, as a switch does.
+    """
+    booth = booths.get_booth_sync(booth_id)
+    left = booth.output_mediamtx_path if booth is not None and booth.outputs_into_return else None
     if booths.set_return_language_sync(booth_id, code, name):
+        booth = booths.get_booth_sync(booth_id)
+        if left is not None and booth.output_mediamtx_path != left:
+            await end_left_path(booth_id, left)
         await broadcast_booth_state(booth_id, booths.get_booth_sync(booth_id).as_public_dict())
 
 

@@ -964,6 +964,18 @@ async def test_a_join_does_not_undo_an_edit_saved_while_it_read(room, monkeypatc
 
 
 @pytest.mark.anyio
+async def test_an_edit_that_takes_two_way_off_a_live_booth_ends_its_return_publisher(media):
+    """The switch landed before the edit committed, so the edit's notice finds the booth on English."""
+    room, client, paths, kicks = media
+    ana = await join(room, "th", "Ana")
+    assert await set_output(room, "th", ana, "return") == []
+    session_id = await go_live(room, client, paths, "th", ana)
+    await manager_module.note_return_language(room.booth_id("th"), None, "")
+    assert booths.get_booth_sync(room.booth_id("th")).output_language_code == "th"
+    assert kicks == [session_id], "the English publisher is ended, not left to the browser"
+
+
+@pytest.mark.anyio
 async def test_a_switch_whose_socket_loses_access_while_it_reads_changes_nothing(room, monkeypatch):
     real_load = room_setup.load_booth_return_language
     ana = await join(room, "th", "Ana")
