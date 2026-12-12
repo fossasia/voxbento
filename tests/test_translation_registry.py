@@ -100,12 +100,42 @@ def test_nllb_is_described_as_before():
     assert model.licence == "CC-BY-NC-4.0"
 
 
+# Where the ISO 639-1 code names a macrolanguage, NLLB-200 has one member language of it, under that member's code.
+NLLB_MEMBER_LANGUAGES = {
+    "ar": "arb_Arab",  # Modern Standard Arabic
+    "ay": "ayr_Latn",  # Central Aymara
+    "az": "azj_Latn",  # North Azerbaijani
+    "fa": "pes_Arab",  # Iranian Persian
+    "kr": "knc_Latn",  # Central Kanuri
+    "ku": "kmr_Latn",  # Northern Kurdish (Kurmanji)
+    "lv": "lvs_Latn",  # Standard Latvian
+    "mg": "plt_Latn",  # Plateau Malagasy
+    "mn": "khk_Cyrl",  # Halh Mongolian
+    "ms": "zsm_Latn",  # Standard Malay
+    "ne": "npi_Deva",  # Nepali
+    "om": "gaz_Latn",  # West Central Oromo
+    "or": "ory_Orya",  # Odia
+    "ps": "pbt_Arab",  # Southern Pashto
+    "qu": "quy_Latn",  # Ayacucho Quechua
+    "sq": "als_Latn",  # Tosk Albanian
+    "sw": "swh_Latn",  # Swahili
+    "uz": "uzn_Latn",  # Northern Uzbek
+    "yi": "ydd_Hebr",  # Eastern Yiddish
+}
+
+
 def test_nllb_codes_are_the_iso_639_3_code_and_a_script():
-    """FLORES-200 codes start with the language's three-letter code; Arabic is Modern Standard Arabic (arb)."""
+    """FLORES-200 codes start with the language's three-letter code, or with that of the member language NLLB has."""
     for code, engine_code in NLLB_200_DISTILLED_600M.languages.items():
         assert re.fullmatch(r"[a-z]{3}_[A-Z][a-z]{3}", engine_code), engine_code
-        expected = "arb" if code == "ar" else pycountry.languages.get(alpha_2=code).alpha_3
-        assert engine_code[:3] == expected, code
+        expected = NLLB_MEMBER_LANGUAGES.get(code) or pycountry.languages.get(alpha_2=code).alpha_3
+        assert engine_code[:3] == expected[:3], code
+
+
+@pytest.mark.parametrize(("code", "engine_code"), NLLB_MEMBER_LANGUAGES.items())
+def test_nllb_takes_a_macrolanguage_code_as_the_member_language_it_has(code, engine_code):
+    """#1494: only Arabic was mapped this way, so Persian, Swahili, Malay and 15 more were refused."""
+    assert NLLB_200_DISTILLED_600M.engine_code(code) == engine_code
 
 
 @pytest.mark.parametrize(
@@ -133,13 +163,13 @@ def test_engine_code_accepts_a_code_as_users_type_it():
     assert NLLB_200_DISTILLED_600M.engine_code(" FR ") == "fra_Latn"
 
 
-@pytest.mark.parametrize("code", ["az", "no", "xx", "", "french", "fra"])
+@pytest.mark.parametrize("code", ["br", "no", "xx", "", "french", "fra"])
 def test_engine_code_is_none_for_a_language_the_model_lacks(code):
     assert NLLB_200_DISTILLED_600M.engine_code(code) is None
 
 
 def test_unsupported_lists_each_missing_language_once_in_order():
-    assert NLLB_200_DISTILLED_600M.unsupported(["en", "az", "fr", "xx", "az"]) == ["az", "xx"]
+    assert NLLB_200_DISTILLED_600M.unsupported(["en", "br", "fr", "xx", "br"]) == ["br", "xx"]
     assert NLLB_200_DISTILLED_600M.unsupported(["en", "fr"]) == []
     assert NLLB_200_DISTILLED_600M.unsupported([]) == []
 
@@ -178,7 +208,7 @@ def test_a_download_asks_for_the_registry_entrys_repository_and_revision():
         ("", "Greek", "ell_Grek"),
         ("xx", "UnknownLanguage", None),
         ("", "", None),
-        ("az", "Azerbaijani", None),
+        ("br", "Breton", None),
     ],
 )
 def test_the_local_provider_looks_languages_up_by_iso_code(code, name, engine_code):

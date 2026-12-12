@@ -144,16 +144,48 @@ If `mediamtx_ok` is `false`, the portal is running but MediaMTX is not reachable
 Database migrations run automatically on container startup. You do not need to run any migration commands manually when using Docker Compose.
 :::
 
+## Public IP for WebRTC media
+
+MediaMTX advertises the server's public IP to browsers for UDP port 8189. Set
+`JVB_ADVERTISE_IPS` in `.env` to that IP; MediaMTX uses it too. To advertise different
+hosts, set `MEDIAMTX_PUBLIC_HOSTS` (comma-separated). No IP is hardcoded in `mediamtx.yml`.
+
+## Images and GHCR
+
+The production workflow builds the portal, floor-bot and program-relay images in
+GitHub Actions and pushes them to GitHub Container Registry as
+`ghcr.io/fossasia/voxbento-<service>:<commit-sha>`. The server never builds: the deploy
+runs `docker compose pull` for that commit, writes `VOXBENTO_TAG=<commit-sha>` to `.env`
+so later `docker compose` commands use the same images, then removes older tags.
+
+Only pushes to `fossasia/voxbento` `main` are built and deployed, and a CI run that
+finishes after a newer commit reached `main` is skipped. A commit's images are built once
+and never overwritten: a repeat deploy of the same commit reuses them.
+
+Deploy a specific commit with **Run workflow** on the "Deploy to Production" workflow and
+its `commit` input; leave it empty for the latest `main`. Only commits that include this
+image setup can be deployed. Database migrations are not reversed, so roll back only to a
+commit whose migrations the current database still satisfies; otherwise the older portal
+fails to start.
+
+The deploy saves `VOXBENTO_TAG` to the server's `.env` only after the portal is healthy.
+On a server, do not run `docker compose up --build` while `VOXBENTO_TAG` is set: it would
+replace the CI-built image with a local build under the same name. Run `docker compose up -d`
+or deploy again. For local development nothing changes: `docker compose build` builds the
+images and tags them `:local`. A server needs free disk for two sets of images during a
+deploy (about 5 GB for the portal and floor-bot).
+
 ## Deployment preflight
 
-The production GitHub Actions workflow builds candidate images in a temporary Git
-worktree and validates the server's current `.env` and candidate Caddy configuration
+The production GitHub Actions workflow pulls the CI-built images, then validates the server's current `.env` and candidate Caddy configuration
 before updating the live checkout or replacing any running container. If a required
 secret is missing or unsafe, the deployment stops and the existing stack remains
 running. Old images are retained until the replacement portal passes `/healthz`,
 then dangling images are pruned. The temporary worktree is removed on exit.
 Compose always uses the `voxbento` project name to retain existing volumes and
-networks. The portal runs source and dependencies from its image, with `.env`
+networks. Only this project's images are pruned, so other Docker projects on the
+host are untouched. The deployment directory is `$HOME/voxbento`; set `VOXBENTO_DIR`
+in the workflow environment to use another path. The portal runs source and dependencies from its image, with `.env`
 loaded as container environment variables; rebuild the image to apply code changes.
 
 Caddy imports optional, host-owned route snippets from
