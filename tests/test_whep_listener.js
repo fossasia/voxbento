@@ -229,6 +229,16 @@ async function run() {
   assert(autoPlayer.paused === true, 'an autoplay player stays paused when the track arrives after a paused switch');
   autoEarly.stop();
 
+  // Started with autoplay off (a listener who paused before a silent gap), the stream arrives paused.
+  const pausedPlayer = autoplayAudio();
+  const pausedStart = vm.runInContext('createWhepClient()', context);
+  pausedStart.start({ whepUrl: 'http://mtx/th/whep', audioEl: pausedPlayer, autoplay: false });
+  await flush();
+  lastPc.listeners.track({ track: { kind: 'audio' }, streams: [{ id: 'back' }] });
+  await flush();
+  assert(pausedPlayer.srcObject.id === 'back' && pausedPlayer.paused === true, 'autoplay false at start keeps it paused');
+  pausedStart.stop();
+
   // A paused listener whose stream reconnects stays paused (also true before #1397).
   const reconnectPlayer = autoplayAudio();
   const reconnecting = vm.runInContext('createWhepClient()', context);

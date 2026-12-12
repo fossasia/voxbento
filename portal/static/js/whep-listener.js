@@ -411,11 +411,12 @@ function createWhepClient() {
      * @param {number}           opts.audioDelayMs – optional listener-side delay
      * @param {function}        opts.onState  – called with state object on changes
      * @param {function}        opts.onLog    – called with log string
+     * @param {boolean}          [opts.autoplay] – false keeps the stream paused when it arrives
      */
     start(opts) {
       cleanup();
       reconnectDelay = 100;
-      playOnTrack = true;
+      playOnTrack = opts.autoplay !== false;
       _whepUrl = opts.whepUrl;
       _audioEl = opts.audioEl;
       _audioDelayMs = Math.max(0, parseInt(opts.audioDelayMs || 0, 10) || 0);

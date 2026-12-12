@@ -1450,12 +1450,13 @@ languageSelect.addEventListener("change", function () {
         channelSourceFollowsReturn = true;
         // Without floor audio the channel is silent until that booth is on air.
         returnWithoutFloor = sourceData.floor_audio === false;
+        currentAudioDelayMs = selectedAudioDelayMs;
         channelSource = ChannelSource.create({
           interpretationUrl: sourceData.return_whep_url,
           floorUrl: returnWithoutFloor ? null : whepUrl,
           audioEl: audioEl,
           standbyEl: document.createElement("audio"),
-          audioDelayMs: selectedAudioDelayMs,
+          audioDelayMs: currentAudioDelayMs,
           createClient: createWhepClient,
           startOnFallback: true,
           onState: function (s) {

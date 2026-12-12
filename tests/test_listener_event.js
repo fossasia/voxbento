@@ -270,7 +270,8 @@ const roomSelect = document.getElementById('room-select');
 roomSelect.innerHTML =
   '<option value="">-- Select Room --</option><option value="1">Main Hall</option><option value="2">Recovery Hall</option>' +
   '<option value="3">Thai Hall</option><option value="4">Two-way Hall</option>' +
-  '<option value="5">Quiet Hall</option><option value="6">Delayed Hall</option>';
+  '<option value="5">Quiet Hall</option><option value="6">Delayed Hall</option>' +
+  '<option value="7">Delayed Two-way Hall</option>';
 const captionModeSelect = document.getElementById('caption-mode-select');
 captionModeSelect.innerHTML =
   '<option value="original">Original</option><option value="translated">Translated</option>';
@@ -392,6 +393,17 @@ listenerData.textContent = JSON.stringify({
       whep_url: 'http://mtx/th6/whep',
       audio_delay_ms: 3000,
       floor_fallback: { whep_url: 'http://mtx/floor6/whep', booth_id: 'demo-6-floor', channel_id: 'demo/6/floor' },
+    },
+    // Room 7 is room 4 with a 3 s listener delay.
+    {
+      id: 'floor_7',
+      room_id: 7,
+      language_code: 'floor',
+      spoken_language_code: 'en',
+      language_name: 'English (original)',
+      whep_url: 'http://mtx/floor7/whep',
+      audio_delay_ms: 3000,
+      return_whep_url: 'http://mtx/r7/en/whep',
     },
   ],
 });
@@ -1363,6 +1375,22 @@ async function floorFallbackTests() {
   await flush();
   await flush();
   assert(delayedFloor.delays.at(-1) === 0, 'a room delay cut to zero reaches it, got ' + delayedFloor.delays.at(-1));
+  choose(roomSelect, '');
+
+  // The same on the original channel of a room with a two-way booth.
+  roomDelayMs = 3000;
+  choose(roomSelect, '7');
+  choose(languageSelect, 'http://mtx/floor7/whep');
+  const delayedOriginal = channelClients.at(-1);
+  assert(delayedOriginal.opts.audioDelayMs === 3000, 'the original channel starts with its delay');
+  roomDelayMs = 0;
+  pollRoomDelay();
+  await flush();
+  await flush();
+  assert(
+    delayedOriginal.delays.at(-1) === 0,
+    'a room delay cut to zero reaches the original channel, got ' + delayedOriginal.delays.at(-1),
+  );
   choose(roomSelect, '');
 
   console.log('\n── Booths without a floor fallback behave as before ──');
