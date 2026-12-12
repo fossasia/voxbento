@@ -483,12 +483,14 @@ async function flush(h) {
   h.state.joined = true
   h.state.ingestConnected = true
   h.applyBoothState(thai({ broadcast_unlocked: true }))
-  const english = (unlocked) =>
-    thai({ broadcast_unlocked: unlocked, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' })
-  // The switch starts a stop, Mission Control's Stop starts another, then Go Live comes back.
-  h.handleServerMessage({ type: 'booth:state', state: english(true) })
-  h.handleServerMessage({ type: 'booth:state', state: english(false) })
-  h.handleServerMessage({ type: 'booth:state', state: english(true) })
+  // The switch starts a stop. Mission Control's Stop starts another and puts the booth back on Thai,
+  // then Go Live comes back on Thai.
+  h.handleServerMessage({
+    type: 'booth:state',
+    state: thai({ broadcast_unlocked: true, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' }),
+  })
+  h.handleServerMessage({ type: 'booth:state', state: thai({ broadcast_unlocked: false }) })
+  h.handleServerMessage({ type: 'booth:state', state: thai({ broadcast_unlocked: true }) })
   await flush(h)
   releases[0]()
   await flush(h)
@@ -496,12 +498,13 @@ async function flush(h) {
   releases[1]()
   await flush(h)
   assert.equal(h.state.ingestStarting, true, 'the older stop leaves the new publish alone')
-  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'secret', path: 'ev/1/en' })
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'secret', path: 'ev/1/th' })
   await flush(h)
   assert.equal(h.state.ingestConnected, true)
   assert.equal(h.sent.filter((m) => m.type === 'booth:request-publish-ticket').length, 1)
+  assert.equal(h.fetches.filter((f) => f.method === 'POST' && f.url.endsWith('/whip')).at(-1).url, 'https://media.test/ev/1/th/whip')
   // A later Stop still stops it.
-  h.handleServerMessage({ type: 'booth:state', state: english(false) })
+  h.handleServerMessage({ type: 'booth:state', state: thai({ broadcast_unlocked: false }) })
   await flush(h)
   assert.equal(h.state.ingestConnected, false)
 }
