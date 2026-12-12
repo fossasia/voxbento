@@ -250,6 +250,13 @@ class BoothRegistry:
             booth.output_language_code = booth.language_code
             self._refresh_taken(booth.event_slug, booth.room_id)
 
+    def _clear_ingest(self, booth: Booth) -> None:
+        """Nothing publishes to the booth's new channel until the interpreter's browser reconnects there."""
+        for participant in booth.participants.values():
+            participant.ingest_connected = False
+            participant.updated_at = utc_now_iso()
+        booth.refresh_ingest_status()
+
     def _claim(self, booth: Booth, code: str) -> None:
         """Point *booth* at the return channel *code*, which nobody else holds. Caller holds the lock."""
         self._return_claims[(booth.event_slug, booth.room_id, code)] = booth.booth_id
@@ -292,6 +299,10 @@ class BoothRegistry:
             if booth.event_slug == event_slug and booth.room_id == room_id and booth.outputs_into_return
         }
 
+    def return_changes_all(self) -> dict[str, int]:
+        """Each booth in memory and its ``return_changes``. Safe without the lock."""
+        return {booth_id: booth.return_changes for booth_id, booth in self._booths.items()}
+
     def return_changes_sync(self, booth_id: str) -> int | None:
         """The booth's ``return_changes``, or None when it isn't in memory. Safe without the lock."""
         booth = self._booths.get(booth_id)
@@ -311,6 +322,7 @@ class BoothRegistry:
         booth.return_changes += 1
         if booth.outputs_into_return and booth.output_language_code != code:
             self._reset_output(booth)
+            self._clear_ingest(booth)
             self._changed(booth)
         self._refresh_taken(booth.event_slug, booth.room_id)
         return True
@@ -881,11 +893,7 @@ class BoothRegistry:
             self._reset_output(booth)
             if output == RETURN:
                 self._claim(booth, return_language_code)
-            # Nothing publishes to the new channel until the interpreter's browser reconnects there.
-            for participant in booth.participants.values():
-                participant.ingest_connected = False
-                participant.updated_at = utc_now_iso()
-            booth.refresh_ingest_status()
+            self._clear_ingest(booth)
             self._changed(booth)
             return booth.as_public_dict(), previous_path
 
