@@ -214,7 +214,8 @@ records the new output in `BoothRegistry`, where one booth at a time may hold a 
 return channel, then ends the booth's MediaMTX session on the channel it left (its source too
 when no session is on record, as after a restart) and broadcasts the state. A booth's
 switches run one at a time, and one is refused when an edit changed the two-way setting
-while it was read. The browser publishes again with a fresh ticket, which the server
+while it was read. An edit that takes two-way off a booth on its return channel sends it back to
+its own channel and ends its return session the same way. The browser publishes again with a fresh ticket, which the server
 binds to the new path, so listeners hear a short gap. The media auth hook refuses a ticket
 for any other path, and a ticket issued before a switch. Leaving, access revocation,
 reconnect grace expiry, Mission Control Stop and booth, room or event deletion end the
