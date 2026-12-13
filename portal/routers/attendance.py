@@ -51,7 +51,9 @@ async def _load(event_id: int) -> _EventAttendance:
         event = await session.get(Event, event_id)
         if event is None or event.deleted_at is not None:
             raise HTTPException(status_code=404, detail="Event not found.")
-        result = await session.execute(select(InterpreterAttendance).where(InterpreterAttendance.event_id == event_id))
+        result = await session.execute(
+            select(InterpreterAttendance).where(InterpreterAttendance.event_id == event_id)
+        )
         db_rows = list(result.scalars())
         now = datetime.now(tz=timezone.utc)
         rows = rows_for_event(db_rows, booths.attendance.live_visits(event.slug), now)
