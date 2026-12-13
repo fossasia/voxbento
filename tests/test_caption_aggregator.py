@@ -165,7 +165,17 @@ class TestCaptionAggregator:
         finals = [msg for bid, msg in received if msg.get("status") == "final"]
         assert len(finals) == 0
 
-    async def test_booth_partials_and_finals_include_ordered_wall_clock_timing(self):
+    async def test_booth_partials_and_finals_include_ordered_wall_clock_timing(self, monkeypatch):
+        from contextlib import asynccontextmanager
+
+        from sqlalchemy.exc import SQLAlchemyError
+
+        @asynccontextmanager
+        async def failing_session():
+            raise SQLAlchemyError("no db")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr("portal.transcription.aggregator.get_session", failing_session)
         received = []
 
         async def fake_callback(booth_id, message):

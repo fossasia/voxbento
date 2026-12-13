@@ -38,6 +38,10 @@ class TTSProvider(ABC):
         """Consume ``text_chunks`` and emit PCM audio chunks via ``on_audio``."""
         raise NotImplementedError
 
+    def voice_for(self, voice: str, language_code: str) -> str:
+        """The voice this provider speaks with, given the room's voice setting."""
+        return voice
+
 
 def get_tts_provider(
     provider: str,

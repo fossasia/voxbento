@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     # http://{jitsi_domain}. Set to https://... for production HTTPS.
     jitsi_base_url: str = ""
     jitsi_internal_base: str = ""
+    mediamtx_hls_base: str = "/hls"
     mediamtx_whip_base: str = "http://localhost:8889"
     # MediaMTX Control API (port 9997). Used to dynamically create named
     # paths with alwaysAvailable so WHEP readers survive publisher handoffs.
@@ -229,6 +230,12 @@ class Settings(BaseSettings):
     # longer is dropped as stale, so a backed-up language catches up with the speaker. 0 = never.
     translation_max_lag_seconds: float = Field(default=4.0, ge=0)
 
+    # LibreTranslate: a self-hosted machine-translation server (https://libretranslate.com).
+    # Only the operator sets the URL, so event owners can't aim requests at internal addresses.
+    # The API key is optional: a self-hosted instance without API keys leaves it blank.
+    libretranslate_base_url: str = ""
+    libretranslate_api_key: str = Field(default="", repr=False)
+
     # Built-in translation models this server offers to events (#1191), comma-separated; the
     # first is the default. Models are large, so only the operator chooses what may be downloaded.
     local_translation_models: str = "nllb-200-distilled-600M"
@@ -335,6 +342,36 @@ class Settings(BaseSettings):
         if self.self_hosted_llm_allows(model):
             return model
         return self.self_hosted_llm_model_list[0] if self.self_hosted_llm_enabled else None
+
+    @field_validator("libretranslate_base_url")
+    @classmethod
+    def validate_libretranslate_base_url(cls, value: str) -> str:
+        """Accept only a plain http(s) base URL; the key belongs in LIBRETRANSLATE_API_KEY."""
+        value = value.strip().rstrip("/")
+        if not value:
+            return ""
+        # A trailing '?' or '#' has empty parsed.query/parsed.fragment but still breaks
+        # the appended '/translate' path; reject them before parsing.
+        if "?" in value or "#" in value:
+            raise ValueError("libretranslate_base_url must not include a query string or fragment")
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("libretranslate_base_url must be an http(s) URL such as http://localhost:5000")
+        if not _is_ip(parsed.hostname) and not re.fullmatch(r"[A-Za-z0-9._-]+", parsed.hostname):
+            raise ValueError("libretranslate_base_url has an invalid host name")
+        # Reading the port raises ValueError for one that isn't a number in 0-65535.
+        if parsed.port == 0:
+            raise ValueError("libretranslate_base_url port must be between 1 and 65535")
+        if parsed.username or parsed.password:
+            raise ValueError("libretranslate_base_url must not include credentials")
+        if parsed.path.endswith("/translate"):
+            raise ValueError("libretranslate_base_url is the base URL; leave out /translate")
+        return value
+
+    @property
+    def libretranslate_enabled(self) -> bool:
+        """LibreTranslate is offered only when the operator has set its base URL."""
+        return bool(self.libretranslate_base_url)
 
     @field_validator("local_translation_models")
     @classmethod
