@@ -7,11 +7,12 @@ import json
 import logging
 import socket
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import and_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from portal.database import get_session
@@ -89,53 +90,98 @@ async def post_to_vetted_ip(
     return await client.post(url.copy_with(host=last), content=content, headers=headers, extensions=extensions)
 
 
-async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDelivery) -> None:
-    result = await db.execute(select(WebhookSubscription).where(WebhookSubscription.id == delivery.subscription_id))
-    sub = result.scalars().first()
+# A claimed delivery keeps status "delivering" until this lease runs out. If the
+# worker stops before it saves the result, the delivery is claimed again after
+# the lease, so it is not left in "delivering" for good.
+CLAIM_LEASE = timedelta(minutes=5)
+CLAIM_BATCH_SIZE = 10
 
-    if not sub or not sub.is_active:
-        delivery.status = "dead"
-        delivery.last_error = "Subscription is inactive or deleted."
-        return
 
-    last_error = None
+@dataclass(frozen=True)
+class DeliveryJob:
+    """What sending one delivery needs, read before the request goes out."""
+
+    delivery_id: int
+    event_type: str
+    payload_version: str
+    payload: dict
+    # None when the subscription is inactive or deleted.
+    target_url: str | None
+    secret_key: str | None
+
+
+@dataclass(frozen=True)
+class DeliveryOutcome:
+    """The result of sending one delivery, saved after the request."""
+
+    success: bool = False
+    last_error: str | None = None
+    # Set when the delivery is dead without an attempt (inactive subscription, SSRF).
+    dead_error: str | None = None
+
+
+def delivery_job(delivery: WebhookDelivery, sub: WebhookSubscription | None) -> DeliveryJob:
+    active = sub is not None and sub.is_active
+    return DeliveryJob(
+        delivery_id=delivery.id,
+        event_type=delivery.event_type,
+        payload_version=delivery.payload_version,
+        payload=delivery.payload,
+        target_url=sub.target_url if active else None,
+        secret_key=sub.secret_key if active else None,
+    )
+
+
+async def send_delivery(client: httpx.AsyncClient, job: DeliveryJob) -> DeliveryOutcome:
+    """Validate the target and send the delivery. It does not use the database."""
+    if job.target_url is None:
+        return DeliveryOutcome(dead_error="Subscription is inactive or deleted.")
+
     try:
-        vetted_ips = await validate_ssrf(sub.target_url)
+        vetted_ips = await validate_ssrf(job.target_url)
     except HTTPException as e:
         if not isinstance(e.__cause__, socket.gaierror):
-            delivery.status = "dead"
-            delivery.last_error = f"SSRF Validation failed at dispatch: {e}"
-            return
-        last_error = f"DNS resolution failed: {e.__cause__}"
+            return DeliveryOutcome(dead_error=f"SSRF Validation failed at dispatch: {e}")
+        return DeliveryOutcome(last_error=f"DNS resolution failed: {e.__cause__}")
 
     envelope = {
-        "delivery_id": delivery.id,
-        "event_type": delivery.event_type,
-        "payload_version": delivery.payload_version,
-        "data": delivery.payload,
+        "delivery_id": job.delivery_id,
+        "event_type": job.event_type,
+        "payload_version": job.payload_version,
+        "data": job.payload,
     }
     payload_str = json.dumps(envelope)
     timestamp = int(time.time())
-    signature = sign_payload(sub.secret_key, payload_str, timestamp)
+    signature = sign_payload(job.secret_key, payload_str, timestamp)
 
     headers = {"Content-Type": "application/json", "X-VoxBento-Signature": f"t={timestamp},v1={signature}"}
 
-    delivery.attempt_count += 1
-    success = False
-
     try:
-        if last_error is None:
-            response = await post_to_vetted_ip(client, sub.target_url, vetted_ips, payload_str, headers)
-            response.raise_for_status()
-            success = True
+        response = await post_to_vetted_ip(client, job.target_url, vetted_ips, payload_str, headers)
+        response.raise_for_status()
     except httpx.RequestError as e:
-        last_error = f"Request error: {str(e)}"
+        return DeliveryOutcome(last_error=f"Request error: {str(e)}")
     except httpx.HTTPStatusError as e:
-        last_error = f"HTTP error: {e.response.status_code}"
+        return DeliveryOutcome(last_error=f"HTTP error: {e.response.status_code}")
+    return DeliveryOutcome(success=True)
 
-    if success:
+
+async def apply_delivery_outcome(
+    db, delivery: WebhookDelivery, sub: WebhookSubscription | None, outcome: DeliveryOutcome
+) -> None:
+    """Save the outcome of an attempt on the delivery and its subscription."""
+    if outcome.dead_error is not None:
+        delivery.status = "dead"
+        delivery.last_error = outcome.dead_error
+        return
+
+    delivery.attempt_count += 1
+
+    if outcome.success:
         delivery.status = "succeeded"
         delivery.last_error = None
+        if sub is None:
+            return
         try:
             await db.refresh(sub)
             if sub.consecutive_failures > 0:
@@ -144,9 +190,11 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
         except SQLAlchemyError as err:
             logger.debug("Failed to refresh subscription %s on delivery success: %s", sub.id, err)
     else:
-        delivery.last_error = last_error
+        delivery.last_error = outcome.last_error
         if delivery.attempt_count >= 4:
             delivery.status = "dead"
+            if sub is None:
+                return
             try:
                 await db.refresh(sub)
                 sub.consecutive_failures += 1
@@ -180,6 +228,100 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
             delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=backoff_seconds)
 
 
+async def _load_subscription(db, subscription_id: int) -> WebhookSubscription | None:
+    result = await db.execute(select(WebhookSubscription).where(WebhookSubscription.id == subscription_id))
+    return result.scalars().first()
+
+
+async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDelivery) -> None:
+    """Send one delivery and save the outcome in the given session."""
+    sub = await _load_subscription(db, delivery.subscription_id)
+    outcome = await send_delivery(client, delivery_job(delivery, sub))
+    await apply_delivery_outcome(db, delivery, sub, outcome)
+
+
+def _claimable(now: datetime):
+    """Due retries, and claims whose lease ran out before their result was saved."""
+    return and_(
+        WebhookDelivery.status.in_(["pending", "failed", "delivering"]),
+        WebhookDelivery.next_attempt_at <= now,
+    )
+
+
+async def claim_due_deliveries(limit: int = CLAIM_BATCH_SIZE) -> list[tuple[int, datetime]]:
+    """Claim due deliveries in a short transaction of its own.
+
+    Returns the id and lease of each claimed delivery. The lease is stored in
+    next_attempt_at, and only the worker that holds it may save the result.
+    """
+    now = datetime.now(timezone.utc)
+    due = select(WebhookDelivery.id).where(_claimable(now)).order_by(WebhookDelivery.next_attempt_at).limit(limit)
+    stmt = (
+        update(WebhookDelivery)
+        # Checked again in the UPDATE, so a delivery another worker claimed
+        # after this subquery ran is not claimed a second time.
+        .where(WebhookDelivery.id.in_(due), _claimable(now))
+        .values(status="delivering", next_attempt_at=now + CLAIM_LEASE)
+        .returning(WebhookDelivery.id, WebhookDelivery.next_attempt_at)
+        .execution_options(synchronize_session=False)
+    )
+    async with get_session() as db:
+        result = await db.execute(stmt)
+        return [(row.id, row.next_attempt_at) for row in result.all()]
+
+
+async def _claimed_delivery(db, delivery_id: int, lease: datetime, *, lock: bool) -> WebhookDelivery | None:
+    """The delivery, if this worker still holds its claim."""
+    stmt = select(WebhookDelivery).where(
+        WebhookDelivery.id == delivery_id,
+        WebhookDelivery.status == "delivering",
+        WebhookDelivery.next_attempt_at == lease,
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    result = await db.execute(stmt.execution_options(populate_existing=True))
+    return result.scalars().first()
+
+
+async def _load_delivery_job(delivery_id: int, lease: datetime) -> DeliveryJob | None:
+    async with get_session() as db:
+        delivery = await _claimed_delivery(db, delivery_id, lease, lock=False)
+        if delivery is None:
+            return None
+        sub = await _load_subscription(db, delivery.subscription_id)
+        return delivery_job(delivery, sub)
+
+
+async def _save_delivery_outcome(delivery_id: int, lease: datetime, outcome: DeliveryOutcome) -> None:
+    async with get_session() as db:
+        delivery = await _claimed_delivery(db, delivery_id, lease, lock=True)
+        if delivery is None:
+            logger.warning("Webhook delivery %s was claimed again before its result was saved", delivery_id)
+            return
+        sub = await _load_subscription(db, delivery.subscription_id)
+        await apply_delivery_outcome(db, delivery, sub, outcome)
+
+
+async def run_worker_iteration(client: httpx.AsyncClient) -> bool:
+    """Claim and send one batch of due deliveries. Returns whether any was claimed.
+
+    No database transaction is open while a request is out, so a slow receiver
+    does not hold the SQLite write lock that other writes need.
+    """
+    claimed = await claim_due_deliveries()
+    for delivery_id, lease in claimed:
+        job = await _load_delivery_job(delivery_id, lease)
+        if job is None:
+            continue
+        try:
+            outcome = await send_delivery(client, job)
+        except Exception as e:
+            logger.error("Webhook delivery %s failed unexpectedly: %s", delivery_id, e, exc_info=True)
+            outcome = DeliveryOutcome(last_error=f"Unexpected error: {e}")
+        await _save_delivery_outcome(delivery_id, lease, outcome)
+    return bool(claimed)
+
+
 async def webhook_worker_loop():
     """Background polling worker for webhooks."""
     # Delivery connects to the IP vetted by validate_ssrf. Pooled connections are keyed by
@@ -190,34 +332,7 @@ async def webhook_worker_loop():
     async with httpx.AsyncClient(timeout=5.0, transport=transport) as client:
         while True:
             try:
-                claimed = False
-                async with get_session() as db:
-                    now = datetime.now(timezone.utc)
-
-                    subquery = (
-                        select(WebhookDelivery.id)
-                        .where(WebhookDelivery.status.in_(["pending", "failed"]))
-                        .where(WebhookDelivery.next_attempt_at <= now)
-                        .limit(10)
-                    )
-
-                    stmt = (
-                        update(WebhookDelivery)
-                        .where(WebhookDelivery.id.in_(subquery))
-                        .values(status="delivering")
-                        .returning(WebhookDelivery)
-                    )
-
-                    result = await db.execute(stmt)
-                    claimed_deliveries = result.scalars().all()
-
-                    if claimed_deliveries:
-                        claimed = True
-                        for delivery in claimed_deliveries:
-                            await process_delivery(client, db, delivery)
-                        await db.flush()
-
-                # Sleep OUTSIDE the database session to release the SQLite lock
+                claimed = await run_worker_iteration(client)
                 if not claimed:
                     await asyncio.sleep(1)
             except asyncio.CancelledError:
