@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import uuid
 from enum import Enum
 from typing import Dict
 
 import portal.webhooks.worker as _wh_worker
+from portal import usage
 from portal.config import settings
+from portal.transcription.constants import RETIRED_OPENAI_REALTIME_MODELS
 from portal.transcription.process import FfmpegProcess
 from portal.transcription.providers.atlascloud import AtlasCloudProvider
 from portal.transcription.providers.base import ProviderConfig
@@ -16,6 +19,7 @@ from portal.transcription.providers.elevenlabs import ElevenLabsProvider
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
 from portal.transcription.providers.openai import OpenAIProvider
+from portal.transcription.vocabulary import VOCABULARY_LOOKUP_TIMEOUT, load_vocabulary_terms
 from portal.webhooks.events import BOOTH_TRANSCRIPTION_STARTED, BOOTH_TRANSCRIPTION_STOPPED
 
 logger = logging.getLogger(__name__)
@@ -112,11 +116,48 @@ class TranscriptionWorkerSession:
             except Exception as e:
                 logger.error(f"[{self.booth_id}][{self.session_id}] Task ended with exception: {e}")
 
+    def _count_audio(self, seconds: float) -> None:
+        # The provider and model that actually run: an unknown name falls back to local Whisper, OpenAI
+        # streams a retired realtime model with its replacement, ElevenLabs only streams its realtime
+        # model, and NVIDIA runs the function set for the server, not the booth's model setting.
+        provider = self.provider_name if self.provider_name in PROVIDERS else "local"
+        if provider == "openai":
+            model = RETIRED_OPENAI_REALTIME_MODELS.get(self.model_size, self.model_size)
+        elif provider == "elevenlabs":
+            model = "scribe_v2_realtime"
+        elif provider == "nvidia":
+            model = settings.nvidia_function_id or ""
+        else:
+            model = self.model_size
+        usage.record(
+            usage.TRANSCRIPTION,
+            seconds,
+            event_slug=self.event_slug,
+            room_id=self.room_id,
+            provider=provider,
+            model=model,
+            language_code=self.language_code,
+        )
+
     async def _run_loop(self):
         """Run provider retries, audio capture, and webhook/model cleanup on exit."""
         self.loop_entered = True
         retry_count = 0
         try:
+            # Looked up once for the whole session: ffmpeg retries below reuse the same terms.
+            # Only the local Whisper provider reads them. For the others the lookup would just delay
+            # the start of ffmpeg and the captions (more so when the database is busy). The type is
+            # checked, not the name, because an unknown name falls back to local Whisper.
+            terms = (
+                await load_vocabulary_terms(self.event_slug, self.room_id, self.language_code)
+                if isinstance(self.provider, LocalProvider) and self.state != State.STOPPING
+                else ()
+            )
+            if terms:
+                self.config = dataclasses.replace(self.config, terms=terms)
+                logger.info(
+                    "[%s][%s] Using %d glossary terms for recognition", self.booth_id, self.session_id, len(terms)
+                )
             while self.state != State.STOPPING:
                 # Narrow the race window: check STOPPING immediately before spawning ffmpeg
                 if self.state == State.STOPPING:
@@ -131,6 +172,7 @@ class TranscriptionWorkerSession:
                 # The context manager entirely encapsulates ffmpeg process lifecycle and cleanup.
                 async with FfmpegProcess(self.rtsp_url, self.sample_rate, self.booth_id) as process:
                     self.ready.set()
+                    process = usage.MeteredProcess(process, self.provider.sample_rate, self._count_audio)
                     try:
                         actual_language = self.transcription_language or self.language_code
                         if actual_language == "floor":
@@ -204,6 +246,7 @@ class TranscriptionWorkerSession:
                 from portal.transcription.providers.local import decrement_model_ref
 
                 decrement_model_ref(self.model_size)
+            usage.meter.request_flush()
             logger.info(f"[{self.booth_id}][{self.session_id}] Transcription worker exited and cleaned up cleanly.")
 
 
@@ -288,6 +331,9 @@ async def wait_for_worker_start(booth_id: str, timeout: float = 3.0) -> bool:
     session = active_workers.get(booth_id)
     if session is None:
         return True
+    if isinstance(session.provider, LocalProvider):
+        # Local Whisper reads the glossary before it launches ffmpeg; ffmpeg still gets the full timeout.
+        timeout += VOCABULARY_LOOKUP_TIMEOUT
     try:
         await asyncio.wait_for(session.ready.wait(), timeout=timeout)
     except TimeoutError:

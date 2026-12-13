@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
@@ -11,13 +13,18 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from portal import youtube_captions
+from portal.booth_identity import parse_booth_id
 from portal.database import get_session
-from portal.models import Room
+from portal.models import DBBooth, Event, Room
 from portal.tasks import track_task
 from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
 
 logger = logging.getLogger(__name__)
+
+# Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer, CJK punctuation, kana and CJK.
+_UNSPACED = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
 _floor_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_booth_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def floor_caption_lock(room_id: int) -> asyncio.Lock:
@@ -29,6 +36,15 @@ def floor_caption_lock(room_id: int) -> asyncio.Lock:
     return lock
 
 
+def booth_caption_lock(booth_id: str) -> asyncio.Lock:
+    """Serialize a booth's allocation and publication across aggregators that overlap during a handover."""
+    lock = _booth_locks.get(booth_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _booth_locks[booth_id] = lock
+    return lock
+
+
 @dataclass
 class CaptionState:
     booth_id: str
@@ -36,6 +52,58 @@ class CaptionState:
     utterance_start_time: float = 0.0
     current_word_count: int = 0
     segment_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+
+class RunningTranscript:
+    """Feeds the aggregator from a provider whose interim text is the whole segment so far.
+
+    NVIDIA Riva and ElevenLabs send the full text of the current segment on every interim
+    result, then the full segment again when it ends. Passing that straight to
+    ``handle_partial`` and ``handle_final`` publishes a long segment many times: once the size or
+    time limit is reached, every later interim is finalized again. Only the words not yet
+    published go to the aggregator here. The lock keeps results in order across its awaits, as
+    NVIDIA hands them over from its recognition thread. Use one per provider connection.
+    """
+
+    def __init__(self, aggregator: CaptionAggregator, booth_id: str) -> None:
+        self.aggregator = aggregator
+        self.booth_id = booth_id
+        self.published: list[str] = []
+        self.lock = asyncio.Lock()
+
+    def _unpublished(self, words: list[str]) -> list[str]:
+        new = words[len(self.published) :]
+        if not self.published or len(words) < len(self.published):
+            return new
+        # Without spaces the cut can fall inside one token, so what grew onto it is new text.
+        sent, now = self.published[-1], words[len(self.published) - 1]
+        if len(now) > len(sent) and now.startswith(sent) and _UNSPACED.search(now):
+            grown = now[len(sent) :]
+            # Punctuation alone, like the "。" a final adds, would be a caption of its own.
+            if not all(unicodedata.category(char).startswith("P") for char in grown):
+                return [grown, *new]
+        return new
+
+    async def interim(self, transcript: str) -> None:
+        async with self.lock:
+            words = transcript.split()
+            new = self._unpublished(words)
+            if new and await self.aggregator.handle_partial(self.booth_id, " ".join(new)):
+                self.published = words
+
+    async def final(self, transcript: str) -> None:
+        async with self.lock:
+            words = transcript.split()
+            new = self._unpublished(words)
+            cut, self.published = bool(self.published), []
+            if new:
+                await self.aggregator.handle_final(self.booth_id, " ".join(new))
+                return
+            if cut and words:
+                # Interim words can be revised: after a cut the final decides what follows it,
+                # so words it dropped are not published from the pending partial.
+                self.aggregator.states.pop(self.booth_id, None)
+            await self.aggregator.handle_clear(self.booth_id)
 
 
 class CaptionAggregator:
@@ -51,10 +119,13 @@ class CaptionAggregator:
             self.states[booth_id] = CaptionState(booth_id=booth_id)
         return self.states[booth_id]
 
-    async def handle_partial(self, booth_id: str, text: str):
-        """Broadcast live partial text, finalizing utterances that exceed the size/time limits."""
+    async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True) -> bool:
+        """Broadcast live partial text, finalizing utterances that exceed the size/time limits.
+
+        Returns True when the limits made ``text`` final.
+        """
         if not text.strip():
-            return
+            return False
 
         state = self._get_state(booth_id)
 
@@ -65,10 +136,12 @@ class CaptionAggregator:
         state.current_word_count = len(text.split())
 
         # Check forced finalization rules (15s or 50 words)
-        if state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0:
+        if finalize_on_limit and (
+            state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0
+        ):
             logger.info(f"[{booth_id}] Forced utterance finalization triggered (words: {state.current_word_count})")
             await self.handle_final(booth_id, text)
-            return
+            return True
 
         await self.broadcast_callback(
             booth_id,
@@ -80,6 +153,7 @@ class CaptionAggregator:
                 **await self.partial_timing(booth_id),
             },
         )
+        return False
 
     async def partial_timing(self, booth_id: str) -> dict:
         """Return program presentation metadata when available, without blocking live text on DB errors."""
@@ -179,31 +253,38 @@ class CaptionAggregator:
             await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
 
     async def handle_final(self, booth_id: str, text: str):
-        """Publish final floor captions in allocation order across concurrent aggregators."""
-        if self.room_id is not None and booth_id.endswith("-floor"):
+        """Publish final room captions in allocation order across concurrent aggregators."""
+        if self.room_id is None:
+            await self._finalize(booth_id, text, stream=None)
+        elif booth_id.endswith("-floor"):
             async with floor_caption_lock(self.room_id):
-                await self._finalize(booth_id, text, floor=True)
+                await self._finalize(booth_id, text, stream="floor")
         else:
-            await self._finalize(booth_id, text, floor=False)
+            async with booth_caption_lock(booth_id):
+                await self._finalize(booth_id, text, stream="booth")
 
-    async def _finalize(self, booth_id: str, text: str, *, floor: bool):
-        """Finalize one utterance, dropping deleted floors and degrading DB outages to text."""
+    async def _finalize(self, booth_id: str, text: str, *, stream: str | None):
+        """Finalize one utterance, dropping deleted floors/booths and degrading DB outages to text."""
         state = self._get_state(booth_id)
         final_text = text.strip() or state.current_utterance
 
         if not final_text:
             return
 
-        self._seq_counter += 1
-        seq = self._seq_counter
         segment_id = state.segment_id
-        timing = None
-        if floor:
+        if stream is None:
+            # Room-less streams (the home-page demo) have no stored counter.
+            self._seq_counter += 1
+            allocation = (self._seq_counter, None)
+        else:
             try:
-                allocation = await self._allocate_floor_sequence(state)
+                if stream == "floor":
+                    allocation = await self._allocate_floor_sequence(state)
+                else:
+                    allocation = await self._allocate_booth_sequence(booth_id)
             except SQLAlchemyError:
                 logger.warning(
-                    "[%s] Floor sequence allocation failed; delivering original captions without translation or audio.",
+                    "[%s] Caption sequence allocation failed; delivering original captions without translation or audio.",
                     booth_id,
                     exc_info=True,
                 )
@@ -211,7 +292,7 @@ class CaptionAggregator:
             if allocation is None:
                 self.states[booth_id] = CaptionState(booth_id=booth_id)
                 return
-            seq, timing = allocation
+        seq, timing = allocation
         context_token = segment_timing.set(timing)
 
         try:
@@ -243,6 +324,31 @@ class CaptionAggregator:
                     int((state.utterance_start_time or time.time()) * 1000), room.program_sync_offset_ms
                 )
         return seq, timing
+
+    async def _allocate_booth_sequence(self, booth_id: str) -> tuple[int, None] | None:
+        """Commit the interpreter booth's next sequence, returning no allocation if the booth was deleted."""
+        try:
+            event_slug, room_id, language_code = parse_booth_id(booth_id)
+        except ValueError:
+            logger.warning("[%s] Final caption for an unrecognised booth ID was discarded.", booth_id)
+            return None
+        async with get_session() as session:
+            db_booth_id = await session.scalar(
+                select(DBBooth.id)
+                .join(Event)
+                .where(Event.slug == event_slug, DBBooth.room_id == room_id, DBBooth.language_code == language_code)
+            )
+            if db_booth_id is None:
+                return None
+            seq = await session.scalar(
+                update(DBBooth)
+                .where(DBBooth.id == db_booth_id)
+                .values(caption_seq=DBBooth.caption_seq + 1)
+                .returning(DBBooth.caption_seq)
+            )
+            if seq is None:
+                return None
+        return seq, None
 
     async def publish_final(self, booth_id: str, final_text: str, segment_id: str, seq: int | None):
         """Broadcast UUID-identified text; only sequenced captions enter persistence/translation."""
@@ -282,11 +388,11 @@ class CaptionAggregator:
 
             track_task(asyncio.create_task(_save_and_translate()))
 
-    async def handle_clear(self, booth_id: str):
+    async def handle_clear(self, booth_id: str, *, broadcast_if_empty: bool = True):
         """Called when silence is explicitly detected or a turn ends."""
         state = self._get_state(booth_id)
         if state.current_utterance:
             # If we have a pending partial, finalize it instead of losing it.
             await self.handle_final(booth_id, state.current_utterance)
-        else:
+        elif broadcast_if_empty:
             await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
