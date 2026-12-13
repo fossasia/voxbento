@@ -1179,17 +1179,25 @@ async def start_transcription(
     booth_id = make_booth_id(event_slug, target_room_id, language_code)
 
     # The worker runs with the settings saved on the booth, as the legacy start route does.
+    # The row stays locked until this request commits, so a captions settings save made
+    # meanwhile waits and then stops the worker started here, instead of this request
+    # starting one from settings that were just turned off. SQLite already holds the
+    # write lock taken by _get_event_for_request.
     result = await db.execute(
-        select(DBBooth).where(
+        select(DBBooth)
+        .where(
             DBBooth.event_id == event.id,
             DBBooth.room_id == target_room_id,
             DBBooth.language_code == language_code,
         )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     db_booth = result.scalars().first()
     if db_booth is None:
         raise HTTPException(status_code=404, detail="Booth not found")
-    if not db_booth.transcription_enabled:
+    # "none" is the provider of a booth without captions; the worker would treat it as local.
+    if not db_booth.transcription_enabled or db_booth.transcription_provider == ProviderEnum.NONE.value:
         return {
             "status": "disabled",
             "booth_id": booth_id,
@@ -1216,7 +1224,7 @@ async def start_transcription(
         raise HTTPException(status_code=400, detail=f"{provider} API key missing. Cannot start transcription.")
 
     try:
-        await start_transcription_worker(
+        started = await start_transcription_worker(
             event.slug,
             language_code,
             booth_id,
@@ -1229,6 +1237,16 @@ async def start_transcription(
     except WorkerCapacityError as exc:
         raise HTTPException(status_code=429, detail=str(exc))
 
+    if not started:
+        # A worker for this booth was already running and keeps its settings. A captions
+        # settings save restarts it with new ones, so report the settings it runs with.
+        session = active_workers.get(booth_id)
+        return {
+            "status": "already_running",
+            "booth_id": booth_id,
+            "provider": session.provider_name if session else provider,
+            "model": session.model_size if session else model_size,
+        }
     return {"status": "started", "booth_id": booth_id, "provider": provider, "model": model_size}
 
 

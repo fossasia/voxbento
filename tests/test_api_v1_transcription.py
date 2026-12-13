@@ -1159,9 +1159,12 @@ async def test_start_runs_the_worker_with_the_booth_settings(real_db):
     assert response == {"status": "started", "booth_id": booth_id, "provider": "local", "model": "tiny"}
     worker.assert_awaited_once()
     args, kwargs = worker.call_args
+    assert len(args) == 7
     assert args[:3] == (EVENT_SLUG, "en", booth_id)
     assert args[3] is api_v1.broadcast_transcription
     assert args[4:6] == ("local", "tiny")
+    # Local Whisper needs no key.
+    assert args[6].get_key() is None
     assert kwargs == {"room_id": room.id}
 
 
@@ -1189,6 +1192,36 @@ async def test_start_does_not_run_a_worker_when_transcription_is_disabled(real_d
 
     assert response["status"] == "disabled"
     worker.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_start_does_not_run_a_worker_for_the_provider_none(real_db):
+    """The worker would run local Whisper for "none", the provider of a booth without captions."""
+    _, room = await _booth_for_start(real_db, provider="none")
+    worker = AsyncMock(return_value=True)
+
+    with patch.object(api_v1, "start_transcription_worker", worker):
+        response = await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    assert response["status"] == "disabled"
+    worker.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_start_reports_the_settings_of_a_worker_already_running(real_db):
+    """A running worker keeps its settings, so the answer gives those, not the saved ones."""
+    _, room = await _booth_for_start(real_db)
+    booth_id = f"{EVENT_SLUG}-{room.id}-en"
+    active_workers[booth_id] = SimpleNamespace(provider_name="local", model_size="base")
+    worker = AsyncMock(return_value=False)
+
+    try:
+        with patch.object(api_v1, "start_transcription_worker", worker):
+            response = await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    finally:
+        active_workers.pop(booth_id, None)
+
+    assert response == {"status": "already_running", "booth_id": booth_id, "provider": "local", "model": "base"}
 
 
 @pytest.mark.anyio
