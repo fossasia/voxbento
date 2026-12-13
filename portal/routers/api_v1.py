@@ -40,10 +40,17 @@ from portal.models import (
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
 from portal.room_setup import default_jitsi_url
+from portal.transcription import ProviderConfig, get_api_key
 from portal.transcription.constants import ProviderEnum
-from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
+from portal.transcription.worker import (
+    WorkerCapacityError,
+    active_workers,
+    start_transcription_worker,
+    stop_transcription_worker,
+)
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
+from portal.websockets.manager import broadcast_transcription
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity
 
 logger = logging.getLogger(__name__)
@@ -1171,14 +1178,58 @@ async def start_transcription(
 
     booth_id = make_booth_id(event_slug, target_room_id, language_code)
 
-    # Actually start transcription using the registry
-    if booth_id not in booths:
-        raise HTTPException(status_code=400, detail="Booth not active in memory")
+    # The worker runs with the settings saved on the booth, as the legacy start route does.
+    result = await db.execute(
+        select(DBBooth).where(
+            DBBooth.event_id == event.id,
+            DBBooth.room_id == target_room_id,
+            DBBooth.language_code == language_code,
+        )
+    )
+    db_booth = result.scalars().first()
+    if db_booth is None:
+        raise HTTPException(status_code=404, detail="Booth not found")
+    if not db_booth.transcription_enabled:
+        return {
+            "status": "disabled",
+            "booth_id": booth_id,
+            "message": "Transcription is not enabled for this booth.",
+        }
 
-    # We call the real worker
-    await start_transcription_worker(booth_id, event.id)
+    provider = db_booth.transcription_provider
+    model_size = db_booth.transcription_model
+    try:
+        provider_enum = ProviderEnum(provider)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid transcription provider")
+    if provider_enum != ProviderEnum.LOCAL and not event.transcription_api_enabled:
+        raise HTTPException(status_code=400, detail="External API transcription is disabled for this event.")
+    try:
+        api_key = get_api_key(event, provider_enum)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="API Key decryption failed. The encryption key has rotated. "
+            "Please go to the Admin portal, clear your existing keys, and re-enter them.",
+        )
+    if provider_enum != ProviderEnum.LOCAL and not api_key:
+        raise HTTPException(status_code=400, detail=f"{provider} API key missing. Cannot start transcription.")
 
-    return {"status": "started", "booth_id": booth_id}
+    try:
+        await start_transcription_worker(
+            event.slug,
+            language_code,
+            booth_id,
+            broadcast_transcription,
+            provider,
+            model_size,
+            ProviderConfig(api_key=api_key),
+            room_id=target_room_id,
+        )
+    except WorkerCapacityError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+
+    return {"status": "started", "booth_id": booth_id, "provider": provider, "model": model_size}
 
 
 @router.post("/events/{event_slug}/rooms/{room_id}/booths/{language_code}/transcription/stop")
