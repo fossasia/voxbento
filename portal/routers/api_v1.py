@@ -43,6 +43,7 @@ from portal.room_setup import default_jitsi_url
 from portal.transcription import ProviderConfig, get_api_key
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import (
+    State,
     WorkerCapacityError,
     active_workers,
     start_transcription_worker,
@@ -1222,6 +1223,17 @@ async def start_transcription(
         )
     if provider_enum != ProviderEnum.LOCAL and not api_key:
         raise HTTPException(status_code=400, detail=f"{provider} API key missing. Cannot start transcription.")
+
+    # start_transcription_worker waits for a worker that is shutting down. This request holds
+    # the event's write lock, which that worker's cleanup needs to queue its "stopped" webhook,
+    # so ask the caller to try again instead of waiting here.
+    existing = active_workers.get(booth_id)
+    if existing is not None and existing.state in (State.STOPPING, State.STOPPED):
+        if not (existing.task is None or existing.task.done()):
+            raise HTTPException(
+                status_code=409,
+                detail="The transcription worker for this booth is still stopping. Try again in a few seconds.",
+            )
 
     try:
         started = await start_transcription_worker(

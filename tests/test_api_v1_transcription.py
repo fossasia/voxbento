@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import portal.routers.api_v1 as api_v1
 from portal.database import create_booth, create_event, create_room
 from portal.models import Base, TranscriptSegment, TranscriptTranslation
-from portal.transcription.worker import WorkerCapacityError, active_workers
+from portal.transcription.worker import State, WorkerCapacityError, active_workers
 
 EVENT_SLUG = "pycon2026"
 ROOM_ID = 3
@@ -1212,7 +1212,7 @@ async def test_start_reports_the_settings_of_a_worker_already_running(real_db):
     """A running worker keeps its settings, so the answer gives those, not the saved ones."""
     _, room = await _booth_for_start(real_db)
     booth_id = f"{EVENT_SLUG}-{room.id}-en"
-    active_workers[booth_id] = SimpleNamespace(provider_name="local", model_size="base")
+    active_workers[booth_id] = SimpleNamespace(state=State.RUNNING, provider_name="local", model_size="base")
     worker = AsyncMock(return_value=False)
 
     try:
@@ -1222,6 +1222,26 @@ async def test_start_reports_the_settings_of_a_worker_already_running(real_db):
         active_workers.pop(booth_id, None)
 
     assert response == {"status": "already_running", "booth_id": booth_id, "provider": "local", "model": "base"}
+
+
+@pytest.mark.anyio
+async def test_start_does_not_wait_for_a_worker_that_is_stopping(real_db):
+    """Waiting would hold the event's write lock while the old worker's cleanup needs it."""
+    _, room = await _booth_for_start(real_db)
+    booth_id = f"{EVENT_SLUG}-{room.id}-en"
+    still_running = MagicMock()
+    still_running.done.return_value = False
+    active_workers[booth_id] = SimpleNamespace(state=State.STOPPING, task=still_running)
+    worker = AsyncMock(return_value=True)
+
+    try:
+        with patch.object(api_v1, "start_transcription_worker", worker), pytest.raises(HTTPException) as exc:
+            await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    finally:
+        active_workers.pop(booth_id, None)
+
+    assert exc.value.status_code == 409
+    worker.assert_not_awaited()
 
 
 @pytest.mark.anyio
