@@ -249,7 +249,7 @@ async def test_batch_cancellation_holds_slot_until_native_work_ends(worker_env, 
     assert scheduler.running == 0 and scheduler.idle()
 
 
-async def test_full_segment_queue_drops_each_target_without_calling_engine(worker_env, monkeypatch):
+async def test_full_segment_queue_drops_each_target_as_stale_without_calling_engine(worker_env, monkeypatch):
     worker, job, engine, bundle, _ = worker_env
     scheduler = TranslationScheduler(1, queue_limit=1)
     blocker = scheduler.admit(job.room.id, "source:batch")
@@ -257,7 +257,8 @@ async def test_full_segment_queue_drops_each_target_without_calling_engine(worke
     try:
         await worker._process_completed_sentence(job, 10, "Hello", "source")
         assert not engine.calls
-        assert [call.args[1] for call in bundle.await_args_list if call.args[-1] == "pipeline_failed"] == ["fr", "de"]
+        assert [call.args[1] for call in bundle.await_args_list if call.args[-1] == "stale"] == ["fr", "de"]
+        assert not [call for call in bundle.await_args_list if call.args[-1] == "pipeline_failed"]
     finally:
         blocker.close()
     assert scheduler.idle()
@@ -298,9 +299,8 @@ async def test_status_notices_reach_other_languages_while_one_connection_stalls(
             blocker.close()
     assert [call.args[1] for call in bundle.await_args_list].count("de") == 1
     notices = [call for call in bundle.await_args_list if call.args[1] in {"fr", "de"}]
-    assert all(
-        call.args[8] == ("model_downloading" if reason == "downloading" else "pipeline_failed") for call in notices
-    )
+    expected = {"downloading": "model_downloading", "queue_full": "stale"}.get(reason, "pipeline_failed")
+    assert all(call.args[8] == expected for call in notices)
     assert worker_module.scheduler_for("local", NLLB, 1).idle()
 
 
