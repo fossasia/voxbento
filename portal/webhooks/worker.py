@@ -228,8 +228,11 @@ async def apply_delivery_outcome(
             delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=backoff_seconds)
 
 
-async def _load_subscription(db, subscription_id: int) -> WebhookSubscription | None:
-    result = await db.execute(select(WebhookSubscription).where(WebhookSubscription.id == subscription_id))
+async def _load_subscription(db, subscription_id: int, *, lock: bool = False) -> WebhookSubscription | None:
+    stmt = select(WebhookSubscription).where(WebhookSubscription.id == subscription_id)
+    if lock:
+        stmt = stmt.with_for_update()
+    result = await db.execute(stmt.execution_options(populate_existing=True))
     return result.scalars().first()
 
 
@@ -270,22 +273,19 @@ async def claim_due_deliveries(limit: int = CLAIM_BATCH_SIZE) -> list[tuple[int,
         return [(row.id, row.next_attempt_at) for row in result.all()]
 
 
-async def _claimed_delivery(db, delivery_id: int, lease: datetime, *, lock: bool) -> WebhookDelivery | None:
-    """The delivery, if this worker still holds its claim."""
-    stmt = select(WebhookDelivery).where(
+def _holds_claim(delivery_id: int, lease: datetime):
+    """This worker still holds the claim: nobody claimed the delivery again after its lease."""
+    return and_(
         WebhookDelivery.id == delivery_id,
         WebhookDelivery.status == "delivering",
         WebhookDelivery.next_attempt_at == lease,
     )
-    if lock:
-        stmt = stmt.with_for_update()
-    result = await db.execute(stmt.execution_options(populate_existing=True))
-    return result.scalars().first()
 
 
 async def _load_delivery_job(delivery_id: int, lease: datetime) -> DeliveryJob | None:
     async with get_session() as db:
-        delivery = await _claimed_delivery(db, delivery_id, lease, lock=False)
+        result = await db.execute(select(WebhookDelivery).where(_holds_claim(delivery_id, lease)))
+        delivery = result.scalars().first()
         if delivery is None:
             return None
         sub = await _load_subscription(db, delivery.subscription_id)
@@ -294,11 +294,25 @@ async def _load_delivery_job(delivery_id: int, lease: datetime) -> DeliveryJob |
 
 async def _save_delivery_outcome(delivery_id: int, lease: datetime, outcome: DeliveryOutcome) -> None:
     async with get_session() as db:
-        delivery = await _claimed_delivery(db, delivery_id, lease, lock=True)
-        if delivery is None:
+        # Write first: this checks the claim and locks the delivery row. On SQLite it also takes
+        # the write lock before anything is read, so two saves for the same subscription run one
+        # after the other and each counts its failure on top of the other's.
+        held = await db.execute(
+            update(WebhookDelivery)
+            .where(_holds_claim(delivery_id, lease))
+            .values(status=WebhookDelivery.status)
+            .returning(WebhookDelivery.id)
+            .execution_options(synchronize_session=False)
+        )
+        if held.first() is None:
             logger.warning("Webhook delivery %s was claimed again before its result was saved", delivery_id)
             return
-        sub = await _load_subscription(db, delivery.subscription_id)
+        result = await db.execute(
+            select(WebhookDelivery).where(WebhookDelivery.id == delivery_id).execution_options(populate_existing=True)
+        )
+        delivery = result.scalars().one()
+        # Locked on PostgreSQL for the same reason: the failure count is read, then written.
+        sub = await _load_subscription(db, delivery.subscription_id, lock=True)
         await apply_delivery_outcome(db, delivery, sub, outcome)
 
 
@@ -313,12 +327,12 @@ async def run_worker_iteration(client: httpx.AsyncClient) -> bool:
         job = await _load_delivery_job(delivery_id, lease)
         if job is None:
             continue
+        outcome = await send_delivery(client, job)
         try:
-            outcome = await send_delivery(client, job)
-        except Exception as e:
-            logger.error("Webhook delivery %s failed unexpectedly: %s", delivery_id, e, exc_info=True)
-            outcome = DeliveryOutcome(last_error=f"Unexpected error: {e}")
-        await _save_delivery_outcome(delivery_id, lease, outcome)
+            await _save_delivery_outcome(delivery_id, lease, outcome)
+        except SQLAlchemyError as e:
+            # The rest of the batch is still sent. This delivery is sent again once its lease runs out.
+            logger.error("Could not save the result of webhook delivery %s: %s", delivery_id, e)
     return bool(claimed)
 
 

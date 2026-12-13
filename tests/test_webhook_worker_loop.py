@@ -6,12 +6,14 @@ short transactions, so no transaction is open while a request is out (#1059).
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 
 from portal import database
 from portal.models import DeveloperAccount, User, WebhookDelivery, WebhookSubscription
@@ -164,15 +166,88 @@ async def test_a_result_is_not_saved_over_a_newer_claim(file_db, vetted):
 
 
 @pytest.mark.anyio
-async def test_an_unexpected_error_is_saved_as_a_failed_attempt(file_db, vetted):
-    """An error the worker does not expect fails the attempt, so the delivery
-    goes through the normal retries instead of waiting for its lease."""
+async def test_other_writes_go_through_while_a_response_is_held_until_it_times_out(file_db, vetted):
+    """The issue's case with a receiver that does not answer: the write runs while the
+    request is held, and the timeout is then saved as a failed attempt."""
+    user_id = await _seed()
+    written = asyncio.Event()
+
+    async def write_elsewhere():
+        async with database.get_session() as db:
+            await db.execute(update(User).where(User.id == user_id).values(display_name="After"))
+        written.set()
+
+    async def receiver(client, url, ips, payload, headers):
+        writer = asyncio.create_task(write_elsewhere())
+        # The request is held until the other write has committed, then times out.
+        await asyncio.wait_for(written.wait(), timeout=4)
+        await writer
+        raise httpx.ReadTimeout("timed out")
+
+    with patch.object(worker, "post_to_vetted_ip", side_effect=receiver):
+        await worker.run_worker_iteration(AsyncMock(spec=httpx.AsyncClient))
+
+    async with database.get_session() as db:
+        assert (await db.get(User, user_id)).display_name == "After"
+    (delivery,) = await _deliveries()
+    assert delivery.status == "failed"
+    assert delivery.last_error == "Request error: timed out"
+
+
+@pytest.mark.anyio
+async def test_a_failed_save_does_not_stop_the_rest_of_the_batch(file_db, vetted):
+    """The delivery whose result could not be saved keeps its claim and is sent again
+    after the lease; the others in the batch are still sent."""
+    await _seed(deliveries=2)
+    real_apply = worker.apply_delivery_outcome
+    calls = 0
+
+    async def apply_once_failing(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("UPDATE", {}, Exception("disk I/O error"))
+        await real_apply(*args)
+
+    with (
+        patch.object(worker, "post_to_vetted_ip", AsyncMock(return_value=_ok_response())),
+        patch.object(worker, "apply_delivery_outcome", side_effect=apply_once_failing),
+    ):
+        await worker.run_worker_iteration(AsyncMock(spec=httpx.AsyncClient))
+
+    assert [d.status for d in await _deliveries()] == ["delivering", "succeeded"]
+
+
+@pytest.mark.anyio
+async def test_an_unexpected_error_is_not_taken_for_a_failed_delivery(file_db, vetted):
+    """A bug in the worker surfaces in the loop's log instead of being retried as a
+    receiver failure. The delivery keeps its claim and is sent again after the lease."""
     await _seed()
 
-    with patch.object(worker, "post_to_vetted_ip", AsyncMock(side_effect=RuntimeError("boom"))):
+    with (
+        patch.object(worker, "post_to_vetted_ip", AsyncMock(side_effect=RuntimeError("boom"))),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
         await worker.run_worker_iteration(AsyncMock(spec=httpx.AsyncClient))
 
     (delivery,) = await _deliveries()
-    assert delivery.status == "failed"
-    assert delivery.attempt_count == 1
-    assert delivery.last_error == "Unexpected error: boom"
+    assert delivery.status == "delivering"
+    assert delivery.attempt_count == 0
+
+
+@pytest.mark.anyio
+async def test_failures_saved_at_the_same_time_are_both_counted(file_db):
+    """Each delivery that ends dead counts towards the circuit breaker, also when two
+    results for the same subscription are saved at once."""
+    await _seed(deliveries=2)
+    claimed = await worker.claim_due_deliveries()
+    async with database.get_session() as db:
+        await db.execute(update(WebhookDelivery).values(attempt_count=3))
+
+    dead = worker.DeliveryOutcome(last_error="HTTP error: 500")
+    await asyncio.gather(*(worker._save_delivery_outcome(i, lease, dead) for i, lease in claimed))
+
+    assert [d.status for d in await _deliveries()] == ["dead", "dead"]
+    async with database.get_session() as db:
+        sub = (await db.execute(select(WebhookSubscription))).scalars().one()
+        assert sub.consecutive_failures == 2
