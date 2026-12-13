@@ -132,10 +132,24 @@ def _expected_lfs_digests(repo: str, revision: str, paths: list[str]) -> dict[st
     return {info.path: info.lfs.sha256 for info in infos if getattr(info, "lfs", None)}
 
 
+VERIFIED_MARKER = ".voxbento-verified"
+UNVERIFIED_MARKER = ".voxbento-unverified"
+
+
+def _mark(snapshot: str, *, verified: bool) -> None:
+    folder = Path(snapshot)
+    (folder / (UNVERIFIED_MARKER if verified else VERIFIED_MARKER)).unlink(missing_ok=True)
+    (folder / (VERIFIED_MARKER if verified else UNVERIFIED_MARKER)).touch()
+
+
+def _unverified(snapshot: str) -> bool:
+    return (Path(snapshot) / UNVERIFIED_MARKER).exists()
+
+
 def _verify_checksums(snapshot: str, repo: str, revision: str) -> None:
     copies = []
     for path in sorted(Path(snapshot).rglob("*")):
-        if not path.is_file():
+        if not path.is_file() or path.name in (VERIFIED_MARKER, UNVERIFIED_MARKER):
             continue
         if not path.is_symlink():
             copies.append(path)
@@ -160,12 +174,17 @@ def _verify_checksums(snapshot: str, repo: str, revision: str) -> None:
 
 _REQUIRED_FILES = ("config.json", "model.bin")
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "sentencepiece.bpe.model", "spiece.model", "vocab.json")
+_TOKENIZER_FILES_BY_TYPE = {"m2m_100": ("vocab.json", "sentencepiece.bpe.model")}
 
 
-def _complete(snapshot: Path) -> bool:
-    return all((snapshot / name).is_file() for name in _REQUIRED_FILES) and any(
-        (snapshot / name).is_file() for name in _TOKENIZER_FILES
-    )
+def _complete(snapshot: Path, model_size: str) -> bool:
+    if not all((snapshot / name).is_file() for name in _REQUIRED_FILES):
+        return False
+    entry = get_translation_model(model_size)
+    needed = _TOKENIZER_FILES_BY_TYPE.get(entry.tokenizer_type) if entry and entry.tokenizer_type else None
+    if needed:
+        return all((snapshot / name).is_file() for name in needed)
+    return any((snapshot / name).is_file() for name in _TOKENIZER_FILES)
 
 
 def _earlier_snapshot(model_size: str) -> str | None:
@@ -190,14 +209,14 @@ def _earlier_snapshot(model_size: str) -> str | None:
             )
         except LocalEntryNotFoundError:
             continue
-        if _complete(Path(found)):
+        if _complete(Path(found), model_size) and not _unverified(found):
             return found
     return None
 
 
-def _failed(model_size: str, message: str) -> None:
+def _failed(model_size: str, message: str, *, rejected: bool = False) -> None:
     with _progress_lock:
-        _download_progress[model_size].update(status="error", error=message)
+        _download_progress[model_size].update(status="error", error=message, rejected=rejected)
 
 
 def trigger_download(model_size: str):
@@ -221,9 +240,18 @@ def trigger_download(model_size: str):
         hf_repo_id, rev = _hf_source(model_size)
 
         snapshot = snapshot_download(repo_id=hf_repo_id, revision=rev, tqdm_class=ScopedTqdm)
-        _verify_checksums(snapshot, hf_repo_id, rev)
-        if not _complete(Path(snapshot)):
-            raise IncompleteSnapshotError(snapshot)
+        try:
+            _verify_checksums(snapshot, hf_repo_id, rev)
+            if not _complete(Path(snapshot), model_size):
+                raise IncompleteSnapshotError(snapshot)
+        except (ChecksumMismatchError, IncompleteSnapshotError):
+            _mark(snapshot, verified=False)
+            raise
+        except Exception:
+            if not (Path(snapshot) / VERIFIED_MARKER).exists():
+                _mark(snapshot, verified=False)
+            raise
+        _mark(snapshot, verified=True)
         with _load_lock:
             with _model_lock:
                 loaded = _loaded_models.get(model_size)
@@ -233,7 +261,10 @@ def trigger_download(model_size: str):
                 _download_progress[model_size]["status"] = "completed"
     except ChecksumMismatchError as e:
         logger.error("Model %s: %s did not match its checksum and was removed", model_size, e)
-        _failed(model_size, "A downloaded file did not match its checksum.")
+        _failed(model_size, "A downloaded file did not match its checksum.", rejected=True)
+    except IncompleteSnapshotError:
+        logger.error("Model %s: the downloaded snapshot is missing model or tokenizer files", model_size)
+        _failed(model_size, "The download did not finish.", rejected=True)
     except Exception as e:
         logger.error(f"Failed manual download: {e}")
         _failed(model_size, "The download did not finish.")
@@ -256,7 +287,9 @@ def get_download_progress(model_size: str):
 
         hf_repo_id, rev = _hf_source(model_size)
 
-        snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
+        found = snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
+        if _unverified(found):
+            return {"status": "error", "error": "The download did not pass its checks.", "rejected": True}
         return {"status": "completed", "n": 1, "total": 1, "rate": 0}
     except LocalEntryNotFoundError:
         return {"status": "outdated"} if _earlier_snapshot(model_size) else {}
@@ -332,11 +365,14 @@ def get_model_and_tokenizer(model_size: str):
             # Only an Admin downloads a model (#1191), so a room translating never fetches one.
             hf_repo_id, rev = _hf_source(model_size)
             with _progress_lock:
-                unusable = _download_progress.get(model_size, {}).get("status") in ("downloading", "error")
+                progress = _download_progress.get(model_size, {})
+                unusable = progress.get("status") == "downloading" or progress.get("rejected", False)
             try:
                 if unusable:
                     raise LocalEntryNotFoundError(f"{model_size} is downloading or failed verification")
                 local_model_path = snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
+                if _unverified(local_model_path):
+                    raise LocalEntryNotFoundError(f"{model_size} revision {rev[:12]} did not pass its checks")
             except LocalEntryNotFoundError:
                 local_model_path = _earlier_snapshot(model_size)
                 if local_model_path is None:

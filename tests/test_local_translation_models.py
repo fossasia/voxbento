@@ -43,7 +43,11 @@ NLLB_REVISION = NLLB_200_DISTILLED_600M.hf_revision
 MADLAD = "madlad400-3b-mt"
 M2M = M2M100_418M.id
 EARLIER_REVISION = "0" * 40
-TOKENIZER = {"config.json": (b"{}", b"{}"), "tokenizer.json": (b"[]", b"[]")}
+TOKENIZER = {
+    "config.json": (b"{}", b"{}"),
+    "vocab.json": (b"[]", b"[]"),
+    "sentencepiece.bpe.model": (b"spm", b"spm"),
+}
 COMPLETE_OLD = {**TOKENIZER, "model.bin": (b"old", b"old")}
 COMPLETE_NEW = {**TOKENIZER, "model.bin": (b"new", b"new")}
 OWN_BUILD = "someone/their-nllb-build"
@@ -371,12 +375,95 @@ def test_an_incomplete_download_fails_and_keeps_the_loaded_model(hub_cache, monk
 def test_rooms_do_not_load_a_revision_that_failed_verification(hub_cache, monkeypatch):
     earlier = _snapshot(hub_cache, EARLIER_REVISION, COMPLETE_OLD)
     _snapshot(hub_cache, M2M100_418M.hf_revision, COMPLETE_NEW)
-    monkeypatch.setitem(local._download_progress, M2M, {"status": "error", "error": "checksum"})
+    monkeypatch.setitem(local._download_progress, M2M, {"status": "error", "error": "checksum", "rejected": True})
     monkeypatch.delitem(local._loaded_models, M2M, raising=False)
     with patch("ctranslate2.Translator") as translator, patch("transformers.AutoTokenizer.from_pretrained"):
         local.get_model_and_tokenizer(M2M)
     local._loaded_models.pop(M2M)
     assert translator.call_args.args == (str(earlier),)
+
+
+def _copied_snapshot(cache: Path) -> Path:
+    snapshot = cache / "copies"
+    snapshot.mkdir()
+    for name in ("config.json", "vocab.json", "sentencepiece.bpe.model", "model.bin"):
+        (snapshot / name).write_bytes(b"{}")
+    return snapshot
+
+
+def _load_with(snapshot: Path) -> Path:
+    with (
+        patch("huggingface_hub.snapshot_download", return_value=str(snapshot)),
+        patch("ctranslate2.Translator") as translator,
+        patch("transformers.AutoTokenizer.from_pretrained"),
+    ):
+        local.get_model_and_tokenizer(M2M)
+    local._loaded_models.pop(M2M)
+    return Path(translator.call_args.args[0])
+
+
+def test_a_snapshot_never_verified_stays_unused_after_a_restart(hub_cache, monkeypatch):
+    earlier = _snapshot(hub_cache, EARLIER_REVISION, COMPLETE_OLD)
+    pinned = _copied_snapshot(hub_cache)
+    with (
+        patch("huggingface_hub.snapshot_download", return_value=str(pinned)),
+        patch.object(local, "_expected_lfs_digests", side_effect=OSError("hub unreachable")),
+    ):
+        trigger_download(M2M)
+    assert local._download_progress[M2M]["rejected"] is False
+    monkeypatch.setattr(local, "_download_progress", {})
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+
+    real_download = local.huggingface_hub.snapshot_download
+
+    def cache(*args, revision, **kwargs):
+        if revision == M2M100_418M.hf_revision:
+            return str(pinned)
+        return real_download(*args, revision=revision, **kwargs)
+
+    with (
+        patch("huggingface_hub.snapshot_download", side_effect=cache),
+        patch("ctranslate2.Translator") as translator,
+        patch("transformers.AutoTokenizer.from_pretrained"),
+    ):
+        local.get_model_and_tokenizer(M2M)
+        assert get_download_progress(M2M)["status"] == "error"
+    local._loaded_models.pop(M2M)
+    assert translator.call_args.args == (str(earlier),)
+
+
+def test_a_failed_hub_lookup_on_a_retry_keeps_a_verified_snapshot_usable(hub_cache, monkeypatch):
+    pinned = _copied_snapshot(hub_cache)
+    with (
+        patch("huggingface_hub.snapshot_download", return_value=str(pinned)),
+        patch.object(local, "_expected_lfs_digests", return_value={}),
+    ):
+        trigger_download(M2M)
+    assert local._download_progress[M2M]["status"] == "completed"
+    with (
+        patch("huggingface_hub.snapshot_download", return_value=str(pinned)),
+        patch.object(local, "_expected_lfs_digests", side_effect=OSError("hub unreachable")),
+    ):
+        trigger_download(M2M)
+    assert (local._download_progress[M2M]["status"], local._download_progress[M2M]["rejected"]) == ("error", False)
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    assert _load_with(pinned) == pinned
+
+
+def test_an_m2m100_snapshot_with_only_part_of_its_tokenizer_is_not_used(hub_cache, monkeypatch):
+    complete = _snapshot(hub_cache, EARLIER_REVISION, COMPLETE_OLD)
+    partial = _snapshot(
+        hub_cache,
+        "1" * 40,
+        {"config.json": (b"{}", b"{}"), "vocab.json": (b"[]", b"[]"), "model.bin": (b"x", b"x")},
+    )
+    os.utime(complete, (1, 1))
+    os.utime(partial, (2, 2))
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    with patch("ctranslate2.Translator") as translator, patch("transformers.AutoTokenizer.from_pretrained"):
+        local.get_model_and_tokenizer(M2M)
+    local._loaded_models.pop(M2M)
+    assert translator.call_args.args == (str(complete),)
 
 
 def test_copied_files_are_checked_against_the_hub_checksums(hub_cache):
