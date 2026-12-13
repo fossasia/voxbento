@@ -1511,7 +1511,7 @@ function applyTtsOverlay() {
   );
 
   stopTtsWs(); // Stop any existing TTS stream
-  if (isBroadcastLocked || pendingWhepUrl !== null) {
+  if (isBroadcastLocked) {
     audioEl.muted = false;
     return;
   }
