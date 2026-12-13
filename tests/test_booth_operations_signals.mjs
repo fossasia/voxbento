@@ -14,6 +14,36 @@ const source = readFileSync(new URL('../portal/static/js/mission-control.js', im
 function makeHarness() {
   const toasts = []
   const badges = new Map()
+  const listeners = new Map()
+  const makeNode = (id, extra = {}) => ({
+    id,
+    hidden: false,
+    textContent: '',
+    value: '',
+    open: false,
+    addEventListener(type, fn) {
+      listeners.set(`${id}:${type}`, fn)
+    },
+    querySelectorAll: () => [],
+    showModal() {
+      this.open = true
+    },
+    close() {
+      this.open = false
+    },
+    focus() {},
+    ...extra,
+  })
+  const nodes = {
+    'mc-notice-dialog': makeNode('mc-notice-dialog'),
+    'mc-notice-form': makeNode('mc-notice-form'),
+    'mc-notice-title': makeNode('mc-notice-title'),
+    'mc-notice-target-desc': makeNode('mc-notice-target-desc'),
+    'mc-notice-input': makeNode('mc-notice-input'),
+    'mc-notice-count': makeNode('mc-notice-count'),
+    'mc-notice-clear-btn': makeNode('mc-notice-clear-btn', { hidden: true }),
+    'mc-notice-cancel-btn': makeNode('mc-notice-cancel-btn'),
+  }
   class Socket {
     static OPEN = 1
     constructor() {
@@ -37,6 +67,7 @@ function makeHarness() {
       readyState: 'loading',
       addEventListener: () => {},
       getElementById: (id) => {
+        if (id in nodes) return nodes[id]
         if (id.startsWith('mc-room-alerts-')) {
           if (!badges.has(id)) badges.set(id, { hidden: true, textContent: '' })
           return badges.get(id)
@@ -52,11 +83,20 @@ function makeHarness() {
     `${source}
     renderCard = () => {};
     showToast = (message, type) => toasts.push([message, type]);
-    globalThis.mc = { boothMap, connectWs, sendBoothSignal, broadcastRoomSignal, updateRoomAlertBadge };
+    globalThis.mc = {
+      boothMap,
+      connectWs,
+      sendBoothSignal,
+      broadcastRoomSignal,
+      updateRoomAlertBadge,
+      openBoothNoticeDialog,
+      openRoomNoticeDialog,
+      bindNoticeDialog,
+    };
     `,
     Object.assign(context, { toasts }),
   )
-  return { ...context.mc, Socket, toasts, badges }
+  return { ...context.mc, Socket, toasts, badges, nodes, listeners }
 }
 
 // 1. sendBoothSignal sends when open and reports an error toast when disconnected or send throws.
@@ -175,6 +215,37 @@ function makeHarness() {
   boothMap.get('ev-1-fr').state.active_alert = null
   updateRoomAlertBadge(1)
   assert.equal(room1Badge.hidden, true)
+}
+
+// 5. Notice dialog clear sends the notice_id captured when opened, never clearing an unseen replacement.
+{
+  const { boothMap, openBoothNoticeDialog, bindNoticeDialog, Socket, listeners } = makeHarness()
+  const ws = new Socket()
+  boothMap.set('ev-1-es', {
+    state: {
+      booth_id: 'ev-1-es',
+      room_id: 1,
+      language: 'Spanish',
+      language_code: 'es',
+      coordinator_notice: { notice_id: 'notice-a', body: 'Original' },
+    },
+    ws,
+  })
+  bindNoticeDialog()
+  openBoothNoticeDialog('ev-1-es')
+
+  // Another coordinator replaces notice-a with notice-b while this dialog is open.
+  boothMap.get('ev-1-es').state.coordinator_notice = { notice_id: 'notice-b', body: 'Replacement' }
+  listeners.get('mc-notice-clear-btn:click')()
+
+  assert.deepEqual(ws.sent, [{ type: 'booth:clear-notice', notice_id: 'notice-a' }])
+
+  // If no notice existed when the dialog opened, Clear must not send an ID-less clear.
+  boothMap.get('ev-1-es').state.coordinator_notice = null
+  openBoothNoticeDialog('ev-1-es')
+  boothMap.get('ev-1-es').state.coordinator_notice = { notice_id: 'notice-c', body: 'New' }
+  listeners.get('mc-notice-clear-btn:click')()
+  assert.equal(ws.sent.length, 1)
 }
 
 console.log('Mission Control operational signals checks passed')

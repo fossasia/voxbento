@@ -407,7 +407,24 @@ async def test_observer_send_notice_creates_booth_with_canonical_channel_id(monk
     assert booth is not None
     assert booth["channel_id"] == "pycon2026/14/es"
     assert booth["mediamtx_path"] == "pycon2026/14/es"
-    assert booth["state_version"] == 1
+    assert booth["state_version"] >= 1
+
+
+@pytest.mark.anyio
+async def test_state_version_remains_monotonic_across_booth_deletion_and_recreation():
+    """Deleting and recreating a booth must not reset state_version below prior observer versions."""
+    registry = BoothRegistry()
+    alice = await _join(registry, "Alice")
+    raised = await registry.raise_alert(BOOTH_ID, alice.participant_id, "floor_audio", "Echo", LANGUAGE, CHANNEL_ID)
+    before_delete_version = raised["state_version"]
+
+    await registry.remove_booth("pycon2026", 14, "es")
+    assert await registry.get_booth(BOOTH_ID) is None
+
+    recreated = await registry.send_coordinator_notice(
+        BOOTH_ID, ROOM_COORDINATOR, "Ops Lead", "Back online", LANGUAGE, "pycon2026/14/es"
+    )
+    assert recreated["state_version"] > before_delete_version
 
 
 @pytest.mark.anyio
@@ -482,6 +499,7 @@ def test_booth_and_mission_control_templates_expose_signal_controls():
     booth_html = (TEMPLATES_DIR / "interpreter_booth.html").read_text(encoding="utf-8")
     assert "id='coordinator-notice-banner'" in booth_html
     assert "id='signal-coordinator-btn'" in booth_html
+    assert "SIGNAL COORDINATOR" in booth_html
     assert "id='booth-alert-bar'" in booth_html
     for reason in ALERT_REASONS:
         assert f"data-alert-reason='{reason}'" in booth_html

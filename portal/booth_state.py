@@ -237,10 +237,16 @@ class BoothRegistry:
         # Booths whose live record may have changed since portal.booth_recovery last saved it.
         self._dirty: set[str] = set()
         self._dirty_event = asyncio.Event()
+        # Monotonic across booth deletions/recreations so observer sockets never drop a recreated booth's state.
+        self._state_version_counter: int = 0
+
+    def _next_version(self) -> int:
+        self._state_version_counter += 1
+        return self._state_version_counter
 
     def _changed(self, booth: Booth) -> None:
         """Record a change to *booth*'s participants or live state. Caller holds the lock."""
-        booth.state_version += 1
+        booth.state_version = self._next_version()
         self.attendance.observe(booth)
         self._mark_dirty(booth.booth_id)
 
@@ -345,6 +351,7 @@ class BoothRegistry:
                 language=language,
                 channel_id=channel_id,
                 room_id=room_id,
+                state_version=self._next_version(),
             )
             self._booths[booth_id] = booth
         return booth
@@ -388,6 +395,7 @@ class BoothRegistry:
                 channel_id=channel_id or mtx_path,
                 instance=inst,
                 room_id=room_id,
+                state_version=self._next_version(),
             )
             self._booths[booth_id] = booth
             return booth.as_public_dict()
@@ -917,7 +925,7 @@ class BoothRegistry:
                 raised_by_id=requester_id,
                 raised_by_name=requester.display_name,
             )
-            booth.state_version += 1
+            booth.state_version = self._next_version()
             return booth.as_public_dict()
 
     async def acknowledge_alert(
@@ -942,7 +950,7 @@ class BoothRegistry:
                 raise ValueError("That alert has changed. Check the booth and try again.")
             booth.active_alert.acknowledged_by = cleaned_name
             booth.active_alert.acknowledged_at = utc_now_iso()
-            booth.state_version += 1
+            booth.state_version = self._next_version()
             return booth.as_public_dict()
 
     async def clear_alert(
@@ -966,7 +974,7 @@ class BoothRegistry:
                     return None
                 if booth.active_alert is not None and (alert_id is None or booth.active_alert.alert_id == alert_id):
                     booth.active_alert = None
-                    booth.state_version += 1
+                    booth.state_version = self._next_version()
                 return booth.as_public_dict()
             if not requester_id:
                 raise PermissionError("Join the booth to clear an alert.")
@@ -983,7 +991,7 @@ class BoothRegistry:
                 raise PermissionError("Only the interpreter who raised this alert or a coordinator can clear it.")
             if alert_id is None or booth.active_alert.alert_id == alert_id:
                 booth.active_alert = None
-                booth.state_version += 1
+                booth.state_version = self._next_version()
             return booth.as_public_dict()
 
     async def send_coordinator_notice(
@@ -1015,7 +1023,7 @@ class BoothRegistry:
                 body=cleaned_body,
                 sender_name=cleaned_sender,
             )
-            booth.state_version += 1
+            booth.state_version = self._next_version()
             return booth.as_public_dict()
 
     async def clear_coordinator_notice(
@@ -1039,7 +1047,7 @@ class BoothRegistry:
                 notice_id is None or booth.coordinator_notice.notice_id == notice_id
             ):
                 booth.coordinator_notice = None
-                booth.state_version += 1
+                booth.state_version = self._next_version()
             return booth.as_public_dict()
 
     async def update_participant_state(

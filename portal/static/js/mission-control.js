@@ -50,7 +50,7 @@ const HANDOFF_LABELS = {
 /** @type {Map<string, BoothEntry>} */
 const boothMap = new Map();
 
-/** @type {{ mode: 'room' | 'booth', roomId?: number, boothId?: string, label: string } | null} */
+/** @type {{ mode: 'room' | 'booth', roomId?: number, boothId?: string, label: string, noticeId?: string | null, noticeIds?: Map<string, string> } | null} */
 let noticeTarget = null;
 const NOTICE_MAX_LENGTH = 240;
 
@@ -506,14 +506,18 @@ function updateNoticeCount() {
 function openRoomNoticeDialog(room) {
   if (!noticeDialog || !noticeInput) return;
   const roomEntries = [...boothMap.values()].filter((entry) => entry.state.room_id === room.id);
-  const hasNotice = roomEntries.some((entry) => Boolean(entry.state.coordinator_notice));
-  noticeTarget = { mode: 'room', roomId: room.id, label: room.name };
+  const capturedNoticeIds = new Map();
+  roomEntries.forEach((entry) => {
+    const id = entry.state.coordinator_notice?.notice_id;
+    if (id) capturedNoticeIds.set(entry.state.booth_id, id);
+  });
+  noticeTarget = { mode: 'room', roomId: room.id, label: room.name, noticeIds: capturedNoticeIds };
   if (noticeTitle) noticeTitle.textContent = `Announce to ${room.name}`;
   if (noticeTargetDesc) {
     noticeTargetDesc.textContent = `Display a live banner at the top of every booth in ${room.name} (${roomEntries.length} ${roomEntries.length === 1 ? 'booth' : 'booths'}).`;
   }
   if (noticeClearBtn) {
-    noticeClearBtn.hidden = !hasNotice;
+    noticeClearBtn.hidden = capturedNoticeIds.size === 0;
     noticeClearBtn.textContent = 'Clear room notices';
   }
   noticeInput.value = '';
@@ -527,13 +531,14 @@ function openBoothNoticeDialog(boothId) {
   const entry = boothMap.get(boothId);
   if (!entry) return;
   const label = `${entry.state.language} (${entry.state.language_code})`;
-  noticeTarget = { mode: 'booth', boothId, label };
+  const capturedNoticeId = entry.state.coordinator_notice?.notice_id || null;
+  noticeTarget = { mode: 'booth', boothId, label, noticeId: capturedNoticeId };
   if (noticeTitle) noticeTitle.textContent = `Notice for ${label}`;
   if (noticeTargetDesc) {
     noticeTargetDesc.textContent = `Display a live banner at the top of the ${entry.state.language} booth.`;
   }
   if (noticeClearBtn) {
-    noticeClearBtn.hidden = !entry.state.coordinator_notice;
+    noticeClearBtn.hidden = !capturedNoticeId;
     noticeClearBtn.textContent = 'Clear active notice';
   }
   noticeInput.value = entry.state.coordinator_notice?.body || '';
@@ -562,20 +567,21 @@ function bindNoticeDialog() {
   noticeClearBtn?.addEventListener('click', () => {
     if (!noticeTarget) return;
     if (noticeTarget.mode === 'booth' && noticeTarget.boothId) {
-      const currentNoticeId = boothMap.get(noticeTarget.boothId)?.state.coordinator_notice?.notice_id;
-      const payload = currentNoticeId
-        ? { type: 'booth:clear-notice', notice_id: currentNoticeId }
-        : { type: 'booth:clear-notice' };
-      if (sendBoothSignal(noticeTarget.boothId, payload)) {
+      if (!noticeTarget.noticeId) {
+        noticeDialog.close();
+        return;
+      }
+      if (sendBoothSignal(noticeTarget.boothId, { type: 'booth:clear-notice', notice_id: noticeTarget.noticeId })) {
         showToast(`Cleared notice in ${noticeTarget.label}.`);
         noticeDialog.close();
       }
       return;
     }
     if (noticeTarget.mode === 'room' && noticeTarget.roomId !== undefined) {
+      const capturedIds = noticeTarget.noticeIds || new Map();
       const { sent, failed, total } = broadcastRoomSignal(noticeTarget.roomId, (entry) => {
-        const currentNoticeId = entry.state.coordinator_notice?.notice_id;
-        return currentNoticeId ? { type: 'booth:clear-notice', notice_id: currentNoticeId } : null;
+        const capturedId = capturedIds.get(entry.state.booth_id);
+        return capturedId ? { type: 'booth:clear-notice', notice_id: capturedId } : null;
       });
       if (total === 0) {
         noticeDialog.close();

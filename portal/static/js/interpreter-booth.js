@@ -1838,7 +1838,7 @@ function renderSignalControls() {
     btn.setAttribute('aria-expanded', String(Boolean(canSignal && state.signalPanelOpen)))
     btn.classList.toggle('is-alert-active', Boolean(alert && !alert.acknowledged_by))
     btn.classList.toggle('is-alert-acked', Boolean(alert && alert.acknowledged_by))
-    const label = alert ? (alert.acknowledged_by ? 'ALERT ACKED' : 'ALERT SENT') : 'SIGNAL TECH'
+    const label = alert ? (alert.acknowledged_by ? 'ALERT ACKED' : 'ALERT SENT') : 'SIGNAL COORDINATOR'
     setTextIfChanged(elements.signalCoordinatorLabel, label)
   }
 
