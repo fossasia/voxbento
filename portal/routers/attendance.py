@@ -51,9 +51,7 @@ async def _load(event_id: int) -> _EventAttendance:
         event = await session.get(Event, event_id)
         if event is None or event.deleted_at is not None:
             raise HTTPException(status_code=404, detail="Event not found.")
-        result = await session.execute(
-            select(InterpreterAttendance).where(InterpreterAttendance.event_id == event_id)
-        )
+        result = await session.execute(select(InterpreterAttendance).where(InterpreterAttendance.event_id == event_id))
         db_rows = list(result.scalars())
         now = datetime.now(tz=timezone.utc)
         rows = rows_for_event(db_rows, booths.attendance.live_visits(event.slug), now)
@@ -134,10 +132,9 @@ def _filters(request: Request, data: _EventAttendance, day: str | None, booth: s
 async def event_attendance(request: Request, event_id: int, day: str | None = None, booth: str | None = None):
     data = await _load(event_id)
     chosen = _filters(request, data, day, booth)
-    # Day tabs reflect the booth filter, and the booth list reflects the day, so every choice shows something.
     days = days_with_visits(filter_rows(data.rows, chosen.tz, booth=chosen.booth), chosen.tz)
-    if chosen.day not in days:
-        chosen.day = None
+    if chosen.day is not None and chosen.day not in days:
+        days = sorted([*days, chosen.day])
     rows = filter_rows(data.rows, chosen.tz, day=chosen.day, booth=chosen.booth)
     people = summarize(rows, data.now, users=data.users, invite_labels=data.invite_labels)
     booth_options = sorted(
