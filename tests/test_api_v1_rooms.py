@@ -1,4 +1,4 @@
-"""Tests for the api_v1 room sync endpoint (PUT /api/v1/events/{slug}/rooms/{id}).
+"""Tests for API v1 room sync and settings updates.
 
 Covers room creation, updates, partial-update semantics, language and booth reconciliation,
 active session deletion protection, and concurrent creation conflict recovery.
@@ -17,6 +17,9 @@ os.environ.setdefault("ADMIN_PASSWORD", "test-admin-pass")
 
 import pytest
 from sqlalchemy.exc import IntegrityError
+
+from portal.database import create_event, create_room, get_session
+from portal.models import Room
 
 ACCESS_TOKEN = "test-room-sync-token"
 
@@ -100,6 +103,143 @@ async def _languages_and_booths(room_id: int):
         )
         booths = (await s.execute(select(DBBooth).where(DBBooth.room_id == room_id))).scalars().all()
     return sorted(rl.language_code for rl in langs), sorted(b.language_code for b in booths)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_internal_id", [False, True])
+async def test_patch_room_settings_persists_only_supplied_fields(use_internal_id: bool) -> None:
+    event = await _seed()
+    async with _client() as client:
+        room_url = f"/api/v1/events/{event.slug}/rooms"
+        created = await client.put(
+            f"{room_url}/main-hall",
+            headers=_auth(),
+            json={"name": "Main Hall", "transcription_model": "base", "target_languages": ["fr"]},
+        )
+        created.raise_for_status()
+        room_id = created.json()["room_id"]
+        identifier = room_id if use_internal_id else "main-hall"
+        response = await client.patch(
+            f"{room_url}/{identifier}/settings", headers=_auth(), json={"transcription_model": "small"}
+        )
+
+    assert response.status_code == 200, response.text
+    async with get_session() as session:
+        room = await session.get(Room, room_id)
+        assert room.floor_transcription_model == "small"
+        assert room.display_name == "Main Hall"
+        assert room.floor_transcription_enabled is False
+    assert response.json()["status"] == "success"
+    assert response.json()["room_id"] == room_id
+    assert response.json()["settings"]["transcription_model"] == "small"
+    assert await _languages_and_booths(room_id) == (["fr"], ["fr"])
+
+
+@pytest.mark.anyio
+async def test_patch_room_settings_requires_disambiguation_for_a_shared_numeric_id() -> None:
+    event = await _seed()
+    async with _client() as client:
+        rooms_url = f"/api/v1/events/{event.slug}/rooms"
+        internal_room = await client.put(f"{rooms_url}/main-hall", headers=_auth(), json={"name": "Main Hall"})
+        internal_room.raise_for_status()
+        shared_id = internal_room.json()["room_id"]
+        eventyay_room = await client.put(f"{rooms_url}/{shared_id}", headers=_auth(), json={"name": "Workshop"})
+        eventyay_room.raise_for_status()
+        eventyay_room_id = eventyay_room.json()["room_id"]
+        url = f"{rooms_url}/{shared_id}/settings"
+
+        ambiguous = await client.patch(url, headers=_auth(), json={"name": "Ambiguous"})
+        assert ambiguous.status_code == 409, ambiguous.text
+        async with get_session() as session:
+            assert (await session.get(Room, shared_id)).display_name == "Main Hall"
+            assert (await session.get(Room, eventyay_room_id)).display_name == "Workshop"
+
+        for kind, expected_id, new_name in (
+            ("internal", shared_id, "Renamed Main Hall"),
+            ("eventyay", eventyay_room_id, "Renamed Workshop"),
+        ):
+            response = await client.patch(url, params={"room_id_kind": kind}, headers=_auth(), json={"name": new_name})
+            assert response.status_code == 200, response.text
+            assert response.json()["room_id"] == expected_id
+            assert response.json()["settings"]["name"] == new_name
+
+
+@pytest.mark.anyio
+async def test_patch_room_settings_is_scoped_to_token_event() -> None:
+    event = await _seed()
+    async with get_session() as session:
+        other_event = await create_event(session, slug="other", display_name="Other Event")
+        room = await create_room(session, event_id=other_event.id, display_name="Other Hall")
+
+    async with _client() as client:
+        for event_slug in (event.slug, other_event.slug):
+            response = await client.patch(
+                f"/api/v1/events/{event_slug}/rooms/{room.id}/settings",
+                headers=_auth(),
+                json={"name": "Renamed Hall"},
+            )
+            assert response.status_code == 404, response.text
+
+    async with get_session() as session:
+        assert (await session.get(Room, room.id)).display_name == "Other Hall"
+
+
+@pytest.mark.anyio
+async def test_patch_room_settings_validates_the_saved_provider_and_accepts_room_models() -> None:
+    event = await _seed()
+    async with _client() as client:
+        url = f"/api/v1/events/{event.slug}/rooms/main-hall"
+        created = await client.put(url, headers=_auth(), json={"name": "Hall"})
+        created.raise_for_status()
+        invalid = await client.patch(f"{url}/settings", headers=_auth(), json={})
+        assert invalid.status_code == 422
+        response = await client.patch(
+            f"{url}/settings",
+            headers=_auth(),
+            json={
+                "source_language": "EN",
+                "transcription_provider": "openai",
+                "transcription_model": "gpt-4o-transcribe",
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["settings"]["source_language"] == "en"
+        invalid_model = await client.patch(f"{url}/settings", headers=_auth(), json={"transcription_model": "small"})
+        assert invalid_model.status_code == 422
+
+    async with get_session() as session:
+        saved = await session.get(Room, created.json()["room_id"])
+        assert saved.floor_transcription_provider == "openai"
+        assert saved.floor_transcription_model == "gpt-4o-transcribe"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"target_languages": ["de"]},
+        {"transcription_model": "unknown"},
+        {"translation_provider": "unknown"},
+        {"translation_provider": "openai", "translation_model": "unknown"},
+        {"source_language": "floor"},
+        {"enable_transcription": None},
+        {"enable_translation": "yes"},
+    ],
+)
+async def test_patch_room_settings_rejects_invalid_payload_atomically(
+    payload: dict[str, str | list[str] | None],
+) -> None:
+    event = await _seed()
+    async with _client() as client:
+        url = f"/api/v1/events/{event.slug}/rooms/main-hall"
+        created = await client.put(url, headers=_auth(), json={"name": "Main Hall"})
+        created.raise_for_status()
+        response = await client.patch(f"{url}/settings", headers=_auth(), json={"name": "New Name", **payload})
+
+    assert response.status_code == 422, response.text
+    async with get_session() as session:
+        room = await session.get(Room, created.json()["room_id"])
+        assert room.display_name == "Main Hall"
 
 
 @pytest.mark.anyio
