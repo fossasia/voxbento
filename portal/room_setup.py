@@ -599,12 +599,15 @@ def parse_plan(
     outputting: Iterable[str] = (),
     spoken_now: str | None = None,
     live_booth_codes: Iterable[str] = (),
+    floor_pick: str | None = None,
+    floor_held: str | None = None,
 ) -> tuple[RoomPlan, tuple[str, ...]]:
     """Read the setup form. Always returns a plan (to re-show the form) plus any errors.
 
     *outputting* are the booth languages interpreting into their return language right now,
     the room's spoken language *spoken_now*: they must stay two-way into that same language.
     *live_booth_codes* are booths the save keeps even if they are no longer chosen.
+    *floor_pick* is Mission Control's floor language and *floor_held* a two-way booth's, either on the floor now.
     """
     errors: list[str] = []
     existing_booths = set(existing_booth_codes)
@@ -702,6 +705,18 @@ def parse_plan(
             errors.append(
                 f"The built-in translator doesn't support {', '.join(unsupported)}. "
                 "Choose another translation service or change the AI languages."
+            )
+        # A new spoken language drops Mission Control's pick, so the pick only counts while it stays.
+        on_floor = (floor_pick if plan.spoken_language == spoken_now else None, floor_held)
+        for code in unsupported_languages(
+            chosen_translation.provider,
+            chosen_translation.model,
+            [code for code in on_floor if code not in (plan.spoken_language, *plan.ai_languages)],
+        ):
+            errors.append(
+                f"{language_name(code)} is spoken on the floor right now and the chosen translation service "
+                f"can't translate from it. Choose another service, or switch the floor back to "
+                f"{language_name(plan.spoken_language)} first."
             )
     if plan.ai_voice and voice is not None:
         supported = voice_languages_for(voice.provider)

@@ -11,7 +11,7 @@ from sqlalchemy import select
 from starlette.datastructures import FormData
 
 from fastapi_app import app
-from portal import room_setup
+from portal import floor_language, room_setup
 from portal.auth import create_user_token
 from portal.config import settings
 from portal.crypto import encrypt_val
@@ -900,6 +900,50 @@ async def test_unsupported_ai_voice_is_not_saved(admin_cookie, event_room):
     assert resp.status_code == 400
     assert "AI voice isn&#39;t supported for Marathi" in resp.text
     assert await _booth_codes(room.id) == ["fr"]
+
+
+@pytest.mark.anyio
+async def test_setup_refuses_a_translator_that_cannot_take_the_language_on_the_floor(admin_cookie, event_room):
+    """Mission Control or a two-way booth put Breton on the floor; the built-in translator can't translate it."""
+    event, room = event_room
+    async with get_session() as s:
+        saved = await s.get(Room, room.id)
+        saved.floor_language_code = "en"
+        saved.floor_language_override = "br"
+    data = {
+        "display_name": "Main Hall",
+        "spoken_language": "en",
+        "languages": ["fr", "ja"],
+        "delivery_fr": INTERPRETER,
+        "delivery_ja": AI_TEXT,
+        "translation_engine": "local",
+    }
+    url = f"/admin/events/{event.id}/rooms/{room.id}/setup"
+    async with _client() as c:
+        resp = await c.post(url, data=data, headers=ORIGIN, cookies=admin_cookie)
+        assert resp.status_code == 400
+        assert "Breton is spoken on the floor right now" in resp.text
+        assert await _ai_codes(room.id) == set()
+
+        # A booth holding the floor counts the same way, whatever Mission Control picked.
+        async with get_session() as s:
+            (await s.get(Room, room.id)).floor_language_override = None
+        floor_language.set_booth_language(room.id, f"setupcon-{room.id}-fr", "br")
+        try:
+            resp = await c.post(url, data=data, headers=ORIGIN, cookies=admin_cookie)
+            assert resp.status_code == 400
+            assert "Breton is spoken on the floor right now" in resp.text
+        finally:
+            floor_language.set_booth_language(room.id, f"setupcon-{room.id}-fr", None)
+
+        # A new spoken language drops Mission Control's pick, so the same save may use the translator.
+        async with get_session() as s:
+            (await s.get(Room, room.id)).floor_language_override = "br"
+        resp = await c.post(url, data={**data, "spoken_language": "de"}, headers=ORIGIN, cookies=admin_cookie)
+        assert resp.status_code == 303, resp.text
+        saved = await _room(room.id)
+        assert (saved.floor_language_code, saved.floor_language_override) == ("de", None)
+        assert await _ai_codes(room.id) == {"ja"}
 
 
 @pytest.mark.anyio

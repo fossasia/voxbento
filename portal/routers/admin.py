@@ -1335,6 +1335,8 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
             outputting=booths.outputting_into_return(event.slug, room_id),
             spoken_now=room.floor_language_code,
             live_booth_codes=live,
+            floor_pick=room.floor_language_override,
+            floor_held=floor_language.booth_holding(room_id),
         )
         if errors:
             admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
