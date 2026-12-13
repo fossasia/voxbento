@@ -782,13 +782,22 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
                 select(DBBooth.room_id).where(DBBooth.event_id == event.id, DBBooth.translation_enabled.is_(True))
             )
         )
+        # The grid lists at most 100 booths. The picker offers every booth language in the room, as its save does.
+        room_booths: dict[int, list[DBBooth]] = {}
+        for room_booth in await session.scalars(
+            select(DBBooth)
+            .join(Room, Room.id == DBBooth.room_id)
+            .where(DBBooth.event_id == event.id, DBBooth.event_id == Room.event_id)
+            .order_by(DBBooth.language_code)
+        ):
+            room_booths.setdefault(room_booth.room_id, []).append(room_booth)
         mc_rooms = [
             {
                 "id": room.id,
                 "name": room.display_name,
                 "floor_captions": room.has_floor_captions,
                 "floor_source": room.floor_source or "jitsi_bot",
-                "floor_language": _floor_language_state(room, [b for b in db_booths if b.room_id == room.id]),
+                "floor_language": _floor_language_state(room, room_booths.get(room.id, [])),
                 "reports": _mission_control_reports(event, room.id, principal, is_admin),
                 "translation": room.floor_translation_enabled or room.id in translating_rooms,
             }

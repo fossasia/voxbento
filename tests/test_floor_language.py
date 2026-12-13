@@ -29,6 +29,7 @@ from portal.database import (
 )
 from portal.models import Room, RoomTranslationLanguage, TranscriptSegment
 from portal.roles import ROOM_COORDINATOR
+from portal.routers import admin
 from portal.transcription import worker as worker_module
 from portal.transcription.providers.base import ProviderConfig, TranscriptionProvider
 from portal.translations import worker as translation_module
@@ -309,6 +310,22 @@ async def test_mission_control_shows_the_floor_language_picker(world):
         (await s.get(Room, world["room"])).floor_transcription_enabled = False
     [hall] = await mission_control_rooms(world["admin"])
     assert hall["floor_language"] is None
+
+
+@pytest.mark.anyio
+async def test_the_picker_offers_a_booth_language_past_the_grid_page(world, monkeypatch):
+    async with get_session() as s:
+        annex = await create_room(s, event_id=world["event"], display_name="Annex")
+        await create_booth(s, event_id=world["event"], room_id=annex.id, language_code="ar", language_name="Arabic")
+    real_list = admin.list_booths_for_event
+
+    async def one_page(session, event_id, *, limit=100, offset=0):
+        # The grid stops at its page size; here the page holds only the Annex booth.
+        return await real_list(session, event_id, limit=1 if limit is not None else None, offset=offset)
+
+    monkeypatch.setattr(admin, "list_booths_for_event", one_page)
+    rooms = {room["name"]: room for room in await mission_control_rooms(world["admin"])}
+    assert [c["code"] for c in rooms["Main Hall"]["floor_language"]["choices"]] == ["en", "th", "de"]
 
 
 @pytest.mark.anyio
