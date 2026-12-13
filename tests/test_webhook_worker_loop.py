@@ -7,6 +7,7 @@ short transactions, so no transaction is open while a request is out (#1059).
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -184,6 +185,7 @@ async def test_other_writes_go_through_while_a_response_is_held_until_it_times_o
         await writer
         raise httpx.ReadTimeout("timed out")
 
+    before = datetime.now(timezone.utc)
     with patch.object(worker, "post_to_vetted_ip", side_effect=receiver):
         await worker.run_worker_iteration(AsyncMock(spec=httpx.AsyncClient))
 
@@ -191,7 +193,31 @@ async def test_other_writes_go_through_while_a_response_is_held_until_it_times_o
         assert (await db.get(User, user_id)).display_name == "After"
     (delivery,) = await _deliveries()
     assert delivery.status == "failed"
+    assert delivery.attempt_count == 1
     assert delivery.last_error == "Request error: timed out"
+    assert delivery.next_attempt_at.replace(tzinfo=timezone.utc) >= before + timedelta(seconds=2)
+
+
+@pytest.mark.anyio
+async def test_two_workers_send_each_delivery_once(file_db, vetted):
+    """Two workers polling at the same time never claim the same delivery."""
+    await _seed(deliveries=6)
+    sent = []
+
+    async def receiver(client, url, ips, payload, headers):
+        sent.append(json.loads(payload)["delivery_id"])
+        # Let the other worker run while this request is out.
+        await asyncio.sleep(0.05)
+        return _ok_response()
+
+    with patch.object(worker, "post_to_vetted_ip", side_effect=receiver):
+        await asyncio.gather(
+            worker.run_worker_iteration(AsyncMock(spec=httpx.AsyncClient)),
+            worker.run_worker_iteration(AsyncMock(spec=httpx.AsyncClient)),
+        )
+
+    assert sorted(sent) == [d.id for d in await _deliveries()]
+    assert [d.status for d in await _deliveries()] == ["succeeded"] * 6
 
 
 @pytest.mark.anyio
