@@ -176,6 +176,32 @@ async def test_api_transcripts_accepts_a_saved_booth_target_language(client):
 
 
 @pytest.mark.anyio
+async def test_api_transcripts_accepts_a_room_translation_language_for_floor(client):
+    """The transcripts page offers floor translations into the room's languages, including legacy regional codes."""
+    from portal.database import get_session
+    from portal.models import RoomTranslationLanguage, TranscriptSegment, TranscriptTranslation
+
+    token, ev_a, room_a, _room_b = await _setup()
+    client.cookies.set("user_token", token)
+    async with get_session() as s:
+        s.add(RoomTranslationLanguage(room_id=room_a, language_code="pt-BR", language_name="Portuguese"))
+        segment = TranscriptSegment(room_id=room_a, language_code="floor", text="Hello")
+        s.add(segment)
+        await s.flush()
+        s.add(TranscriptTranslation(segment_id=segment.id, language_code="pt-BR", text="Olá"))
+        await s.commit()
+    base = f"/api/workspace/events/{ev_a}/rooms/{room_a}/transcripts/floor"
+
+    for code in ("pt-BR", "pt-br"):
+        r = await client.get(f"{base}?target_lang={code}")
+        assert r.status_code == 200, code
+        assert [t["text"] for t in r.json()] == ["Olá"]
+
+    r = await client.get(f"{base}?target_lang=fr-CA")
+    assert r.status_code == 400
+
+
+@pytest.mark.anyio
 async def test_api_transcripts_reads_rows_saved_with_an_uppercase_source_code(client):
     """Segments and booths written before codes were lowercased stay readable from the lowercased path code."""
     from sqlalchemy import update

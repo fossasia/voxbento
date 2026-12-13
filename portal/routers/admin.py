@@ -76,6 +76,7 @@ from portal.database import (
     get_open_hosting_request,
     get_room_by_id,
     get_session,
+    get_source_language_spellings,
     get_user_by_email,
     get_user_by_id,
     list_all_booths_for_events,
@@ -4421,15 +4422,18 @@ async def api_admin_get_transcripts(
         room = await get_room_by_id(session, room_id)
         if room is None or room.event_id != event_id:
             raise HTTPException(status_code=404, detail="Room not found.")
+        spellings = await get_source_language_spellings(session, room_id, language_code)
 
         if target_lang:
             saved_codes = await session.scalars(
                 select(BoothTranslationLanguage.language_code)
                 .join(DBBooth, BoothTranslationLanguage.booth_id == DBBooth.id)
-                .where(DBBooth.room_id == room_id, func.lower(DBBooth.language_code) == language_code)
+                .where(DBBooth.room_id == room_id, DBBooth.language_code.in_(spellings))
             )
+            # The transcripts page also offers floor translations into the room's own languages.
+            room_codes = [language.language_code for language in room.translation_languages]
             try:
-                target_lang = resolve_translation_language(target_lang, saved_codes.all())
+                target_lang = resolve_translation_language(target_lang, [*saved_codes.all(), *room_codes])
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             stmt = (
@@ -4437,8 +4441,8 @@ async def api_admin_get_transcripts(
                 .join(TranscriptSegment)
                 .where(
                     TranscriptSegment.room_id == room_id,
-                    # Rows saved before codes were normalized can be in any case.
-                    func.lower(TranscriptSegment.language_code) == language_code,
+                    TranscriptSegment.language_code.in_(spellings),
+                    # Translations saved before codes were normalized can be in any case.
                     func.lower(TranscriptTranslation.language_code) == target_lang,
                 )
                 .order_by(
@@ -4462,7 +4466,7 @@ async def api_admin_get_transcripts(
                 select(TranscriptSegment)
                 .where(
                     TranscriptSegment.room_id == room_id,
-                    func.lower(TranscriptSegment.language_code) == language_code,
+                    TranscriptSegment.language_code.in_(spellings),
                 )
                 .order_by(TranscriptSegment.created_at)
             )

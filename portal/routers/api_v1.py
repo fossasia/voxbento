@@ -1464,20 +1464,23 @@ async def export_transcript(
     target_room_id = _extract_room_id(room, room_id)
     language_code = _validate_lang(language_code)
 
-    # Validate that the booth exists within this event/room
+    # Validate that the booth exists within this event/room. A booth saved before codes were normalized
+    # can hold "ES", and its segments carry that spelling, so match the booth in any case (as the admin
+    # route does) and the segments by the exact spellings, which keeps the room/language index usable.
     result = await db.execute(
         select(DBBooth).where(
             DBBooth.room_id == target_room_id,
-            DBBooth.language_code == language_code,
+            func.lower(DBBooth.language_code) == language_code,
             DBBooth.event_id == event.id,
         )
     )
     booth = result.scalars().first()
+    spellings = sorted({language_code, booth.language_code}) if booth else [language_code]
     # A removed booth's transcript is kept (#1364), so it can still be exported.
     if not booth:
         kept = await db.execute(
             select(TranscriptSegment.id)
-            .where(TranscriptSegment.room_id == target_room_id, TranscriptSegment.language_code == language_code)
+            .where(TranscriptSegment.room_id == target_room_id, TranscriptSegment.language_code.in_(spellings))
             .limit(1)
         )
         if language_code == "floor" or kept.scalars().first() is None:
@@ -1514,7 +1517,7 @@ async def export_transcript(
 
     conditions = [
         TranscriptSegment.room_id == target_room_id,
-        TranscriptSegment.language_code == language_code,
+        TranscriptSegment.language_code.in_(spellings),
     ]
     if after_dt and parsed_after_id is not None:
         conditions.append(

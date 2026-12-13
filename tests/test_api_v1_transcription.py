@@ -529,6 +529,25 @@ async def test_export_accepts_a_saved_booth_target_language(real_db):
 
 
 @pytest.mark.anyio
+async def test_export_reads_rows_saved_with_an_uppercase_source_code(real_db):
+    """A booth and segments saved as "EN" before codes were lowercased stay exportable from "en"."""
+    from sqlalchemy import update
+
+    room = await _booth_with_translation(real_db, "es")
+    # The model lowercases on assignment, so write the old uppercase values directly.
+    await real_db.execute(update(DBBooth).values(language_code="EN"))
+    await real_db.execute(update(TranscriptSegment).values(language_code="EN"))
+    await real_db.flush()
+
+    for code in ("en", "EN"):
+        response = await api_v1.export_transcript(EVENT_SLUG, room.id, code, db=real_db, token=object())
+        assert [s["text"] for s in response["segments"]] == ["Hello"], code
+
+    response = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", target_lang="es", db=real_db, token=object())
+    assert [s["text"] for s in response["segments"]] == ["Translated"]
+
+
+@pytest.mark.anyio
 async def test_export_vtt_format(event):
     """Test exporting transcript as WebVTT with playback elapsed timestamps."""
     booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
