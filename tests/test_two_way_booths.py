@@ -492,9 +492,10 @@ async def test_a_switch_back_waits_for_the_switch_before_it(media, monkeypatch):
         gate.set()
         await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
     finally:
-        for task in (first, second):
-            if task is not None:
-                task.cancel()
+        tasks = [task for task in (first, second) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     assert sent == ["en", "th"], "the browser sees both changes, so it publishes again on primary"
     assert kicks == [session_id]
     assert booths.get_booth_sync(room.booth_id("th")).output_language_code == "th"
@@ -977,8 +978,63 @@ async def test_an_edit_that_takes_two_way_off_a_live_booth_ends_its_return_publi
     assert await set_output(room, "th", ana, "return") == []
     session_id = await go_live(room, client, paths, "th", ana)
     await manager_module.note_return_language(room.booth_id("th"), None, "")
-    assert booths.get_booth_sync(room.booth_id("th")).output_language_code == "th"
+    booth = booths.get_booth_sync(room.booth_id("th"))
+    assert booth.output_language_code == "th"
     assert kicks == [session_id], "the English publisher is ended, not left to the browser"
+    # Nothing publishes on Thai yet, so the booth is not shown on air there.
+    assert booth.ingest_status == "disconnected"
+    assert not any(p.ingest_connected for p in booth.participants.values())
+
+
+@pytest.mark.anyio
+async def test_a_notice_for_a_booth_deleted_while_its_publisher_ended_sends_nothing(media, monkeypatch):
+    room, client, paths, kicks = media
+    ana = await join(room, "th", "Ana")
+    assert await set_output(room, "th", ana, "return") == []
+    sent = []
+
+    async def deleted_meanwhile(booth_id, path):
+        await booths.remove_booth(EVENT, room.id, "th")
+
+    async def broadcast(booth_id, state):
+        sent.append(booth_id)
+
+    monkeypatch.setattr(manager_module, "end_left_path", deleted_meanwhile)
+    monkeypatch.setattr(manager_module, "broadcast_booth_state", broadcast)
+    await manager_module.note_return_language(room.booth_id("th"), None, "")
+    assert sent == []
+
+
+@pytest.mark.anyio
+async def test_a_refused_switch_that_learned_a_newer_return_language_tells_the_booth(room, monkeypatch):
+    """A backup interpreter can't switch, but the read already gave the booth its saved two-way setting."""
+    await join(room, "th", "Ana")
+    bo = await join(room, "th", "Bo")
+    sent = []
+
+    async def broadcast(booth_id, state):
+        sent.append(state["return_language_code"])
+
+    monkeypatch.setattr(manager_module, "broadcast_booth_state", broadcast)
+    [error] = await set_output(room, "th", bo, "return")
+    assert error["type"] == "booth:error"
+    assert sent == ["en"]
+
+
+@pytest.mark.anyio
+async def test_a_join_that_reads_two_way_off_a_live_booth_ends_its_return_publisher(media):
+    """The edit committed but has not told the booth yet when someone joins."""
+    room, client, paths, kicks = media
+    ana = await join(room, "th", "Ana")
+    assert await set_output(room, "th", ana, "return") == []
+    session_id = await go_live(room, client, paths, "th", ana)
+    async with get_session() as s:
+        booth = await s.scalar(select(DBBooth).where(DBBooth.room_id == room.id, DBBooth.language_code == "th"))
+        booth.return_language_code = None
+    session = room.session("th", None, session_key="user:Bo")
+    await _handle_join(MockWebSocket(), session, {"type": "booth:join", "display_name": "Bo", "language": "Thai"})
+    assert booths.get_booth_sync(room.booth_id("th")).output_language_code == "th"
+    assert kicks == [session_id], "the English publisher is ended, as a switch would"
 
 
 @pytest.mark.anyio

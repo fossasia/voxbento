@@ -931,8 +931,9 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     # Skipped too when an edit told the booth its return language while this read was in flight.
     if read and booths.return_changes_sync(session.booth_id) == (seen_changes or 0):
         code, name = return_language or (None, "")
-        if booths.set_return_language_sync(session.booth_id, code, name):
-            state = booths.get_booth_sync(session.booth_id).as_public_dict()
+        if await _set_return_language(session.booth_id, code, name):
+            booth = booths.get_booth_sync(session.booth_id)
+            state = booth.as_public_dict() if booth is not None else state
     for old_ws in manager.detach_participant(session.booth_id, participant.participant_id, keep=ws):
         track_task(asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED)))
     session.participant_id = participant.participant_id
@@ -1323,6 +1324,10 @@ async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> Non
             )
         except (ValueError, PermissionError) as exc:
             await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+            # A refused switch may still have recorded a newer return language: tell the booth.
+            booth = booths.get_booth_sync(session.booth_id)
+            if booth is not None and booth.return_changes != return_changes:
+                await broadcast_booth_state(session.booth_id, booth.as_public_dict())
             return
         if previous_path is not None:
             if output == RETURN:
@@ -1334,18 +1339,27 @@ async def _handle_set_output(ws: WebSocket, session: Session, data: dict) -> Non
         await broadcast_booth_state(session.booth_id, state)
 
 
-async def note_return_language(booth_id: str, code: str | None, name: str) -> None:
-    """Tell a booth in memory its return language after it changed in the database.
+async def _set_return_language(booth_id: str, code: str | None, name: str) -> bool:
+    """Record a booth's return language read from the database. Returns whether anything changed.
 
     A booth sent back to its own channel has its publisher on the return channel ended, as a switch does.
     """
     booth = booths.get_booth_sync(booth_id)
     left = booth.output_mediamtx_path if booth is not None and booth.outputs_into_return else None
-    if booths.set_return_language_sync(booth_id, code, name):
+    if not booths.set_return_language_sync(booth_id, code, name):
+        return False
+    if left is not None and booths.get_booth_sync(booth_id).output_mediamtx_path != left:
+        await end_left_path(booth_id, left)
+    return True
+
+
+async def note_return_language(booth_id: str, code: str | None, name: str) -> None:
+    """Tell a booth in memory its return language after it changed in the database."""
+    if await _set_return_language(booth_id, code, name):
+        # Read after the publisher was ended: the booth may have changed or been deleted meanwhile.
         booth = booths.get_booth_sync(booth_id)
-        if left is not None and booth.output_mediamtx_path != left:
-            await end_left_path(booth_id, left)
-        await broadcast_booth_state(booth_id, booths.get_booth_sync(booth_id).as_public_dict())
+        if booth is not None:
+            await broadcast_booth_state(booth_id, booth.as_public_dict())
 
 
 # Last channel:state sent to each floor caption feed, so unrelated booth changes don't fan out.

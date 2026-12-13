@@ -80,6 +80,7 @@ function harness({
   const sent = []
   const fetches = []
   const whep = []
+  const peerTracks = []
   const documentListeners = {}
   const context = vm.createContext({
     console, URL, Promise, Error, nope: async () => {}, captionStart: async () => { await startGate }, micTracks,
@@ -109,7 +110,7 @@ function harness({
     },
     RTCPeerConnection: class {
       constructor() { this.localDescription = { sdp: 'offer-sdp' } }
-      addTrack() {}
+      addTrack(track) { peerTracks.push(track) }
       addEventListener() {}
       async createOffer() { return {} }
       async setLocalDescription() {}
@@ -123,7 +124,7 @@ function harness({
   })
   Object.assign(context, { recordSend: (data) => sent.push(JSON.parse(data)) })
   script.runInContext(context)
-  return { ...context.api, byId, timers, sent, fetches, whep, documentListeners, relayOption }
+  return { ...context.api, byId, timers, sent, fetches, whep, peerTracks, documentListeners, relayOption }
 }
 
 const thai = (fields = {}) => ({
@@ -367,6 +368,7 @@ async function flush(h) {
   await flush(h)
   assert.equal(h.state.ingestConnected, true, 'it publishes again')
   assert.equal(h.state.micMuted, true)
+  assert.equal(h.peerTracks.at(-1), track, 'the new connection publishes the mic track')
   assert.equal(track.enabled, false, 'the track it publishes stays off')
   assert.equal(h.state.keepMicMuted, false)
 }
@@ -483,12 +485,14 @@ async function flush(h) {
   h.state.joined = true
   h.state.ingestConnected = true
   h.applyBoothState(thai({ broadcast_unlocked: true }))
-  const english = (unlocked) =>
-    thai({ broadcast_unlocked: unlocked, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' })
-  // The switch starts a stop, Mission Control's Stop starts another, then Go Live comes back.
-  h.handleServerMessage({ type: 'booth:state', state: english(true) })
-  h.handleServerMessage({ type: 'booth:state', state: english(false) })
-  h.handleServerMessage({ type: 'booth:state', state: english(true) })
+  // The switch starts a stop. Mission Control's Stop starts another and puts the booth back on Thai,
+  // then Go Live comes back on Thai.
+  h.handleServerMessage({
+    type: 'booth:state',
+    state: thai({ broadcast_unlocked: true, output_language_code: 'en', output_mediamtx_path: 'ev/1/en' }),
+  })
+  h.handleServerMessage({ type: 'booth:state', state: thai({ broadcast_unlocked: false }) })
+  h.handleServerMessage({ type: 'booth:state', state: thai({ broadcast_unlocked: true }) })
   await flush(h)
   releases[0]()
   await flush(h)
@@ -496,12 +500,13 @@ async function flush(h) {
   releases[1]()
   await flush(h)
   assert.equal(h.state.ingestStarting, true, 'the older stop leaves the new publish alone')
-  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'secret', path: 'ev/1/en' })
+  h.handleServerMessage({ type: 'booth:publish-ticket', ticket: 'secret', path: 'ev/1/th' })
   await flush(h)
   assert.equal(h.state.ingestConnected, true)
   assert.equal(h.sent.filter((m) => m.type === 'booth:request-publish-ticket').length, 1)
+  assert.equal(h.fetches.filter((f) => f.method === 'POST' && f.url.endsWith('/whip')).at(-1).url, 'https://media.test/ev/1/th/whip')
   // A later Stop still stops it.
-  h.handleServerMessage({ type: 'booth:state', state: english(false) })
+  h.handleServerMessage({ type: 'booth:state', state: thai({ broadcast_unlocked: false }) })
   await flush(h)
   assert.equal(h.state.ingestConnected, false)
 }

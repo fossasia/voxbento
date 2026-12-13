@@ -512,6 +512,7 @@ async def test_shutdown_cancels_go_live_checks_before_the_client_closes(monkeypa
     monkeypatch.setattr(manager.manager, "token_checker", manager.manager.token_checker)
     booth = "shutdown-1-th"
     ws = _RecordingWebSocket()
+    timed_out = None
     try:
         async with lifespan(app):
             await _live_booth(booth)
@@ -519,10 +520,15 @@ async def test_shutdown_cancels_go_live_checks_before_the_client_closes(monkeypa
             try:
                 await manager.broadcast_booth_state(booth, booths.get_booth_sync(booth).as_public_dict())
                 await asyncio.wait_for(started.wait(), 5)
+            except TimeoutError as exc:
+                # The lifespan cleans up after a bare yield, so raising inside it would skip that cleanup.
+                timed_out = exc
             finally:
                 manager.listener_manager.remove(ws, booth)
     finally:
         await database.dispose()
+    if timed_out is not None:
+        raise timed_out
     assert client_closed_at_cancel == [False], "the check is cancelled while the shared client is still open"
     assert not manager._go_live_checks
 
