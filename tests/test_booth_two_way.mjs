@@ -80,6 +80,7 @@ function harness({
   const sent = []
   const fetches = []
   const whep = []
+  const peerTracks = []
   const documentListeners = {}
   const context = vm.createContext({
     console, URL, Promise, Error, nope: async () => {}, captionStart: async () => { await startGate }, micTracks,
@@ -109,7 +110,7 @@ function harness({
     },
     RTCPeerConnection: class {
       constructor() { this.localDescription = { sdp: 'offer-sdp' } }
-      addTrack() {}
+      addTrack(track) { peerTracks.push(track) }
       addEventListener() {}
       async createOffer() { return {} }
       async setLocalDescription() {}
@@ -123,7 +124,7 @@ function harness({
   })
   Object.assign(context, { recordSend: (data) => sent.push(JSON.parse(data)) })
   script.runInContext(context)
-  return { ...context.api, byId, timers, sent, fetches, whep, documentListeners, relayOption }
+  return { ...context.api, byId, timers, sent, fetches, whep, peerTracks, documentListeners, relayOption }
 }
 
 const thai = (fields = {}) => ({
@@ -367,6 +368,7 @@ async function flush(h) {
   await flush(h)
   assert.equal(h.state.ingestConnected, true, 'it publishes again')
   assert.equal(h.state.micMuted, true)
+  assert.equal(h.peerTracks.at(-1), track, 'the new connection publishes the mic track')
   assert.equal(track.enabled, false, 'the track it publishes stays off')
   assert.equal(h.state.keepMicMuted, false)
 }
