@@ -94,11 +94,7 @@ async def test_language_independence(db_data, mock_broadcast):
         patch.object(worker, "_call_llm", new=fake_call_llm),
     ):
         with patch("portal.tts.worker.synthesize", new=fake_synthesize):
-            with (
-            patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-            patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-        ):
+            with patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True):
                 with patch(
                     "portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock
                 ) as mock_bundle:
@@ -162,11 +158,7 @@ async def test_vocabulary_lookup_failure_still_translates(db_data, mock_broadcas
     with patch.object(worker, "_call_llm", new=fake_call_llm):
         with patch("portal.translations.worker.resolve_vocabulary_entries", new=boom):
             with patch("portal.tts.worker.synthesize", new=fake_synthesize):
-                with (
-            patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-            patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-        ):
+                with patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True):
                     with patch(
                         "portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock
                     ) as mock_bundle:
@@ -210,11 +202,7 @@ async def test_vocabulary_lookup_timeout_still_translates(db_data, mock_broadcas
         with patch.object(worker, "_call_llm", new=fake_call_llm):
             with patch("portal.translations.worker.resolve_vocabulary_entries", new=stalls):
                 with patch("portal.tts.worker.synthesize", new=fake_synthesize):
-                    with (
-            patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-            patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-        ):
+                    with patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True):
                         with patch(
                             "portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock
                         ) as mock_bundle:
@@ -277,11 +265,7 @@ async def test_captions_and_tts_share_one_contextual_translation(db_data, mock_b
 
     with patch.object(worker, "_call_llm", new=fake_call_llm):
         with patch("portal.tts.worker.synthesize", new=fake_synthesize):
-            with (
-            patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-            patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-        ):
+            with patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True):
                 with patch(
                     "portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock
                 ) as mock_bundle:
@@ -337,11 +321,7 @@ async def test_glossary_lookup_does_not_hold_an_inference_slot(db_data, mock_bro
     with patch.object(worker, "_call_llm", new=fake_call_llm):
         with patch("portal.translations.worker.resolve_vocabulary_entries", new=slow_lookup):
             with patch("portal.tts.worker.synthesize", new=fake_synthesize):
-                with (
-            patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-            patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-        ):
+                with patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True):
                     with patch(
                         "portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock
                     ):
@@ -376,11 +356,7 @@ async def test_pipeline_failure_degrades_gracefully(db_data, mock_broadcast):
 
     with patch.object(worker, "_call_llm", new=fake_call_llm):
         with patch("portal.tts.worker.synthesize", new=fake_synthesize):
-            with (
-            patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-            patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-        ):
+            with patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True):
                 with patch(
                     "portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock
                 ) as mock_bundle:
@@ -494,11 +470,7 @@ async def test_queue_counter_restored_when_glossary_lookup_cancelled(db_data, mo
     # A subsequent translation for the same language is still accepted.
     with patch.object(worker, "_call_llm", new=fake_call_llm):
         with patch("portal.tts.worker.synthesize", new=fake_synthesize):
-            with (
-            patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-            patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
-        ):
+            with patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True):
                 with patch(
                     "portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock
                 ) as bundle:
@@ -703,7 +675,6 @@ def test_build_language_tasks_bypass_and_listener_gating():
 
     with (
         patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
         patch("portal.websockets.manager.listener_manager.has_listeners", return_value=False),
     ):
         with_listeners = worker._build_language_tasks(job, 1, "text", "booth", "uuid", 1)
@@ -725,7 +696,6 @@ async def test_translation_provider_exception_degrades_gracefully(db_data, mock_
     with (
         patch.object(worker, "_call_llm", new=boom),
         patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
         patch("portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock) as mock_bundle,
     ):
         await worker.handle_translation(
@@ -908,7 +878,6 @@ async def test_handle_translation_holds_no_connection_while_translating(db_data,
         patch.object(worker, "_call_llm", new=fake_call_llm),
         patch("portal.tts.worker.synthesize", new=AsyncMock(return_value=b"audio")),
         patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
         patch("portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock) as bundle,
     ):
         await worker.handle_translation(
@@ -939,7 +908,7 @@ async def test_download_status_failure_preserves_inference_timeout(db_data, mock
         else "huggingface_hub.snapshot_download"
     )
     with (
-        patch(target, side_effect=PermissionError("private model path")),
+        patch(target, side_effect=PermissionError("private model path")) as mock_probe,
         patch.object(worker, "_call_llm", new_callable=AsyncMock, return_value="Bonjour"),
         patch("portal.tts.worker.synthesize", new_callable=AsyncMock, return_value=b"audio"),
         patch("portal.websockets.manager.tts_manager.broadcast_bundle", new_callable=AsyncMock) as bundle,
@@ -951,8 +920,8 @@ async def test_download_status_failure_preserves_inference_timeout(db_data, mock
             provider="local",
             model="uncached-test-model",
             api_key="",
-            lang_code="es",
-            lang_name="Spanish",
+            lang_code="fr",
+            lang_name="French",
             source_lang_code="en",
             source_lang_name="English",
             segment_id=db_data["segment"].id,
@@ -962,11 +931,69 @@ async def test_download_status_failure_preserves_inference_timeout(db_data, mock
             seq=1,
         )
 
+    assert mock_probe.call_count >= 1
     assert wait_for.call_args_list[0].kwargs["timeout"] == 60.0
     assert bundle.await_count == 2
     assert all(call.args[7] == "Bonjour" and call.args[8] is None for call in bundle.call_args_list)
     assert "PermissionError" in caplog.text
     assert "private model path" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_handle_translation_releases_session_before_translating(db_data, mock_broadcast):
+    """The initial session that resolves the segment and room must close before inference begins."""
+    worker = TranslationWorker(mock_broadcast)
+    initial_session_active = False
+    initial_session_held_during_inference = False
+    first_call = True
+    recorded_targets = []
+
+    real_get_session = get_session
+
+    @asynccontextmanager
+    async def tracking_get_session():
+        nonlocal initial_session_active, first_call
+        if first_call:
+            first_call = False
+            initial_session_active = True
+            try:
+                async with real_get_session() as s:
+                    yield s
+            finally:
+                initial_session_active = False
+        else:
+            async with real_get_session() as s:
+                yield s
+
+    async def fake_call_llm(*args, **kwargs):
+        nonlocal initial_session_held_during_inference
+        if initial_session_active:
+            initial_session_held_during_inference = True
+        recorded_targets.append(kwargs.get("target_lang_code"))
+        return "Bonjour"
+
+    with (
+        patch("portal.translations.worker.get_session", side_effect=tracking_get_session),
+        patch.object(worker, "_call_llm", new=fake_call_llm),
+        patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
+        patch(
+            "portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock
+        ) as mock_bundle,
+    ):
+        await worker.handle_translation(
+            room_id=db_data["room"].id,
+            segment_id=db_data["segment"].id,
+            text="Hello world",
+            booth_id_str="floor",
+            uuid_segment_id="sess-test",
+            seq=1,
+        )
+
+    # During inference, the initial resolving session must already be closed.
+    assert len(recorded_targets) == 2
+    assert sorted(recorded_targets) == ["es", "fr"]
+    assert not initial_session_held_during_inference
+    assert mock_bundle.await_count >= 1
 
 
 @pytest.mark.anyio
@@ -1006,7 +1033,6 @@ async def test_dynamic_audio_listener_recheck_before_synthesis(db_data, mock_bro
     with (
         patch.object(worker, "_call_llm", new_callable=AsyncMock, return_value="Bonjour"),
         patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
         patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=False),
         patch("portal.tts.worker.synthesize", new_callable=AsyncMock) as mock_synth,
         patch("portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock),
@@ -1035,7 +1061,6 @@ async def test_dynamic_audio_listener_recheck_before_synthesis(db_data, mock_bro
     with (
         patch.object(worker, "_call_llm", new_callable=AsyncMock, return_value="Bonjour"),
         patch("portal.websockets.manager.tts_manager.has_listeners", return_value=True),
-        patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
         patch("portal.websockets.manager.tts_manager.has_audio_listeners", return_value=True),
         patch("portal.tts.worker.synthesize", new_callable=AsyncMock, return_value=b"pcm"),
         patch("portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock) as mock_bundle,

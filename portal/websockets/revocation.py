@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from portal.booth_identity import make_booth_id
+from portal.globals import booths
 from portal.models import DBBooth
+from portal.transcription.worker import stop_transcription_worker
 from portal.websockets.manager import REASON_MEMBERSHIP_REMOVED, manager
 
 logger = logging.getLogger(__name__)
@@ -86,3 +89,20 @@ async def revoke_booths_for_deleted_entity(
             await manager.close_booth_sessions(booth_id)
         except Exception:
             logger.exception("Failed to close booth %s sessions on %s deletion", booth_id, level)
+
+
+async def end_deleted_booths(keys: Iterable[tuple[str, int, str]]) -> None:
+    """Close the sockets of booths whose rows were just deleted, stop their captions and drop their live state.
+
+    The worker and the live state are in memory, not in the deleted rows. Left there, the worker keeps its
+    slot until a restart, and a booth added back with the same language comes back live with the old chat.
+    """
+    keys = list(keys)
+    # Close a booth's sockets before dropping it, so none of them can join it back into memory. Clear every
+    # booth before any worker's shutdown yields: a booth added back meanwhile keeps its own state, and a stop
+    # cut short leaves no saved state behind to restore.
+    for event_slug, room_id, language_code in keys:
+        await manager.close_booth_sessions(make_booth_id(event_slug, room_id, language_code))
+        await booths.remove_booth(event_slug, room_id, language_code)
+    for event_slug, room_id, language_code in keys:
+        await stop_transcription_worker(make_booth_id(event_slug, room_id, language_code))

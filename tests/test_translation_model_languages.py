@@ -49,7 +49,7 @@ pytestmark = pytest.mark.usefixtures("auto_csrf")
 NLLB = "nllb-200-distilled-600M"
 ORIGIN = {"origin": "http://test"}
 ACCESS_TOKEN = "model-languages-access-token"
-UNSUPPORTED = "The built-in translator (nllb-200-distilled-600M) doesn't support Azerbaijani."
+UNSUPPORTED = "The built-in translator (nllb-200-distilled-600M) doesn't support Breton."
 
 
 # --- The check itself ----------------------------------------------------------------------
@@ -61,7 +61,7 @@ def test_only_the_built_in_translator_has_a_fixed_language_list():
     for provider in ("openai", "gemini", "anthropic", "groq", "openrouter", "self_hosted", "", None):
         assert fixed_language_model(provider, "any-model") is None
         assert supported_languages(provider, "any-model") is None
-        assert unsupported_languages(provider, "any-model", ["en", "az", "xx"]) == []
+        assert unsupported_languages(provider, "any-model", ["en", "br", "xx"]) == []
 
 
 def test_a_built_in_model_without_an_entry_uses_the_nllb_languages():
@@ -77,15 +77,15 @@ def test_supported_languages_are_the_registry_entrys_codes():
 
 def test_unsupported_languages_skip_a_language_that_is_not_set():
     """Unsupported languages skip a language that is not set."""
-    assert unsupported_languages("local", NLLB, [None, "en", "", "az", "fr", "no", "az"]) == ["az", "no"]
+    assert unsupported_languages("local", NLLB, [None, "en", "", "br", "fr", "no", "br"]) == ["br", "no"]
 
 
 def test_the_error_names_the_model_and_every_language_it_lacks():
     """The error names the model and every language it lacks."""
     assert language_support_error("local", NLLB, ["en", "fr", "el"]) is None
-    assert language_support_error("openai", "gpt-4o-mini", ["en", "az"]) is None
-    assert language_support_error("local", NLLB, ["az", "fr", "no"]) == (
-        "The built-in translator (nllb-200-distilled-600M) doesn't support Azerbaijani, Norwegian. "
+    assert language_support_error("openai", "gpt-4o-mini", ["en", "br"]) is None
+    assert language_support_error("local", NLLB, ["br", "fr", "no"]) == (
+        "The built-in translator (nllb-200-distilled-600M) doesn't support Breton, Norwegian. "
         "Choose another translation service or change the languages."
     )
 
@@ -98,16 +98,16 @@ def test_the_catalog_tells_the_setup_form_which_services_have_a_fixed_list():
     assert {engine.provider for engine in catalog.translation} >= {"openai", "local"}
     assert catalog.translation_support == {"local": sorted(NLLB_200_DISTILLED_600M.languages)}
     assert catalog.translation_unfit(["en", "fr"]) == set()
-    assert catalog.translation_unfit(["en", None, "az"]) == {"local"}
-    assert catalog.translation_hidden(["en", "az"]) == {"local"}
+    assert catalog.translation_unfit(["en", None, "br"]) == {"local"}
+    assert catalog.translation_hidden(["en", "br"]) == {"local"}
 
 
 def test_no_service_is_hidden_when_none_translates_the_languages():
     """With nothing that fits, every service stays on offer so the picker is never empty."""
     catalog = engine_catalog(Event(slug="demo", display_name="Demo"))
 
-    assert catalog.translation_unfit(["en", "az"]) == {engine.provider for engine in catalog.translation}
-    assert catalog.translation_hidden(["en", "az"]) == set()
+    assert catalog.translation_unfit(["en", "br"]) == {engine.provider for engine in catalog.translation}
+    assert catalog.translation_hidden(["en", "br"]) == set()
 
 
 # --- Fixtures ------------------------------------------------------------------------------
@@ -194,7 +194,7 @@ async def _post_room(cookie, event_id, room_id, **fields):
 async def test_room_ai_settings_refuse_a_model_that_lacks_a_room_language(admin_room):
     """Room ai settings refuse a model that lacks a room language."""
     cookie, event_id, room_id = admin_room
-    await _set_room(room_id, provider="openai", targets=["fr", "az"])
+    await _set_room(room_id, provider="openai", targets=["fr", "br"])
 
     res = await _post_room(cookie, event_id, room_id, form_section="ai", floor_translation_provider="local")
 
@@ -208,7 +208,7 @@ async def test_room_ai_settings_refuse_a_model_that_lacks_a_room_language(admin_
 async def test_room_ai_settings_refuse_a_model_that_lacks_the_language_spoken(admin_room):
     """Room ai settings refuse a model that lacks the language spoken."""
     cookie, event_id, room_id = admin_room
-    await _set_room(room_id, provider="openai", targets=["fr"], source="az")
+    await _set_room(room_id, provider="openai", targets=["fr"], source="br")
 
     res = await _post_room(cookie, event_id, room_id, form_section="ai", floor_translation_provider="local")
 
@@ -233,7 +233,7 @@ async def test_room_ai_settings_accept_a_model_that_translates_every_language(ad
 async def test_a_room_saved_before_the_rule_can_still_save_its_other_settings(admin_room):
     """A room saved before the rule can still save its other settings."""
     cookie, event_id, room_id = admin_room
-    await _set_room(room_id, provider="local", targets=["az"])
+    await _set_room(room_id, provider="local", targets=["br"])
 
     ai = await _post_room(
         cookie,
@@ -254,7 +254,7 @@ async def test_a_room_saved_before_the_rule_can_still_save_its_other_settings(ad
 async def test_room_page_offers_only_services_that_translate_its_languages(admin_room):
     """Room page offers only services that translate its languages."""
     cookie, event_id, room_id = admin_room
-    await _set_room(room_id, provider="openai", targets=["az"])
+    await _set_room(room_id, provider="openai", targets=["br"])
 
     async with _client(cookie) as client:
         res = await client.get(f"/admin/events/{event_id}/rooms/{room_id}/")
@@ -269,7 +269,7 @@ async def test_room_page_offers_only_services_that_translate_its_languages(admin
 async def test_room_page_still_shows_the_saved_service_when_it_no_longer_fits(admin_room):
     """Room page still shows the saved service when it no longer fits."""
     cookie, event_id, room_id = admin_room
-    await _set_room(room_id, provider="local", targets=["az"])
+    await _set_room(room_id, provider="local", targets=["br"])
 
     async with _client(cookie) as client:
         page = (await client.get(f"/admin/events/{event_id}/rooms/{room_id}/")).text
@@ -287,7 +287,7 @@ async def test_room_setup_form_gets_the_language_list_of_the_built_in_translator
         page = (await client.get(f"/admin/events/{event_id}/rooms/{room_id}/setup")).text
 
     support = page.split("data-translation-support='")[1].split("'")[0]
-    assert '"local"' in support and '"fr"' in support and '"az"' not in support and "openai" not in support
+    assert '"local"' in support and '"fr"' in support and '"br"' not in support and "openai" not in support
 
 
 # --- The older room form -------------------------------------------------------------------
@@ -310,7 +310,7 @@ async def test_older_room_form_refuses_a_language_the_model_lacks(admin_room):
     """Older room form refuses a language the model lacks."""
     cookie, event_id, room_id = admin_room
 
-    res = await _post_room(cookie, event_id, room_id, **_translation_form(floor_translation_languages=["fr", "az"]))
+    res = await _post_room(cookie, event_id, room_id, **_translation_form(floor_translation_languages=["fr", "br"]))
 
     assert res.status_code == 400
     assert UNSUPPORTED in res.json()["detail"]
@@ -342,21 +342,21 @@ async def test_older_room_form_lets_a_hosted_model_translate_any_language(admin_
         **_translation_form(
             floor_translation_provider="openai",
             floor_translation_model="gpt-4o-mini",
-            floor_translation_languages=["az"],
+            floor_translation_languages=["br"],
         ),
     )
 
     assert res.status_code == 303
-    assert await _room_targets(room_id) == ["az"]
+    assert await _room_targets(room_id) == ["br"]
 
 
 @pytest.mark.anyio
 async def test_older_room_form_can_always_turn_translation_off(admin_room):
     """Older room form can always turn translation off."""
     cookie, event_id, room_id = admin_room
-    await _set_room(room_id, provider="local", targets=["az"])
+    await _set_room(room_id, provider="local", targets=["br"])
 
-    form = _translation_form(floor_translation_languages=["az"])
+    form = _translation_form(floor_translation_languages=["br"])
     del form["floor_translation_enabled"]
     res = await _post_room(cookie, event_id, room_id, **form)
 
@@ -376,7 +376,7 @@ async def test_older_room_form_refuses_a_spoken_language_the_model_lacks(admin_r
         room_id,
         form_section="transcription",
         floor_transcription_enabled="on",
-        floor_language_code="az",
+        floor_language_code="br",
     )
 
     assert res.status_code == 400
@@ -410,7 +410,7 @@ async def test_booth_refuses_a_language_the_model_lacks(admin_booth):
     cookie, event_id, room_id, booth_id = admin_booth
 
     res = await _save_booth(
-        cookie, event_id, room_id, booth_id, translation_enabled="true", translation_languages=["de", "az"]
+        cookie, event_id, room_id, booth_id, translation_enabled="true", translation_languages=["de", "br"]
     )
 
     assert res.status_code == 400
@@ -443,7 +443,7 @@ async def test_booth_lets_a_hosted_model_translate_any_language(admin_booth):
         translation_enabled="true",
         translation_provider="openai",
         translation_model="gpt-4o-mini",
-        translation_languages=["az"],
+        translation_languages=["br"],
     )
 
     assert res.status_code == 303
@@ -454,7 +454,7 @@ async def test_booth_with_translation_off_is_not_checked(admin_booth):
     """Booth with translation off is not checked."""
     cookie, event_id, room_id, booth_id = admin_booth
 
-    res = await _save_booth(cookie, event_id, room_id, booth_id, translation_languages=["az"])
+    res = await _save_booth(cookie, event_id, room_id, booth_id, translation_languages=["br"])
 
     assert res.status_code == 303
     assert (await _booth(booth_id)).translation_enabled is False
@@ -473,7 +473,7 @@ async def test_booth_language_cannot_change_to_one_its_model_lacks(admin_booth):
 
     async with _client(cookie) as client:
         url = f"/admin/events/{event_id}/rooms/{room_id}/booths/{booth_id}/edit"
-        refused = await client.post(url, data={"language_code": "az"}, headers=ORIGIN)
+        refused = await client.post(url, data={"language_code": "br"}, headers=ORIGIN)
         saved = await client.post(url, data={"language_code": "es"}, headers=ORIGIN)
 
     assert refused.status_code == 400
@@ -483,12 +483,51 @@ async def test_booth_language_cannot_change_to_one_its_model_lacks(admin_booth):
 
 
 @pytest.mark.anyio
+async def test_booth_language_cannot_change_to_one_another_booth_in_the_room_uses(admin_booth):
+    cookie, event_id, room_id, booth_id = admin_booth
+    async with get_session() as s:
+        await create_booth(s, event_id=event_id, room_id=room_id, language_code="en", language_name="English")
+
+    async with _client(cookie) as client:
+        url = f"/admin/events/{event_id}/rooms/{room_id}/booths/{booth_id}/edit"
+        refused = await client.post(url, data={"language_name": "Hindi", "language_code": "EN"}, headers=ORIGIN)
+        after_refused = await _booth(booth_id)
+        page = await client.post(url, data={"language_code": "en"}, headers={**ORIGIN, "accept": "text/html"})
+        after_page = await _booth(booth_id)
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == "Another booth in this room already uses en."
+    assert (after_refused.language_code, after_refused.language_name) == ("fr", "French")
+    assert page.status_code == 409
+    assert "Another booth in this room already uses en." in page.text
+    assert (after_page.language_code, after_page.language_name) == ("fr", "French")
+
+
+@pytest.mark.anyio
+async def test_booth_language_can_match_a_booth_in_another_room(admin_booth):
+    cookie, event_id, room_id, booth_id = admin_booth
+    async with get_session() as s:
+        other = await create_room(s, event_id=event_id, display_name="Side Room")
+        await create_booth(s, event_id=event_id, room_id=other.id, language_code="en", language_name="English")
+
+    async with _client(cookie) as client:
+        res = await client.post(
+            f"/admin/events/{event_id}/rooms/{room_id}/booths/{booth_id}/edit",
+            data={"language_code": "en"},
+            headers=ORIGIN,
+        )
+
+    assert res.status_code == 303
+    assert (await _booth(booth_id)).language_code == "en"
+
+
+@pytest.mark.anyio
 async def test_booth_page_offers_only_services_that_translate_its_languages(admin_booth):
     """Booth page offers only services that translate its languages."""
     cookie, event_id, room_id, booth_id = admin_booth
     async with get_session() as s:
         booth = await s.get(DBBooth, booth_id)
-        booth.language_code = "az"
+        booth.language_code = "br"
         booth.translation_provider = "openai"
         await s.commit()
 
@@ -505,17 +544,17 @@ async def test_booth_page_offers_only_services_that_translate_its_languages(admi
 async def test_booth_and_room_service_pickers_are_never_empty(admin_booth):
     """No service translates the language and none is saved: the pickers still offer the services."""
     cookie, event_id, room_id, booth_id = admin_booth
-    await _set_room(room_id, provider="local", targets=["az"])
+    await _set_room(room_id, provider="local", targets=["br"])
     async with get_session() as s:
         event = await s.get(Event, event_id)
         for attribute in Event.__mapper__.column_attrs.keys():
             if attribute.endswith("_api_key"):
                 setattr(event, attribute, None)
         booth = await s.get(DBBooth, booth_id)
-        booth.language_code = "az"
+        booth.language_code = "br"
         booth.translation_provider = None
         room = await s.get(Room, room_id)
-        room.floor_language_code = "az"
+        room.floor_language_code = "br"
         room.floor_translation_provider = None
         await s.commit()
 
@@ -533,7 +572,7 @@ async def test_booth_page_still_shows_the_saved_service_when_it_no_longer_fits(a
     cookie, event_id, room_id, booth_id = admin_booth
     async with get_session() as s:
         booth = await s.get(DBBooth, booth_id)
-        booth.language_code = "az"
+        booth.language_code = "br"
         booth.translation_provider = "local"
         await s.commit()
 
@@ -603,7 +642,7 @@ LOCAL_ROOM = {
 @pytest.mark.anyio
 async def test_api_does_not_create_a_room_whose_model_lacks_a_language(api_event):
     """API does not create a room whose model lacks a language."""
-    res = await _put_room({**LOCAL_ROOM, "target_languages": ["fr", "az"]})
+    res = await _put_room({**LOCAL_ROOM, "target_languages": ["fr", "br"]})
 
     assert res.status_code == 422
     assert UNSUPPORTED in res.json()["detail"]
@@ -624,8 +663,8 @@ async def test_api_creates_a_room_whose_model_translates_its_languages(api_event
 @pytest.mark.parametrize(
     "update",
     [
-        {"source_language": "az"},
-        {"target_languages": ["fr", "az"]},
+        {"source_language": "br"},
+        {"target_languages": ["fr", "br"]},
     ],
     ids=["spoken language", "target language"],
 )
@@ -646,7 +685,7 @@ async def test_api_update_is_checked_against_the_room_as_it_will_be(api_event, u
 async def test_api_switching_to_the_built_in_model_checks_the_languages_already_saved(api_event):
     """API switching to the built in model checks the languages already saved."""
     hosted = {**LOCAL_ROOM, "translation_provider": "openai", "translation_model": "gpt-4o-mini"}
-    assert (await _put_room({**hosted, "target_languages": ["az"]})).status_code == 200
+    assert (await _put_room({**hosted, "target_languages": ["br"]})).status_code == 200
 
     res = await _put_room({"translation_provider": "local", "translation_model": NLLB})
 
@@ -658,13 +697,13 @@ async def test_api_switching_to_the_built_in_model_checks_the_languages_already_
 async def test_api_can_turn_translation_off_and_leaves_unrelated_updates_alone(api_event):
     """API can turn translation off and leaves unrelated updates alone."""
     hosted = {**LOCAL_ROOM, "translation_provider": "openai", "translation_model": "gpt-4o-mini"}
-    assert (await _put_room({**hosted, "target_languages": ["az"]})).status_code == 200
+    assert (await _put_room({**hosted, "target_languages": ["br"]})).status_code == 200
     async with get_session() as s:  # a room left on a model that lacks its language
         room = await s.scalar(select(Room).where(Room.eventyay_room_id == "hall-1"))
         room.floor_translation_provider, room.floor_translation_model = "local", NLLB
 
     renamed = await _put_room({"name": "Renamed"})
-    off = await _put_room({"enable_translation": False, "target_languages": ["az"]})
+    off = await _put_room({"enable_translation": False, "target_languages": ["br"]})
 
     assert (renamed.status_code, off.status_code) == (200, 200)
     assert (await _api_room()).floor_translation_enabled is False
@@ -676,7 +715,7 @@ async def test_api_can_turn_translation_off_and_leaves_unrelated_updates_alone(a
 async def test_browser_translation_errors_return_the_settings_form(admin_booth, prefix, save_path):
     """Browser validation keeps the form and error visible without committing partial changes."""
     cookie, event_id, room_id, booth_id = admin_booth
-    await _set_room(room_id, provider="openai", targets=["az"])
+    await _set_room(room_id, provider="openai", targets=["br"])
     room_url = f"{prefix}/events/{event_id}/rooms/{room_id}"
     booth_url = f"{room_url}/booths/{booth_id}"
     if save_path == "room_ai":
@@ -691,7 +730,7 @@ async def test_browser_translation_errors_return_the_settings_form(admin_booth, 
     elif save_path == "room_source":
         await _set_room(room_id, provider="local", targets=[])
         url = f"{room_url}/edit"
-        fields = {"form_section": "transcription", "floor_language_code": "az"}
+        fields = {"form_section": "transcription", "floor_language_code": "br"}
         expected_action = f"{room_url}/edit"
     elif save_path == "booth_translation":
         url = f"{booth_url}/translation-settings"
@@ -699,7 +738,7 @@ async def test_browser_translation_errors_return_the_settings_form(admin_booth, 
             "translation_enabled": "true",
             "translation_provider": "local",
             "translation_model": NLLB,
-            "translation_languages": ["az"],
+            "translation_languages": ["br"],
         }
         expected_action = url
     else:
@@ -709,7 +748,7 @@ async def test_browser_translation_errors_return_the_settings_form(admin_booth, 
             booth.translation_provider = "local"
             booth.translation_model = NLLB
         url = f"{booth_url}/edit"
-        fields = {"language_code": "az", "language_name": "Changed name"}
+        fields = {"language_code": "br", "language_name": "Changed name"}
         expected_action = url
 
     async with _client(cookie) as client:
@@ -718,7 +757,7 @@ async def test_browser_translation_errors_return_the_settings_form(admin_booth, 
     assert response.status_code == 400
     assert response.headers["content-type"].startswith("text/html")
     assert 'role="alert"' in response.text or "role='alert'" in response.text
-    assert "doesn&#39;t support Azerbaijani" in response.text
+    assert "doesn&#39;t support Breton" in response.text
     assert f'action="{expected_action}"' in response.text
     room = await _room(room_id)
     assert room.floor_language_code == "en"
@@ -733,17 +772,17 @@ async def test_browser_translation_errors_return_the_settings_form(admin_booth, 
 async def test_api_resending_an_older_rooms_unchanged_setup_still_saves(api_event):
     """A sync that re-sends a room saved before the rule keeps working until the setup changes."""
     hosted = {**LOCAL_ROOM, "translation_provider": "openai", "translation_model": "gpt-4o-mini"}
-    assert (await _put_room({**hosted, "target_languages": ["az"]})).status_code == 200
+    assert (await _put_room({**hosted, "target_languages": ["br"]})).status_code == 200
     async with get_session() as s:
         room = await s.scalar(select(Room).where(Room.eventyay_room_id == "hall-1"))
         room.floor_translation_provider, room.floor_translation_model = "local", NLLB
-    unchanged = {**LOCAL_ROOM, "target_languages": ["az"]}
+    unchanged = {**LOCAL_ROOM, "target_languages": ["br"]}
 
     resent = await _put_room({**unchanged, "name": "Renamed"})
-    changed = await _put_room({**unchanged, "target_languages": ["az", "fr"]})
+    changed = await _put_room({**unchanged, "target_languages": ["br", "fr"]})
 
     assert resent.status_code == 200
     assert changed.status_code == 422
     room = await _api_room()
     assert room.display_name == "Renamed"
-    assert await _room_targets(room.id) == ["az"]
+    assert await _room_targets(room.id) == ["br"]
