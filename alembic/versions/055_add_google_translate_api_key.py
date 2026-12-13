@@ -2,8 +2,8 @@
 
 Adds the encrypted Google Cloud Translation key to events (#1202).
 
-Revision ID: 054
-Revises: 053
+Revision ID: 055
+Revises: 054
 Create Date: 2026-11-11
 
 """
@@ -16,8 +16,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision: str = "054"
-down_revision: Union[str, Sequence[str], None] = "053"
+revision: str = "055"
+down_revision: Union[str, Sequence[str], None] = "054"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
