@@ -1538,11 +1538,15 @@ async def export_transcript(
         conditions.append(TranscriptSegment.created_at < before_dt)
 
     if target_lang:
-        saved_codes = await db.execute(
-            select(BoothTranslationLanguage.language_code).where(BoothTranslationLanguage.booth_id == booth.id)
-        )
+        # A removed booth (#1364) has no saved languages left; its target must be one room setup offers.
+        saved_codes = []
+        if booth:
+            result = await db.execute(
+                select(BoothTranslationLanguage.language_code).where(BoothTranslationLanguage.booth_id == booth.id)
+            )
+            saved_codes = result.scalars().all()
         try:
-            target_lang = resolve_translation_language(target_lang, saved_codes.scalars().all())
+            target_lang = resolve_translation_language(target_lang, saved_codes)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         # Rows saved before codes were normalized can be in any case, and a segment can have the same
