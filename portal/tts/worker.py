@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 
 from sqlalchemy import event as sa_event
 
+from portal import usage
 from portal.crypto import decrypt_val
 from portal.database import get_session
 from portal.models import Event, Room
@@ -16,6 +17,8 @@ logger = logging.getLogger(__name__)
 _config_cache: dict[int, tuple[float, dict | None]] = {}
 _room_events: dict[int, int] = {}
 _cache_epoch = 0
+# Every provider produces 16-bit mono PCM at 24 kHz (see portal.tts.providers.base).
+PCM_BYTES_PER_SECOND = 24000 * 2
 _CONFIG_TTL_SECONDS = 300.0
 _ERROR_TTL_SECONDS = 30.0
 
@@ -134,6 +137,8 @@ async def _load_config_with_ttl(room_id: int) -> tuple[dict | None, float]:
 
     return {
         "tts_provider": tts_provider,
+        "provider_name": tts_provider_name,
+        "event_id": event.id,
         "voice": tts_voice,
         "voice_languages": voice_languages,
     }, _CONFIG_TTL_SECONDS
@@ -156,8 +161,19 @@ async def synthesize(room_id: int, text: str, language_code: str) -> bytes | Non
     async def _text_iterator() -> AsyncIterator[str]:
         yield text
 
-    await tts_provider.synthesize_stream(
-        text_chunks=_text_iterator(), language_code=language_code, voice=voice, on_audio=_on_audio
-    )
-
+    try:
+        await tts_provider.synthesize_stream(
+            text_chunks=_text_iterator(), language_code=language_code, voice=voice, on_audio=_on_audio
+        )
+    finally:
+        # Counted even when the stream fails part way: the provider already made that audio.
+        usage.record(
+            usage.SPEECH,
+            sum(len(chunk) for chunk in chunks) / PCM_BYTES_PER_SECOND,
+            event_id=cfg.get("event_id"),
+            room_id=room_id,
+            provider=cfg.get("provider_name", ""),
+            model=tts_provider.voice_for(voice, language_code),
+            language_code=language_code,
+        )
     return b"".join(chunks)

@@ -9,6 +9,7 @@ import asyncio
 import base64
 import gc
 import hashlib
+import json
 import logging
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -80,6 +81,8 @@ async def yt_env(monkeypatch):
     google = {
         "calls": [],
         "revoked": [],
+        # Bodies of liveBroadcasts.update calls (plan 006 caption set-up).
+        "puts": [],
         "omit_refresh": False,
         "refresh_error": None,
         "channel_id": "UCchannel0001",
@@ -141,6 +144,15 @@ async def yt_env(monkeypatch):
             return httpx.Response(
                 200, json={"items": [{"id": google["channel_id"], "snippet": {"title": "Test Channel"}}]}
             )
+        if resource == "liveBroadcasts" and request.method == "PUT":
+            payload = json.loads(request.content)
+            google["puts"].append({"params": dict(params), "body": payload})
+            if google.get("put_error"):
+                status = google.get("put_status", 403)
+                return httpx.Response(status, json={"error": {"errors": [{"reason": google["put_error"]}]}})
+            item = by_id()[payload["id"]]
+            item["contentDetails"] = dict(payload["contentDetails"], enableClosedCaptions=True)
+            return httpx.Response(200, json={"id": payload["id"], **payload})
         if resource == "liveBroadcasts":
             if google.get("broadcast_error"):
                 error = {"errors": [{"reason": google["broadcast_error"]}], "message": f"secret {STREAM_KEY}"}
@@ -624,13 +636,13 @@ async def test_room_status_includes_cached_youtube_block(yt_env, monkeypatch):
     yt._status.clear()
     yt._tokens.clear()
     google["refresh_error"] = "invalid_grant"
-    assert (await client.get(status_url)).json()["youtube"] == {"error": yt.REAUTH_MESSAGE}
+    assert (await client.get(status_url)).json()["youtube"]["error"] == yt.REAUTH_MESSAGE
 
     async def boom(connection, room):
         raise RuntimeError(f"unexpected {STREAM_KEY}")
 
     monkeypatch.setattr(yt, "room_status", boom)
-    assert (await client.get(status_url)).json()["youtube"] == {"error": "YouTube status unavailable."}
+    assert (await client.get(status_url)).json()["youtube"]["error"] == "YouTube status unavailable."
 
 
 @pytest.mark.anyio
@@ -695,7 +707,7 @@ async def test_youtube_refusals_reach_the_page_in_plain_words(yt_env):
     yt._status.clear()
     status_url = f"/workspace/events/{yt_env['event'].id}/rooms/{room.id}/program-ingest"
     youtube = (await client.get(status_url)).json()["youtube"]
-    assert youtube == {"error": yt.API_ERROR_MESSAGES["liveStreamingNotEnabled"]}
+    assert youtube["error"] == yt.API_ERROR_MESSAGES["liveStreamingNotEnabled"]
     # An unknown reason shows the status and Google's code, never the raw body.
     google["broadcast_error"] = "somethingNew"
     response = await client.get(event_url(yt_env, "/broadcasts"))
@@ -725,7 +737,7 @@ async def test_unreadable_refresh_token_needs_a_new_sign_in(yt_env):
     response = await client.put(broadcast_url(yt_env, room), json={"broadcast": LIVE_ID})
     assert response.status_code == 409
     status_url = f"/workspace/events/{yt_env['event'].id}/rooms/{room.id}/program-ingest"
-    assert (await client.get(status_url)).json()["youtube"] == {"error": yt.REAUTH_MESSAGE}
+    assert (await client.get(status_url)).json()["youtube"]["error"] == yt.REAUTH_MESSAGE
     # Signing in again replaces the token and keeps the room's broadcast (same channel).
     await connect(yt_env)
     assert (await client.get(event_url(yt_env, "/broadcasts"))).status_code == 200
@@ -944,10 +956,10 @@ async def test_room_status_saves_quota(yt_env):
     # Out of quota: the error is shown and YouTube is not asked again on every poll.
     yt._status.clear()
     google["broadcast_error"] = "quotaExceeded"
-    assert (await client.get(status_url)).json()["youtube"] == {"error": yt.API_ERROR_MESSAGES["quotaExceeded"]}
+    assert (await client.get(status_url)).json()["youtube"]["error"] == yt.API_ERROR_MESSAGES["quotaExceeded"]
     calls = len(google["calls"])
     for _ in range(3):
-        assert (await client.get(status_url)).json()["youtube"] == {"error": yt.API_ERROR_MESSAGES["quotaExceeded"]}
+        assert (await client.get(status_url)).json()["youtube"]["error"] == yt.API_ERROR_MESSAGES["quotaExceeded"]
     assert len(google["calls"]) == calls
 
 
