@@ -29,9 +29,9 @@ def assert_playwright_sdk_installs_chromium(dockerfile: str) -> None:
     images = [line.split(maxsplit=1)[1] for line in instructions if line.upper().startswith("FROM ")]
     assert images == ["python:3.12-slim-bookworm"], "Use the slim Python base instead of the all-browser image"
 
-    sdk_pins = re.findall(r"\\bpip\\s+install\\s+(?:--no-cache-dir\\s+)?playwright==([\\d.]+)", dockerfile)
+    sdk_pins = re.findall(r"\bpip\s+install\s+(?:--no-cache-dir\s+)?playwright==([\d.]+)", dockerfile)
     assert len(sdk_pins) == 1, "Expected one exact Playwright Python SDK pin"
-    assert re.search(r"\\bplaywright\\s+install\\s+--with-deps\\s+chromium\\b", dockerfile), (
+    assert re.search(r"\bplaywright\s+install\s+--with-deps\s+chromium\b", dockerfile), (
         "Install Chromium using the same pinned Playwright SDK; do not download every browser"
     )
 
@@ -53,7 +53,7 @@ def test_floor_bot_installs_pinned_playwright_and_chromium() -> None:
 )
 def test_floor_bot_rejects_unpinned_or_unbounded_browser_installs(install: str) -> None:
     """Reject unpinned SDKs and installs that omit Chromium-only selection."""
-    dockerfile = "FROM python:3.12-slim-bookworm\\n" + install
+    dockerfile = "FROM python:3.12-slim-bookworm\n" + install
     with pytest.raises(AssertionError):
         assert_playwright_sdk_installs_chromium(dockerfile)
 
