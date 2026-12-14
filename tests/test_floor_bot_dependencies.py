@@ -19,90 +19,43 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "floor-bot"))
 from bot import EmptyRoomTracker, empty_room_grace_seconds  # noqa: E402
 
 
-def assert_playwright_versions_match(dockerfile: str) -> None:
-    """Require the browser image and actual pip install instructions to agree."""
-    logical_lines = dockerfile.replace("\\\n", " ").splitlines()
+def assert_playwright_sdk_installs_chromium(dockerfile: str) -> None:
+    """Require a pinned SDK to install only the browser it will launch."""
     instructions = [
-        line.strip().split(maxsplit=1) for line in logical_lines if line.strip() and not line.lstrip().startswith("#")
+        line.strip()
+        for line in dockerfile.replace("\\\n", " ").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
     ]
-    image_versions = [
-        match[1]
-        for instruction in instructions
-        if instruction[0].upper() == "FROM"
-        and (match := re.fullmatch(r"mcr\.microsoft\.com/playwright/python:v([\d.]+)-[\w-]+", instruction[1]))
-    ]
-    assert len(image_versions) == 1, "Expected one pinned Playwright browser image"
-    sdk_versions = []
-    for instruction, command in instructions:
-        if instruction.upper() not in {"RUN", "CMD", "ENTRYPOINT"}:
-            continue
-        if command.startswith("["):
-            argv = json.loads(command)
-            command = argv[2] if argv[:2] in (["sh", "-c"], ["bash", "-c"]) else shlex.join(argv)
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-        commands: list[list[str]] = [[]]
-        for token in tokens:
-            if token in {";", "&&", "||", "|"}:
-                commands.append([])
-            else:
-                commands[-1].append(token)
-        for argv in commands:
-            if argv[:1] in (["python"], ["python3"]) and argv[1:3] == ["-m", "pip"]:
-                argv = argv[2:]
-            if argv[:1] not in (["pip"], ["pip3"]) or argv[1:2] != ["install"]:
-                continue
-            for requirement in argv[2:]:
-                if re.match(r"playwright(?:$|[=<>~!\[])", requirement, re.IGNORECASE):
-                    pin = re.fullmatch(r"playwright==([\d.]+)", requirement, re.IGNORECASE)
-                    assert pin, f"Playwright install must use an exact SDK pin: {requirement}"
-                    sdk_versions.append(pin[1])
-    assert sdk_versions, "Expected an explicitly pinned Playwright Python SDK install"
-    assert all(version == image_versions[0] for version in sdk_versions), (
-        f"Floor bot browser image {image_versions[0]} does not match SDK {sdk_versions}. "
-        "Upgrade both together: mismatched Playwright versions cannot find Chromium."
+    images = [line.split(maxsplit=1)[1] for line in instructions if line.upper().startswith("FROM ")]
+    assert images == ["python:3.12-slim-bookworm"], "Use the slim Python base instead of the all-browser image"
+
+    sdk_pins = re.findall(r"\\bpip\\s+install\\s+(?:--no-cache-dir\\s+)?playwright==([\\d.]+)", dockerfile)
+    assert len(sdk_pins) == 1, "Expected one exact Playwright Python SDK pin"
+    assert re.search(r"\\bplaywright\\s+install\\s+--with-deps\\s+chromium\\b", dockerfile), (
+        "Install Chromium using the same pinned Playwright SDK; do not download every browser"
     )
 
 
-def test_floor_bot_playwright_sdk_matches_bundled_browsers() -> None:
-    """Catch an image-only dependency upgrade before building the container."""
-    assert_playwright_versions_match((Path(__file__).resolve().parents[1] / "floor-bot/Dockerfile").read_text())
+def test_floor_bot_installs_pinned_playwright_and_chromium() -> None:
+    """The SDK itself installs Chromium, so browser and SDK versions cannot drift."""
+    dockerfile = (Path(__file__).resolve().parents[1] / "floor-bot/Dockerfile").read_text()
+    assert_playwright_sdk_installs_chromium(dockerfile)
 
 
 @pytest.mark.parametrize(
     "install",
     [
-        'CMD ["sh", "-c", "pip install playwright && python bot.py"]',
-        'CMD ["sh", "-c", "pip install playwright>=1.40.0 && python bot.py"]',
-        'CMD ["sh", "-c", "pip install playwright==1.63.0 && python bot.py"]',
-        'RUN echo "playwright==1.40.0"\nCMD ["python", "bot.py"]',
-        'RUN echo pip install playwright==1.40.0\nCMD ["python", "bot.py"]',
-        'CMD ["sh", "-c", "pip install playwright # playwright==1.40.0"]',
+        "RUN pip install playwright && playwright install --with-deps chromium",
+        "RUN pip install playwright==1.66.0",
+        "RUN pip install playwright==1.66.0 && playwright install --with-deps",
+        "RUN pip install playwright==1.66.0 && playwright install chromium",
     ],
 )
-def test_comments_and_echoes_cannot_satisfy_sdk_pin(install: str) -> None:
-    """Reject unpinned/mismatched installs even with a matching pin in dead text."""
-    dockerfile = (
-        "FROM mcr.microsoft.com/playwright/python:v1.40.0-jammy\n"
-        "# Old command: pip install playwright==1.40.0\n" + install
-    )
+def test_floor_bot_rejects_unpinned_or_unbounded_browser_installs(install: str) -> None:
+    """Reject unpinned SDKs and installs that omit Chromium-only selection."""
+    dockerfile = "FROM python:3.12-slim-bookworm\\n" + install
     with pytest.raises(AssertionError):
-        assert_playwright_versions_match(dockerfile)
-
-
-@pytest.mark.parametrize(
-    "install",
-    [
-        "RUN pip install --no-cache-dir playwright==1.40.0",
-        'CMD ["sh", "-c", "pip install --no-cache-dir playwright==1.40.0 && python bot.py"]',
-        'CMD ["pip", "install", "playwright==1.40.0"]',
-        "RUN python -m pip install playwright==1.40.0",
-    ],
-)
-def test_exact_executable_sdk_pin_is_accepted(install: str) -> None:
-    """Accept supported shell and exec-form installs with an exact matching pin."""
-    assert_playwright_versions_match("FROM mcr.microsoft.com/playwright/python:v1.40.0-jammy\n" + install)
+        assert_playwright_sdk_installs_chromium(dockerfile)
 
 
 @pytest.mark.parametrize("frequency", [0, 440, 880])
