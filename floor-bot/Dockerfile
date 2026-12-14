@@ -8,6 +8,7 @@ RUN apt-get update \
     ffmpeg \
     pulseaudio \
     dbus \
+    libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
