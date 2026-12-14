@@ -450,6 +450,32 @@ async def test_an_interrupted_socket_close_still_clears_the_booth_and_stops_its_
     assert booth_id not in active_workers
 
 
+@pytest.mark.parametrize("path", LEGACY_DELETE_PATHS)
+async def test_a_cancelled_legacy_delete_still_drops_the_stopped_worker(site, monkeypatch, path):
+    """A stopped worker left in the registry keeps its slot until a restart."""
+    booth_id = site["booth_ids"]["es"]
+    worker = active_workers[booth_id]
+    worker.task = asyncio.create_task(asyncio.Event().wait())
+    worker.loop_entered = True
+    closing = asyncio.Event()
+
+    async def pending_close(_booth_id):
+        closing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(revocation.manager, "close_booth_sessions", pending_close)
+    async with _client() as c:
+        request = asyncio.create_task(c.delete(path.format(hall=site["hall"]), headers=ORIGIN, cookies=site["cookies"]))
+        await asyncio.wait_for(closing.wait(), 5)
+        request.cancel()
+        # The middleware may turn the cancel into its own error; it must still not return a response.
+        with pytest.raises(BaseException):
+            await request
+    await asyncio.wait([worker.task], timeout=5)
+    assert worker.task.done()
+    assert booth_id not in active_workers
+
+
 async def _place_stray_booth(site) -> tuple[str, int]:
     """A live booth of the ``other`` event placed in the ``hall`` room of ``main``."""
     async with get_session() as s:

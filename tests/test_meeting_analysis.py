@@ -1441,6 +1441,7 @@ async def test_stopping_captions_schedules_an_automatic_report(monkeypatch):
     class Stopped:
         room_id = 7
         language_code = "floor"
+        task = None
 
         def stop(self):
             pass
