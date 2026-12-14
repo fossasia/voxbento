@@ -734,6 +734,7 @@ def test_in_flight_retiring_cuda_translator_counts_against_cpu_reload_budget(mon
 
     assert local._in_flight_translators == {}
     assert local._retiring_memory_mb == {}
+    assert NLLB not in local._refusal_logged
     assert local._loaded_models[NLLB].device == "cpu"
 
 
@@ -763,3 +764,151 @@ async def test_live_demo_warm_up_refuses_over_budget_before_downloading(monkeypa
         await live_demo.warm_up(demo)
 
     assert downloads == []
+
+
+@pytest.mark.anyio
+async def test_live_demo_warm_up_stages_download_under_active_occupancy_then_refuses_load(monkeypatch):
+    monkeypatch.setattr(local.settings, "local_translation_memory_mb", 1000)
+    monkeypatch.setattr(local.settings, "live_demo_translation_model", NLLB)
+    _seed("model-a", 1.0)
+    local.increment_model_ref("model-a")
+    downloads: list[str] = []
+
+    def fake_progress(_model):
+        return {"status": "completed"} if downloads else {}
+
+    monkeypatch.setattr(live_demo, "get_download_progress", fake_progress)
+    monkeypatch.setattr(live_demo, "trigger_download", downloads.append)
+    monkeypatch.setattr(live_demo, "_warm_error", "")
+
+    demo = SimpleNamespace(ai_source="local", whisper_model=None, voice=False)
+    with pytest.raises(ModelMemoryBudgetError, match=r"Not enough memory to load nllb-200-distilled-600M"):
+        await live_demo.warm_up(demo)
+
+    assert downloads == [NLLB]
+    assert "Not enough memory to load nllb-200-distilled-600M" in live_demo.warm_up_error()
+    local.decrement_model_ref("model-a")
+
+
+def test_borrow_paused_during_tokenization_counts_as_retiring_memory(monkeypatch):
+    """A borrower paused in tokenization keeps its CUDA translator claim through CPU reload."""
+    monkeypatch.setattr(local.settings, "local_translation_memory_mb", 1000)
+    tokenizing_started = threading.Event()
+    release_tokenizing = threading.Event()
+
+    class PausingTokenizer(FakeTokenizer):
+        def encode(self, text: str) -> list[str]:
+            if text == "Hello":
+                tokenizing_started.set()
+                assert release_tokenizing.wait(timeout=5.0)
+                return []  # Exercise empty-input exit while still clearing the checkout claim cleanly.
+            return super().encode(text)
+
+    class BrokenCudaTranslator:
+        def translate_batch(self, sources, **options):
+            raise RuntimeError("CUDA out of memory")
+
+    class WorkingCpuTranslator:
+        def translate_batch(self, sources, **options):
+            return [SimpleNamespace(hypotheses=[["fra_Latn", "Bonjour"]])]
+
+    def make_translator(path, *, device, compute_type, **kwargs):
+        return BrokenCudaTranslator() if device == "cuda" else WorkingCpuTranslator()
+
+    fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
+    fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: PausingTokenizer()))
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    provider = LocalProvider()
+    with patch("huggingface_hub.snapshot_download", return_value="/cache/nllb"):
+        get_model_and_tokenizer(NLLB)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_tokenizing = pool.submit(provider._run_inference, "Hello", "eng_Latn", "fra_Latn", NLLB)
+            assert tokenizing_started.wait(timeout=5.0)
+            # While thread A is paused in tokenizer.encode, thread B hits CUDA OOM -> sees A's
+            # checkout claim -> 600 MB retiring + 600 MB CPU = 1200 MB > 1000 MB -> refused.
+            assert provider._run_inference("World", "eng_Latn", "fra_Latn", NLLB) is None
+            release_tokenizing.set()
+            assert f_tokenizing.result(timeout=5.0) == ""
+
+    assert local._in_flight_translators == {}
+    assert local._retiring_memory_mb == {}
+
+
+def test_cublas_alloc_failed_stays_per_model_without_disabling_cuda(monkeypatch):
+    def make_translator(path, *, device, compute_type, **kwargs):
+        if device == "cuda" and "model-a" in path:
+            raise RuntimeError("cuBLAS failed with status CUBLAS_STATUS_ALLOC_FAILED")
+        return SimpleNamespace(device=device)
+
+    fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
+    fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=lambda repo_id, **kw: f"/cache/{repo_id}"):
+        model_a, _ = get_model_and_tokenizer("model-a")
+        model_b, _ = get_model_and_tokenizer("model-b")
+
+    assert model_a.device == "cpu"
+    assert model_b.device == "cuda"
+    assert local._cuda_unavailable is False
+    assert "model-a" in local._cpu_fallback_models
+    assert "model-b" not in local._cpu_fallback_models
+
+
+def test_concurrent_cuda_failure_during_probe_skips_cuda_construction(monkeypatch):
+    created_devices: list[tuple[str, str]] = []
+
+    def probe_while_concurrent_failure():
+        local._record_cuda_failure(
+            NLLB, RuntimeError("Library cublas64_12.dll is not found"), process_wide=True
+        )
+        return 1
+
+    def make_translator(path, *, device, compute_type, **kwargs):
+        created_devices.append((device, compute_type))
+        return SimpleNamespace(device=device)
+
+    fake_ct2 = SimpleNamespace(get_cuda_device_count=probe_while_concurrent_failure, Translator=make_translator)
+    fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    with patch("huggingface_hub.snapshot_download", return_value="/cache/nllb"):
+        model, _ = get_model_and_tokenizer(NLLB)
+
+    assert model.device == "cpu"
+    assert created_devices == [("cpu", "int8")]
+
+
+@pytest.mark.anyio
+async def test_batch_inference_returns_none_for_active_cells_on_terminal_memory_error(monkeypatch):
+    monkeypatch.setattr(local.settings, "local_translation_models", NLLB)
+    monkeypatch.setattr(local.settings, "local_translation_memory_mb", 1300)
+
+    class BrokenCudaTranslator:
+        def translate_batch(self, sources, **options):
+            raise RuntimeError("CUDA out of memory")
+
+    def make_translator(path, *, device, compute_type, **kwargs):
+        if device == "cuda":
+            return BrokenCudaTranslator()
+        raise MemoryError("insufficient host memory for CPU translator")
+
+    fake_ct2 = SimpleNamespace(get_cuda_device_count=lambda: 1, Translator=make_translator)
+    fake_tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTokenizer()))
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    with patch("huggingface_hub.snapshot_download", return_value="/cache/nllb"):
+        rows = await LocalProvider().translate_batch(
+            Language("en", "English"),
+            [Language("fr", "French"), Language("de", "German")],
+            ["Hello", " "],
+            TranslationContext(),
+            model=NLLB,
+        )
+
+    assert rows == [[None, None], ["", ""]]
