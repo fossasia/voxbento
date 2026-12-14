@@ -594,7 +594,7 @@ class TranslationWorker:
         job = scheduler_for(provider, model, event.id).admit(room.id, queue_key, arrived_at=arrived_at)
 
         if job is None:
-            logger.warning(f"[{booth_id_str}] Queue full for {lang_code}. Dropping segment {seq} as stale.")
+            logger.warning("[%s] Queue full for %s. Dropping segment %s as stale.", booth_id_str, lang_code, seq)
             translation_metrics.record(provider, model, room.id, STALE)
             await tts_manager.broadcast_bundle(
                 room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "stale"
