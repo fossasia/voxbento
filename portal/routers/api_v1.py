@@ -685,11 +685,11 @@ def _check_server_translation(payload_dict: dict, room: Room | None) -> None:
     payload_dict["translation_model"] = model_or_default(room.floor_translation_model if room else None)
 
 
-def _check_libretranslate(payload_dict: dict, room: Room | None) -> None:
+def _check_libretranslate(payload_dict: dict, room: Room | None, *, validate_disabled_model: bool = False) -> None:
     """Reject LibreTranslate when it isn't configured, before anything is written.
 
-    An update that turns translation off is never rejected, so it still works after the
-    server setting is removed.
+    Turning translation off skips the server availability check. Room settings PATCH
+    still rejects an invalid explicit model, while room sync normalizes it.
     """
     if not {"translation_provider", "translation_model", "enable_translation"} & payload_dict.keys():
         return
@@ -701,7 +701,7 @@ def _check_libretranslate(payload_dict: dict, room: Room | None) -> None:
         raise HTTPException(status_code=422, detail="LibreTranslate is not configured on this server")
     model = payload_dict.get("translation_model")
     if model is not None and model != LIBRETRANSLATE_MODEL_ID:
-        if disabling:
+        if disabling and not validate_disabled_model:
             # Normalize so a later request that turns translation back on isn't rejected.
             payload_dict["translation_model"] = LIBRETRANSLATE_MODEL_ID
             return
@@ -790,8 +790,8 @@ async def validate_room_translation_settings(
         }
 
     _check_server_translation(engine_selection, room)
-    _check_libretranslate(engine_selection, room)
     payload_dict.update(engine_selection)
+    _check_libretranslate(payload_dict, room, validate_disabled_model=validate_disabled_engine_changes)
     await _check_translation_languages(db, payload_dict, room)
 
 

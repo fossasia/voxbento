@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from portal.config import settings
 from portal.database import create_event, create_room, get_session
 from portal.models import Room
+from portal.translations.constants import LIBRETRANSLATE_MODEL_ID
 
 ACCESS_TOKEN = "test-room-sync-token"
 
@@ -251,8 +252,36 @@ async def test_patch_room_settings_can_disable_services_without_replacing_omitte
 
 
 @pytest.mark.anyio
-async def test_patch_room_settings_rejects_an_invalid_model_when_disabling_translation(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "libretranslate_base_url", "http://libretranslate.test")
+async def test_patch_room_settings_disables_libretranslate_with_explicit_model_when_unconfigured(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "libretranslate_base_url", "")
+    event = await _seed()
+    async with get_session() as session:
+        room = await create_room(session, event_id=event.id, display_name="Hall")
+        room.floor_translation_enabled = True
+        room.floor_translation_provider = "libretranslate"
+        room.floor_translation_model = LIBRETRANSLATE_MODEL_ID
+
+    async with _client() as client:
+        response = await client.patch(
+            f"/api/v1/events/{event.slug}/rooms/{room.id}/settings",
+            headers=_auth(),
+            json={"enable_translation": False, "translation_model": LIBRETRANSLATE_MODEL_ID},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["settings"]["enable_translation"] is False
+        assert response.json()["settings"]["translation_model"] == LIBRETRANSLATE_MODEL_ID
+
+    async with get_session() as session:
+        saved = await session.get(Room, room.id)
+        assert saved.floor_translation_enabled is False
+        assert saved.floor_translation_provider == "libretranslate"
+        assert saved.floor_translation_model == LIBRETRANSLATE_MODEL_ID
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("base_url", ["", "http://libretranslate.test"], ids=["unconfigured", "configured"])
+async def test_patch_room_settings_rejects_an_invalid_model_when_disabling_translation(monkeypatch, base_url) -> None:
+    monkeypatch.setattr(settings, "libretranslate_base_url", base_url)
     event = await _seed()
     async with get_session() as session:
         room = await create_room(session, event_id=event.id, display_name="Hall")
