@@ -1,10 +1,10 @@
-FROM mcr.microsoft.com/playwright/python:v1.40.0-jammy
+FROM python:3.12-slim-bookworm
 
-# The Ubuntu mirrors can be unreachable over HTTP from CI builders.
-# Fail on incomplete indexes rather than trying to install from a partial update.
-RUN sed -i -E 's@http://((archive|security|ports)\.ubuntu\.com/)@https://\1@g' /etc/apt/sources.list \
-    && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update --error-on=any \
-    && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y \
+# Keep the floor bot image focused on the only browser it launches.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
     ffmpeg \
     pulseaudio \
     dbus \
@@ -14,4 +14,8 @@ WORKDIR /app
 
 COPY bot.py .
 
-CMD ["sh", "-c", "pip install --no-cache-dir playwright==1.40.0 && python bot.py"]
+RUN pip install --no-cache-dir playwright==1.66.0 \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+
+CMD ["python", "bot.py"]
