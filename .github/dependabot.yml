@@ -11,6 +11,10 @@ updates:
     labels:
       - "dependencies"
       - "python"
+    # fastapi-mail 1.6.8 (latest) caps cryptography<51.0.0; bumping to 51.x downgrades fastapi-mail to 1.5.2.
+    ignore:
+      - dependency-name: "cryptography"
+        versions: [">=51.0.0"]
     commit-message:
       prefix: "deps"
 
@@ -61,7 +65,7 @@ updates:
     commit-message:
       prefix: "deps(compose)"
 
-  # The floor bot has its own nested Dockerfile and Playwright base image.
+  # The floor bot has its own nested Dockerfile and Python requirements.
   - package-ecosystem: "docker"
     directory: "/floor-bot"
     schedule:
@@ -70,5 +74,16 @@ updates:
     labels:
       - "dependencies"
       - "docker"
+    commit-message:
+      prefix: "deps(floor-bot)"
+
+  - package-ecosystem: "pip"
+    directory: "/floor-bot"
+    schedule:
+      interval: "daily"
+    target-branch: "dev"
+    labels:
+      - "dependencies"
+      - "floor-bot"
     commit-message:
       prefix: "deps(floor-bot)"
