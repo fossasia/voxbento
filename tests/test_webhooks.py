@@ -4,7 +4,10 @@ import ast
 import importlib
 import ipaddress
 import json
+import os
 import socket
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from fastapi import HTTPException, Response
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
@@ -1632,3 +1636,93 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
     await process_delivery(mock_client, db, enqueued[0])
     assert enqueued[0].status == "succeeded"
     mock_client.post.assert_called_once()
+
+
+def test_migration_055_backfills_connected_events_and_deactivates_orphan_hooks(tmp_path):
+    """Upgrading from 054 preserves already-connected events' secret_key while deactivating orphan hooks."""
+    db_path = tmp_path / "upgrade_055.db"
+    repo_root = Path(__file__).resolve().parent.parent
+    env = {k: v for k, v in os.environ.items() if k.upper() != "DATABASE_URL"}
+    env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path}"
+
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "054"], cwd=repo_root, env=env, check=True)
+
+    sync_engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        with sync_engine.begin() as conn:
+            ts = "2026-01-01 00:00:00"
+            conn.execute(
+                sa.text(
+                    "INSERT INTO users (id, email, display_name, email_verified, is_admin, is_active, can_host, created_at) "
+                    f"VALUES (1, 'conn@example.com', 'Conn', 1, 0, 1, 0, '{ts}'), "
+                    f"(2, 'orphan@example.com', 'Orphan', 1, 0, 1, 0, '{ts}')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO developer_accounts (id, user_id, status, created_at) "
+                    f"VALUES (1, 1, 'approved', '{ts}'), (2, 2, 'approved', '{ts}')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO oauth_clients (id, developer_account_id, client_id, name, redirect_uris, "
+                    "scopes_requested, is_confidential, status, created_at) "
+                    f"VALUES (1, 1, 'evy-client', 'Eventyay', '[]', '[]', 1, 'active', '{ts}'), "
+                    f"(2, 2, 'orphan-client', 'Orphan', '[]', '[]', 1, 'active', '{ts}')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO events (id, slug, display_name, transcription_api_enabled, "
+                    "meeting_analysis_enabled, meeting_analysis_provider, meeting_analysis_model, meeting_analysis_auto, created_at) "
+                    f"VALUES (1, 'pre-ev-1', 'Pre Event 1', 0, 0, 'local', '', 0, '{ts}'), "
+                    f"(2, 'pre-ev-2', 'Pre Event 2', 0, 0, 'local', '', 0, '{ts}')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO oauth_tokens (client_id, user_id, event_id, scopes, access_token_hash, revoked, expires_at, created_at) "
+                    "VALUES "
+                    f"(1, 1, 1, '[\"webhooks:manage\"]', 'h1', 0, '2099-01-01 00:00:00', '{ts}'), "
+                    f"(1, 1, 2, '[\"webhooks:manage\"]', 'h2', 0, '2099-01-01 00:00:00', '{ts}'), "
+                    f"(2, 2, 1, '[\"webhooks:manage\"]', 'h3', 1, '2099-01-01 00:00:00', '{ts}')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO webhook_subscriptions "
+                    "(id, developer_account_id, target_url, event_types, secret_key, is_active, consecutive_failures, created_at) "
+                    "VALUES "
+                    "(1, 1, 'https://eventyay.example.com/interpretation/voxbento/webhook/', "
+                    f"'[\"booth.transcription.started\"]', 'whsec_preexisting', 1, 0, '{ts}'), "
+                    f"(2, 2, 'https://orphan.example.com/hook', '[\"session.status_changed\"]', 'whsec_orphan', 1, 0, '{ts}')"
+                )
+            )
+
+        subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=repo_root, env=env, check=True)
+
+        with sync_engine.connect() as conn:
+            conn_rows = conn.execute(
+                sa.text(
+                    "SELECT id, event_id, oauth_client_id, secret_key, is_active "
+                    "FROM webhook_subscriptions WHERE developer_account_id = 1 ORDER BY event_id"
+                )
+            ).all()
+            assert len(conn_rows) == 2
+            assert [(r.event_id, r.oauth_client_id, r.secret_key, bool(r.is_active)) for r in conn_rows] == [
+                (1, 1, "whsec_preexisting", True),
+                (2, 1, "whsec_preexisting", True),
+            ]
+
+            orphan_row = conn.execute(
+                sa.text(
+                    "SELECT event_id, oauth_client_id, is_active FROM webhook_subscriptions "
+                    "WHERE developer_account_id = 2"
+                )
+            ).one()
+            assert orphan_row.event_id is None
+            assert orphan_row.oauth_client_id is None
+            assert bool(orphan_row.is_active) is False
+    finally:
+        sync_engine.dispose()

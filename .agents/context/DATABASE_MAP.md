@@ -542,4 +542,4 @@ relay mode, encrypted (migration 028).
 ## Migration 055 — Event-Scoped Webhook Subscriptions
 
 - `webhook_subscriptions`: adds nullable `event_id` (`events.id`, `ON DELETE CASCADE`, indexed), nullable `oauth_client_id` (`oauth_clients.id`, `ON DELETE CASCADE`, indexed), and `ix_webhook_subs_dev_event_url` on `(developer_account_id, event_id, target_url)`.
-- Pre-existing unscoped rows (`event_id IS NULL`) are deactivated (`is_active = false`) during upgrade so they fail closed and cannot receive cross-tenant events.
+- Active unscoped subscriptions belonging to approved developers with active `webhooks:manage` OAuth grants are backfilled into isolated per-event rows (preserving `secret_key` so connected integrations continue working); any remaining unscoped rows (`event_id IS NULL`) are deactivated (`is_active = false`) during upgrade so they fail closed.
