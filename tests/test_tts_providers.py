@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from portal.tts.providers.base import TTSProviderEnum, get_tts_provider
+from portal.tts.providers.base import TTSProvider, TTSProviderEnum, get_tts_provider
 from portal.tts.providers.deepgram import DeepgramTTSProvider
 from portal.tts.providers.supertonic import SupertonicTTSProvider
 
@@ -60,16 +60,16 @@ class TestSupertonicResample:
 class TestSupertonicVoiceResolution:
     def test_explicit_preset_voice_is_kept(self):
         provider = SupertonicTTSProvider()
-        assert provider._resolve_voice("F3", "en") == "F3"
+        assert provider.voice_for("F3", "en") == "F3"
 
     def test_empty_voice_uses_language_map(self):
         provider = SupertonicTTSProvider()
-        assert provider._resolve_voice("", "fr") == "F1"
-        assert provider._resolve_voice("", "de") == "M2"
+        assert provider.voice_for("", "fr") == "F1"
+        assert provider.voice_for("", "de") == "M2"
 
     def test_unknown_voice_and_language_uses_default(self):
         provider = SupertonicTTSProvider()
-        assert provider._resolve_voice("bogus", "zz") == "M1"
+        assert provider.voice_for("bogus", "zz") == "M1"
 
 
 @pytest.mark.anyio
@@ -122,7 +122,7 @@ class TestSupertonicStreaming:
         )
 
 
-class _RecordingProvider:
+class _RecordingProvider(TTSProvider):
     def __init__(self):
         self.languages: list[str] = []
 
@@ -262,3 +262,19 @@ async def test_elevenlabs_skips_empty_text(elevenlabs_api):
     requests, _ = elevenlabs_api
     assert await _speak("  ") == []
     assert requests == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("voice_id", ["", "custom-elevenlabs-voice"])
+async def test_elevenlabs_factory_voice_id_reaches_request(elevenlabs_api, voice_id):
+    requests, answers = elevenlabs_api
+    answers["eleven_v4_turbo"] = (200, (b"\x00\x01",))
+    provider = get_tts_provider("elevenlabs", elevenlabs_api_key="xi-secret", elevenlabs_voice_id=voice_id)
+
+    async def on_audio(_):
+        pass
+
+    await provider.synthesize_stream(text_chunks=_achunks("Hello"), language_code="en", voice="", on_audio=on_audio)
+    assert json.loads(requests[0].content)["inputs"][0]["voice_id"] == (
+        voice_id or elevenlabs.ELEVENLABS_DEFAULT_VOICE_ID
+    )

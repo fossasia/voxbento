@@ -19,6 +19,8 @@ from portal.booth_identity import make_booth_id, make_mediamtx_path
 from portal.config import settings
 from portal.database import configure, create_user, dispose, get_session, init_db
 from portal.models import Event, Room
+from portal.program_ingest import deleted_floor_workers
+from portal.transcription.worker import active_workers
 
 SECRET_URL = "https://meet.example.org/TrackA?jwt=meeting-secret-token"
 
@@ -389,6 +391,86 @@ async def test_browser_sender_takeover_releases_the_meeting_agent(env):
         await meeting.reconcile_once()
     assert len(env["agents"].starts) == 1
     assert env["room_id"] not in meeting.health
+
+
+def floor_publish(env, protocol: str, **overrides) -> dict:
+    return {
+        "action": "publish",
+        "path": env["path"],
+        "protocol": protocol,
+        "token": "",
+        "id": "3f2b8c1e-2222-4b8e-9b9e-123456789abc",
+        "ip": "172.18.0.2" if protocol == "rtsp" else "198.51.100.7",
+        **overrides,
+    }
+
+
+@pytest.mark.anyio
+async def test_encoder_ingest_keeps_meeting_agent_stopped_without_flapping(env, monkeypatch, caplog):
+    """#1045: the agent and an encoder never take turns kicking each other off the floor path."""
+    monkeypatch.setattr(settings, "mediamtx_auth_hook_secret", "")
+    caplog.set_level(logging.INFO, logger="portal.meeting_source")
+    client, agents = env["client"], env["agents"]
+    await client.post(env["url"], json={"action": "connect"})
+    agents.rooms[env["key"]]["stage"] = "in_meeting"
+    publish(env, 1024)
+    await meeting.reconcile_once()
+    env["clock"].now += 2
+    publish(env, 2048)
+    await meeting.reconcile_once()
+    assert meeting.health[env["room_id"]].state == "processing"
+
+    # While the agent owns the floor, an encoder cannot displace it with a stray WHIP publish.
+    response = await client.post("/internal/media-auth", json=floor_publish(env, "webrtc", token="guess"))
+    assert response.status_code == 401
+    assert not any("/kick/" in path for path in env["media_calls"])
+
+    # The owner switches to the encoder; the floor-bot misses the stop, so its agent lingers.
+    agents.stop_unreachable = True
+    response = await client.post(
+        f"/workspace/events/{env['event_id']}/rooms/{env['room_id']}/program-ingest", json={"action": "enable"}
+    )
+    assert response.status_code == 200, response.text
+    secret = response.json()["secret"]
+    agents.stop_unreachable = False
+    assert (
+        await client.post("/internal/media-auth", json=floor_publish(env, "webrtc", token=secret))
+    ).status_code == 204
+    env["media"][env["path"]] = {
+        "name": env["path"],
+        "ready": True,
+        "source": {"type": "webRTCSession", "id": "3f2b8c1e-2222-4b8e-9b9e-123456789abc"},
+        "tracks": ["Opus"],
+        "bytesReceived": 4096,
+    }
+    # The lingering agent's RTSP leg cannot take the floor back from the encoder.
+    assert (await client.post("/internal/media-auth", json=floor_publish(env, "rtsp"))).status_code == 401
+
+    # A desired state left over from a racing writer is dropped, never acted on.
+    async with get_session() as session:
+        (await session.get(Room, env["room_id"])).meeting_agent_enabled = True
+    env["media_calls"].clear()
+    starts = len(agents.starts)
+    for _ in range(40):
+        env["clock"].now += meeting.RECONCILE_INTERVAL_SECS
+        await meeting.reconcile_once()
+    assert len(agents.starts) == starts
+    assert "meeting_agent restart" not in caplog.text
+    room = await room_row(env["room_id"])
+    assert room.floor_source == "program_ingest" and not room.meeting_agent_enabled
+    assert env["key"] not in agents.rooms  # the lingering agent was swept, not restarted
+    assert not any("/kick/" in path for path in env["media_calls"])
+    status = (await client.get(env["url"])).json()
+    assert status["state"] == "stopped" and status["floor_source"] == "program_ingest"
+
+    # Handing the floor back to the meeting restarts the agent once, by explicit owner choice.
+    response = await client.post(env["url"], json={"action": "connect", "confirm_source_change": True})
+    assert response.status_code == 200, response.text
+    assert len(agents.starts) == starts + 1
+    assert (
+        await client.post("/internal/media-auth", json=floor_publish(env, "webrtc", token=secret))
+    ).status_code == 401
+    assert (await client.post("/internal/media-auth", json=floor_publish(env, "rtsp"))).status_code == 204
 
 
 @pytest.mark.anyio
@@ -780,6 +862,110 @@ async def test_deleted_event_agent_and_worker_are_stopped(env):
     assert env["agents"].stops == [env["key"]]
     env["stop"].assert_awaited_once_with(env["booth_id"])
     assert env["room_id"] not in meeting.health
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("delete_path", ["rooms/{room_id}/delete", "delete"])
+async def test_worker_of_a_room_deleted_outright_is_stopped(env, monkeypatch, delete_path):
+    """The admin pages delete the rows, so there is no deleted_at to find the room by (#1311)."""
+    response = await env["client"].post(
+        env["url"], json={"action": "connect", "meeting_url": "https://meet.example.org/TrackA"}
+    )
+    assert response.status_code == 200, response.text
+    env["agents"].rooms[env["key"]]["stage"] = "in_meeting"
+    await meeting.reconcile_once()
+    publish(env, 100)
+    await meeting.reconcile_once()
+    env["start"].assert_awaited_once()
+    monkeypatch.setitem(active_workers, env["booth_id"], object())  # the running worker
+    async with get_session() as session:
+        other_event = Event(slug="still-here", display_name="Still here")
+        session.add(other_event)
+        await session.flush()
+        other_room = Room(event_id=other_event.id, display_name="Track B", floor_source="program_ingest")
+        session.add(other_room)
+        await session.flush()
+        other_booth_id = make_booth_id("still-here", other_room.id, "floor")
+    monkeypatch.setitem(active_workers, other_booth_id, object())  # a room that still exists keeps its worker
+
+    delete_url = f"/admin/events/{env['event_id']}/" + delete_path.format(room_id=env["room_id"])
+    assert (await env["client"].post(delete_url)).status_code == 303
+    env["stop"].reset_mock()
+    env["clock"].now += meeting.IDLE_SWEEP_SECS
+    await meeting.reconcile_once()
+    assert env["agents"].stops == [env["key"]]
+    env["stop"].assert_awaited_once_with(env["booth_id"])
+    assert env["room_id"] not in meeting.health
+
+
+@pytest.mark.anyio
+async def test_worker_of_a_deleted_room_is_stopped_when_another_event_reuses_its_id(env, monkeypatch):
+    """SQLite can hand a deleted room's id to the next room created, here in another event."""
+    response = await env["client"].post(
+        env["url"], json={"action": "connect", "meeting_url": "https://meet.example.org/TrackA"}
+    )
+    assert response.status_code == 200, response.text
+    env["agents"].rooms[env["key"]]["stage"] = "in_meeting"
+    await meeting.reconcile_once()
+    publish(env, 100)
+    await meeting.reconcile_once()
+    monkeypatch.setitem(active_workers, env["booth_id"], object())  # the running worker
+    assert (
+        await env["client"].post(f"/admin/events/{env['event_id']}/rooms/{env['room_id']}/delete")
+    ).status_code == 303
+    async with get_session() as session:
+        other = Event(slug="other-event", display_name="Other")
+        session.add(other)
+        await session.flush()
+        # Still enabled, so the reconciler sees the id as a live room, not a stale one.
+        session.add(Room(id=env["room_id"], event_id=other.id, display_name="Reused", meeting_agent_enabled=True))
+    replacement = make_booth_id("other-event", env["room_id"], "floor")
+    monkeypatch.setitem(active_workers, replacement, object())
+    # Only the old worker counts as deleted; the new room's own reconcile decides about its worker.
+    assert await deleted_floor_workers() == [(env["room_id"], env["booth_id"], True)]
+    env["stop"].reset_mock()
+    env["clock"].now += meeting.IDLE_SWEEP_SECS
+    await meeting.reconcile_once()
+    assert env["booth_id"] in [call.args[0] for call in env["stop"].await_args_list]
+
+
+@pytest.mark.anyio
+async def test_worker_of_a_deleted_room_is_stopped_when_the_same_event_reuses_its_id(env, monkeypatch):
+    """In the same event a reused id gives the same booth id, but a new room without the agent has no worker."""
+    response = await env["client"].post(
+        env["url"], json={"action": "connect", "meeting_url": "https://meet.example.org/TrackA"}
+    )
+    assert response.status_code == 200, response.text
+    env["agents"].rooms[env["key"]]["stage"] = "in_meeting"
+    await meeting.reconcile_once()
+    publish(env, 100)
+    await meeting.reconcile_once()
+    monkeypatch.setitem(active_workers, env["booth_id"], object())  # the running worker
+    assert (
+        await env["client"].post(f"/admin/events/{env['event_id']}/rooms/{env['room_id']}/delete")
+    ).status_code == 303
+    async with get_session() as session:
+        session.add(Room(id=env["room_id"], event_id=env["event_id"], display_name="Replacement"))
+    env["stop"].reset_mock()
+    env["clock"].now += meeting.IDLE_SWEEP_SECS
+    await meeting.reconcile_once()
+    env["stop"].assert_awaited_once_with(env["booth_id"])
+
+
+@pytest.mark.anyio
+async def test_worker_of_a_room_deleted_outright_is_stopped_when_its_health_record_is_gone(env, monkeypatch):
+    response = await env["client"].post(
+        env["url"], json={"action": "connect", "meeting_url": "https://meet.example.org/TrackA"}
+    )
+    assert response.status_code == 200, response.text
+    monkeypatch.setitem(active_workers, env["booth_id"], object())  # the running worker
+    assert (
+        await env["client"].post(f"/admin/events/{env['event_id']}/rooms/{env['room_id']}/delete")
+    ).status_code == 303
+    meeting.health.pop(env["room_id"], None)
+    env["stop"].reset_mock()
+    await meeting.reconcile_once()
+    env["stop"].assert_awaited_once_with(env["booth_id"])
 
 
 @pytest.mark.anyio

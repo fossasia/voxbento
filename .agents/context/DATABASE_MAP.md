@@ -11,6 +11,7 @@
 events (1)
   └── rooms (n)  ─── relay_booth_id → booths.id (nullable FK, SET NULL)
         └── room_memberships (n) ─── user_id → users.id
+        └── meeting_reports (n) ─── event_id → events.id
   └── booths (n)
         └── invite_tokens (n)
         └── booth_memberships (n) ─── user_id → users.id
@@ -67,6 +68,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `floor_translation_enabled` | Boolean | Default False |
 | `floor_translation_provider` | String(50) nullable | — |
 | `floor_translation_model` | String(100) nullable | — |
+| `monitor_floor_enabled`, `monitor_meeting_enabled` | Boolean | Room Settings controls for interpreter monitor choices. Both default on (migration 049). |
 | `floor_source_language_code` | String(20) | Default `'en'` |
 | `floor_tts_enabled` | Boolean | Default False; controls whether TTS is generated for floor audio translations |
 | `floor_tts_provider` | String(20) | Default `'deepgram'`; TTS engine — `'deepgram'` (cloud) or `'supertonic'` (self-hosted ONNX) |
@@ -92,6 +94,7 @@ Cascade: deletes rooms + booths when event is deleted.
 | `translation_enabled` | Boolean | Default False |
 | `translation_provider` | String(50) nullable | — |
 | `translation_model` | String(100) nullable | — |
+| `caption_seq` | Integer | Default 0; last final-caption `seq` published for this booth, allocated atomically so it survives handovers, reconnects and restarts (#1365) |
 | `created_at` | DateTime(tz) | UTC |
 
 Unique index on `(event_id, language_code)` — one booth per language per event.
@@ -176,12 +179,14 @@ Unique on `(user_id, booth_id)`.
 | Column | Type | Notes |
 |---|---|---|
 | `id` | Integer PK | — |
-| `event_id` | FK → events.id CASCADE | — |
-| `channel_id` | String(100) | `floor-{room_id}` or `{booth_id}` |
+| `room_id` | FK → rooms.id CASCADE | — |
+| `booth_id` | FK → booths.id SET NULL, nullable | `NULL` for floor audio, once the booth is removed (its transcript is kept, #1364), and once the booth's language code changes (the transcript stays under its old language, #1366) |
+| `language_code` | String(10) | `floor` or the booth's language; readers select by `(room_id, language_code)` |
 | `text` | Text | The final canonical transcription text |
-| `start_time` | Float | Timestamp from audio stream |
-| `end_time` | Float | Timestamp from audio stream |
 | `created_at` | DateTime(tz) | UTC |
+
+Indexes: `(room_id, language_code, created_at, id)` and `(booth_id)` (050). Deleting an event
+deletes the segments its booths recorded (`delete_event`).
 
 ---
 
@@ -220,6 +225,32 @@ One row per visit to an interpreter booth (#1215). Written in batches by `portal
 | `interpreting_seconds` | Integer | Seconds as active interpreter with `ingest_connected` and `mic_active` |
 
 Index: `(event_id, joined_at)`, `user_id`.
+
+---
+
+### `usage_records`
+
+What each event used, per UTC hour (#1166). Written in batches by `portal/usage.py`
+(`UsageMeter.flush`, every 60 s, soon after a transcription worker stops, and at shutdown), never on the
+live path: each flush adds to the row for its hour. `usage_metrics` (API key events) is unchanged.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | Integer PK | — |
+| `event_id` | FK → events.id CASCADE | Resolved from the event id or slug the counter was recorded with |
+| `room_id` | Integer nullable | Plain value, no FK, so usage outlives a removed room |
+| `service` | String(20) | `transcription`, `translation`, `speech` (AI voice), `listening`, `listeners` |
+| `provider` | String(32) | Engine provider; for listening, `webrtc` (WHEP audio) or `ai_translation` (`/ws/tts`) |
+| `model` | String(100) | Model, or the voice for `speech`; empty for listening |
+| `language_code` | String(10) | Booth language or `floor` (transcription), target language (translation, speech), channel (listening) |
+| `unit` | String(16) | `seconds`, `characters` or `connections` |
+| `quantity` | Float | Amount in `unit`; adds up across rows |
+| `period_start` | DateTime(tz) | Start of the UTC hour |
+| `updated_at` | DateTime(tz) | Last flush that added to the row |
+
+Unique index `uq_usage_records_bucket` on `(event_id, period_start, room_id, service, provider, model, language_code)`.
+Unique partial index `uq_usage_records_bucket_no_room` on the same columns without `room_id`, where `room_id IS NULL`, so
+roomless usage also gets one row per bucket.
 
 ---
 
@@ -306,6 +337,13 @@ Tracks which languages the translation worker should generate for a given room o
 | 041 | `041_add_interpreter_attendance.py` | `interpreter_attendance` table (#1215) |
 | 042 | `042_add_booth_live_state.py` | `booth_live_state` table (TD-03) |
 | 043 | `043_add_live_demo_settings.py` | `live_demo_settings` singleton for the home-page live demo |
+| 046 | `046_live_demo_room_ai.py` | Transitional room-linked demo settings and daily limit |
+| 047 | `047_live_demo_independent_ai.py` | Independent demo providers, models, encrypted keys, persona/style; removes room link |
+| 044 | `044_youtube_connections.py` | `youtube_connections` table (one per event), `rooms.youtube_broadcast_id`, `rooms.youtube_stream_id` (#1087) |
+| 051 | `051_keep_transcripts_on_booth_delete.py` | `transcript_segments.booth_id` FK becomes `ON DELETE SET NULL`, so removing a booth keeps its transcript (#1364) |
+| 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
+| 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
+| 054 | `054_add_usage_records.py` | `usage_records` table: hourly usage per event, room, service, provider, model and language (#1166) |
 
 Run migrations: `uv run alembic upgrade head`
 
@@ -370,6 +408,25 @@ URL), `program_relay_key_enc` (Fernet ciphertext of the YouTube stream key; writ
 never serialize or log) and `program_relay_updated_at`. Helpers live in
 `portal/program_relay.py` (`store_destination`, `clear_destination`, `destination`).
 
+## Migration 044 — Sign in with YouTube (#1087)
+
+Table `youtube_connections` (model `YouTubeConnection`), one row per event (unique
+`event_id`, cascade on event delete): `channel_id` (String(64)), `channel_title`
+(String(200)), `refresh_token_enc` (Text, Fernet ciphertext of the Google refresh token;
+write-only, never serialize or log), `scope` (String(500)), nullable
+`connected_by_user_id` (→ `users.id`, SET NULL), nullable `last_error` (String(300), the
+"sign in again" message), `connected_at` (sign-in time), `created_at`, `updated_at`. Room fields: nullable
+`youtube_broadcast_id` (String(32)) and `youtube_stream_id` (String(64)). Helpers live in
+`portal/youtube_account.py` (`get_connection`, `link_broadcast`, `unlink_event_rooms`).
+
+## Migration 052 — Captions on YouTube (#1087, plan 006)
+
+`rooms.youtube_captions_language` (nullable String(20)): `NULL` = off, `"floor"` = the
+spoken language, otherwise one of the room's `room_translation_languages.language_code`.
+Cleared by unlinking the broadcast, switching channel and disconnecting
+(`unlink_event_rooms`). The caption ingestion URL is a secret and is never stored;
+`portal/youtube_caption_sync.py` fetches it again after a restart.
+
 ## Migration 035 — per-language AI voice (#1005)
 
 `room_translation_languages.tts_enabled` (Boolean, default true, server default true)
@@ -398,6 +455,32 @@ No links or email content are shown in the administration history.
 `show_logo` (default true) and an optional https `logo_url` (empty means the
 VoxBento logo served by the site). No row means the defaults.
 
+## Migration 048 — meeting reports phase 2 (#1080)
+
+Adds `events.meeting_analysis_auto` (default false: write a report when a channel's
+captions stop), `meeting_reports.transcript_language` (nullable: the translation a
+report read from `transcript_translations`; NULL for the spoken transcript) and
+`meeting_reports.automatic` (default false). See `docs/meeting-analysis.md`.
+
+## Migration 045 — meeting reports (#1080)
+
+Adds `events.meeting_analysis_enabled` (default false),
+`events.meeting_analysis_provider` (default `local`) and
+`events.meeting_analysis_model` (empty means the provider's recommended model),
+and the `meeting_reports` table: `event_id`/`room_id` (CASCADE), `channel_id`
+(`floor` or a booth language code, matching `transcript_segments.language_code`),
+`channel_label`, `language_code`, `provider`, `model`, `status`
+(`pending` → `running` → `done` | `failed`), `error`, `title`, `summary`
+(the overview), `sections_json` (`[{heading, points}]`), `last_segment_id` (the
+last transcript segment the report read), `session_started_at`/`session_ended_at`
+(the session the report covers: a stretch of segments with no gap longer than
+30 minutes), `covered_until` (the last line the report read, earlier than the
+session end when the session was too long), `segment_count`,
+`truncated`, `tokens_used`, `created_at`, `generated_at`. Index
+`(room_id, created_at)` and partial unique index `uq_meeting_reports_room_in_progress`
+(one `pending`/`running` report per room). CRUD: `create_meeting_report`, `list_meeting_reports`,
+`get_meeting_report`. See `docs/meeting-analysis.md`.
+
 ## Migration 043 — home-page live demo settings
 
 `live_demo_settings` holds one row (id 1), edited at `/admin/live-demo/`: `enabled`,
@@ -407,6 +490,12 @@ VoxBento logo served by the site). No row means the defaults.
 validated with the AI glossary rules). No row means the `LIVE_DEMO_*` environment
 defaults with the demo off (an Admin switches it on), and `LIVE_DEMO_ENABLED=false` keeps the demo off whatever the row says.
 `portal/live_demo.py` reads it through a ~10 s cache that saving replaces.
+
+Migration 046 adds `ai_source` and `daily_minutes` (default 120). Migration 047 removes
+its transitional `room_id`, disabling previously room-linked demos without copying customer
+keys. `ai_source` is now `built_in` or `custom`. Independent `speech_choice`,
+`translation_choice`, `voice_provider`, `voice`, `persona`, `style` and three encrypted
+service key fields belong to this singleton. `portal/live_demo_ai.py` resolves these settings.
 
 ## Migrations 036–038 — live booth session revocation
 
@@ -444,3 +533,8 @@ transaction; the MediaMTX auth callback reserves a session before negotiation.
 Final floor sequence increments atomically and survives worker/portal restarts.
 Raw credentials are only returned at create/rotate. YouTube keys exist only in
 relay mode, encrypted (migration 028).
+
+## OAuth Tables & Expiration Handling (#980)
+
+- `oauth_authorization_codes`: stores authorization codes with `expires_at: DateTime(tz)`. Exposes `is_expired` property that normalizes SQLite-stripped naive datetimes to UTC-aware before comparison against `utc_now()`.
+- `oauth_tokens`: stores access and refresh token hashes with `expires_at: DateTime(tz)`. Exposes `is_expired` property used across token exchange and `require_oauth_scope` API dependencies to enforce consistent expiry boundaries across SQLite and PostgreSQL backends.

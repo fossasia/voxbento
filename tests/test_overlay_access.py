@@ -152,6 +152,23 @@ async def test_session_rechecks_code_and_channel_and_issues_fresh_token(channel)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("suffix", ["", "/session"])
+@pytest.mark.parametrize(
+    "submitted",
+    ["ROOM42", "room42", "Room42", " ROOM42 ", "\troom42\n"],
+)
+async def test_overlay_routes_accept_normalized_join_codes_and_set_cookie(channel, suffix, submitted):
+    event, room, booth = channel
+    path = f"/overlay/{event.slug}/{room.id}/{booth.language_code}{suffix}"
+
+    async with client() as c:
+        response = await c.get(path, params={"code": submitted})
+
+    assert response.status_code == 200
+    assert response.cookies.get(f"listener_code_{event.slug}") == "ROOM42"
+
+
+@pytest.mark.anyio
 async def test_shared_budget_across_http_and_websocket(channel):
     event, room, _ = channel
     bid = f"{event.slug}-{room.id}-en"
@@ -181,6 +198,25 @@ async def test_shared_budget_across_http_and_websocket(channel):
         assert (await c.get(f"/overlay/{event.slug}/{room.id}/en/session")).status_code == 200
         with tc.websocket_connect(f"/ws/captions/{bid}", cookies={"user_token": cookie}) as ws:
             ws.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("submitted", ["room42", "Room42", " ROOM42 ", "\troom42\n"])
+async def test_join_code_accepts_normalized_input(submitted):
+    assert join_code_limit.verify_join_code("client", submitted, "ROOM42")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("submitted", ["", "   ", "\t\n"])
+async def test_empty_join_code_does_not_consume_attempt(submitted):
+    assert not join_code_limit.verify_join_code("client", submitted, "ROOM42")
+    assert "client" not in join_code_limit._join_code_attempts
+
+
+@pytest.mark.anyio
+async def test_wrong_join_code_is_rejected():
+    assert not join_code_limit.verify_join_code("client", "WRONG42", "ROOM42")
+    assert join_code_limit._join_code_attempts["client"][0] == 1
 
 
 @pytest.mark.anyio

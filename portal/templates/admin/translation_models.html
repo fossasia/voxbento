@@ -1,0 +1,137 @@
+{% extends "admin/base.html" %}
+
+{% block title %}Translation models{% endblock %}
+
+{% block breadcrumb %}
+<nav class="breadcrumb" aria-label="Breadcrumb">
+  <a href="/admin/">Overview</a> <span>/</span>
+  <span class="breadcrumb-current" aria-current="page">Translation models</span>
+</nav>
+{% endblock %}
+
+{% macro seconds(value) %}{{ '%.1f s' % value if value is not none else '—' }}{% endmacro %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Translation models</h1>
+    <p>The built-in translator runs on this server. Events can only use the models offered here, and only Admins can download them.</p>
+  </div>
+</div>
+
+<section class="card email-card">
+  <div class="card-header">
+    <h2>Models</h2>
+    <p>Set <code>LOCAL_TRANSLATION_MODELS</code> to choose which models are offered. The first one is the default for new rooms. Rooms never download a model themselves, so download each offered model here before an event uses it.</p>
+  </div>
+  <div class="tm-table-wrap">
+    <table class="tm-table">
+      <thead>
+        <tr><th scope="col">Model</th><th scope="col">Offered</th><th scope="col">Size in memory</th><th scope="col">Languages</th><th scope="col">Licence</th><th scope="col">Download</th></tr>
+      </thead>
+      <tbody>
+        {% for model in models %}
+        <tr>
+          <td><code>{{ model.id }}</code></td>
+          <td>{{ 'Yes' if model.offered else 'No' }}</td>
+          <td>{{ '~%d MB' % model.approx_ram_mb if model.approx_ram_mb else 'Unknown' }}</td>
+          <td>{{ model.languages or 'Unknown' }}</td>
+          <td>{{ model.licence or 'Unknown' }}</td>
+          <td>
+            {% if model.status == 'completed' %}
+            <span class="tm-tag">Downloaded</span>
+            {% elif model.status == 'downloading' %}
+            <span class="tm-tag tm-tag--pending">Downloading</span> <a href="/admin/translation-models/">Refresh</a>
+            {% elif model.offered %}
+            {% if model.status == 'error' %}<span class="tm-tag tm-tag--pending">Failed</span>{% endif %}
+            <form method="post" action="/admin/translation-models/download">
+              <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
+              <input type="hidden" name="model" value="{{ model.id }}" />
+              <button class="btn btn-secondary btn-sm" type="submit">{{ 'Try again' if model.status == 'error' else 'Download' }}</button>
+            </form>
+            {% else %}
+            Not downloaded
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card email-card" id="translation-health">
+  <div class="card-header">
+    <h2>Translation health</h2>
+    <p>How every translation engine is doing across all events, over the last {{ window_minutes }} minutes. Start lag is the time from when a segment arrived until the engine started on it{% if lag_budget %}; a segment that cannot start within {{ '%g' % lag_budget }} s is dropped as stale{% endif %}. Reload the page to update it.</p>
+  </div>
+
+  {% if not metrics_complete %}
+  <p class="tm-health-empty"><strong>Very busy:</strong> only the latest {{ '{:,}'.format(max_outcomes) }} segments of the last {{ window_minutes }} minutes are counted, so the numbers below leave out older ones.</p>
+  {% endif %}
+
+  <h3 class="tm-health-title">Engines now</h3>
+  {% if engines %}
+  <div class="tm-table-wrap">
+    <table class="tm-table">
+      <thead>
+        <tr><th scope="col">Service</th><th scope="col">For</th><th scope="col">Running</th><th scope="col">Waiting</th></tr>
+      </thead>
+      <tbody>
+        {% for engine in engines %}
+        <tr>
+          <td><code>{{ engine.provider }}</code></td>
+          <td>{{ engine.covers }}</td>
+          <td>{{ engine.running }} of {{ engine.capacity }}</td>
+          <td>{{ engine.waiting }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="tm-health-empty">No engine in use now.</p>
+  {% endif %}
+
+  <h3 class="tm-health-title">By model</h3>
+  {% if model_stats %}
+  <div class="tm-table-wrap">
+    <table class="tm-table">
+      <thead>
+        <tr>
+          <th scope="col">Service</th><th scope="col">Model</th><th scope="col">Translated</th><th scope="col">Failed</th><th scope="col">Dropped as stale</th>
+          <th scope="col">Start lag p50 / p95</th><th scope="col">Inference p50 / p95</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in model_stats %}
+        <tr>
+          <td><code>{{ row.provider }}</code></td>
+          <td><code>{{ row.model }}</code></td>
+          <td>{{ row.translated }}</td>
+          <td>{{ row.failed }}</td>
+          <td>{{ row.stale }}</td>
+          <td>{{ seconds(row.start_lag_p50) }} / {{ seconds(row.start_lag_p95) }}</td>
+          <td>{{ seconds(row.latency_p50) }} / {{ seconds(row.latency_p95) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="tm-health-empty">No translations in the last {{ window_minutes }} minutes.</p>
+  {% endif %}
+
+  <h3 class="tm-health-title">Built-in models in memory</h3>
+  {% if loaded_models %}
+  <ul class="tm-loaded">
+    {% for row in loaded_models %}
+    <li><code>{{ row.id }}</code> {{ '~%d MB' % row.approx_ram_mb if row.approx_ram_mb else 'size unknown' }}</li>
+    {% endfor %}
+  </ul>
+  <p class="tm-health-empty">About {{ loaded_ram_mb }} MB in total. A model nobody uses for an hour is unloaded.</p>
+  {% else %}
+  <p class="tm-health-empty">None. A model loads when a room first translates with it.</p>
+  {% endif %}
+</section>
+{% endblock %}

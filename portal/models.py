@@ -29,7 +29,7 @@ import sqlalchemy as sa
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
 
-from portal.booth_identity import make_mediamtx_path, validate_event_slug, validate_language_code
+from portal.booth_identity import make_mediamtx_path, validate_booth_language_code, validate_event_slug
 from portal.roles import assignment_error
 
 TOKEN_LENGTH = 64  # hex characters → 32 bytes of entropy
@@ -91,6 +91,11 @@ class Event(Base):
     )
     encrypted_groq_api_key: Mapped[str | None] = mapped_column("groq_api_key", Text, nullable=True, default=None)
     listener_join_code: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    meeting_analysis_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    meeting_analysis_provider: Mapped[str] = mapped_column(String(50), default="local", server_default="local")
+    meeting_analysis_model: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    # Write a report on its own when a channel's captions stop (#1080 phase 2).
+    meeting_analysis_auto: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
 
@@ -124,6 +129,8 @@ class Room(Base):
     display_name: Mapped[str] = mapped_column(String(200))
     eventyay_room_id: Mapped[str | None] = mapped_column(String(200), nullable=True, default=None)
     jitsi_url: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+    monitor_floor_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
+    monitor_meeting_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
     relay_booth_id: Mapped[int | None] = mapped_column(
         ForeignKey("booths.id", ondelete="SET NULL"), nullable=True, default=None
     )
@@ -151,6 +158,12 @@ class Room(Base):
     # Fernet-encrypted YouTube stream key; write-only from the API, never returned or logged.
     program_relay_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     program_relay_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The YouTube broadcast this room streams to, and the stream bound to it in YouTube Studio.
+    youtube_broadcast_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    youtube_stream_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Which captions go to the broadcast's CC track (plan 006): None = off, "floor" = the spoken language,
+    # otherwise one of the room's translation language codes.
+    youtube_captions_language: Mapped[str | None] = mapped_column(String(20), nullable=True)
     floor_caption_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # Translation Settings
@@ -227,6 +240,8 @@ class DBBooth(Base):
     translation_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     translation_provider: Mapped[str | None] = mapped_column(String(50), nullable=True, default=None)
     translation_model: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    # Last caption sequence published for this booth; survives handovers, reconnects and restarts (#1365).
+    caption_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -249,7 +264,9 @@ class DBBooth(Base):
 
     @validates("language_code")
     def _validate_language_code(self, _key: str, value: str) -> str:
-        return validate_language_code(value)
+        # Every write to a booth goes through here, including the legacy API and
+        # the admin helpers, so the reserved floor marker is rejected once.
+        return validate_booth_language_code(value)
 
     @validates("transcription_provider")
     def _validate_transcription_provider(self, _key: str, value: str) -> str:
@@ -284,11 +301,17 @@ class DBBooth(Base):
 
 class TranscriptSegment(Base):
     __tablename__ = "transcript_segments"
+    # The export filters on room + language and orders by (created_at, id). booth_id is cleared,
+    # not cascaded, when the booth is removed, so its transcript stays readable (#1364).
+    __table_args__ = (
+        Index("ix_transcript_segments_room_language_created", "room_id", "language_code", "created_at", "id"),
+        Index("ix_transcript_segments_booth_id", "booth_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
     booth_id: Mapped[int | None] = mapped_column(
-        ForeignKey("booths.id", ondelete="CASCADE"), nullable=True, default=None
+        ForeignKey("booths.id", ondelete="SET NULL"), nullable=True, default=None
     )
     language_code: Mapped[str] = mapped_column(String(10))
     text: Mapped[str] = mapped_column(Text)
@@ -717,6 +740,28 @@ class EventAPIKey(Base):
         return f"<EventAPIKey id={self.id} event={self.event_id} preview={self.preview!r}>"
 
 
+class YouTubeConnection(Base):
+    """One YouTube channel authorised per event. The refresh token is Fernet-encrypted and write-only."""
+
+    __tablename__ = "youtube_connections"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), unique=True, index=True)
+    channel_id: Mapped[str] = mapped_column(String(64))
+    channel_title: Mapped[str] = mapped_column(String(200))
+    refresh_token_enc: Mapped[str] = mapped_column(Text)
+    scope: Mapped[str] = mapped_column(String(500))
+    connected_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # When the owner last signed in; updated_at also moves when last_error changes.
+    connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    def __repr__(self) -> str:
+        return f"<YouTubeConnection id={self.id} event={self.event_id} channel={self.channel_id!r}>"
+
+
 class UsageMetric(Base):
     __tablename__ = "usage_metrics"
 
@@ -730,6 +775,60 @@ class UsageMetric(Base):
 
     def __repr__(self) -> str:
         return f"<UsageMetric event={self.event_id} metric={self.metric_name!r} value={self.value}>"
+
+
+class UsageRecord(Base):
+    """How much of one service an event used in one hour (#1166).
+
+    Written in batches by ``portal.usage`` (never on the live path): each save adds to the
+    row for its hour, room, service, provider, model and language. ``quantity`` is in
+    ``unit`` (seconds, characters or connections), so rows of one service add up.
+    """
+
+    __tablename__ = "usage_records"
+    __table_args__ = (
+        Index(
+            "uq_usage_records_bucket",
+            "event_id",
+            "period_start",
+            "room_id",
+            "service",
+            "provider",
+            "model",
+            "language_code",
+            unique=True,
+        ),
+        # The index above never matches two NULL room ids, so usage without a room gets its own.
+        Index(
+            "uq_usage_records_bucket_no_room",
+            "event_id",
+            "period_start",
+            "service",
+            "provider",
+            "model",
+            "language_code",
+            unique=True,
+            sqlite_where=sa.text("room_id IS NULL"),
+            postgresql_where=sa.text("room_id IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
+    # A plain value, not a foreign key: usage stays after a room is removed.
+    room_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    service: Mapped[str] = mapped_column(String(20))
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    model: Mapped[str] = mapped_column(String(100), default="")
+    language_code: Mapped[str] = mapped_column(String(10), default="")
+    unit: Mapped[str] = mapped_column(String(16))
+    quantity: Mapped[float] = mapped_column(sa.Float, default=0.0)
+    # Start of the UTC hour the usage happened in.
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    def __repr__(self) -> str:
+        return f"<UsageRecord event={self.event_id} service={self.service!r} quantity={self.quantity}>"
 
 
 # ---------------------------------------------------------------------------
@@ -867,7 +966,18 @@ class OAuthAuthorizationCode(Base):
     event: Mapped[Event] = relationship()
 
     def __repr__(self) -> str:
+        """Return string representation of OAuthAuthorizationCode."""
         return f"<OAuthAuthorizationCode id={self.id} client_id={self.client_id}>"
+
+    @property
+    def is_expired(self) -> bool:
+        """Check if authorization code is expired, safely normalizing naive datetimes."""
+        now = utc_now()
+        exp = self.expires_at
+        # SQLite strips timezone info; normalise to UTC-aware
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        return now >= exp
 
 
 class OAuthToken(Base):
@@ -893,7 +1003,18 @@ class OAuthToken(Base):
     event: Mapped[Event] = relationship()
 
     def __repr__(self) -> str:
+        """Return string representation of OAuthToken."""
         return f"<OAuthToken id={self.id} client_id={self.client_id} revoked={self.revoked}>"
+
+    @property
+    def is_expired(self) -> bool:
+        """Check if OAuth token is expired, safely normalizing naive datetimes."""
+        now = utc_now()
+        exp = self.expires_at
+        # SQLite strips timezone info; normalise to UTC-aware
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        return now >= exp
 
 
 class OAuthConsentGrant(Base):
@@ -1037,6 +1158,20 @@ class LiveDemoSettings(Base):
     max_targets: Mapped[int] = mapped_column(Integer, default=3, server_default="3")
     # One entry per line: "term", "term = translation" or "term = fr: translation".
     glossary: Mapped[str] = mapped_column(Text, default="", server_default="")
+    ai_source: Mapped[str] = mapped_column(String(20), default="built_in", server_default="built_in")
+    speech_choice: Mapped[str] = mapped_column(Text, default="local|base", server_default="local|base")
+    translation_choice: Mapped[str] = mapped_column(
+        Text, default="local|nllb-200-distilled-600M", server_default="local|nllb-200-distilled-600M"
+    )
+    voice_provider: Mapped[str] = mapped_column(Text, default="supertonic", server_default="supertonic")
+    voice: Mapped[str] = mapped_column(Text, default="", server_default="")
+    persona: Mapped[str] = mapped_column(Text, default="", server_default="")
+    style: Mapped[str] = mapped_column(Text, default="", server_default="")
+    encrypted_speech_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    encrypted_translation_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    encrypted_voice_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Visitor audio the demo accepts per UTC day, in minutes; caps hosted-service spend.
+    daily_minutes: Mapped[int] = mapped_column(Integer, default=120, server_default="120")
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
@@ -1070,3 +1205,45 @@ class EmailDelivery(Base):
     last_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+
+class MeetingReport(Base):
+    __tablename__ = "meeting_reports"
+    __table_args__ = (
+        Index("ix_meeting_reports_room_created", "room_id", "created_at"),
+        Index(
+            "uq_meeting_reports_room_in_progress",
+            "room_id",
+            unique=True,
+            sqlite_where=sa.text("status IN ('pending', 'running')"),
+            postgresql_where=sa.text("status IN ('pending', 'running')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
+    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
+    channel_id: Mapped[str] = mapped_column(String(100))
+    channel_label: Mapped[str] = mapped_column(String(200))
+    language_code: Mapped[str] = mapped_column(String(20))
+    provider: Mapped[str] = mapped_column(String(50))
+    model: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    sections_json: Mapped[str] = mapped_column(Text, default="[]")
+    last_segment_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    session_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    session_ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    covered_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    segment_count: Mapped[int] = mapped_column(Integer, default=0)
+    truncated: Mapped[bool] = mapped_column(Boolean, default=False)
+    tokens_used: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    # The translation language read instead of the spoken transcript; None for the transcript itself.
+    transcript_language: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
+    # Written when the channel's captions stopped, rather than asked for.
+    automatic: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)

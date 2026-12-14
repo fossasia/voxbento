@@ -8,6 +8,8 @@ import pytest
 
 os.environ["API_KEY_ENCRYPTION_KEY"] = "test-encryption-key-value-for-all-tests"
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
+os.environ["SECRET_KEY"] = "test-secret-key-at-least-32-chars-long-for-testing"
+os.environ["JWT_SECRET"] = "test-secret-key-at-least-32-chars-long-for-testing"
 # Most tests expect a closed booth socket to leave at once and every app start to
 # begin with empty booths. tests/test_booth_recovery.py turns both on where it tests them.
 os.environ["BOOTH_RECONNECT_GRACE_SECONDS"] = "0"
@@ -18,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from portal.webhooks.events import SUPPORTED_EVENT_TYPES  # noqa: E402
 
 pytest_plugins = ("anyio",)
 
@@ -41,7 +45,8 @@ def _reset_shared_http_client():
         pass
 
     async def _dummy_enqueue(event_type: str, payload: dict):
-        pass
+        if event_type not in SUPPORTED_EVENT_TYPES:
+            raise ValueError(f"Unknown webhook event type: {event_type!r}")
 
     portal.webhooks.worker.webhook_worker_loop = _dummy_loop
     portal.webhooks.worker.enqueue_webhook = _dummy_enqueue
@@ -52,6 +57,15 @@ def _reset_shared_http_client():
     reset_login_limiter()
     portal.webhooks.worker.webhook_worker_loop = original_loop
     portal.webhooks.worker.enqueue_webhook = original_enqueue
+
+
+@pytest.fixture(autouse=True)
+def _reset_translation_metrics():
+    from portal.translations.metrics import translation_metrics
+
+    translation_metrics.clear()
+    yield
+    translation_metrics.clear()
 
 
 @pytest.fixture(params=["asyncio"])
@@ -67,9 +81,9 @@ def auto_csrf(monkeypatch):
     token a real page would, bound to the session cookie in the request. CSRF rejection is
     covered in tests/test_admin_panel.py, which does not use this fixture.
     """
+    import importlib
     from http.cookies import SimpleCookie
 
-    import httpx
     import jwt
 
     from portal.auth import ADMIN_CSRF_COOKIE, decode_token, generate_admin_csrf_token
@@ -91,15 +105,20 @@ def auto_csrf(monkeypatch):
         request.headers["cookie"] = "; ".join([*pairs, f"{ADMIN_CSRF_COOKIE}={token}"])
         request.headers["x-csrf-token"] = token
 
-    async_send, sync_send = httpx.AsyncClient.send, httpx.Client.send
+    for mod_name in ("httpx", "httpx2"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        async_send, sync_send = mod.AsyncClient.send, mod.Client.send
 
-    async def send_async(self, request, **kwargs):
-        add_token(request)
-        return await async_send(self, request, **kwargs)
+        async def send_async(self, request, *, _orig=async_send, **kwargs):
+            add_token(request)
+            return await _orig(self, request, **kwargs)
 
-    def send_sync(self, request, **kwargs):
-        add_token(request)
-        return sync_send(self, request, **kwargs)
+        def send_sync(self, request, *, _orig=sync_send, **kwargs):
+            add_token(request)
+            return _orig(self, request, **kwargs)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send_async)
-    monkeypatch.setattr(httpx.Client, "send", send_sync)
+        monkeypatch.setattr(mod.AsyncClient, "send", send_async)
+        monkeypatch.setattr(mod.Client, "send", send_sync)
