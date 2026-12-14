@@ -9,6 +9,7 @@ RUN apt-get update \
     pulseaudio \
     dbus \
     libatomic1 \
+    procps \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
