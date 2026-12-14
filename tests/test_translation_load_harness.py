@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from translation_load_harness import (
     DROPPED,
     FAILED,
     MISSING,
+    PROVIDER,
     TRANSLATED,
-    WORKER_STATE,
+    ChannelReport,
     LoadConfig,
     LoadReport,
     main,
     percentile,
-    release_worker_state,
+    release_schedulers,
     render,
     run_load_test,
     summarise,
@@ -47,19 +49,47 @@ async def test_run_leaves_the_process_as_it_found_it():
     assert manager.tts_manager is real_tts
     assert manager.listener_manager is real_listeners
     offer.assert_not_called()  # fake translations never reach a YouTube caption track
-    for name in WORKER_STATE:
-        state = getattr(worker_module, name, {})
-        assert not [key for key in state if key.startswith("load-")]
+    assert not [key for key in worker_module.SCHEDULERS if key[0] == PROVIDER]
 
 
-def test_release_worker_state_only_removes_this_runs_booths():
-    """Other booths' queues and semaphores are left alone."""
-    state = {"load-abc-1-floor:fr": 1, "load-abcd-1-floor:fr": 2, "pycon-1-floor:fr": 3}
+def test_release_schedulers_only_removes_the_harness_ones():
+    """Schedulers for real providers are left alone."""
+    harness = (PROVIDER, "")
+    local = ("local", "nllb-200-distilled-600M")
+    schedulers = {harness: object(), local: object()}
 
-    with patch.object(worker_module, WORKER_STATE[0], state, create=True):
-        release_worker_state("load-abc")
+    with patch.object(worker_module, "SCHEDULERS", schedulers):
+        release_schedulers()
 
-    assert state == {"load-abcd-1-floor:fr": 2, "pycon-1-floor:fr": 3}
+    assert list(schedulers) == [local]
+
+
+def test_worker_state_and_database_attributes_exist():
+    """Tracked worker state dictionaries and database engine attributes exist."""
+    assert hasattr(database, "_engine"), "_engine missing from database module"
+    assert hasattr(database, "_async_session_factory"), "_async_session_factory missing from database module"
+    assert hasattr(worker_module, "SCHEDULERS"), "SCHEDULERS missing from worker module"
+    assert isinstance(worker_module.SCHEDULERS, dict)
+    assert hasattr(worker_module, "reset_worker_state")
+
+
+def test_worker_reset_hook():
+    """The worker's reset hook clears only the matching prefix when given, or all state."""
+    worker_module.reset_worker_state()
+    try:
+        worker_module.SCHEDULERS[("load-abc-1", "m1")] = object()  # type: ignore[assignment]
+        worker_module.SCHEDULERS[("load-abcd-1", "m2")] = object()  # type: ignore[assignment]
+        worker_module.SCHEDULERS[("pycon-1", "m3")] = object()  # type: ignore[assignment]
+
+        worker_module.reset_worker_state("load-abc-")
+        assert ("load-abc-1", "m1") not in worker_module.SCHEDULERS
+        assert ("load-abcd-1", "m2") in worker_module.SCHEDULERS
+        assert ("pycon-1", "m3") in worker_module.SCHEDULERS
+
+        worker_module.reset_worker_state()
+        assert not worker_module.SCHEDULERS
+    finally:
+        worker_module.reset_worker_state()
 
 
 def test_report_has_a_column_for_translations_that_got_no_answer():
@@ -184,6 +214,49 @@ def test_command_line_prints_a_report(capsys):
     assert "| room 1 fr | 2 | 2 | 0 | 0 |" in capsys.readouterr().out
 
 
+def test_command_line_fails_on_dropped_failed_or_missing(capsys):
+    """The command line exits 1 when any translation is dropped, failed, missing, or errors."""
+    fake_config = LoadConfig(rooms=1, languages=(1,), segments=1, interval=0.01, latency=0)
+
+    # 1. Dropped
+    channel_dropped = ChannelReport(room=1, language="fr", sent=1, outcomes=Counter({DROPPED: 1}))
+    report_dropped = LoadReport(fake_config, [channel_dropped], 0.1, 1, Counter(), 0)
+
+    with patch("translation_load_harness.run_load_test", new=AsyncMock(return_value=report_dropped)):
+        assert main(["--rooms", "1", "--languages", "1", "--segments", "1"]) == 1
+
+    # 2. Failed
+    channel_failed = ChannelReport(room=1, language="fr", sent=1, outcomes=Counter({FAILED: 1}))
+    report_failed = LoadReport(fake_config, [channel_failed], 0.1, 1, Counter({"pipeline_failed": 1}), 0)
+
+    with patch("translation_load_harness.run_load_test", new=AsyncMock(return_value=report_failed)):
+        assert main(["--rooms", "1", "--languages", "1", "--segments", "1"]) == 1
+
+    # 3. Missing
+    channel_missing = ChannelReport(room=1, language="fr", sent=1, outcomes=Counter({MISSING: 1}))
+    report_missing = LoadReport(fake_config, [channel_missing], 0.1, 1, Counter(), 0)
+
+    with patch("translation_load_harness.run_load_test", new=AsyncMock(return_value=report_missing)):
+        assert main(["--rooms", "1", "--languages", "1", "--segments", "1"]) == 1
+
+    # 4. Errors escaping handle_translation
+    channel_ok = ChannelReport(room=1, language="fr", sent=1, outcomes=Counter({TRANSLATED: 1}))
+    report_errors = LoadReport(fake_config, [channel_ok], 0.1, 1, Counter(), 1)
+
+    with patch("translation_load_harness.run_load_test", new=AsyncMock(return_value=report_errors)):
+        assert main(["--rooms", "1", "--languages", "1", "--segments", "1"]) == 1
+
+    # 5. Allow-loss flag allows dropped/failed but still rejects missing and errors
+    with patch("translation_load_harness.run_load_test", new=AsyncMock(return_value=report_dropped)):
+        assert main(["--rooms", "1", "--languages", "1", "--segments", "1", "--allow-loss"]) == 0
+
+    with patch("translation_load_harness.run_load_test", new=AsyncMock(return_value=report_failed)):
+        assert main(["--rooms", "1", "--languages", "1", "--segments", "1", "--allow-loss"]) == 0
+
+    with patch("translation_load_harness.run_load_test", new=AsyncMock(return_value=report_missing)):
+        assert main(["--rooms", "1", "--languages", "1", "--segments", "1", "--allow-loss"]) == 1
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -211,3 +284,22 @@ def test_percentile_uses_nearest_rank():
     assert percentile([3.0], 0.95) == 3.0
     assert percentile([4.0, 1.0, 3.0, 2.0], 0.5) == 2.0
     assert percentile([float(n) for n in range(1, 21)], 0.95) == 19.0
+
+
+@pytest.mark.anyio
+async def test_multi_target_batch_uses_one_call_per_segment_without_losing_results():
+    config = LoadConfig(
+        rooms=2,
+        languages=(1, 4),
+        segments=3,
+        interval=0.01,
+        latency=0.01,
+        jitter=0,
+        capacity=1,
+        multi_target_batch=True,
+    )
+    report = await run_load_test(config)
+    assert report.engine_calls == 6
+    assert report.total(TRANSLATED) == 15
+    assert report.total(MISSING) == 0 and report.errors == 0
+    assert report.peak_in_flight == 1

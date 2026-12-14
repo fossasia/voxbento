@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from portal import program_relay, youtube_account
+from portal import program_relay, youtube_account, youtube_caption_sync
 from portal.auth import require_admin_csrf, require_event_owner
 from portal.booth_identity import make_mediamtx_path
 from portal.config import settings
@@ -46,6 +46,7 @@ class RelayDestination(BaseModel):
 
 
 class SenderSessionRequest(BaseModel):
+    switch_from: Literal["rtmps", "rtmps_relay"] | None = None
     # Omitted keeps the room's saved YouTube sync delay, so a sender (re)start never resets it.
     sync_offset_ms: int | None = Field(default=None, ge=0, le=120000)
 
@@ -128,6 +129,11 @@ async def ingest_status(event_id: int, room_id: int) -> JSONResponse:
         if not room.floor_language_code or room.floor_transcription_provider == "none":
             warnings.append("Choose a floor source language and transcription provider.")
         youtube = await _youtube_status(session, room)
+        if youtube is not None:
+            # A copy: the YouTube status dict is cached across polls. Captions are added to an error block
+            # too, so a quota or outage never hides the Off control while delivery keeps posting.
+            languages = await youtube_caption_sync.enabled_languages(session, room_id)
+            youtube = {**youtube, "captions": youtube_caption_sync.status(room, languages)}
         return JSONResponse(
             {
                 "available": settings.program_ingest_enabled,
@@ -271,7 +277,9 @@ async def sender_session_start(
                 raise HTTPException(404, "Room not found")
             try:
                 offset_ms = room.program_sync_offset_ms if body.sync_offset_ms is None else body.sync_offset_ms
-                secret = await open_sender_session(room, event, offset_ms, settings.program_sender_session_ttl_secs)
+                secret = await open_sender_session(
+                    room, event, offset_ms, settings.program_sender_session_ttl_secs, switch_from=body.switch_from
+                )
             except httpx.HTTPError:
                 raise HTTPException(
                     502, "Could not confirm floor availability; no session was issued. Retry."

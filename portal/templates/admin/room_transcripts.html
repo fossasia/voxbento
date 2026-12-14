@@ -39,6 +39,9 @@
         {% for bs in booths %}
         <option value="{{ bs.language_code }}">{{ bs.language_name }} ({{ bs.language_code }})</option>
         {% endfor %}
+        {% for code, name in removed_booth_languages %}
+        <option value="{{ code }}">{{ name }} ({{ code }}) — no current booth</option>
+        {% endfor %}
       </select>
     </div>
     <div class="form-group form-group-btn form-group--align-end">
