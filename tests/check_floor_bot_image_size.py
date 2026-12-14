@@ -10,34 +10,80 @@ and system dependencies, rather than only the base image.
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
+import tarfile
+import zlib
+from typing import IO
 
 MAX_COMPRESSED_BYTES = 900_000_000
+_GZIP_MAGIC = b"\x1f\x8b"
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def _independent_blob_size(stream: IO[bytes], declared_size: int) -> int:
+    """Return a blob's compressed byte count without cross-layer compression."""
+    head = stream.read(4)
+    if not head:
+        return 0
+    if head.startswith(_GZIP_MAGIC) or head.startswith(_ZSTD_MAGIC):
+        while stream.read(1024 * 1024):
+            pass
+        return declared_size
+
+    compressor = zlib.compressobj(level=6, wbits=31)
+    compressed_size = len(compressor.compress(head))
+    while chunk := stream.read(1024 * 1024):
+        compressed_size += len(compressor.compress(chunk))
+    compressed_size += len(compressor.flush())
+    return compressed_size
+
+
+def compressed_layers_size(archive_stream: IO[bytes]) -> int:
+    """Sum independently compressed layer blob sizes from a `docker save` tar stream."""
+    manifest_layers: list[str] | None = None
+    blob_sizes: dict[str, int] = {}
+
+    with tarfile.open(fileobj=archive_stream, mode="r|") as archive:
+        for member in archive:
+            if not member.isfile():
+                continue
+            name = member.name.lstrip("./")
+            entry = archive.extractfile(member)
+            if entry is None:
+                continue
+            if name == "manifest.json":
+                manifest = json.load(entry)
+                if not manifest or not isinstance(manifest, list) or not manifest[0].get("Layers"):
+                    raise ValueError("docker save manifest.json is missing image layers")
+                manifest_layers = [layer.lstrip("./") for layer in manifest[0]["Layers"]]
+            elif not name.endswith(".json") and name != "repositories":
+                blob_sizes[name] = _independent_blob_size(entry, member.size)
+
+    if not manifest_layers:
+        raise ValueError("docker save output did not contain manifest.json with layers")
+
+    missing = [layer for layer in manifest_layers if layer not in blob_sizes]
+    if missing:
+        raise ValueError(f"docker save output missing layer blobs: {missing}")
+
+    return sum(blob_sizes[layer] for layer in manifest_layers)
 
 
 def compressed_image_size(image: str) -> int:
-    """Stream a Docker image archive through gzip and count its compressed bytes."""
+    """Measure the sum of independently compressed layer blobs for a built image."""
     docker = subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE)
     if docker.stdout is None:
         raise RuntimeError("Could not read docker save output")
 
-    compressor = subprocess.Popen(["gzip", "-1"], stdin=docker.stdout, stdout=subprocess.PIPE)
-    docker.stdout.close()
-    if compressor.stdout is None:
-        docker.kill()
-        raise RuntimeError("Could not read compressed image output")
+    try:
+        size = compressed_layers_size(docker.stdout)
+    finally:
+        docker.stdout.close()
 
-    size = 0
-    while chunk := compressor.stdout.read(1024 * 1024):
-        size += len(chunk)
-    compressor.stdout.close()
-
-    gzip_status = compressor.wait()
     docker_status = docker.wait()
     if docker_status != 0:
         raise RuntimeError(f"docker save failed with exit code {docker_status}")
-    if gzip_status != 0:
-        raise RuntimeError(f"gzip failed with exit code {gzip_status}")
     return size
 
 
@@ -48,7 +94,7 @@ def main() -> None:
     args = parser.parse_args()
 
     size = compressed_image_size(args.image)
-    print(f"Floor-bot compressed image: {size:,} bytes (budget {MAX_COMPRESSED_BYTES:,})")
+    print(f"Floor-bot compressed image layers: {size:,} bytes (budget {MAX_COMPRESSED_BYTES:,})")
     if size > MAX_COMPRESSED_BYTES:
         raise ValueError("Floor-bot image exceeds download budget; reduce the image before deploying")
 
