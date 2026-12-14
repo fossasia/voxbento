@@ -60,6 +60,8 @@ The accepted fields are `name`, `enable_transcription`, `transcription_provider`
 
 For example, send `{"transcription_model":"small"}` to change the model in a room using built-in Whisper. The response contains `status`, the internal `room_id`, and the saved `settings` using the same field names. Invalid fields or settings return HTTP 422.
 
+An active floor transcription worker picks up changes to its provider, model, or source language the next time it starts. To switch models during an event, restart floor transcription after saving.
+
 For a numeric identifier that matches two different rooms, the API returns HTTP 409. Add `?room_id_kind=internal` for the VoxBento room ID or `?room_id_kind=eventyay` for the Eventyay room ID.
 
 ## The Captions WebSocket Broadcast

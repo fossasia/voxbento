@@ -18,6 +18,7 @@ os.environ.setdefault("ADMIN_PASSWORD", "test-admin-pass")
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from portal.config import settings
 from portal.database import create_event, create_room, get_session
 from portal.models import Room
 
@@ -214,6 +215,67 @@ async def test_patch_room_settings_validates_the_saved_provider_and_accepts_room
 
 
 @pytest.mark.anyio
+async def test_patch_room_settings_can_disable_services_without_replacing_omitted_models() -> None:
+    event = await _seed()
+    async with get_session() as session:
+        room = await create_room(session, event_id=event.id, display_name="Hall")
+        room.floor_transcription_enabled = True
+        room.floor_transcription_model = "base"
+        room.floor_translation_enabled = True
+        room.floor_translation_provider = "libretranslate"
+        room.floor_translation_model = None
+        room.floor_language_code = "en"
+
+    url = f"/api/v1/events/{event.slug}/rooms/{room.id}/settings"
+    async with _client() as client:
+        disabled = await client.patch(
+            url,
+            headers=_auth(),
+            json={"enable_transcription": False, "transcription_provider": "none", "enable_translation": False},
+        )
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["settings"]["transcription_model"] == "base"
+        assert disabled.json()["settings"]["translation_model"] is None
+        cleared = await client.patch(
+            url, headers=_auth(), json={"transcription_model": "none", "source_language": None}
+        )
+        assert cleared.status_code == 200, cleared.text
+
+    async with get_session() as session:
+        saved = await session.get(Room, room.id)
+        assert saved.floor_transcription_enabled is False
+        assert saved.floor_transcription_provider == saved.floor_transcription_model == "none"
+        assert saved.floor_translation_enabled is False
+        assert saved.floor_translation_model is None
+        assert saved.floor_language_code is None
+
+
+@pytest.mark.anyio
+async def test_patch_room_settings_rejects_an_invalid_model_when_disabling_translation(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "libretranslate_base_url", "http://libretranslate.test")
+    event = await _seed()
+    async with get_session() as session:
+        room = await create_room(session, event_id=event.id, display_name="Hall")
+        room.floor_translation_enabled = True
+        room.floor_translation_provider = "libretranslate"
+        room.floor_translation_model = "libretranslate"
+
+    async with _client() as client:
+        response = await client.patch(
+            f"/api/v1/events/{event.slug}/rooms/{room.id}/settings",
+            headers=_auth(),
+            json={"enable_translation": False, "translation_model": "invalid-model"},
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == "translation_model is not valid for LibreTranslate"
+
+    async with get_session() as session:
+        saved = await session.get(Room, room.id)
+        assert saved.floor_translation_enabled is True
+        assert saved.floor_translation_model == "libretranslate"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "payload",
     [
@@ -222,6 +284,7 @@ async def test_patch_room_settings_validates_the_saved_provider_and_accepts_room
         {"translation_provider": "unknown"},
         {"translation_provider": "openai", "translation_model": "unknown"},
         {"source_language": "floor"},
+        {"source_language": ""},
         {"enable_transcription": None},
         {"enable_translation": "yes"},
     ],

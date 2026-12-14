@@ -534,6 +534,12 @@ class RoomSettingsFields(BaseModel):
     translation_provider: str | None = Field(None, max_length=50)
     translation_model: str | None = Field(None, max_length=100)
 
+
+class RoomUpsert(RoomSettingsFields):
+    description: str | None = Field(None, max_length=1000)
+    enabled: bool | None = None
+    target_languages: list[str] | None = None
+
     @field_validator(
         "transcription_provider",
         "transcription_model",
@@ -547,12 +553,6 @@ class RoomSettingsFields(BaseModel):
         if v == "":
             return None
         return v
-
-
-class RoomUpsert(RoomSettingsFields):
-    description: str | None = Field(None, max_length=1000)
-    enabled: bool | None = None
-    target_languages: list[str] | None = None
 
     @field_validator("target_languages")
     @classmethod
@@ -768,9 +768,25 @@ def _apply_room_settings(room: Room, payload_dict: dict) -> None:
     _sync_floor_translation_settings(room, payload_dict)
 
 
-async def validate_room_translation_settings(db: AsyncSession, payload_dict: dict, room: Room | None) -> None:
-    _check_server_translation(payload_dict, room)
-    _check_libretranslate(payload_dict, room)
+async def validate_room_translation_settings(
+    db: AsyncSession, payload_dict: dict, room: Room | None, *, validate_disabled_engine_changes: bool = False
+) -> None:
+    engine_selection = payload_dict
+    if validate_disabled_engine_changes and payload_dict.get("enable_translation") is False:
+        current_provider = room.floor_translation_provider if room else None
+        provider_changed = payload_dict.get("translation_provider", current_provider) != current_provider
+        if not provider_changed and "translation_model" not in payload_dict:
+            return
+        # Validate an explicitly requested engine even when this request also disables translation.
+        engine_selection = {
+            field: payload_dict[field]
+            for field in ("translation_provider", "translation_model")
+            if field in payload_dict
+        }
+
+    _check_server_translation(engine_selection, room)
+    _check_libretranslate(engine_selection, room)
+    payload_dict.update(engine_selection)
     await _check_translation_languages(db, payload_dict, room)
 
 
@@ -1083,8 +1099,13 @@ def validate_room_model_choices(room: Room, fields: set[str]) -> None:
     if fields & {"transcription_provider", "transcription_model"} or (
         "enable_transcription" in fields and room.floor_transcription_enabled
     ):
-        models = SPEECH_MODELS.get(room.floor_transcription_provider, ())
-        if room.floor_transcription_model not in {value for value, _ in models}:
+        provider = room.floor_transcription_provider
+        if provider == ProviderEnum.NONE:
+            if room.floor_transcription_enabled:
+                raise HTTPException(status_code=422, detail="Select a provider before enabling transcription")
+            if "transcription_model" in fields and room.floor_transcription_model != "none":
+                raise HTTPException(status_code=422, detail="The none provider only accepts the none model")
+        elif room.floor_transcription_model not in {model for model, _ in SPEECH_MODELS.get(provider, ())}:
             raise HTTPException(status_code=422, detail="transcription_model is not valid for transcription_provider")
 
     if fields & {"translation_provider", "translation_model"} or (
@@ -1120,7 +1141,7 @@ async def patch_room_settings(
     payload_dict = payload.model_dump(mode="json", exclude_unset=True)
     if not payload_dict:
         raise HTTPException(status_code=422, detail="Supply at least one room setting")
-    await validate_room_translation_settings(db, payload_dict, room)
+    await validate_room_translation_settings(db, payload_dict, room, validate_disabled_engine_changes=True)
     _apply_room_settings(room, payload_dict)
     validate_room_model_choices(room, payload.model_fields_set)
 
