@@ -83,6 +83,7 @@ from portal.database import (
     get_invite_token,
     get_open_hosting_request,
     get_room_by_id,
+    get_room_by_submission_id,
     get_session,
     get_user_by_email,
     get_user_by_id,
@@ -997,23 +998,13 @@ class _RoomCreationOutcome:
 _in_flight_room_creations: dict[tuple[int, str], asyncio.Future[_RoomCreationOutcome]] = {}
 
 
-def _room_submission_claim(raw_value: object) -> tuple[str, str | None]:
-    submission_id = str(raw_value or "").strip()
-    if not submission_id:
-        return "", None
-    # Persist the claim in Room.eventyay_room_id under a namespaced prefix so the existing
-    # (event_id, eventyay_room_id) unique constraint enforces idempotency across restarts.
-    claim = f"submission:{submission_id}"
-    if len(claim) > 200:
-        claim = f"submission:sha256:{hashlib.sha256(submission_id.encode('utf-8')).hexdigest()}"
-    return submission_id, claim
-
-
-async def _find_room_by_claim(session: AsyncSession, event_id: int, claim_token: str) -> Room | None:
-    result = await session.execute(
-        select(Room).where(Room.event_id == event_id, Room.eventyay_room_id == claim_token)
-    )
-    return result.scalar_one_or_none()
+def _normalize_submission_id(raw_value: object) -> str | None:
+    value = str(raw_value or "").strip()
+    if not value:
+        return None
+    if len(value) <= 128:
+        return value
+    return f"sha256:{hashlib.sha256(value.encode('utf-8')).hexdigest()}"
 
 
 async def require_setup_access(request: Request) -> None:
@@ -1559,7 +1550,7 @@ async def admin_room_setup_create(request: Request, event_id: int):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid request origin.")
     form = await request.form()
     from_setup = form.get("from") == "setup"
-    submission_id, claim_token = _room_submission_claim(form.get("submission_id"))
+    submission_id = _normalize_submission_id(form.get("submission_id"))
     setup_draft_token = _sanitize_draft_token(form.get("setup_draft_token"))
 
     claim_key = (event_id, submission_id) if submission_id else None
@@ -1603,8 +1594,8 @@ async def admin_room_setup_create(request: Request, event_id: int):
                 event = await get_event_by_id(session, event_id)
                 if event is None:
                     raise HTTPException(status_code=404, detail="Event not found.")
-                if claim_token is not None:
-                    existing_room = await _find_room_by_claim(session, event_id, claim_token)
+                if submission_id is not None:
+                    existing_room = await get_room_by_submission_id(session, event_id, submission_id)
                     if existing_room is not None:
                         room_id = existing_room.id
                 if room_id is None:
@@ -1622,17 +1613,17 @@ async def admin_room_setup_create(request: Request, event_id: int):
                             session,
                             event_id=event_id,
                             display_name=plan.display_name,
-                            eventyay_room_id=claim_token,
+                            submission_id=submission_id,
                         )
                         # The meeting is named after the room's id, which exists only now.
                         room.jitsi_url = default_jitsi_url(event.slug, room.id, plan.display_name)
                         await apply_plan(session, event, room, plan, catalog)
                         room_id = room.id
         except IntegrityError:
-            if claim_token is None:
+            if submission_id is None:
                 raise
             async with get_session() as lookup_session:
-                existing_room = await _find_room_by_claim(lookup_session, event_id, claim_token)
+                existing_room = await get_room_by_submission_id(lookup_session, event_id, submission_id)
             if existing_room is None:
                 raise
             room_id = existing_room.id

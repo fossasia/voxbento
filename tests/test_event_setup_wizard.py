@@ -623,7 +623,10 @@ async def test_concurrent_room_submission_waiter_cancellation_preserves_shared_f
                 )
             )
             # Give waiters time to bootstrap CSRF and begin awaiting the shared future
-            await asyncio.sleep(0.05)
+            for _ in range(100):
+                if len(getattr(shared_fut, "_callbacks", None) or ()) >= 2:
+                    break
+                await asyncio.sleep(0.01)
 
             # 3. Cancel waiter 1
             waiter1_task.cancel()
@@ -937,3 +940,243 @@ async def test_setup_stepper_preserves_multiple_query_params_in_return_to(organi
         )
     assert save_resp.status_code == 303
     assert save_resp.headers["location"] == return_path_and_query
+
+
+@pytest.mark.anyio
+async def test_duplicate_room_submission_persists_without_in_memory_cache(admin_cookie):
+    from unittest.mock import patch
+
+    import portal.routers.admin as admin_module
+
+    assert not hasattr(admin_module, "_recent_room_creations")
+
+    async with get_session() as s:
+        ev = await create_event(s, slug="persist-idemp-test", display_name="Persist Idempotency")
+        event_id = ev.id
+
+    payload = {
+        "from": "setup",
+        "display_name": "Persisted Room",
+        "spoken_language": "en",
+        "languages": ["es"],
+        "delivery_es": "interpreter",
+        "submission_id": "persistent-sub-abc123",
+    }
+
+    async with _client() as client:
+        resp1 = await client.post(
+            f"/admin/events/{event_id}/rooms/new",
+            data=payload,
+            headers={"origin": "http://test"},
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        assert resp1.status_code == 303
+
+        # Retry must resolve from persisted database state without invoking create_room.
+        with patch("portal.routers.admin.create_room", side_effect=AssertionError("create_room must not run")):
+            resp2 = await client.post(
+                f"/admin/events/{event_id}/rooms/new",
+                data=payload,
+                headers={"origin": "http://test"},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+        assert resp2.status_code == 303
+        assert resp2.headers["location"] == resp1.headers["location"]
+
+        # Multiple rooms without submission_id remain allowed under the unique index.
+        no_sub_payload = {
+            "from": "setup",
+            "display_name": "No Sub Room",
+            "spoken_language": "en",
+            "languages": ["es"],
+            "delivery_es": "interpreter",
+        }
+        resp3 = await client.post(
+            f"/admin/events/{event_id}/rooms/new",
+            data=no_sub_payload,
+            headers={"origin": "http://test"},
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        resp4 = await client.post(
+            f"/admin/events/{event_id}/rooms/new",
+            data={**no_sub_payload, "display_name": "No Sub Room 2"},
+            headers={"origin": "http://test"},
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        assert resp3.status_code == 303
+        assert resp4.status_code == 303
+
+    async with get_session() as s:
+        rooms = await list_rooms_for_event(s, event_id)
+        assert len(rooms) == 3
+        persisted = [r for r in rooms if r.submission_id == "persistent-sub-abc123"]
+        assert len(persisted) == 1
+        assert persisted[0].display_name == "Persisted Room"
+        assert persisted[0].eventyay_room_id is None
+
+
+@pytest.mark.anyio
+async def test_room_submission_idempotency_survives_portal_restart(tmp_path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'restart.db'}"
+    await dispose()
+    configure(db_url)
+    await init_db()
+
+    async with get_session() as s:
+        admin = await create_user(
+            s,
+            email="restart-admin@example.com",
+            display_name="Restart Admin",
+            is_admin=True,
+            can_host=True,
+            email_verified=True,
+        )
+        ev = await create_event(s, slug="restart-idemp", display_name="Restart Idemp")
+        admin_id = admin.id
+        event_id = ev.id
+
+    cookies = {"user_token": create_user_token(user_id=admin_id, email="restart-admin@example.com", is_admin=True)}
+    payload = {
+        "display_name": "Survives Restart",
+        "spoken_language": "en",
+        "languages": ["es"],
+        "delivery_es": "interpreter",
+        "submission_id": "restart-sub-001",
+    }
+
+    async with _client() as client:
+        resp1 = await client.post(
+            f"/admin/events/{event_id}/rooms/new",
+            data=payload,
+            headers={"origin": "http://test"},
+            cookies=cookies,
+            follow_redirects=False,
+        )
+    assert resp1.status_code == 303
+
+    # Simulate portal restart: dispose engine, clear any in-flight state, reconnect to same DB.
+    import portal.routers.admin as admin_module
+
+    admin_module._in_flight_room_creations.clear()
+    await dispose()
+    configure(db_url)
+
+    async with _client() as client:
+        resp2 = await client.post(
+            f"/admin/events/{event_id}/rooms/new",
+            data=payload,
+            headers={"origin": "http://test"},
+            cookies=cookies,
+            follow_redirects=False,
+        )
+    assert resp2.status_code == 303
+    assert resp2.headers["location"] == resp1.headers["location"]
+
+    async with get_session() as s:
+        rooms = await list_rooms_for_event(s, event_id)
+        assert len(rooms) == 1
+        assert rooms[0].display_name == "Survives Restart"
+        assert rooms[0].eventyay_room_id is None
+
+
+@pytest.mark.anyio
+async def test_room_submission_integrity_error_race_returns_existing_room(admin_cookie):
+    from unittest.mock import patch
+
+    from sqlalchemy.exc import IntegrityError
+
+    from portal.database import create_room as real_create_room
+    from portal.database import get_room_by_submission_id as real_get_room_by_submission_id
+
+    async with get_session() as s:
+        ev = await create_event(s, slug="race-idemp-test", display_name="Race Idempotency")
+        event_id = ev.id
+        committed_room = await real_create_room(
+            s,
+            event_id=event_id,
+            display_name="Winner Room",
+            submission_id="race-sub-xyz",
+        )
+        winner_id = committed_room.id
+
+    lookup_calls = 0
+
+    async def lookup_after_race(session, ev_id, sub_id):
+        nonlocal lookup_calls
+        lookup_calls += 1
+        if lookup_calls == 1:
+            return None
+        return await real_get_room_by_submission_id(session, ev_id, sub_id)
+
+    payload = {
+        "display_name": "Loser Worker Room",
+        "spoken_language": "en",
+        "languages": ["es"],
+        "delivery_es": "interpreter",
+        "submission_id": "race-sub-xyz",
+    }
+
+    async with _client() as client:
+        with (
+            patch("portal.routers.admin.get_room_by_submission_id", side_effect=lookup_after_race),
+            patch(
+                "portal.routers.admin.create_room",
+                side_effect=IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed")),
+            ),
+        ):
+            resp = await client.post(
+                f"/admin/events/{event_id}/rooms/new",
+                data=payload,
+                headers={"origin": "http://test"},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+
+    assert resp.status_code == 303
+    assert f"/events/{event_id}/rooms/{winner_id}/?created=1" in resp.headers["location"]
+
+
+@pytest.mark.anyio
+async def test_duplicate_long_submission_id_is_normalized_and_deduplicated(admin_cookie):
+    async with get_session() as s:
+        ev = await create_event(s, slug="long-sub-test", display_name="Long Sub Test")
+        event_id = ev.id
+
+    long_sub = "x" * 200
+    payload = {
+        "display_name": "Long Sub Room",
+        "spoken_language": "en",
+        "languages": ["es"],
+        "delivery_es": "interpreter",
+        "submission_id": long_sub,
+    }
+
+    async with _client() as client:
+        resp1 = await client.post(
+            f"/admin/events/{event_id}/rooms/new",
+            data=payload,
+            headers={"origin": "http://test"},
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        resp2 = await client.post(
+            f"/admin/events/{event_id}/rooms/new",
+            data=payload,
+            headers={"origin": "http://test"},
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        assert resp1.status_code == 303
+        assert resp2.status_code == 303
+        assert resp1.headers["location"] == resp2.headers["location"]
+
+    async with get_session() as s:
+        rooms = await list_rooms_for_event(s, event_id)
+        assert len(rooms) == 1
+        assert rooms[0].submission_id is not None
+        assert len(rooms[0].submission_id) <= 128
+        assert rooms[0].eventyay_room_id is None

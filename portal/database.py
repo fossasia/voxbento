@@ -328,11 +328,29 @@ async def create_room(
     display_name: str,
     eventyay_room_id: str | None = None,
     jitsi_url: str | None = None,
+    submission_id: str | None = None,
 ) -> Room:
-    room = Room(event_id=event_id, display_name=display_name, eventyay_room_id=eventyay_room_id, jitsi_url=jitsi_url)
+    room = Room(
+        event_id=event_id,
+        display_name=display_name,
+        eventyay_room_id=eventyay_room_id,
+        jitsi_url=jitsi_url,
+        submission_id=submission_id,
+    )
     session.add(room)
     await session.flush()
     return room
+
+
+async def get_room_by_submission_id(
+    session: AsyncSession,
+    event_id: int,
+    submission_id: str,
+) -> Room | None:
+    result = await session.execute(
+        select(Room).where(Room.event_id == event_id, Room.submission_id == submission_id)
+    )
+    return result.scalar_one_or_none()
 
 
 async def get_room_by_id(session: AsyncSession, room_id: int) -> Room | None:

@@ -298,4 +298,26 @@ assert.doesNotThrow(() => {
   initSetupDraftCleanup();
 });
 
+// 11. clearRoomDraft reports success/failure and logs storage failures instead of swallowing silently
+const clearableStorage = new MockStorage();
+clearableStorage.setItem(key7, JSON.stringify({ roomName: 'Temp' }));
+assert.equal(clearRoomDraft(clearableStorage, key7), true);
+assert.equal(clearableStorage.getItem(key7), null);
+assert.equal(clearRoomDraft(clearableStorage, ''), false);
+assert.equal(clearRoomDraft(null, key7), false);
+
+const warnings = [];
+const originalWarn = console.warn;
+console.warn = (...args) => {
+  warnings.push(args);
+};
+try {
+  const clearResult = clearRoomDraft(failingStorage, key7);
+  assert.equal(clearResult, false);
+  assert.equal(warnings.length, 1);
+  assert.match(String(warnings[0][0]), /could not be cleared/);
+} finally {
+  console.warn = originalWarn;
+}
+
 console.log('All DOM-based room draft persistence and cleanup assertions passed successfully!');
