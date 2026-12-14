@@ -278,3 +278,26 @@ class TestBoothLanguageCodeAdmin:
                 assert reloaded is not None
                 assert reloaded.language_code == "de"
                 assert reloaded.language_name == "German"
+
+    @pytest.mark.anyio
+    async def test_restore_skips_reserved_floor_record(self):
+        """BoothRegistry.restore() skips saved 'floor' records and restores valid booths."""
+        registry = BoothRegistry()
+        records = [
+            {
+                "booth_id": "evt-1-floor",
+                "language": "Floor",
+                "channel_id": "ch-floor",
+                "room_id": 1,
+                "broadcast_unlocked": False,
+            },
+            {
+                "booth_id": "evt-1-fr",
+                "language": "French",
+                "channel_id": "ch-fr",
+                "room_id": 1,
+                "broadcast_unlocked": True,
+            },
+        ]
+        await registry.restore(records)
+        assert registry.booth_ids() == ["evt-1-fr"]

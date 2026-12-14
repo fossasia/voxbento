@@ -241,9 +241,12 @@ class BoothRegistry:
         placeholders = []
         async with self._lock:
             for record in records:
-                booth = self._get_or_create_booth(
-                    record["booth_id"], record["language"], record["channel_id"], room_id=record["room_id"]
-                )
+                try:
+                    booth = self._get_or_create_booth(
+                        record["booth_id"], record["language"], record["channel_id"], room_id=record["room_id"]
+                    )
+                except ValueError:
+                    continue
                 booth.broadcast_unlocked = bool(record["broadcast_unlocked"])
                 participant_id = record.get("active_participant_id")
                 session_key = record.get("active_session_key")
