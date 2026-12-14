@@ -31,6 +31,7 @@ from portal.database import (
 from portal.globals import _JS_CACHE_BUST, asset_version_context
 from portal.join_code_limit import JoinCodeThrottled, join_codes_match, verify_join_code
 from portal.overlay_channels import overlay_channels
+from portal.room_setup import floor_feed_choice
 from portal.utils import _ensure_mediamtx_path
 
 # Allowlists for embed theming params — no free-text values accepted.
@@ -138,7 +139,10 @@ async def listen_event_page(request: Request, event_slug: str, code: str | None 
             }
         )
 
-        if r.floor_transcription_enabled:
+        # The original floor audio is offered whenever something feeds the floor (audio desk, encoder or
+        # meeting agent), whether or not captions are on (#1082). Rooms with floor captions keep the entry,
+        # since it also carries the floor caption channel.
+        if floor_feed_choice(r) or r.floor_transcription_enabled:
             from portal.booth_identity import make_mediamtx_path
 
             channel_id = make_mediamtx_path(ev.slug, r.id, "floor")

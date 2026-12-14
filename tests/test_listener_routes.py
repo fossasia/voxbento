@@ -240,3 +240,71 @@ class TestListenerRoutes:
             resp = await c.get(f"/listener/{event.slug}/rooms/9999/audio-delay?code=ROOM42")
 
         assert resp.status_code == 404
+
+
+def _listener_booths(html: str) -> list[dict]:
+    """The booth list the listener page hands to listener-event.js."""
+    import json
+    import re
+
+    match = re.search(r'<script id="listener-data" type="application/json">(.*?)</script>', html, re.DOTALL)
+    assert match is not None
+    return json.loads(match.group(1))["booths"]
+
+
+class TestListenerFloorAudio:
+    """The original floor audio is offered when the room has a floor feed, with or without captions (#1082)."""
+
+    async def _floor_names(self, seed_event, **room_fields) -> list[str]:
+        event, room, _ = seed_event
+
+        from portal.database import get_session
+        from portal.models import Room
+
+        async with get_session() as s:
+            db_event = await s.get(type(event), event.id)
+            db_event.listener_join_code = "ROOM42"
+            db_room = await s.get(Room, room.id)
+            for name, value in room_fields.items():
+                setattr(db_room, name, value)
+
+        async with _client() as c:
+            resp = await c.get(f"/listener/{event.slug}?code=ROOM42")
+
+        assert resp.status_code == 200
+        return [b["language_name"] for b in _listener_booths(resp.text) if b["language_code"] == "floor"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "room_fields",
+        [
+            pytest.param({"floor_source": "jitsi_bot", "meeting_agent_enabled": True}, id="meeting-agent"),
+            pytest.param({"floor_source": "program_ingest", "program_key_hash": "a" * 64}, id="encoder"),
+            pytest.param({"floor_source": "program_ingest", "program_session_secret_hash": "b" * 64}, id="audio-desk"),
+        ],
+    )
+    async def test_floor_audio_offered_without_captions(self, seed_event, room_fields):
+        names = await self._floor_names(seed_event, floor_transcription_enabled=False, **room_fields)
+
+        assert names == ["Floor Audio (Original)"]
+
+    @pytest.mark.anyio
+    async def test_floor_audio_still_offered_with_captions_and_no_feed(self, seed_event):
+        names = await self._floor_names(
+            seed_event, floor_source="jitsi_bot", meeting_agent_enabled=False, floor_transcription_enabled=True
+        )
+
+        assert names == ["Floor Audio (Original)"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "room_fields",
+        [
+            pytest.param({"floor_source": "jitsi_bot", "meeting_agent_enabled": False}, id="meeting-agent-off"),
+            pytest.param({"floor_source": "program_ingest"}, id="program-ingest-without-credentials"),
+        ],
+    )
+    async def test_floor_audio_hidden_without_feed_or_captions(self, seed_event, room_fields):
+        names = await self._floor_names(seed_event, floor_transcription_enabled=False, **room_fields)
+
+        assert names == []
