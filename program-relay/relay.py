@@ -11,6 +11,7 @@ never returned by the API and redacted from every FFmpeg message this service ke
 
 from __future__ import annotations
 
+import errno
 import hmac
 import json
 import logging
@@ -292,9 +293,24 @@ class RelayManager:
                     text=True,
                     start_new_session=os.name == "posix",
                 )
-            except OSError:
-                relay.state, relay.reason = "failed", "FFmpeg is not available in the relay service."
-                return
+            except OSError as exc:
+                if exc.errno != errno.EAGAIN:
+                    relay.state, relay.reason = "failed", "FFmpeg is not available in the relay service."
+                    return
+                # Process creation can fail temporarily when the OS is short on process
+                # resources. Keep the supervisor alive and use the same stop-aware backoff
+                # as FFmpeg runtime failures; missing binaries and permission errors stay fatal.
+                attempt += 1
+                relay.restarts += 1
+                relay.state, relay.reason = "retrying", "Temporary process resource exhaustion; retrying."
+                logger.warning(
+                    "relay spawn failed relay_id=%s restarts=%s reason=%s",
+                    relay.relay_id,
+                    relay.restarts,
+                    relay.reason,
+                )
+                relay.stop.wait(min(BACKOFF_MAX_SECS, self.backoff_base * 2 ** min(attempt - 1, 5)))
+                continue
             with self.lock:
                 if relay.stop.is_set():
                     self._terminate(process)
