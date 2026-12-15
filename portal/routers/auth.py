@@ -953,6 +953,8 @@ async def submit_hosting_request(request: Request):
 
 @router.post("/api/auth/set-password")
 async def set_password_api(request: Request):
+    if not verify_same_origin(request):
+        raise HTTPException(status_code=400, detail="Invalid request origin.")
     user_token = await require_user(request)
     data = await read_json_body(request)
     password = data.get("password", "")
@@ -974,6 +976,8 @@ async def set_password_api(request: Request):
             raise HTTPException(status_code=403, detail="Your current password is not correct")
         had_password = bool(user.password_hash)
         await update_user(session, user.id, password_hash=hash_password(password))
+        user.sessions_valid_after = utc_now()
+        await revoke_auth_tokens(session, user_id=user.id, token_type="magic_link")  # nosec B106
         await _queue_password_notice(
             session,
             user.email,
@@ -981,11 +985,14 @@ async def set_password_api(request: Request):
             "Your VoxBento password was changed." if had_password else "You set a password for your VoxBento account.",
         )
 
+    await asyncio.shield(manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED))
     return {"status": "ok"}
 
 
 @router.post("/api/auth/remove-password")
 async def remove_password_api(request: Request):
+    if not verify_same_origin(request):
+        raise HTTPException(status_code=400, detail="Invalid request origin.")
     user_token = await require_user(request)
     data = await read_json_body(request)
     password = data.get("password", "")
@@ -1000,10 +1007,13 @@ async def remove_password_api(request: Request):
 
         # Set directly: update_user() treats None as "leave unchanged".
         user.password_hash = None
+        user.sessions_valid_after = utc_now()
+        await revoke_auth_tokens(session, user_id=user.id, token_type="magic_link")  # nosec B106
         await _queue_password_notice(
             session, user.email, user.id, "Your VoxBento password was removed. You now sign in with email links."
         )
 
+    await asyncio.shield(manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED))
     return {"status": "ok"}
 
 
