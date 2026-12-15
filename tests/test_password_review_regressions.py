@@ -6,9 +6,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import OperationalError
 
+import portal.database as database_module
+import portal.routers.auth as routes
+import portal.websockets.manager as sockets
 from fastapi_app import app
 from portal.auth import create_user_token, decode_token, hash_password, verify_password
+from portal.booth_state import BoothRegistry
 from portal.database import (
     configure,
     create_auth_token,
@@ -23,6 +28,7 @@ from portal.database import (
 )
 from portal.models import utc_now
 from portal.roles import INTERPRETER
+from portal.routers.auth import revoke_password_tokens
 from portal.websockets.manager import ConnectionManager, Session, persisted_session_is_valid
 
 
@@ -91,8 +97,6 @@ async def test_password_operations_revoke_all_recovery_links(account, operation)
 @pytest.mark.anyio
 @pytest.mark.parametrize("second", ["change", "remove"])
 async def test_overlapping_password_mutations_only_one_succeeds(account, monkeypatch, second):
-    import portal.routers.auth as routes
-
     uid, token = account
     arrived = 0
     both = asyncio.Event()
@@ -116,18 +120,15 @@ async def test_overlapping_password_mutations_only_one_succeeds(account, monkeyp
 @pytest.mark.parametrize("purpose", ["magic_link", "password_reset"])
 @pytest.mark.parametrize("issuance_first", [True, False])
 async def test_token_issuance_and_password_change_are_serialized(account, monkeypatch, purpose, issuance_first):
-    import portal.database as database
-    from portal.routers.auth import revoke_password_tokens
-
     uid, _ = account
     issuance_waiting = asyncio.Event()
-    real_lock = database.lock_auth_user
+    real_lock = database_module.lock_auth_user
 
     async def observed_lock(db, user_id):
         issuance_waiting.set()
         return await real_lock(db, user_id)
 
-    monkeypatch.setattr(database, "lock_auth_user", observed_lock)
+    monkeypatch.setattr(database_module, "lock_auth_user", observed_lock)
 
     async def issue():
         async with get_session() as db:
@@ -237,21 +238,14 @@ async def test_cleanup_only_closes_sessions_issued_at_or_before_cutoff(account):
 @pytest.mark.parametrize("operation", ["change", "remove", "reset"])
 @pytest.mark.parametrize("failure", ["socket", "retained"])
 async def test_committed_password_success_survives_cleanup_failure(account, monkeypatch, caplog, operation, failure):
-    import portal.routers.auth as routes
-    import portal.websockets.manager as sockets
-
     uid, token = account
     if operation == "reset":
         async with get_session() as db:
             await create_auth_token(db, user_id=uid, jti="reset", token_type="password_reset")
     if failure == "socket":
-        monkeypatch.setattr(
-            routes.manager, "close_user_sessions", AsyncMock(side_effect=RuntimeError("cleanup failed"))
-        )
+        monkeypatch.setattr(routes.manager, "close_user_sessions", AsyncMock(side_effect=OSError("cleanup failed")))
     else:
-        monkeypatch.setattr(
-            sockets.booths, "remove_disconnected", AsyncMock(side_effect=RuntimeError("cleanup failed"))
-        )
+        monkeypatch.setattr(sockets.booths, "remove_disconnected", AsyncMock(side_effect=OSError("cleanup failed")))
     async with client(token) as http:
         result = await mutate(http, operation)
     assert result.status_code == (303 if operation == "reset" else 200)
@@ -280,9 +274,6 @@ async def test_success_notification_survives_invalidated_cookie(account, operati
 
 @pytest.mark.anyio
 async def test_cutoff_cleanup_preserves_new_retained_participant(account, monkeypatch):
-    import portal.websockets.manager as sockets
-    from portal.booth_state import BoothRegistry
-
     uid, _ = account
     registry = BoothRegistry()
     monkeypatch.setattr(sockets, "booths", registry)
@@ -305,3 +296,102 @@ async def test_cutoff_cleanup_preserves_new_retained_participant(account, monkey
     await ConnectionManager().close_user_sessions(uid, cutoff=cutoff)
     state = await registry.get_booth("test-1-en")
     assert [p["participant_id"] for p in state["participants"]] == [new.participant_id]
+
+
+@pytest.mark.anyio
+async def test_cleanup_does_not_hide_programming_errors(account, monkeypatch):
+    uid, _ = account
+    monkeypatch.setattr(routes.manager, "close_user_sessions", AsyncMock(side_effect=TypeError("bug")))
+    async with get_session() as db:
+        user = await get_user_by_id(db, uid)
+    with pytest.raises(TypeError, match="bug"):
+        await routes.cleanup_password_sessions(user)
+
+
+@pytest.mark.anyio
+async def test_broadcast_fetches_user_once_but_validates_each_payload(account, monkeypatch):
+    uid, token = account
+    worker = ConnectionManager()
+    old_socket, new_socket = Socket(), Socket()
+    old_session = socket_session(uid, token)
+    async with get_session() as db:
+        (await get_user_by_id(db, uid)).sessions_valid_after = utc_now()
+    fresh_token = create_user_token(user_id=uid, email="review@example.org")
+    worker.add(old_socket, old_session)
+    worker.add(new_socket, socket_session(uid, fresh_token))
+    lookup = AsyncMock(wraps=sockets.get_user_by_id)
+    monkeypatch.setattr(sockets, "get_user_by_id", lookup)
+    await worker.broadcast(old_session.booth_id, {"type": "booth:state"})
+    assert lookup.await_count == 1
+    assert old_socket.sent == []
+    assert len(new_socket.sent) == 1
+    await worker.broadcast(old_session.booth_id, {"type": "booth:state"})
+    assert lookup.await_count == 2
+    assert len(new_socket.sent) == 2
+    await asyncio.sleep(0)
+
+
+@pytest.mark.anyio
+async def test_broadcast_withholds_authenticated_delivery_when_lookup_fails(account, monkeypatch):
+    uid, token = account
+    worker = ConnectionManager()
+    socket = Socket()
+    session = socket_session(uid, token)
+    worker.add(socket, session)
+    monkeypatch.setattr(
+        sockets, "get_user_by_id", AsyncMock(side_effect=OperationalError("SELECT", {}, OSError("offline")))
+    )
+    await worker.broadcast(session.booth_id, {"type": "booth:state"})
+    assert socket.sent == []
+    assert not session.revoked
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["revoke", "remove", "replace"])
+async def test_broadcast_skips_sessions_changed_during_lookup(account, monkeypatch, change):
+    uid, token = account
+    worker = ConnectionManager()
+    socket = Socket()
+    session = socket_session(uid, token)
+    worker.add(socket, session)
+    real_lookup = sockets.get_user_by_id
+
+    async def lookup(db, user_id):
+        user = await real_lookup(db, user_id)
+        if change == "revoke":
+            worker.revoke_session(socket)
+        elif change == "remove":
+            worker.remove(socket)
+        else:
+            worker.add(socket, socket_session(uid, token))
+        return user
+
+    monkeypatch.setattr(sockets, "get_user_by_id", lookup)
+    await worker.broadcast(session.booth_id, {"type": "booth:chat"})
+    assert socket.sent == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["revoke", "remove", "replace"])
+async def test_broadcast_rechecks_previously_validated_recipients_before_send(account, change):
+    uid, token = account
+    worker = ConnectionManager()
+    recipients = [Socket(), Socket(), Socket()]
+    sent = []
+
+    async def send_and_change_remaining(message):
+        sent.append(message)
+        for socket in recipients:
+            if change == "revoke":
+                worker.revoke_session(socket)
+            elif change == "remove":
+                worker.remove(socket)
+            else:
+                worker.add(socket, socket_session(uid, token))
+        await asyncio.sleep(0)
+
+    for socket in recipients:
+        socket.send_text = send_and_change_remaining
+        worker.add(socket, socket_session(uid, token))
+    await worker.broadcast("test-1-en", {"type": "booth:chat"})
+    assert len(sent) == 1

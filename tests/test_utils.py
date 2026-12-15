@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from starlette.requests import Request
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from portal.utils import get_client_ip, verify_same_origin
 
@@ -76,8 +77,6 @@ def test_get_client_ip_falls_back_when_no_client_even_with_forwarded_headers():
 @pytest.mark.anyio
 @pytest.mark.parametrize("trusted,expected", [(True, True), (False, False)])
 async def test_same_origin_uses_only_trusted_proxy_resolved_scheme(trusted, expected):
-    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-
     verdicts = []
 
     async def endpoint(scope, receive, send):

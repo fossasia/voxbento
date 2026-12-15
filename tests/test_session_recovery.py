@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+import portal.websockets.handlers as handlers
 from fastapi_app import app
 from portal.auth import create_listener_token, create_participant_token, create_user_token, decode_token, hash_password
 from portal.config import settings
@@ -974,8 +975,6 @@ async def test_tts_subscribers_do_not_wait_for_another_authorization():
 def test_caption_session_lookup_failure_allows_client_retry(recovery, monkeypatch):
     from sqlalchemy.exc import OperationalError
 
-    import portal.websockets.handlers as handlers
-
     client, (_, target, _, room, _) = recovery
 
     async def unavailable(payload):
@@ -1092,8 +1091,6 @@ async def test_tts_authorization_cannot_resume_delivery_after_removal():
 
 
 def test_other_worker_cutoff_refuses_next_booth_action_without_role_cache_delay(recovery, monkeypatch):
-    import portal.websockets.handlers as handlers
-
     client, (_, target, _, room, _) = recovery
     monkeypatch.setattr(handlers, "ROLE_RECHECK_INTERVAL", 3600)
     client.cookies.set("user_token", old_token(target))
@@ -1112,3 +1109,27 @@ def test_other_worker_cutoff_refuses_next_booth_action_without_role_cache_delay(
             for _ in range(3):
                 socket.receive_json()
         assert exc.value.code == 4003
+
+
+def test_booth_chat_revoked_during_persisted_lookup_is_not_dispatched(recovery, monkeypatch):
+    client, (_, target, _, room, _) = recovery
+    monkeypatch.setattr(handlers, "ROLE_RECHECK_INTERVAL", 3600)
+    client.cookies.set("user_token", old_token(target))
+    with client.websocket_connect(f"/ws/booth/recovery-test-{room.id}-en") as socket:
+        socket.send_json({"type": "booth:join", "display_name": "Old session"})
+        assert socket.receive_json()["type"] == "booth:joined"
+
+        async def revoke_during_lookup(session):
+            manager.revoke_user_sessions(target.id)
+            await asyncio.sleep(0)
+            return True
+
+        chat = AsyncMock()
+        monkeypatch.setattr(handlers, "persisted_session_is_valid", revoke_during_lookup)
+        monkeypatch.setattr(handlers, "_handle_chat", chat)
+        socket.send_json({"type": "booth:chat", "body": "Must not be sent"})
+        with pytest.raises(WebSocketDisconnect) as exc:
+            for _ in range(4):
+                socket.receive_json()
+        assert exc.value.code == 4003
+        chat.assert_not_awaited()
