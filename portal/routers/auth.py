@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+import httpx
 import jwt
 import sqlalchemy as sa
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, WebSocketDisconnect, status
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, SQLAlchemyError
@@ -972,7 +973,7 @@ async def cleanup_password_sessions(user: User) -> None:
         await asyncio.shield(
             manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED, cutoff=user.sessions_valid_after)
         )
-    except Exception:
+    except (OSError, SQLAlchemyError, httpx.HTTPError, WebSocketDisconnect):
         # Includes retained-participant/publisher cleanup; never undo API success.
         logger.exception("Failed to clean up sessions after password operation for user %s", user.id)
 
