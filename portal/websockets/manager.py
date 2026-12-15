@@ -16,7 +16,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 
 import portal.webhooks.worker as _wh_worker
-from portal.auth import WSAuthError, can_perform_role
+from portal.auth import WSAuthError, can_perform_role, user_session_is_valid
 from portal.booth_identity import booth_id_to_mediamtx_path, parse_booth_id
 from portal.booth_publish import (
     TICKET_TTL_SECS,
@@ -29,6 +29,7 @@ from portal.booth_publish import (
 )
 from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
+from portal.database import get_session, get_user_by_id
 from portal.globals import booths
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
@@ -105,9 +106,7 @@ class ConnectionManager:
         """Inject an asynchronous batch membership checker."""
         self.membership_checker = checker
 
-    def set_token_checker(
-        self, checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None
-    ) -> None:
+    def set_token_checker(self, checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None) -> None:
         """Inject an asynchronous batch invite token checker."""
         self.token_checker = checker
 
@@ -145,7 +144,11 @@ class ConnectionManager:
         for room_sockets in list(self._rooms.values()):
             for ws in list(room_sockets):
                 session = self._sessions.get(id(ws))
-                if session is not None and session.invite_token_id is not None and str(session.invite_token_id) == str(token_id):
+                if (
+                    session is not None
+                    and session.invite_token_id is not None
+                    and str(session.invite_token_id) == str(token_id)
+                ):
                     if booth_id is None or session.booth_id == booth_id:
                         session.granted_role = None
                         session.revoked = True
@@ -268,11 +271,17 @@ class ConnectionManager:
         finally:
             self.remove(ws)
 
-    def revoke_user_sessions(self, user_id: int, booth_id: str | None = None) -> list[WebSocket]:
+    def revoke_user_sessions(
+        self, user_id: int, booth_id: str | None = None, *, cutoff: datetime | None = None
+    ) -> list[WebSocket]:
         """Revoke authorization for all active sessions of a user (optionally scoped to a booth)."""
         # Bump first and unconditionally: a socket may not be registered yet,
         # and ws_booth compares this counter around manager.add().
-        if booth_id is None:
+        if cutoff is not None:
+            # Persisted cutoffs protect handshakes without revoking newer logins.
+            cutoff = cutoff.replace(tzinfo=timezone.utc)
+            self._allowed_cache.clear()
+        elif booth_id is None:
             self._bump_user_epoch(user_id)
             self._allowed_cache.clear()
         else:
@@ -284,6 +293,8 @@ class ConnectionManager:
             for ws in list(room_sockets):
                 session = self._sessions.get(id(ws))
                 if session is not None and session.user_id == user_id:
+                    if cutoff is not None and session.issued_at.replace(tzinfo=timezone.utc) > cutoff:
+                        continue
                     if booth_id is None or session.booth_id == booth_id:
                         session.granted_role = None
                         session.revoked = True
@@ -296,14 +307,18 @@ class ConnectionManager:
         booth_id: str | None = None,
         code: int = WS_CLOSE_REVOKED,
         reason: str = REASON_AUTH_REVOKED,
+        *,
+        cutoff: datetime | None = None,
     ) -> None:
         """Revoke authorization, disconnect all matching active sessions of a user, and remove
         their participants whose socket had already dropped."""
-        revoked_sockets = self.revoke_user_sessions(user_id, booth_id)
+        revoked_sockets = self.revoke_user_sessions(user_id, booth_id, cutoff=cutoff)
         if revoked_sockets:
             tasks = [self.close_session(ws, code=code, reason=reason) for ws in revoked_sockets]
             await asyncio.gather(*tasks, return_exceptions=True)
-        await _remove_retained_participants(booths.remove_disconnected(user_id=user_id, booth_id=booth_id))
+        await _remove_retained_participants(
+            booths.remove_disconnected(user_id=user_id, booth_id=booth_id, cutoff=cutoff)
+        )
 
     async def close_booth_sessions(
         self,
@@ -411,6 +426,16 @@ class ConnectionManager:
         allowed_token_strs = {str(t) for t in allowed_token_ids} if allowed_token_ids is not None else None
 
         for ws, session in candidates:
+            if session.user_id is not None and session.auth_payload is not None:
+                try:
+                    valid = await persisted_session_is_valid(session)
+                except SQLAlchemyError:
+                    logger.exception("Session validity check failed; withholding booth message")
+                    continue
+                if not valid:
+                    self.revoke_session(ws)
+                    stale_user_sockets.append(ws)
+                    continue
             if (session.user_id is not None and user_check_failed) or (
                 session.user_id is None and session.invite_token_id is not None and token_check_failed
             ):
@@ -450,10 +475,7 @@ class ConnectionManager:
 
             async def _close_stale_tokens(sockets: list[WebSocket]) -> None:
                 await asyncio.gather(
-                    *[
-                        self.close_session(ws, code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED)
-                        for ws in sockets
-                    ],
+                    *[self.close_session(ws, code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED) for ws in sockets],
                     return_exceptions=True,
                 )
 
@@ -720,6 +742,17 @@ class TTSConnectionManager:
 
 
 manager = ConnectionManager()
+
+
+async def persisted_session_is_valid(session: Session) -> bool:
+    """Never cache credential cutoffs: another worker may have changed them."""
+    if session.user_id is None:
+        return True
+    async with get_session() as db_session:
+        user = await get_user_by_id(db_session, session.user_id)
+        return user_session_is_valid(user, session.auth_payload or {"iat": session.issued_at.timestamp()})
+
+
 listener_manager = ListenerConnectionManager()
 tts_manager = TTSConnectionManager()
 
@@ -816,6 +849,7 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
             # Only this socket's own record may be re-claimed by ID.
             reclaim=participant_id is not None and participant_id == session.participant_id,
             joined_by=session.session_key,
+            auth_issued_at=session.issued_at,
             user_id=session.user_id,
             invite_public_id=str(session.invite_token_id) if session.invite_token_id is not None else None,
             connection_id=session.connection_id,
@@ -824,7 +858,9 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
     for old_ws in manager.detach_participant(session.booth_id, participant.participant_id, keep=ws):
-        track_task(asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED)))
+        track_task(
+            asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED))
+        )
     session.participant_id = participant.participant_id
     session.language = language
     session.channel_id = channel_id

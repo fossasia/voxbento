@@ -43,6 +43,7 @@ from portal.websockets.manager import (
     _handle_update_state,
     listener_manager,
     manager,
+    persisted_session_is_valid,
     release_participant,
     tts_manager,
     utc_now,
@@ -171,6 +172,16 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
                 access_ended = True
                 break
 
+            try:
+                valid_session = await persisted_session_is_valid(session)
+            except SQLAlchemyError:
+                _log.exception("Failed to check persisted WebSocket authorization; refusing message")
+                continue
+            if not valid_session:
+                access_ended = True
+                await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED)
+                break
+
             now = _monotonic()
             if now - last_role_check >= ROLE_RECHECK_INTERVAL:
                 last_role_check = now
@@ -297,9 +308,13 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
                     is_authorized = bool(await resolve_booth_role(invite_sess, booth_id))
                 reject_code = 4001
                 if not is_authorized:
-                    submitted = websocket.query_params.get("code") or websocket.cookies.get(f"listener_code_{booth_event}")
+                    submitted = websocket.query_params.get("code") or websocket.cookies.get(
+                        f"listener_code_{booth_event}"
+                    )
                     try:
-                        is_authorized = verify_join_code(websocket.client.host if websocket.client else "unknown", submitted, ev.listener_join_code)
+                        is_authorized = verify_join_code(
+                            websocket.client.host if websocket.client else "unknown", submitted, ev.listener_join_code
+                        )
                     except JoinCodeThrottled:
                         reject_code = 1008
                 if not is_authorized:
@@ -396,7 +411,9 @@ async def _authorize_tts(
         token_lang = payload.get("language_code", "")
         token_room = payload.get("room_id")
         if token_event and token_lang:
-            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0, raise_on_error=True):
+            if payload.get("token_id") is not None and await is_invite_token_revoked(
+                str(payload["token_id"]), ttl=0, raise_on_error=True
+            ):
                 raise WSAuthError("Invitation revoked.")
             if (
                 token_event != event_slug
@@ -449,7 +466,9 @@ async def _authorize_tts(
         token_lang = payload.get("language_code", "")
         token_room = payload.get("room_id")
         if token_event and token_lang:
-            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0, raise_on_error=True):
+            if payload.get("token_id") is not None and await is_invite_token_revoked(
+                str(payload["token_id"]), ttl=0, raise_on_error=True
+            ):
                 raise WSAuthError("Invitation revoked.")
             if (
                 token_event != event_slug

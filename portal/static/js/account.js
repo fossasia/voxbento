@@ -50,7 +50,7 @@ document.querySelectorAll('form[data-password-form]').forEach((form) => {
         body: JSON.stringify(Object.fromEntries(new FormData(form))),
       });
       if (res.ok) {
-        window.location.assign(`/account?success=${endpoint.success}`);
+        window.location.assign(`/login?success=${endpoint.success}`);
         return;
       }
       const data = await res.json().catch(() => ({}));
