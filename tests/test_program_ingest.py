@@ -936,3 +936,31 @@ async def test_media_paths_handles_empty_paginated_list(environment, monkeypatch
         assert await ingest.media_paths() == {}
 
     assert seen_pages == [("1000", "0")]
+
+
+@pytest.mark.anyio
+async def test_media_paths_rejects_inconsistent_page_count_across_pages(environment, monkeypatch):
+    def handler(request):
+        page = request.url.params.get("page")
+        if page == "0":
+            return httpx.Response(
+                200,
+                json={
+                    "pageCount": 2,
+                    "itemCount": 2,
+                    "items": [{"name": "program-test/1/floor", "ready": True}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "pageCount": 3,
+                "itemCount": 3,
+                "items": [{"name": "program-test/2/floor", "ready": True}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(ValueError, match="Inconsistent MediaMTX path list pageCount"):
+            await ingest.media_paths()

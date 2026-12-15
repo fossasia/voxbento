@@ -390,6 +390,8 @@ async def media_paths() -> dict[str, MediaPath]:
             expected_pages = page_count
             if expected_pages == 0:
                 return paths
+        elif page_count != expected_pages:
+            raise ValueError("Inconsistent MediaMTX path list pageCount")
         for item in body["items"]:
             path = MediaPath.model_validate(item)
             paths[path.name] = path
