@@ -1089,3 +1089,26 @@ async def test_tts_authorization_cannot_resume_delivery_after_removal():
         release.set()
         await task
     assert frames == []
+
+
+def test_other_worker_cutoff_refuses_next_booth_action_without_role_cache_delay(recovery, monkeypatch):
+    import portal.websockets.handlers as handlers
+
+    client, (_, target, _, room, _) = recovery
+    monkeypatch.setattr(handlers, "ROLE_RECHECK_INTERVAL", 3600)
+    client.cookies.set("user_token", old_token(target))
+    with client.websocket_connect(f"/ws/booth/recovery-test-{room.id}-en") as socket:
+        socket.send_json({"type": "booth:join", "display_name": "Old session"})
+        assert socket.receive_json()["type"] == "booth:joined"
+
+        async def other_worker_commit():
+            async with get_session() as db:
+                (await get_user_by_id(db, target.id)).sessions_valid_after = datetime.now(timezone.utc)
+
+        client.portal.call(other_worker_commit)
+        # No local manager.close_user_sessions call and no role recheck interval elapsed.
+        socket.send_json({"type": "booth:get-state"})
+        with pytest.raises(WebSocketDisconnect) as exc:
+            for _ in range(3):
+                socket.receive_json()
+        assert exc.value.code == 4003

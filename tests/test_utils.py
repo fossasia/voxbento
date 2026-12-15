@@ -5,7 +5,28 @@ from __future__ import annotations
 import pytest
 from starlette.requests import Request
 
-from portal.utils import get_client_ip
+from portal.utils import get_client_ip, verify_same_origin
+
+
+@pytest.mark.parametrize(
+    "scheme,origin,expected",
+    [
+        ("https", "http://test", False),
+        ("http", "https://test", False),
+        ("https", "https://test", True),
+        ("http", "http://test", True),
+    ],
+)
+def test_same_origin_requires_matching_scheme(scheme, origin, expected):
+    request = Request(
+        {
+            "type": "http",
+            "scheme": scheme,
+            "path": "/",
+            "headers": [(b"host", b"test"), (b"origin", origin.encode()), (b"x-forwarded-proto", b"https")],
+        }
+    )
+    assert verify_same_origin(request) is expected
 
 
 def _make_request(client_host: str | None = "192.0.2.1", headers: list[tuple[bytes, bytes]] | None = None) -> Request:
@@ -50,3 +71,25 @@ def test_get_client_ip_falls_back_when_no_client_even_with_forwarded_headers():
         headers=[(b"x-forwarded-for", b"198.51.100.1")],
     )
     assert get_client_ip(req) == "unknown"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trusted,expected", [(True, True), (False, False)])
+async def test_same_origin_uses_only_trusted_proxy_resolved_scheme(trusted, expected):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    verdicts = []
+
+    async def endpoint(scope, receive, send):
+        verdicts.append(verify_same_origin(Request(scope)))
+
+    scope = {
+        "type": "http",
+        "scheme": "http",
+        "path": "/",
+        "client": ("10.0.0.1", 1234),
+        "headers": [(b"host", b"test"), (b"origin", b"https://test"), (b"x-forwarded-proto", b"https")],
+    }
+    middleware = ProxyHeadersMiddleware(endpoint, trusted_hosts=["10.0.0.1"] if trusted else [])
+    await middleware(scope, None, None)
+    assert verdicts == [expected]
