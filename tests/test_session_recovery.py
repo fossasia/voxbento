@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import jwt
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 from starlette.websockets import WebSocketDisconnect
 
 import portal.websockets.handlers as handlers
@@ -1133,3 +1134,102 @@ def test_booth_chat_revoked_during_persisted_lookup_is_not_dispatched(recovery, 
                 socket.receive_json()
         assert exc.value.code == 4003
         chat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("lookup_failure,close_code", [(True, 1011), (False, 4003)])
+def test_booth_join_session_check_failure_closes_socket(recovery, monkeypatch, lookup_failure, close_code):
+    client, (_, target, _, room, _) = recovery
+    client.cookies.set("user_token", old_token(target))
+    path = f"/ws/booth/recovery-test-{room.id}-en"
+    real_lookup = handlers.persisted_session_is_valid
+    with client.websocket_connect(path) as socket:
+        lookup = AsyncMock(
+            side_effect=OperationalError("SELECT", {}, OSError("database unavailable")) if lookup_failure else None,
+            return_value=False,
+        )
+        monkeypatch.setattr(handlers, "persisted_session_is_valid", lookup)
+        join = AsyncMock()
+        with monkeypatch.context() as patches:
+            patches.setattr(handlers, "_handle_join", join)
+            socket.send_json({"type": "booth:join", "display_name": "Retry session"})
+            with pytest.raises(WebSocketDisconnect) as exc:
+                socket.receive_json()
+            assert exc.value.code == close_code
+            join.assert_not_awaited()
+
+    monkeypatch.setattr(handlers, "persisted_session_is_valid", real_lookup)
+    with client.websocket_connect(path) as socket:
+        socket.send_json({"type": "booth:join", "display_name": "Retry session"})
+        assert socket.receive_json()["type"] == "booth:joined"
+
+
+@pytest.mark.parametrize("token_offset", [-1, 0, 1])
+def test_cutoff_during_handshake_rechecks_token_before_registration(recovery, monkeypatch, token_offset):
+    client, (_, target, _, room, _) = recovery
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=1)
+    payload = decode_token(create_user_token(user_id=target.id, email=target.email, is_admin=True))
+    payload["iat"] = (cutoff + timedelta(microseconds=token_offset)).timestamp()
+    client.cookies.set("user_token", jwt.encode(payload, settings.effective_jwt_secret, algorithm="HS256"))
+    booth_id = f"recovery-test-{room.id}-en"
+
+    async def cleanup_before_registration(booth_id):
+        async with get_session() as db:
+            (await get_user_by_id(db, target.id)).sessions_valid_after = cutoff
+        await manager.close_user_sessions(target.id, cutoff=cutoff.replace(tzinfo=None))
+        return "English"
+
+    monkeypatch.setattr(handlers, "get_booth_language_name", cleanup_before_registration)
+    # Exercise the registration guard independently of the next command's persisted check.
+    monkeypatch.setattr(handlers, "persisted_session_is_valid", AsyncMock(return_value=True))
+    with client.websocket_connect(f"/ws/booth/{booth_id}") as socket:
+        socket.send_json({"type": "booth:join", "display_name": "Racing session"})
+        if token_offset > 0:
+            assert socket.receive_json()["type"] == "booth:joined"
+        else:
+            with pytest.raises(WebSocketDisconnect) as exc:
+                socket.receive_json()
+            assert exc.value.code == 4003
+            assert all(session.user_id != target.id for session in manager._sessions.values())
+
+
+@pytest.mark.parametrize("database_error,close_code", [(False, 4003), (True, 1011)])
+def test_handshake_cutoff_refresh_handles_another_cleanup_or_lookup_failure(
+    recovery, monkeypatch, database_error, close_code
+):
+    client, (_, target, _, room, _) = recovery
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=1)
+    token_time = cutoff + timedelta(microseconds=1)
+    payload = decode_token(create_user_token(user_id=target.id, email=target.email, is_admin=True))
+    payload["iat"] = token_time.timestamp()
+    client.cookies.set("user_token", jwt.encode(payload, settings.effective_jwt_secret, algorithm="HS256"))
+    refreshes = 0
+
+    async def refresh(db, user_id):
+        nonlocal refreshes
+        refreshes += 1
+        if database_error:
+            raise OperationalError("SELECT", {}, OSError("database unavailable"))
+        user = await get_user_by_id(db, user_id)
+        if refreshes == 1:
+            # Another cleanup finishes after this read, requiring one more refresh.
+            async with get_session() as write_db:
+                (await get_user_by_id(write_db, user_id)).sessions_valid_after = token_time
+            await manager.close_user_sessions(user_id, cutoff=token_time)
+        return user
+
+    async def cleanup_before_registration(booth_id):
+        async with get_session() as db:
+            (await get_user_by_id(db, target.id)).sessions_valid_after = cutoff
+        await manager.close_user_sessions(target.id, cutoff=cutoff)
+        monkeypatch.setattr(handlers, "get_user_by_id", refresh)
+        return "English"
+
+    monkeypatch.setattr(handlers, "get_booth_language_name", cleanup_before_registration)
+    monkeypatch.setattr(handlers, "persisted_session_is_valid", AsyncMock(return_value=True))
+    with client.websocket_connect(f"/ws/booth/recovery-test-{room.id}-en") as socket:
+        socket.send_json({"type": "booth:join", "display_name": "Racing session"})
+        with pytest.raises(WebSocketDisconnect) as exc:
+            socket.receive_json()
+        assert exc.value.code == close_code
+    assert refreshes == (1 if database_error else 2)
+    assert all(session.user_id != target.id for session in manager._sessions.values())

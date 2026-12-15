@@ -90,6 +90,8 @@ class ConnectionManager:
         self._max_epochs = max_epochs
         self._user_epochs: OrderedDict[int, int] = OrderedDict()
         self._booth_epochs: OrderedDict[tuple[int, str], int] = OrderedDict()
+        # Cutoff changes trigger a fresh handshake read without rejecting newer tokens.
+        self.cutoff_revocation_epoch: int = 0
         # Injected batched membership checker: (booth_id, user_ids) -> set[int]
         self.membership_checker: Callable[[str, set[int]], Awaitable[set[int] | dict[int, str | None]]] | None = None
         self.token_checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None = None
@@ -279,7 +281,7 @@ class ConnectionManager:
         # Bump first and unconditionally: a socket may not be registered yet,
         # and ws_booth compares this counter around manager.add().
         if cutoff is not None:
-            # Persisted cutoffs protect handshakes without revoking newer logins.
+            self.cutoff_revocation_epoch += 1
             cutoff = cutoff.replace(tzinfo=timezone.utc)
             self._allowed_cache.clear()
         elif booth_id is None:
