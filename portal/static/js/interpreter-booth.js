@@ -201,6 +201,7 @@ function connectWebSocket() {
         state.stopReconnecting = true
         state.micMuted = true
         state.micStream?.getAudioTracks().forEach((track) => { track.enabled = false })
+        renderMicControls()
         stopLiveIngest().catch((error) => console.warn('Could not finish stopping revoked booth audio:', error))
         setBadge(elements.connectionStatus, 'Disconnected', 'danger')
         showError(finalMessage)
@@ -1596,7 +1597,7 @@ function renderMicControls() {
   elements.toggleMic.classList.toggle('muted', state.micMuted)
   elements.toggleMic.classList.toggle('unmuted', !state.micMuted)
   if (elements.muteLabel) elements.muteLabel.textContent = state.micMuted ? 'UNMUTE' : 'MUTE'
-  elements.toggleMic.setAttribute('aria-label', state.micMuted ? 'Unmute microphone' : 'Mute microphone')
+  elements.toggleMic.setAttribute('aria-label', 'Microphone')
   elements.toggleMic.setAttribute('aria-pressed', String(!state.micMuted))
   elements.toggleMic.setAttribute('title', state.micMuted ? 'Unmute (Space)' : 'Mute (Space)')
 
