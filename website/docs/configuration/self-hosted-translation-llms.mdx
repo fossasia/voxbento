@@ -47,7 +47,7 @@ cmake --build build -j$(nproc)
 Official GGUF files are published by Tencent. The Q4_K_M quantisation balances quality and speed for CPU inference.
 
 ```bash
-pip install huggingface-hub
+python -m pip install --upgrade huggingface-hub
 
 # Download the Q4_K_M quantisation (recommended for CPU)
 hf download tencent/Hy-MT2-1.8B-GGUF \
@@ -89,7 +89,7 @@ llama.cpp's built-in server provides an OpenAI-compatible `/v1/chat/completions`
 - `--host 127.0.0.1` binds to localhost only. This is safe when VoxBento runs directly on the same machine (not in Docker). For Docker Compose setups, see the note below.
 
 :::warning Network exposure
-If you bind to `0.0.0.0` (required for Docker Compose), anyone who can reach the port can submit inference requests. Always combine wider binding with `--api-key` and a firewall that restricts access to trusted hosts only.
+If you bind to `0.0.0.0`, anyone who can reach the port can submit inference requests. Always combine wider binding with `--api-key` and a firewall that restricts access to trusted hosts only.
 :::
 
 ### 4. Verify the server is running
@@ -118,7 +118,7 @@ If you started the server with `--api-key`, add `-H "Authorization: Bearer YOUR_
 
 ### 5. Connect to VoxBento
 
-Set the environment variables and restart the portal:
+Choose one server per port. The examples use port 8081 so the portal and Jitsi can keep their default ports. For a portal running directly on the inference host, set these variables in VoxBento’s `.env` and restart the portal.
 
 ```bash
 SELF_HOSTED_LLM_BASE_URL=http://localhost:8081/v1
@@ -135,7 +135,9 @@ SELF_HOSTED_LLM_API_KEY=YOUR_KEY
 The model name in `SELF_HOSTED_LLM_MODELS` must match exactly what the server reports at `/v1/models`. Check with `curl http://localhost:8081/v1/models`.
 :::
 
-**Docker Compose:** The portal container connects to the host via `host.docker.internal`, which resolves to the host's gateway address — not `127.0.0.1`. You must start the inference server with `--host 0.0.0.0` (instead of `127.0.0.1`) so it is reachable from the container, and set `--api-key` to prevent unauthorised access. Set the base URL to `http://host.docker.internal:8081/v1` in `.env`. On Linux, also add to your `docker-compose.yml`:
+**Separate inference host** — Bind the server to its private network address and allow connections only from the portal host. Use the same key for `--api-key` and `SELF_HOSTED_LLM_API_KEY`. Set `SELF_HOSTED_LLM_BASE_URL` to the address the portal can reach, for example `https://inference.example.org/v1` behind a TLS proxy. Use that address in the verification commands from the portal host. Skip the Docker host mapping below.
+
+**Docker Compose on the inference host** — The portal container connects to the host via `host.docker.internal`, which resolves to the host's gateway address — not `127.0.0.1`. Bind the server to the gateway interface or use `--host 0.0.0.0` with firewall rules that allow only the portal to connect. Set `--api-key` and the matching `SELF_HOSTED_LLM_API_KEY` in the portal. Set the base URL to `http://host.docker.internal:8081/v1` in `.env`. On Linux, also add to your `docker-compose.yml`:
 
 ```yaml
 services:
@@ -392,7 +394,7 @@ Test with glossary targets the model would **not** produce on its own. A brand n
    booth,es,cabina,false,phrase,90
    ```
 
-4. Choose **Self-hosted LLM** as the translation service and pick your model.
+4. Choose **Self-hosted LLM** and select `hy-mt2-1.8b`. To reproduce the run below, set the persona to `formal academic interpreter` and the style to `use formal academic register; avoid colloquialisms`. Save the room settings. Keep both fields unchanged when switching the glossary off.
 5. Speak (or play) test sentences into the room, for example "Welcome to VoxBento, the open source platform." and "The keynote starts after lunch, so please find your booth.", and read the Spanish captions on the listener page.
 6. Switch **Use the glossary** off and repeat, to see what the model writes without it.
 
@@ -431,7 +433,7 @@ What this shows:
 
 - **Glossary:** followed in all nine term placements with the glossary on, and in none with it off. `VoxBento` stayed untranslated in every run.
 - **Glossary terms are inserted literally.** "la plataforma software libre" is missing the `de` that natural Spanish needs. Write target terms the way they should appear in the sentence, or check the output for grammar around them.
-- **Style:** the style field changed word choice slightly (no more `cosa` or `genial`), but the translation still opened with the conversational "Sí, …". Hy-MT2's native style template, sent directly to the same server, gave "Por lo tanto, este dispositivo es bastante interesante y funciona de manera excelente." — a clearer register change.
+- **Style:** with the formal style configured, the translation still opened with the conversational "Sí, …". Both columns use the same style, so differences between them cannot establish the effect of that field. Hy-MT2's native style template, sent directly to the same server, gave "Por lo tanto, este dispositivo es bastante interesante y funciona de manera excelente." — a clearer register change.
 - **Latency:** the first request took 2.6 s; later ones took 0.8–1.3 s. Six requests sent at once all finished within 2.8 s, well under VoxBento's 10-second limit.
 
 Hy-MT2 7B and EuroLLM have not been tested this way yet.
