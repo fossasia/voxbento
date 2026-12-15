@@ -17,7 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.attendance import csv_text, local_day, rows_for_event, summarize
 from portal.auth import coordinates_room, load_membership_scope, require_oauth_scope
-from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_language_code
+from portal.booth_identity import (
+    make_booth_id,
+    make_mediamtx_path,
+    validate_booth_language_code,
+    validate_language_code,
+)
 from portal.config import settings
 from portal.database import delete_room as delete_db_room
 from portal.database import get_db_session
@@ -39,6 +44,7 @@ from portal.models import (
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
+from portal.room_setup import default_jitsi_url
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
@@ -748,6 +754,8 @@ async def _create_or_update_base_room(
             _apply_room_settings(room, payload_dict)
             db.add(room)
             await db.flush()
+            # The meeting is named after the room's id, which exists only now.
+            room.jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
     except IntegrityError:
         room_res = await db.execute(
             select(Room).where(Room.event_id == event.id, Room.eventyay_room_id == eventyay_room_id)
@@ -1091,20 +1099,16 @@ async def create_booth(
 
     room = await _verify_token_rbac(db, token, event, room_id, manage=True, lock_event=True, write_lock=True)
     target_room_id = _extract_room_id(room, room_id)
-    language_code = _validate_lang(language_code)
-    if language_code == "floor":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="'floor' is not a valid booth language for a room.",
-        )
+    try:
+        language_code = validate_booth_language_code(language_code)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     result = await db.execute(
         select(DBBooth).where(DBBooth.room_id == target_room_id, DBBooth.language_code == language_code)
     )
     if result.scalars().first():
         raise HTTPException(status_code=409, detail="Booth already exists")
-
-    from portal.booth_identity import make_mediamtx_path
 
     booth = DBBooth(room_id=target_room_id, language_code=language_code, event_id=event.id, language_name=language_code)
     db.add(booth)

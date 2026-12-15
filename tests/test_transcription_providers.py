@@ -10,7 +10,7 @@ import time
 import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 import httpx
 import numpy as np

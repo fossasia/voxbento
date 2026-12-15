@@ -2,6 +2,9 @@ services:
 
   # ── FastAPI interpretation portal ─────────────────────────────
   portal:
+    # Production pulls this image from GHCR (built in CI, tagged with the commit SHA).
+    # Locally `docker compose build` builds it and tags it :local.
+    image: ${VOXBENTO_REGISTRY:-ghcr.io/fossasia}/voxbento-portal:${VOXBENTO_TAG:-local}
     build:
       context: .
       dockerfile: Dockerfile
@@ -67,6 +70,7 @@ services:
 
   # ── Floor Bot Service ─────────────────────────────────────────
   floor-bot:
+    image: ${VOXBENTO_REGISTRY:-ghcr.io/fossasia}/voxbento-floor-bot:${VOXBENTO_TAG:-local}
     build:
       context: ./floor-bot
       dockerfile: Dockerfile
@@ -81,7 +85,7 @@ services:
   mediamtx:
     # Program-ingest kick endpoints are verified against this exact API version.
     # Re-run tests/test_program_ingest_media.py before changing the pin.
-    image: bluenviron/mediamtx:1.21.4
+    image: bluenviron/mediamtx:1.22.1
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
     environment:
