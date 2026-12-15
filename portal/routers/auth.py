@@ -54,6 +54,7 @@ from portal.database import (
     get_session,
     get_user_by_email,
     get_user_by_id,
+    lock_auth_user,
     redeem_auth_token,
     redeem_invite_token,
     revoke_auth_tokens,
@@ -414,7 +415,16 @@ async def user_login_page(request: Request, next: str = "", email: str = "", swi
             redirect_to = next if next and next.startswith("/") and not next.startswith("//") else "/account"
             return safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
     return templates.TemplateResponse(
-        request=request, name="login.html", context={"next_url": next, "email": email, "prefill_email": email}
+        request=request,
+        name="login.html",
+        context={
+            "next_url": next,
+            "email": email,
+            "prefill_email": email,
+            "password_notice": ACCOUNT_NOTICES.get(request.query_params.get("success"))
+            if request.query_params.get("success") in {"password_changed", "password_set", "password_removed"}
+            else None,
+        },
     )
 
 
@@ -744,7 +754,7 @@ async def reset_password_submit(request: Request, token: str):
             if user is None:
                 raise ValueError("User not found.")
             user.sessions_valid_after = utc_now()
-            await revoke_auth_tokens(session, user_id=user.id, token_type="magic_link")  # nosec B106
+            await revoke_password_tokens(session, user.id)
             await update_user(session, user.id, last_sign_in_at=utc_now())
             await _queue_password_notice(session, user.email, user.id, "Your VoxBento password was reset.")
             jwt_token = create_user_token(
@@ -764,7 +774,7 @@ async def reset_password_submit(request: Request, token: str):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
-    await asyncio.shield(manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED))
+    await cleanup_password_sessions(user)
 
     response = safe_redirect(url="/account", status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(
@@ -951,6 +961,22 @@ async def submit_hosting_request(request: Request):
     return safe_redirect(url="/account?success=hosting_request_sent", status_code=status.HTTP_303_SEE_OTHER)
 
 
+async def revoke_password_tokens(session: AsyncSession, user_id: int) -> None:
+    for token_type in ("magic_link", "password_reset"):
+        await revoke_auth_tokens(session, user_id=user_id, token_type=token_type)
+
+
+async def cleanup_password_sessions(user: User) -> None:
+    """Cleanup is best effort: persisted revocation has already committed."""
+    try:
+        await asyncio.shield(
+            manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED, cutoff=user.sessions_valid_after)
+        )
+    except Exception:
+        # Includes retained-participant/publisher cleanup; never undo API success.
+        logger.exception("Failed to clean up sessions after password operation for user %s", user.id)
+
+
 @router.post("/api/auth/set-password")
 async def set_password_api(request: Request):
     if not verify_same_origin(request):
@@ -966,9 +992,11 @@ async def set_password_api(request: Request):
         raise HTTPException(status_code=400, detail=PASSWORD_TOO_LONG_MESSAGE)
 
     async with get_session() as session:
-        user = await get_user_by_id(session, int(user_token["sub"]))
+        user = await lock_auth_user(session, int(user_token["sub"]))
         if user is None:
             raise HTTPException(status_code=400, detail="User not found")
+        if not user_session_is_valid(user, user_token):
+            raise HTTPException(status_code=403, detail="Session authorization expired")
         # Changing an existing password needs the current one; setting a first password does not.
         if user.password_hash and not (
             isinstance(current_password, str) and verify_password(current_password, user.password_hash)
@@ -977,7 +1005,7 @@ async def set_password_api(request: Request):
         had_password = bool(user.password_hash)
         await update_user(session, user.id, password_hash=hash_password(password))
         user.sessions_valid_after = utc_now()
-        await revoke_auth_tokens(session, user_id=user.id, token_type="magic_link")  # nosec B106
+        await revoke_password_tokens(session, user.id)
         await _queue_password_notice(
             session,
             user.email,
@@ -985,7 +1013,7 @@ async def set_password_api(request: Request):
             "Your VoxBento password was changed." if had_password else "You set a password for your VoxBento account.",
         )
 
-    await asyncio.shield(manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED))
+    await cleanup_password_sessions(user)
     return {"status": "ok"}
 
 
@@ -998,7 +1026,9 @@ async def remove_password_api(request: Request):
     password = data.get("password", "")
 
     async with get_session() as session:
-        user = await get_user_by_id(session, int(user_token["sub"]))
+        user = await lock_auth_user(session, int(user_token["sub"]))
+        if not user_session_is_valid(user, user_token):
+            raise HTTPException(status_code=403, detail="Session authorization expired")
         if not user or not user.password_hash:
             raise HTTPException(status_code=400, detail="You don't have a password to remove")
 
@@ -1008,12 +1038,12 @@ async def remove_password_api(request: Request):
         # Set directly: update_user() treats None as "leave unchanged".
         user.password_hash = None
         user.sessions_valid_after = utc_now()
-        await revoke_auth_tokens(session, user_id=user.id, token_type="magic_link")  # nosec B106
+        await revoke_password_tokens(session, user.id)
         await _queue_password_notice(
             session, user.email, user.id, "Your VoxBento password was removed. You now sign in with email links."
         )
 
-    await asyncio.shield(manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED))
+    await cleanup_password_sessions(user)
     return {"status": "ok"}
 
 
