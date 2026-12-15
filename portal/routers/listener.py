@@ -146,6 +146,9 @@ async def listen_event_page(request: Request, event_slug: str, code: str | None 
             from portal.booth_identity import make_mediamtx_path
 
             channel_id = make_mediamtx_path(ev.slug, r.id, "floor")
+            # Floor translations and AI voice come from floor captions, so without them the entry is
+            # plain audio and must not offer modes that can never produce output.
+            captions_on = r.floor_transcription_enabled
             booths_data.append(
                 {
                     "id": f"floor_{r.id}",
@@ -155,8 +158,8 @@ async def listen_event_page(request: Request, event_slug: str, code: str | None 
                     "channel_id": channel_id,
                     "whep_url": f"{settings.mediamtx_whip_base}/{channel_id}/whep",
                     "audio_delay_ms": r.audio_delay_ms,
-                    "translation_enabled": r.floor_translation_enabled,
-                    "translation_languages": lang_data,
+                    "translation_enabled": captions_on and r.floor_translation_enabled,
+                    "translation_languages": lang_data if captions_on else [],
                 }
             )
             if r.floor_source != "program_ingest":
