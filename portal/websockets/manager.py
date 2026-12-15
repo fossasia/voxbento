@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
 
+import anyio
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -323,8 +324,13 @@ class ConnectionManager:
         for ws in room_sockets:
             self.revoke_session(ws)
         tasks = [self.close_session(ws, code=code, reason=reason) for ws in room_sockets]
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await stop_booth_publish(booth_id, take_booth_publishers(booth_id))
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            # A cancelled DELETE request must not leave the source publishing. Shielded, because the
+            # request's cancel scope (BaseHTTPMiddleware) would cancel every later await too.
+            with anyio.CancelScope(shield=True):
+                await stop_booth_publish(booth_id, take_booth_publishers(booth_id))
 
     async def broadcast(self, booth_id: str, message: dict) -> None:
         """Send *message* to booth members authorized for *booth_id*.

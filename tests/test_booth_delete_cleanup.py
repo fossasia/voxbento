@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app import app
+from portal import booth_publish, program_ingest
 from portal.auth import create_user_token
 from portal.booth_identity import make_booth_id, make_mediamtx_path, parse_booth_id
 from portal.database import configure, create_booth, create_event, create_room, dispose, get_session, init_db
@@ -474,6 +475,36 @@ async def test_a_cancelled_legacy_delete_still_drops_the_stopped_worker(site, mo
     await asyncio.wait([worker.task], timeout=5)
     assert worker.task.done()
     assert booth_id not in active_workers
+
+
+@pytest.mark.parametrize("path", LEGACY_DELETE_PATHS)
+async def test_a_cancelled_legacy_delete_still_ends_the_publisher(site, open_socket, monkeypatch, path):
+    booth_id = site["booth_ids"]["es"]
+    ws, session = open_socket(booth_id)
+    mtx_path = make_mediamtx_path("main", site["hall"], "es")
+    booth_publish._remember(booth_publish.Publisher(booth_id, "participant", mtx_path, "whip-session"))
+    closing = asyncio.Event()
+    kicked = []
+
+    async def pending_close(*_args, **_kwargs):
+        closing.set()
+        await asyncio.Event().wait()
+
+    async def kick(_path, _source_type, session_id):
+        await asyncio.sleep(0)  # a real kick is an HTTP call: it must survive yielding
+        assert session.revoked
+        kicked.append(session_id)
+
+    monkeypatch.setattr(revocation.manager, "close_session", pending_close)
+    monkeypatch.setattr(booth_publish, "_kick_session", kick)
+    monkeypatch.setattr(program_ingest, "media_path", AsyncMock(return_value=None))
+    async with _client() as c:
+        request = asyncio.create_task(c.delete(path.format(hall=site["hall"]), headers=ORIGIN, cookies=site["cookies"]))
+        await asyncio.wait_for(closing.wait(), 5)
+        request.cancel()
+        with pytest.raises(BaseException):
+            await request
+    assert kicked == ["whip-session"]
 
 
 async def _place_stray_booth(site) -> tuple[str, int]:
