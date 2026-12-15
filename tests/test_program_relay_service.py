@@ -6,6 +6,7 @@ real-media run against MediaMTX and a local RTMPS sink.
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import logging
 import random
@@ -352,3 +353,59 @@ def test_slow_startup_is_not_mistaken_for_a_stall(relay_service, tmp_path):
     assert client.put("/relays/7", json=body()).status_code == 200
     assert wait_for(lambda: manager.relays["7"].state == "live", timeout=6)
     assert manager.relays["7"].restarts == 0
+
+def test_transient_spawn_eagain_retries_and_recovers(relay_service):
+    _, manager = relay_service
+    original_spawn = manager.spawn
+    attempts = 0
+
+    def transient_spawn(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise BlockingIOError(errno.EAGAIN, "temporarily unavailable")
+        return original_spawn(*args, **kwargs)
+
+    manager.spawn = transient_spawn
+    assert manager.ensure("7", "relay-test/7/floor", DESTINATION, "a" * 32)[0] == 200
+    assert wait_for(lambda: manager.relays["7"].state == "live")
+    assert attempts >= 2
+    assert manager.relays["7"].restarts >= 1
+    manager.stop("7")
+
+
+def test_stop_during_transient_spawn_backoff_prevents_another_attempt(relay_service):
+    _, manager = relay_service
+    manager.backoff_base = 2.0
+    attempts = 0
+
+    def unavailable_once(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise BlockingIOError(errno.EAGAIN, "temporarily unavailable")
+
+    manager.spawn = unavailable_once
+    assert manager.ensure("7", "relay-test/7/floor", DESTINATION, "a" * 32)[0] == 200
+    assert wait_for(lambda: manager.relays["7"].state == "retrying")
+    assert attempts == 1
+    assert manager.stop("7") is True
+    time.sleep(0.1)
+    assert attempts == 1
+
+
+@pytest.mark.parametrize("error_number", [errno.ENOENT, errno.EACCES])
+def test_permanent_spawn_errors_remain_terminal(relay_service, error_number):
+    _, manager = relay_service
+    attempts = 0
+
+    def permanently_unavailable(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise OSError(error_number, "spawn failed")
+
+    manager.spawn = permanently_unavailable
+    assert manager.ensure("7", "relay-test/7/floor", DESTINATION, "a" * 32)[0] == 200
+    assert wait_for(lambda: manager.relays["7"].state == "failed")
+    assert attempts == 1
+    assert manager.relays["7"].reason == "FFmpeg is not available in the relay service."
+
