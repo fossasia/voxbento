@@ -57,6 +57,7 @@ class Participant:
     updated_at: str = field(default_factory=utc_now_iso)
     # Key of the session that joined (see portal.auth.booth_session_key). Server-only.
     joined_by: str | None = field(default=None, repr=False)
+    auth_issued_at: datetime | None = field(default=None, repr=False)
     # Who this is, for attendance records (#1215). Server-only.
     user_id: int | None = field(default=None, repr=False)
     invite_public_id: str | None = field(default=None, repr=False)
@@ -66,7 +67,7 @@ class Participant:
 
 
 # Participant fields that never leave the server.
-_SERVER_ONLY_FIELDS = ("joined_by", "user_id", "invite_public_id", "connection_id")
+_SERVER_ONLY_FIELDS = ("joined_by", "auth_issued_at", "user_id", "invite_public_id", "connection_id")
 
 
 def participant_public_dict(participant: Participant) -> dict:
@@ -378,6 +379,7 @@ class BoothRegistry:
         *,
         reclaim: bool = False,
         joined_by: str | None = None,
+        auth_issued_at: datetime | None = None,
         user_id: int | None = None,
         invite_public_id: str | None = None,
         connection_id: str | None = None,
@@ -410,6 +412,7 @@ class BoothRegistry:
             if existing is not None:
                 same_session = joined_by is not None and existing.joined_by == joined_by
                 if reclaim or same_session:
+                    existing.auth_issued_at = auth_issued_at
                     self._reclaim(booth, existing, display_name, role, language, channel_id, connection_id,
                                   user_id=user_id, invite_public_id=invite_public_id)
                     self._changed(booth)
@@ -422,6 +425,7 @@ class BoothRegistry:
                 language=language.strip() or booth.language,
                 channel_id=channel_id.strip() or booth.channel_id,
                 joined_by=joined_by,
+                auth_issued_at=auth_issued_at,
                 user_id=user_id,
                 invite_public_id=invite_public_id,
                 connection_id=connection_id,
@@ -532,6 +536,7 @@ class BoothRegistry:
         user_id: int | None = None,
         invite_public_id: str | None = None,
         booth_id: str | None = None,
+        cutoff: datetime | None = None,
     ) -> list[tuple[str, dict]]:
         """Remove participants kept after their socket dropped, for a user or invite whose access ended.
 
@@ -549,6 +554,8 @@ class BoothRegistry:
                     p.participant_id
                     for p in booth.participants.values()
                     if not p.connected
+                    and (cutoff is None or p.auth_issued_at is None
+                         or p.auth_issued_at.replace(tzinfo=timezone.utc) <= cutoff.replace(tzinfo=timezone.utc))
                     and (
                         (user_id is not None and p.user_id == user_id)
                         or (invite_public_id is not None and p.invite_public_id == invite_public_id)

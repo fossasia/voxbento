@@ -231,7 +231,7 @@ async def _resolve_whip_url(booth_id: str, participant_id: str, language: str, c
 
 
 def verify_same_origin(request: Request) -> bool:
-    """Validate that the request Origin or Referer matches the request Host header.
+    """Validate the Origin or Referer against the ASGI-resolved scheme and host.
 
     Protects state-changing POST endpoints against CSRF.
     """
@@ -243,11 +243,16 @@ def verify_same_origin(request: Request) -> bool:
     if not target_url:
         return False
 
-    parsed = urlparse(target_url)
-    if not parsed.netloc:
+    try:
+        parsed = urlparse(target_url)
+    except ValueError:
+        return False
+    if not parsed.netloc or parsed.scheme not in {"http", "https"} or parsed.username is not None:
         return False
 
-    return parsed.netloc.lower() == (host or "").lower()
+    # Uvicorn applies forwarded scheme headers only for FORWARDED_ALLOW_IPS.
+    # Reading raw forwarded headers here would let an untrusted caller spoof TLS.
+    return parsed.scheme == request.url.scheme and parsed.netloc.lower() == (host or "").lower()
 
 
 def get_client_ip(request: Request) -> str:

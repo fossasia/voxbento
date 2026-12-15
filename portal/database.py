@@ -781,9 +781,13 @@ async def get_hosting_request(session: AsyncSession, request_id: int) -> Hosting
 
 
 async def get_open_hosting_request(session: AsyncSession, user_id: int) -> HostingRequest | None:
-    stmt = select(HostingRequest).options(joinedload(HostingRequest.user)).where(
-        HostingRequest.user_id == user_id,
-        HostingRequest.status == HOSTING_REQUEST_OPEN,
+    stmt = (
+        select(HostingRequest)
+        .options(joinedload(HostingRequest.user))
+        .where(
+            HostingRequest.user_id == user_id,
+            HostingRequest.status == HOSTING_REQUEST_OPEN,
+        )
     )
     return (await session.execute(stmt)).scalars().first()
 
@@ -1046,6 +1050,16 @@ async def revoke_invite_token(session: AsyncSession, token_str: str) -> InviteTo
 # ---------------------------------------------------------------------------
 
 
+async def lock_auth_user(session: AsyncSession, user_id: int) -> User | None:
+    """Serialize credential and sign-in token operations until transaction commit.
+
+    A no-op UPDATE locks the row on PostgreSQL and acquires SQLite's writer
+    lock, where SELECT FOR UPDATE is ignored. Refresh after waiting for the lock.
+    """
+    await session.execute(sa.update(User).where(User.id == user_id).values(id=User.id))
+    return await session.scalar(sa.select(User).where(User.id == user_id).execution_options(populate_existing=True))
+
+
 async def create_auth_token(
     session: AsyncSession,
     *,
@@ -1054,6 +1068,10 @@ async def create_auth_token(
     jti: str | None = None,
     expires_in_seconds: int = 900,
 ) -> AuthToken:
+    issued_at = utc_now()
+    user = None
+    if token_type in {"magic_link", "password_reset"}:
+        user = await lock_auth_user(session, user_id)
     if jti is None:
         jti = generate_token()
     expires_at = datetime.now(tz=timezone.utc) + timedelta(seconds=expires_in_seconds)
@@ -1062,7 +1080,13 @@ async def create_auth_token(
         user_id=user_id,
         token_type=token_type,
         expires_at=expires_at,
+        created_at=issued_at,
     )
+    if user is not None and user.sessions_valid_after is not None:
+        cutoff = user.sessions_valid_after.replace(tzinfo=timezone.utc)
+        if issued_at <= cutoff:
+            # Issuance started before a password operation but waited behind it.
+            tok.used_at = cutoff
     session.add(tok)
     await session.flush()
     return tok
@@ -1108,6 +1132,18 @@ async def redeem_auth_token(session: AsyncSession, jti: str, expected_type: str)
     tok = await get_auth_token(session, jti)
     if tok is None:
         raise ValueError("Invalid token.")
+    if expected_type in {"magic_link", "password_reset"}:
+        user = await lock_auth_user(session, tok.user_id)
+        tok = await session.scalar(
+            sa.select(AuthToken).where(AuthToken.jti == jti).execution_options(populate_existing=True)
+        )
+        if tok is None:
+            raise ValueError("Invalid token.")
+        if user is None or (
+            user.sessions_valid_after is not None
+            and tok.created_at.replace(tzinfo=timezone.utc) <= user.sessions_valid_after.replace(tzinfo=timezone.utc)
+        ):
+            raise ValueError("Token predates the latest password change.")
     if tok.is_expired:
         raise ValueError("Token has expired.")
     if tok.is_used:
