@@ -11,6 +11,7 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
 
 const template = readFileSync(new URL('../portal/templates/interpreter_booth.html', import.meta.url), 'utf8')
 assert.match(template, /id='toggle-mic'[^>]*aria-label='Microphone'[^>]*aria-pressed='false'/)
+assert.match(template, /<span class='header-btn-label' id='mute-label'>MICROPHONE<\/span>/)
 function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } = {}) {
   const timers = new Map()
   const sockets = []
@@ -56,12 +57,13 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     },
   }
   elements.micState = { textContent: '' }
+  elements.muteLabel = { textContent: '' }
   elements.ingestStatus = {}
   elements.micDeviceSelect = {}
   elements.listenerUrlRow = { classList: { add: () => {}, remove: () => {} } }
   elements.listenerUrlDisplay = { textContent: '' }
     startMicMeter = () => {};
-    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, renderMicControls, micButton: elements.toggleMic };
+    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, renderMicControls, micButton: elements.toggleMic, micLabel: elements.muteLabel };
   `, context)
   return { ...context.api, timers, sockets, events }
 }
@@ -226,6 +228,8 @@ for (let attempt = 0; attempt < 3; attempt++) {
 }
 // The microphone button exposes its mute state accessibly.
 {
+  // The microphone button exposes its mute state accessibly.
+
   const mic = harness()
 
   mic.state.joined = true
@@ -237,12 +241,15 @@ for (let attempt = 0; attempt < 3; attempt++) {
 
   assert.equal(mic.micButton.attributes['aria-label'], 'Microphone')
   assert.equal(mic.micButton.attributes['aria-pressed'], 'false')
+  assert.equal(mic.micLabel.textContent, 'MICROPHONE')
 
   mic.state.micMuted = false
   mic.renderMicControls()
 
   assert.equal(mic.micButton.attributes['aria-label'], 'Microphone')
   assert.equal(mic.micButton.attributes['aria-pressed'], 'true')
+  assert.equal(mic.micLabel.textContent, 'MICROPHONE')
+
 }
 console.log('Booth socket lifecycle checks passed')
 
