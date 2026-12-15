@@ -43,6 +43,8 @@ room_locks: dict[int, asyncio.Lock] = {}
 capacity_lock = asyncio.Lock()
 FLOOR_PATH = re.compile(r"([a-z0-9]+(?:-[a-z0-9]+)*)/([1-9][0-9]*)/floor")
 MEDIA_CONTROL_TIMEOUT = 3.0
+MEDIA_LIST_PAGE_SIZE = 1000
+MEDIA_LIST_MAX_PAGES = 50
 # A freshly minted sender session may still be negotiating; reject duplicate starts within this window.
 SENDER_PENDING_SECS = 15.0
 
@@ -361,16 +363,38 @@ async def media_path(path: str) -> MediaPath | None:
 
 
 async def media_paths() -> dict[str, MediaPath]:
-    """Read every active path once so idle rooms do not generate repeated 404 logs."""
-    response = await get_http_client().get(
-        f"{settings.mediamtx_api_base}/v3/paths/list?itemsPerPage=1000", timeout=MEDIA_CONTROL_TIMEOUT
-    )
-    response.raise_for_status()
-    body = response.json()
-    if not isinstance(body, dict) or not isinstance(body.get("items"), list):
-        raise ValueError("Invalid MediaMTX path list")
-    paths = [MediaPath.model_validate(item) for item in body["items"]]
-    return {path.name: path for path in paths}
+    """Read every active path across all MediaMTX pages so idle rooms do not generate repeated 404 logs."""
+    paths: dict[str, MediaPath] = {}
+    page = 0
+    expected_pages: int | None = None
+    while expected_pages is None or page < expected_pages:
+        if page >= MEDIA_LIST_MAX_PAGES:
+            raise ValueError("MediaMTX path list exceeds maximum page limit")
+        response = await get_http_client().get(
+            f"{settings.mediamtx_api_base}/v3/paths/list",
+            params={"itemsPerPage": MEDIA_LIST_PAGE_SIZE, "page": page},
+            timeout=MEDIA_CONTROL_TIMEOUT,
+        )
+        response.raise_for_status()
+        body = response.json()
+        if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+            raise ValueError("Invalid MediaMTX path list")
+        page_count = body.get("pageCount")
+        if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count < 0:
+            raise ValueError("Invalid MediaMTX path list pageCount")
+        if page_count == 0 and body["items"]:
+            raise ValueError("Invalid MediaMTX path list pageCount")
+        if page_count > MEDIA_LIST_MAX_PAGES:
+            raise ValueError("MediaMTX path list exceeds maximum page limit")
+        if expected_pages is None:
+            expected_pages = page_count
+            if expected_pages == 0:
+                return paths
+        for item in body["items"]:
+            path = MediaPath.model_validate(item)
+            paths[path.name] = path
+        page += 1
+    return paths
 
 
 async def kick(path: str, source: MediaSource | None) -> None:

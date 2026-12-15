@@ -38,7 +38,8 @@ async def environment(monkeypatch):
     def control(request):
         calls.append((request.method, request.url.path))
         if "/paths/list" in request.url.path:
-            return httpx.Response(200, json={"items": list(media.values())})
+            items = list(media.values())
+            return httpx.Response(200, json={"pageCount": 1 if items else 0, "itemCount": len(items), "items": items})
         if "/paths/get/" in request.url.path:
             name = request.url.path.split("/paths/get/")[1]
             return httpx.Response(200, json=media[name]) if name in media else httpx.Response(404)
@@ -808,3 +809,130 @@ async def test_deleted_event_feed_is_released_while_media_listing_fails(environm
     async with get_session() as session:
         assert (await session.get(Room, room.id)).program_session_id is None
     assert (await client.post("/internal/media-auth", json=credentials(room, token))).status_code == 401
+
+
+@pytest.mark.anyio
+async def test_paginated_media_paths_keep_later_page_publisher_processing(environment, monkeypatch):
+    client, event, rooms, media, calls, start, stop, *_ = environment
+    room = rooms[0]
+    monkeypatch.setattr(settings, "program_ingest_disconnect_grace_secs", 15.0)
+    clock = [1000.0]
+    monkeypatch.setattr(ingest.time, "monotonic", lambda: clock[0])
+
+    async def fake_start(**kwargs):
+        ingest.audio_progress[kwargs["booth_id"]] = clock[0]
+        return True
+
+    start.side_effect = fake_start
+    _, auth = await connect_whip(client, event, room, media)
+    active_item = media[auth["path"]]
+    page0_items = [
+        {"name": f"other-event/{idx}/floor", "ready": True, "tracks": ["Opus"], "bytesReceived": idx}
+        for idx in range(1000)
+    ]
+    list_pages = []
+
+    def paginated_control(request):
+        calls.append((request.method, request.url.path))
+        if "/paths/list" in request.url.path:
+            page = request.url.params.get("page")
+            list_pages.append((request.url.params.get("itemsPerPage"), page))
+            if page == "0":
+                return httpx.Response(200, json={"pageCount": 2, "itemCount": 1001, "items": page0_items})
+            if page == "1":
+                return httpx.Response(200, json={"pageCount": 2, "itemCount": 1001, "items": [active_item]})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(paginated_control)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        calls.clear()
+        stop.reset_mock()
+        await ingest.reconcile_once()
+        assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+
+        clock[0] += 16.0
+        active_item["bytesReceived"] = 2048
+        ingest.audio_progress[f"program-test-{room.id}-floor"] = clock[0]
+        await ingest.reconcile_once()
+
+    assert list_pages == [("1000", "0"), ("1000", "1"), ("1000", "0"), ("1000", "1")]
+    assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+    assert stop.await_count == 0
+    assert not any("/kick/" in path for _, path in calls)
+
+
+@pytest.mark.anyio
+async def test_paginated_media_paths_later_page_http_error_triggers_degraded_without_kick(environment, monkeypatch):
+    client, event, rooms, media, calls, _, stop, *_ = environment
+    room = rooms[0]
+    _, auth = await connect_whip(client, event, room, media)
+    await ingest.reconcile_once()
+    assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+
+    def failing_page_one(request):
+        calls.append((request.method, request.url.path))
+        if "/paths/list" in request.url.path:
+            if request.url.params.get("page") == "0":
+                return httpx.Response(
+                    200,
+                    json={
+                        "pageCount": 2,
+                        "itemCount": 2,
+                        "items": [{"name": "other-event/1/floor", "ready": True, "tracks": ["Opus"]}],
+                    },
+                )
+            return httpx.Response(500, text="mediamtx error")
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(failing_page_one)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        calls.clear()
+        stop.reset_mock()
+        with pytest.raises(httpx.HTTPStatusError):
+            await ingest.media_paths()
+        await ingest.reconcile_once()
+
+    status = (await client.get(admin_url(event, room))).json()
+    assert status["state"] == "degraded"
+    assert status["reason"] == "Media control unavailable; retrying automatically."
+    assert stop.await_count == 0
+    assert not any("/kick/" in path for _, path in calls)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"itemCount": 0, "items": []},
+        {"pageCount": True, "items": []},
+        {"pageCount": False, "items": []},
+        {"pageCount": "2", "items": []},
+        {"pageCount": -1, "items": []},
+        {"pageCount": 0, "items": [{"name": "program-test/1/floor", "ready": True}]},
+        {"pageCount": ingest.MEDIA_LIST_MAX_PAGES + 1, "items": []},
+        {"pageCount": 1, "items": "not-a-list"},
+        ["not-a-dict"],
+    ],
+)
+async def test_media_paths_rejects_invalid_pagination_metadata(environment, monkeypatch, body):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+    ) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(ValueError):
+            await ingest.media_paths()
+
+
+@pytest.mark.anyio
+async def test_media_paths_handles_empty_paginated_list(environment, monkeypatch):
+    seen_pages = []
+
+    def handler(request):
+        seen_pages.append((request.url.params.get("itemsPerPage"), request.url.params.get("page")))
+        return httpx.Response(200, json={"pageCount": 0, "itemCount": 0, "items": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        assert await ingest.media_paths() == {}
+
+    assert seen_pages == [("1000", "0")]
