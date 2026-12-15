@@ -31,6 +31,7 @@ from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
 from portal.database import get_session, get_user_by_id
 from portal.globals import booths
+from portal.models import User
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
@@ -419,20 +420,35 @@ class ConnectionManager:
                     logger.exception("Token check failed for booth %s; withholding message", booth_id)
                     token_check_failed = True
 
-        valid_recipients: list[WebSocket] = []
+        users: dict[int, User | None] = {}
+        authenticated_user_ids = {
+            session.user_id
+            for _, session in candidates
+            if session.user_id is not None and session.auth_payload is not None
+        }
+        session_check_failed = False
+        if authenticated_user_ids:
+            try:
+                async with get_session() as db_session:
+                    for user_id in authenticated_user_ids:
+                        users[user_id] = await get_user_by_id(db_session, user_id)
+            except SQLAlchemyError:
+                logger.exception("Session validity check failed; withholding booth message")
+                session_check_failed = True
+
+        valid_recipients: list[tuple[WebSocket, Session]] = []
         stale_user_sockets: list[WebSocket] = []
         stale_token_sockets: list[WebSocket] = []
 
         allowed_token_strs = {str(t) for t in allowed_token_ids} if allowed_token_ids is not None else None
 
         for ws, session in candidates:
+            if self.get_session(ws) is not session or session.revoked:
+                continue
             if session.user_id is not None and session.auth_payload is not None:
-                try:
-                    valid = await persisted_session_is_valid(session)
-                except SQLAlchemyError:
-                    logger.exception("Session validity check failed; withholding booth message")
+                if session_check_failed:
                     continue
-                if not valid:
+                if not user_session_is_valid(users[session.user_id], session.auth_payload):
                     self.revoke_session(ws)
                     stale_user_sockets.append(ws)
                     continue
@@ -452,7 +468,7 @@ class ConnectionManager:
                     session.revoked = True
                     stale_token_sockets.append(ws)
                     continue
-            valid_recipients.append(ws)
+            valid_recipients.append((ws, session))
 
         if stale_user_sockets:
             for ws in stale_user_sockets:
@@ -486,7 +502,9 @@ class ConnectionManager:
 
         payload = json.dumps(message)
         dead: list[WebSocket] = []
-        for ws in valid_recipients:
+        for ws, session in valid_recipients:
+            if self.get_session(ws) is not session or session.revoked:
+                continue
             try:
                 await ws.send_text(payload)
             except (WebSocketDisconnect, RuntimeError, OSError):

@@ -159,6 +159,12 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
     try:
         while True:
             raw = await websocket.receive_text()
+            if not session.revoked:
+                try:
+                    valid_session = await persisted_session_is_valid(session)
+                except SQLAlchemyError:
+                    _log.exception("Failed to check persisted WebSocket authorization; refusing message")
+                    continue
             if session.revoked:
                 reason = REASON_INVITE_REVOKED if session.invite_token_id is not None else REASON_AUTH_REVOKED
                 try:
@@ -172,11 +178,6 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
                 access_ended = True
                 break
 
-            try:
-                valid_session = await persisted_session_is_valid(session)
-            except SQLAlchemyError:
-                _log.exception("Failed to check persisted WebSocket authorization; refusing message")
-                continue
             if not valid_session:
                 access_ended = True
                 await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED)
