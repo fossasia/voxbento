@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import jwt
 import pytest
@@ -32,7 +34,7 @@ from portal.database import (
 from portal.models import Event, Room, User
 from portal.roles import EVENT_OWNER, INTERPRETER
 from portal.user_admin import set_user_access
-from portal.websockets.manager import tts_manager
+from portal.websockets.manager import REASON_SESSION_EXPIRED, manager, tts_manager
 
 _PASSWORD_HASH = hash_password("old-recovery-password")
 
@@ -292,6 +294,116 @@ def test_password_reset_closes_existing_booth_socket(recovery):
             for _ in range(3):
                 socket.receive_json()
         assert exc.value.code == 4003
+
+
+@pytest.mark.parametrize("operation", ["set", "change", "remove"])
+def test_password_api_revokes_credentials_and_closes_socket(recovery, operation):
+    client, (_, target, _, room, _) = recovery
+
+    async def prepare():
+        async with get_session() as db:
+            if operation == "set":
+                (await get_user_by_id(db, target.id)).password_hash = None
+            return await create_auth_token(db, user_id=target.id, token_type="magic_link")
+
+    link = asyncio.run(prepare())
+    token = create_user_token(user_id=target.id, email=target.email, is_admin=True)
+    client.cookies.set("user_token", token)
+    assert client.get("/account").status_code == 200
+    path = f"/ws/booth/recovery-test-{room.id}-en"
+    with client.websocket_connect(path) as socket:
+        socket.send_json({"type": "booth:join", "display_name": "Previous session"})
+        assert socket.receive_json()["type"] == "booth:joined"
+        assert socket.receive_json()["type"] == "booth:state"
+        response = client.post(
+            "/api/auth/remove-password" if operation == "remove" else "/api/auth/set-password",
+            json={
+                "password": "old-recovery-password" if operation == "remove" else "new-password",
+                "current_password": "old-recovery-password",
+            },
+            headers={"origin": "https://testserver"},
+        )
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        assert "user_token" not in response.cookies
+        with pytest.raises(WebSocketDisconnect) as exc:
+            _expect_refusal(socket)
+        assert exc.value.code == 4003
+        assert exc.value.reason == REASON_SESSION_EXPIRED
+
+    assert client.get("/account", follow_redirects=False).status_code == 303
+    assert client.get("/admin/users/", follow_redirects=False).status_code == 403
+    with client.websocket_connect(path) as socket:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            _expect_refusal(socket)
+        assert exc.value.code == 4003
+    client.cookies.clear()
+    assert client.get(f"/auth/magic/{link.jti}", follow_redirects=False).status_code == 400
+
+
+@pytest.mark.parametrize("operation", ["set", "remove"])
+@pytest.mark.parametrize("origin", [None, "https://evil.example", "null"])
+@pytest.mark.parametrize("content_type", ["application/json", "text/plain"])
+def test_password_api_rejects_untrusted_origin(recovery, operation, origin, content_type):
+    client, (_, target, _, _, _) = recovery
+    client.cookies.set("user_token", old_token(target))
+    headers = {"content-type": content_type}
+    if origin is not None:
+        headers["origin"] = origin
+    response = client.post(
+        f"/api/auth/{operation}-password",
+        content=json.dumps({"password": "old-recovery-password", "current_password": "old-recovery-password"}),
+        headers=headers,
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid request origin."
+    assert client.get("/account").status_code == 200
+
+
+@pytest.mark.parametrize("operation", ["set", "remove"])
+@pytest.mark.parametrize("failure", ["wrong_password", "invalid_password", "notice_failure"])
+def test_failed_password_api_preserves_credentials(recovery, monkeypatch, operation, failure):
+    client, (_, target, _, _, _) = recovery
+
+    async def issue_link():
+        async with get_session() as db:
+            return await create_auth_token(db, user_id=target.id, token_type="magic_link")
+
+    link = asyncio.run(issue_link())
+    client.cookies.set("user_token", old_token(target))
+    close = AsyncMock()
+    monkeypatch.setattr(manager, "close_user_sessions", close)
+    body = {
+        "password": "old-recovery-password" if operation == "remove" else "new-password",
+        "current_password": "old-recovery-password",
+    }
+    if failure == "wrong_password":
+        body["password" if operation == "remove" else "current_password"] = "wrong-password"
+    elif failure == "invalid_password":
+        body["password"] = None
+    else:
+        monkeypatch.setattr("portal.routers.auth._queue_password_notice", AsyncMock(side_effect=RuntimeError("notice failed")))
+
+    def submit():
+        return client.post(f"/api/auth/{operation}-password", json=body, headers={"origin": "https://testserver"})
+
+    if failure == "notice_failure":
+        with pytest.raises(RuntimeError, match="notice failed"):
+            submit()
+    else:
+        assert submit().status_code in (400, 403)
+    close.assert_not_awaited()
+    assert client.get("/account").status_code == 200
+
+    async def check_unchanged():
+        async with get_session() as db:
+            user = await get_user_by_id(db, target.id)
+            assert user.password_hash == _PASSWORD_HASH
+            assert user.sessions_valid_after is None
+
+    asyncio.run(check_unchanged())
+    client.cookies.clear()
+    assert client.get(f"/auth/magic/{link.jti}", follow_redirects=False).status_code == 303
 
 
 def test_revoked_user_cookie_does_not_override_valid_listener_code(recovery):
