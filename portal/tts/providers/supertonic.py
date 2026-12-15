@@ -112,7 +112,7 @@ class SupertonicTTSProvider(TTSProvider):
         """Whether the shared engine has been built (it stays for the life of the process)."""
         return cls._tts is not None
 
-    def _resolve_voice(self, voice: str, language_code: str) -> str:
+    def voice_for(self, voice: str, language_code: str) -> str:
         if voice in SUPERTONIC_PRESET_VOICES:
             return voice
         primary_lang = language_code.split("-")[0].lower()
@@ -126,7 +126,7 @@ class SupertonicTTSProvider(TTSProvider):
         voice: str,
         on_audio: AudioCallback,
     ) -> None:
-        resolved_voice = self._resolve_voice(voice, language_code)
+        resolved_voice = self.voice_for(voice, language_code)
 
         async def synth_and_broadcast(sentence: str) -> None:
             if not sentence:

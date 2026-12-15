@@ -182,6 +182,10 @@
     <p class="room-card-sub">Captions and AI languages are made from the room's sound, so VoxBento needs to hear it.{% if not summary.captions %} This room doesn't use captions or AI right now, so you can skip this.{% endif %} Interpreters don't need this: they follow the room through the meeting link in Settings.</p>
     <div class="audio-choices" role="radiogroup" aria-label="How VoxBento hears this room">
       <label class="audio-choice">
+        <input type="radio" name="audio_choice" value="youtube" {% if audio_choice == 'youtube' %}checked{% endif %}>
+        <span><strong>From a YouTube stream</strong><small>Your event streams on YouTube. VoxBento adds captions, translations and translated speech.</small></span>
+      </label>
+      <label class="audio-choice">
         <input type="radio" name="audio_choice" value="meeting" {% if audio_choice == 'meeting' %}checked{% endif %}>
         <span><strong>From the online meeting</strong><small>VoxBento joins the room's Jitsi meeting as a silent listener.</small></span>
       </label>
@@ -195,12 +199,13 @@
       </label>
     </div>
   </div>
+  <div data-audio-panel="youtube">{% include 'admin/_youtube_source.html' %}</div>
   <div data-audio-panel="meeting">{% include 'admin/_meeting_source.html' %}</div>
   <div data-audio-panel="encoder">{% include 'admin/_program_ingest.html' %}</div>
   <div data-audio-panel="desk">{% include 'admin/_program_sender.html' %}</div>
 </section>
 
-<section class="room-panel rs" id="room-panel-ai" role="tabpanel" aria-labelledby="room-tab-ai" data-room-panel="ai">
+<section class="room-panel room-panel--wide rs" id="room-panel-ai" role="tabpanel" aria-labelledby="room-tab-ai" data-room-panel="ai">
 {% if not summary.captions %}
   <div class="room-card room-empty">
     <h2>This room doesn't use captions or AI</h2>
@@ -245,6 +250,16 @@
           </select>
         </div>
       </details>
+      {% if not uses_ai %}
+      {# A room with captions but no AI language has no translator settings, so the glossary switch lives here (#1164). #}
+      <input type="hidden" name="floor_ai_vocabulary_toggle" value="1">
+      <label class="rs-toggle">
+        <span class="rs-toggle-text"><span class="rs-toggle-title">Use the glossary</span>
+          <span class="hint">Built-in Whisper, Deepgram and ElevenLabs captions use the terms in the glossary below to spell these words correctly. A change applies the next time captions start.</span>
+        </span>
+        <input type="checkbox" class="rs-switch" role="switch" name="floor_ai_vocabulary_enabled" id="floor_ai_vocabulary_enabled" {% if room.floor_ai_vocabulary_enabled %}checked{% endif %}>
+      </label>
+      {% endif %}
     </div>
 
     {% if uses_ai %}
@@ -256,7 +271,7 @@
           <label for="floor_translation_provider">Service</label>
           <select id="floor_translation_provider" name="floor_translation_provider">
             {% if room.floor_translation_provider and not catalog.find("translation", room.floor_translation_provider) %}
-            <option value="" selected disabled>{{ room.floor_translation_provider | replace('_', '-') | capitalize }} — not available now, choose another</option>
+            <option value="" selected disabled>{{ brand_name(room.floor_translation_provider) }} — not available now, choose another</option>
             {% endif %}
             {# A service that cannot translate this room's languages is offered only while it is the saved one. #}
             {% for engine in catalog.translation if engine.provider not in translation_unfit or engine.provider == room.floor_translation_provider %}
@@ -290,7 +305,7 @@
         </div>
         <label class="rs-toggle">
           <span class="rs-toggle-text"><span class="rs-toggle-title">Use the glossary</span>
-            <span class="hint">Translate the terms below the way your glossary says.</span>
+            <span class="hint">Translate the terms below the way your glossary says. Built-in Whisper, Deepgram and ElevenLabs captions also use them to spell these words correctly. A caption change applies the next time captions start.</span>
           </span>
           <input type="checkbox" class="rs-switch" role="switch" name="floor_ai_vocabulary_enabled" id="floor_ai_vocabulary_enabled" {% if room.floor_ai_vocabulary_enabled %}checked{% endif %}>
         </label>
@@ -339,12 +354,15 @@
     </div>
   </form>
 
-  {% if uses_ai %}
   <section class="room-card ai-vocabulary-card" aria-labelledby="ai-vocabulary-heading">
     <div class="room-card-head">
       <div>
         <h2 id="ai-vocabulary-heading">Glossary</h2>
+        {% if uses_ai %}
         <p class="room-card-sub">Names and terms the AI should always translate the same way, such as product names.</p>
+        {% else %}
+        <p class="room-card-sub">Names and terms the captions should spell correctly, such as product names.</p>
+        {% endif %}
       </div>
       <a class="btn btn-outline btn-sm" href="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/export">Download as CSV</a>
     </div>
@@ -365,7 +383,7 @@
         <div class="field">
           <label for="vocabulary_file">Glossary file (CSV)</label>
           <input type="file" id="vocabulary_file" name="vocabulary_file" accept=".csv,text/csv" required>
-          <span class="hint">A spreadsheet saved as CSV with the columns source_term, target_language and target_term. Up to 2 MB.</span>
+          <span class="hint">A spreadsheet saved as CSV with the columns source_term, target_language and target_term. Up to 2 MB.{% if not uses_ai %} For captions only, use <code>all</code> as target_language and repeat the term as target_term.{% endif %}</span>
         </div>
         <div class="field">
           <label for="import_mode">When uploading</label>
@@ -413,7 +431,6 @@
       <p class="ai-vocabulary-empty">No glossary yet.</p>
     {% endif %}
   </section>
-  {% endif %}
 {% endif %}
 </section>
 

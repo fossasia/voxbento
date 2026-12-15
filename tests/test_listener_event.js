@@ -45,6 +45,11 @@ class FakeElement {
     this._value = '';
     this._selectedIndex = -1;
     this.scrollTop = 0;
+    this.inert = false;
+  }
+
+  get parentElement() {
+    return this.parentNode;
   }
 
   get id() {
@@ -108,6 +113,7 @@ class FakeElement {
   }
 
   appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
     this.children.push(child);
     if (this.tagName === 'SELECT' && this._selectedIndex === -1) this._selectedIndex = 0;
@@ -125,6 +131,14 @@ class FakeElement {
     this.children = this.children.filter((c) => c !== child);
     child.parentNode = null;
     return child;
+  }
+
+  contains(target) {
+    return this === target || this.children.some((child) => child.contains(target));
+  }
+
+  focus() {
+    document.activeElement = this;
   }
 
   querySelector(selector) {
@@ -198,11 +212,26 @@ function isConnected(el) {
 }
 
 const document = {
+  body: null,
+  activeElement: null,
+  fullscreenElement: null,
+  listeners: {},
   getElementById: (id) => {
     const el = elementsById.get(id);
     return el && isConnected(el) ? el : null;
   },
   createElement: (tagName) => new FakeElement(tagName),
+  addEventListener(type, handler) {
+    (this.listeners[type] = this.listeners[type] || []).push(handler);
+  },
+  dispatchEvent(event) {
+    (this.listeners[event.type] || []).forEach((handler) => handler(event));
+  },
+  exitFullscreen() {
+    this.fullscreenElement = null;
+    this.dispatchEvent(new Event('fullscreenchange'));
+    return Promise.resolve();
+  },
 };
 
 function make(tagName, id) {
@@ -228,6 +257,7 @@ function make(tagName, id) {
   'tts-sync-group',
   'tts-sync-toggle',
   'captions-container',
+  'captions-focus-btn',
   'tap-to-listen-btn',
 ].forEach((id) => make('div', id));
 ['room-select', 'language-select', 'caption-mode-select', 'translation-lang-select'].forEach((id) =>
@@ -241,6 +271,22 @@ const captionModeSelect = document.getElementById('caption-mode-select');
 captionModeSelect.innerHTML =
   '<option value="original">Original</option><option value="translated">Translated</option>';
 document.getElementById('waiting-text').className = 'absolute inset-0 flex';
+
+document.body = new FakeElement('body');
+const pageMain = new FakeElement('main');
+const listenerPage = new FakeElement('div');
+const listenerHeader = new FakeElement('header');
+const audioControls = new FakeElement('div');
+const pageFooter = new FakeElement('footer');
+const captionsContainer = document.getElementById('captions-container');
+const captionsFocusBtn = document.getElementById('captions-focus-btn');
+document.body.appendChild(pageMain);
+pageMain.appendChild(listenerPage);
+listenerPage.appendChild(listenerHeader);
+listenerPage.appendChild(audioControls);
+listenerPage.appendChild(captionsContainer);
+captionsContainer.appendChild(captionsFocusBtn);
+document.body.appendChild(pageFooter);
 
 // Captions box: each history row is rowHeight px tall and 300px are visible.
 // Like a browser, it fires "scroll" only when scrollTop actually changes.
@@ -352,6 +398,12 @@ Object.assign(globalThis, {
   fetch,
   window: {
     location: { protocol: 'http:', host: 'portal.test', href: 'http://portal.test/listener/demo', search: '' },
+    scrollX: 0,
+    scrollY: 0,
+    scrollTo(x, y) {
+      this.scrollX = x;
+      this.scrollY = y;
+    },
     history: {
       replaceState(_state, _title, url) {
         globalThis.window.location.href = String(url);
@@ -468,6 +520,62 @@ function sendFloorSegment(seq, segmentId, text, translation, stage) {
 
 async function run() {
   await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href);
+
+  console.log('\n── Captions focus mode ──');
+  window.scrollX = 24;
+  window.scrollY = 552;
+  document.activeElement = captionsFocusBtn;
+  captionsFocusBtn.dispatchEvent(new Event('pointerdown'));
+  window.scrollY = 478;
+  captionsFocusBtn.dispatchEvent(new Event('click'));
+  assert(captionsContainer.classList.contains('focus-mode'), 'the full-screen control enables the CSS focus layout');
+  assert(captionsFocusBtn.getAttribute('aria-pressed') === 'true', 'the full-screen control exposes its active state');
+  assert(listenerHeader.inert && audioControls.inert && pageFooter.inert, 'page content outside captions is inert while focused');
+  window.scrollY = 130;
+
+  document.activeElement = document.getElementById('translation-lang-select');
+  const dismissDropdown = new Event('keydown', { cancelable: true });
+  Object.defineProperty(dismissDropdown, 'key', { value: 'Escape' });
+  dismissDropdown.preventDefault();
+  document.dispatchEvent(dismissDropdown);
+  assert(captionsContainer.classList.contains('focus-mode'), 'Escape that dismisses an open selector keeps captions focused');
+
+  const exitFromSelector = new Event('keydown', { cancelable: true });
+  Object.defineProperty(exitFromSelector, 'key', { value: 'Escape' });
+  document.dispatchEvent(exitFromSelector);
+  assert(!captionsContainer.classList.contains('focus-mode'), 'Escape exits focus mode after a selector is closed');
+  assert(!listenerHeader.inert && !audioControls.inert && !pageFooter.inert, 'page content is restored on exit');
+  assert(window.scrollX === 24 && window.scrollY === 552, 'exit restores the page scroll position');
+
+  let finishFullscreenRequest;
+  captionsContainer.requestFullscreen = () => new Promise((resolve) => {
+    finishFullscreenRequest = () => {
+      document.fullscreenElement = captionsContainer;
+      resolve();
+      document.dispatchEvent(new Event('fullscreenchange'));
+    };
+  });
+  captionsFocusBtn.dispatchEvent(new Event('click'));
+  captionsFocusBtn.dispatchEvent(new Event('click'));
+  finishFullscreenRequest();
+  await flush();
+  await flush();
+  assert(document.fullscreenElement !== captionsContainer, 'a pending fullscreen request is exited when focus mode was cancelled');
+  assert(!captionsContainer.classList.contains('focus-mode'), 'a late fullscreen request does not desynchronize the focus control');
+
+  captionsContainer.requestFullscreen = () => {
+    document.fullscreenElement = captionsContainer;
+    document.dispatchEvent(new Event('fullscreenchange'));
+    return Promise.resolve();
+  };
+  captionsFocusBtn.dispatchEvent(new Event('click'));
+  await flush();
+  assert(captionsContainer.classList.contains('focus-mode'), 'successful browser fullscreen keeps focus mode active');
+  document.exitFullscreen();
+  assert(!captionsContainer.classList.contains('focus-mode'), 'browser fullscreen exit restores the listener page');
+  assert(!listenerHeader.inert && !audioControls.inert && !pageFooter.inert, 'browser exit restores page accessibility');
+  delete captionsContainer.requestFullscreen;
+
   choose(roomSelect, '1');
 
   console.log('\n── Shareable listener link ──');
@@ -670,6 +778,80 @@ async function run() {
       'history row ' + (index + 1) + ' still shows "' + source + '" / "' + translation + '", got ' + JSON.stringify(row),
     );
   });
+
+  console.log('\n── AI voice keeps every sentence, in order and without gaps (#415) ──');
+
+  // The real scheduler on an audio clock the test holds still, so each
+  // sentence's start time can be compared with the end of the one before.
+  const stubScheduler = window.AudioScheduler;
+  require(path.join(__dirname, '..', 'portal', 'static', 'js', 'audio-scheduler.js'));
+  const realScheduler = window.AudioScheduler;
+  const audioClock = {
+    currentTime: 10,
+    state: 'running',
+    sampleRate: 48000,
+    destination: {},
+    createBufferSource: () => ({ connect() {}, start() {}, stop() {}, onended: null }),
+  };
+  let timeline = [];
+  window.AudioScheduler = {
+    create: () => {
+      const scheduler = realScheduler.create(audioClock, { jitterBufferSec: 0.25, comfortNoiseEnabled: false });
+      return {
+        scheduleBuffer(buffer) {
+          const times = scheduler.scheduleBuffer({ length: buffer.length, duration: buffer.length / 24000 });
+          timeline.push({ seq: buffer.length / 10, ...times });
+        },
+        reset() {
+          scheduler.reset();
+        },
+      };
+    },
+  };
+  const order = () => JSON.stringify(timeline.map((t) => t.seq));
+  const gapless = () => timeline.every((t, i) => i === 0 || Math.abs(t.startTime - timeline[i - 1].endTime) < 1e-9);
+  const translationLangSelect = document.getElementById('translation-lang-select');
+
+  // A sentence whose translation is still in flight when the next one's lands
+  // (two run at once per language) must still play, and play first.
+  choose(translationLangSelect, 'fr');
+  for (let seq = 1; seq <= 6; seq++) {
+    for (const stage of ['caption', 'text', 'audio']) sendFloorSegment(seq, 'o' + seq, 'One ' + seq, 'Un ' + seq, stage);
+  }
+  for (const seq of [7, 8]) sendFloorSegment(seq, 'o' + seq, 'One ' + seq, 'Un ' + seq, 'caption');
+  for (const stage of ['text', 'audio']) sendFloorSegment(8, 'o8', 'One 8', 'Un 8', stage);
+  for (const stage of ['text', 'audio']) sendFloorSegment(7, 'o7', 'One 7', 'Un 7', stage);
+  await waitFor(() => timeline.length >= 8);
+  assert(order() === '[1,2,3,4,5,6,7,8]', 'a sentence translated after the next one still plays, before it, got ' + order());
+  assert(gapless(), 'each sentence starts where the one before it ends, got ' + JSON.stringify(timeline));
+  assert(
+    historyBox.textContent.includes('Un 7'),
+    'the slower sentence keeps its translation text, got "' + historyBox.textContent + '"',
+  );
+
+  // The first listener of a language: the sentence captioned as the feed
+  // opened was never translated for it, so speech must not wait for it.
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  for (const seq of [21, 22, 23]) sendFloorSegment(seq, 'f' + seq, 'First ' + seq, 'Premier ' + seq, 'caption');
+  for (const seq of [22, 23]) {
+    for (const stage of ['text', 'audio']) sendFloorSegment(seq, 'f' + seq, 'First ' + seq, 'Premier ' + seq, stage);
+  }
+  await waitFor(() => timeline.length >= 2);
+  assert(order() === '[22,23]', 'speech starts with the first sentence the feed sends, got ' + order());
+  assert(gapless(), 'and plays the next one straight after it');
+
+  // The feed's first two sentences arrive out of order: none is scheduled yet, so the earlier one goes first.
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'text');
+  sendFloorSegment(31, 's31', 'First', 'Premier', 'text');
+  sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'audio');
+  sendFloorSegment(31, 's31', 'First', 'Premier', 'audio');
+  await waitFor(() => timeline.length >= 2);
+  assert(order() === '[31,32]', 'the feed plays its first two sentences in order, got ' + order());
+  assert(gapless(), 'back to back');
+  window.AudioScheduler = stubScheduler;
 
   console.log('\n── Empty translations (#1184) ──');
 
@@ -910,6 +1092,18 @@ async function run() {
   feedSockets().pop().onclose({ code: 1006 });
   assert(pendingTimers(1000) === 1, 'the translation-only feed still reconnects');
   assert(statusText() === 'Live (WebRTC + Translation)', 'a translation-only feed drop leaves the WebRTC badge alone, got "' + statusText() + '"');
+
+  console.log('\n── Optional captions focus control ──');
+  const focusButtonUrl = pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js'));
+  elementsById.delete('captions-focus-btn');
+  try {
+    await import(focusButtonUrl.href + '?without-focus-button=1');
+    assert(true, 'the listener module loads when the optional focus button is absent');
+  } catch (error) {
+    assert(false, 'the listener module loads when the optional focus button is absent: ' + error.message);
+  } finally {
+    elementsById.set('captions-focus-btn', captionsFocusBtn);
+  }
 
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed > 0 ? 1 : 0);
