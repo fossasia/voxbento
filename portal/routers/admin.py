@@ -45,7 +45,12 @@ from portal.auth import (
     resolve_principal,
     resolve_request_principal,
 )
-from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_event_slug, validate_language_code
+from portal.booth_identity import (
+    make_booth_id,
+    make_mediamtx_path,
+    validate_booth_language_code,
+    validate_event_slug,
+)
 from portal.config import settings
 from portal.crypto import encrypt_val
 from portal.database import (
@@ -621,6 +626,9 @@ async def _create_booth_unless_duplicate(
     *, event_id: int, room_id: int, language_code: str, language_name: str
 ) -> bool:
     """Create a booth for a room unless a booth with that language already exists."""
+    # Validated before the session opens, so a rejected code provisions nothing.
+    # Both callers already handle ValueError from this helper.
+    language_code = validate_booth_language_code(language_code)
     try:
         async with get_session() as session:
             room = await get_room_by_id(session, room_id)
@@ -1861,6 +1869,10 @@ async def _translation_form_response(
     return response
 
 
+def _duplicate_booth_language(language_code: str) -> TranslationLanguageError:
+    return TranslationLanguageError(status_code=409, detail=f"Another booth in this room already uses {language_code}.")
+
+
 def _require_translatable(provider: str | None, model: str | None, language_codes: Iterable[str | None]) -> None:
     """Refuse a translation model that cannot handle the language spoken or a language translated into."""
     if model in RETIRED_TRANSLATION_MODELS:
@@ -1949,9 +1961,13 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
             )
         room.floor_translation_provider = translation.provider
         room.floor_translation_model = model
-    if "floor_ai_interpreter_persona" in form:
+    has_translator_settings = "floor_ai_interpreter_persona" in form
+    if has_translator_settings:
         room.floor_ai_interpreter_persona = str(form.get("floor_ai_interpreter_persona", "")).strip() or None
         room.floor_ai_interpretation_style = str(form.get("floor_ai_interpretation_style", "")).strip() or None
+    # A room with captions but no AI language has no translator settings; its glossary switch sends a marker
+    # instead, because an unticked checkbox is simply missing from the form. A form with neither keeps the value.
+    if has_translator_settings or "floor_ai_vocabulary_toggle" in form:
         room.floor_ai_vocabulary_enabled = form.get("floor_ai_vocabulary_enabled") == "on"
 
     voice = catalog.find("voice", str(form.get("floor_tts_provider", "")))
@@ -2522,6 +2538,8 @@ async def admin_create_booth(request: Request, event_id: int, room_id: int):
         )
         if not created:
             redirect_path += "?error=duplicate_language"
+    except ValueError:
+        redirect_path += "?error=invalid_language_code"
     except Exception as e:
         logger.warning(f"Error creating booth: {e}")
     return safe_redirect(
@@ -3101,7 +3119,7 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                 booth.language_name = language_name
             if language_code_raw:
                 try:
-                    language_code = validate_language_code(language_code_raw)
+                    language_code = validate_booth_language_code(language_code_raw)
                 except ValueError as e:
                     raise HTTPException(status_code=400, detail=str(e))
                 if language_code != booth.language_code:
@@ -3118,6 +3136,10 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         booth.translation_model,
                         (language_code, *_enabled_codes(booth.translation_languages)),
                     )
+                if language_code != booth.language_code and await _room_has_booth_language(
+                    session, room_id, language_code
+                ):
+                    raise _duplicate_booth_language(language_code)
                 if language_code != booth.language_code:
                     # The transcript so far stays under the language it was spoken in, no longer
                     # tied to this booth, so deleting the relabelled booth can't remove it (#1366).
@@ -3127,7 +3149,11 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
                         .values(booth_id=None)
                     )
                 booth.language_code = language_code
-            await session.flush()
+            saved_code = booth.language_code
+            try:
+                await session.flush()
+            except IntegrityError:
+                raise _duplicate_booth_language(saved_code)
     except TranslationLanguageError as error:
         return await _translation_form_response(request, error, event_id, room_id, booth_id)
     if old_booth_key is not None:
