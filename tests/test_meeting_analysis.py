@@ -205,6 +205,7 @@ def test_empty_model_uses_the_recommended_one():
 
 class _Segment:
     def __init__(self, seconds: int, text: str):
+        self.id = seconds
         self.created_at = utc_now().replace(microsecond=0) - timedelta(hours=2) + timedelta(seconds=seconds)
         self.text = text
 
@@ -1057,17 +1058,34 @@ async def test_an_earlier_session_can_be_picked_and_unknown_ones_are_refused(wor
 
 
 @pytest.mark.anyio
-async def test_a_session_too_long_to_fit_says_which_part_was_covered(world, monkeypatch):
+@pytest.mark.parametrize("shared_timestamp", [False, True], ids=["distinct-times", "shared-time"])
+async def test_a_session_too_long_to_fit_says_which_part_was_covered(world, monkeypatch, shared_timestamp):
     from portal.meeting_analysis import prompts
 
     await _enable(world)
-    monkeypatch.setattr(worker, "build_transcript", lambda lines: prompts.build_transcript(lines, limit=40))
-    monkeypatch.setattr(worker, "get_provider", lambda name: FakeProvider())
+    monkeypatch.setattr(worker, "build_transcript", lambda lines: prompts.build_transcript(lines, limit=48))
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
     report_id = await _report(world)
     async with get_session() as s:
         segments = (await s.scalars(select(TranscriptSegment).order_by(TranscriptSegment.created_at))).all()
+        kept, omitted = segments
+        earlier = kept.created_at - timedelta(seconds=2)
+        if shared_timestamp:
+            omitted.created_at = kept.created_at
+        s.add_all(
+            [
+                TranscriptSegment(room_id=world["room"], language_code="floor", text="Start.", created_at=earlier),
+                TranscriptSegment(
+                    room_id=world["room"],
+                    language_code="floor",
+                    text="  ",
+                    created_at=earlier + timedelta(seconds=1),
+                ),
+            ]
+        )
         report = await s.get(MeetingReport, report_id)
-        report.session_started_at, report.session_ended_at = segments[0].created_at, segments[-1].created_at
+        report.session_started_at, report.session_ended_at = earlier, omitted.created_at
     await worker.run_analysis(report_id)
     report = await _load(report_id)
     assert report.truncated and report.covered_until == segments[0].created_at
@@ -1076,7 +1094,13 @@ async def test_a_session_too_long_to_fit_says_which_part_was_covered(world, monk
             f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/{report_id}/", cookies=world["admin"]
         )
     assert "the session was too long to fit" in detail.text
-    assert "Welcome to the summit." in detail.text and "We will ship captions" not in detail.text
+    assert "Start." in fake.calls[0]["user"]
+    assert "Welcome to the summit." in fake.calls[0]["user"]
+    assert "We will ship captions" not in fake.calls[0]["user"]
+    assert "Start." in detail.text
+    assert "Welcome to the summit." in detail.text
+    assert "We will ship captions" not in detail.text
+    assert report.last_segment_id == kept.id
 
 
 # ── Phase 2: glossary, reports from translations, automatic reports, Mission Control ──
