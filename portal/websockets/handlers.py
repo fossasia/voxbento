@@ -5,6 +5,7 @@ import logging
 import time
 from datetime import datetime, timezone
 
+import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from jwt import InvalidTokenError
 from sqlalchemy.exc import SQLAlchemyError
@@ -256,7 +257,10 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         pass
     finally:
         manager.remove(websocket)
-        await release_participant(session, immediate=access_ended or session.revoked)
+        # Finish removal and the handoff broadcast even when the ASGI task is
+        # cancelled on disconnect; other interpreters are still listening.
+        with anyio.CancelScope(shield=True):
+            await release_participant(session, immediate=access_ended or session.revoked)
 
 
 @router.websocket("/ws/captions/{booth_id}")

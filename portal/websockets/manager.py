@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
 
+import anyio
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -431,9 +432,12 @@ class ConnectionManager:
         session_check_failed = False
         if authenticated_user_ids:
             try:
-                async with get_session() as db_session:
-                    for user_id in authenticated_user_ids:
-                        users[user_id] = await get_user_by_id(db_session, user_id)
+                # A closing socket must not cancel a database transaction halfway
+                # through returning its connection to the pool.
+                with anyio.CancelScope(shield=True):
+                    async with get_session() as db_session:
+                        for user_id in authenticated_user_ids:
+                            users[user_id] = await get_user_by_id(db_session, user_id)
             except SQLAlchemyError:
                 logger.exception("Session validity check failed; withholding booth message")
                 session_check_failed = True
@@ -768,9 +772,10 @@ async def persisted_session_is_valid(session: Session) -> bool:
     """Never cache credential cutoffs: another worker may have changed them."""
     if session.user_id is None:
         return True
-    async with get_session() as db_session:
-        user = await get_user_by_id(db_session, session.user_id)
-        return user_session_is_valid(user, session.auth_payload or {"iat": session.issued_at.timestamp()})
+    with anyio.CancelScope(shield=True):
+        async with get_session() as db_session:
+            user = await get_user_by_id(db_session, session.user_id)
+            return user_session_is_valid(user, session.auth_payload or {"iat": session.issued_at.timestamp()})
 
 
 listener_manager = ListenerConnectionManager()

@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import timedelta, timezone
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
+from fastapi import WebSocketDisconnect
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
 
 import portal.database as database_module
 import portal.routers.auth as routes
+import portal.websockets.handlers as handlers
 import portal.websockets.manager as sockets
 from fastapi_app import app
 from portal.auth import create_user_token, decode_token, hash_password, verify_password
@@ -395,3 +399,61 @@ async def test_broadcast_rechecks_previously_validated_recipients_before_send(ac
         worker.add(socket, socket_session(uid, token))
     await worker.broadcast("test-1-en", {"type": "booth:chat"})
     assert len(sent) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["message", "broadcast"])
+async def test_socket_cancellation_finishes_authorization_transaction(account, monkeypatch, operation):
+    uid, token = account
+    session = socket_session(uid, token)
+    worker = ConnectionManager()
+    worker.add(Socket(), session)
+    completed = []
+
+    @asynccontextmanager
+    async def transaction():
+        async with get_session() as db:
+            yield db
+        completed.append("closed")
+
+    async def lookup(db, user_id):
+        user = await get_user_by_id(db, user_id)
+        scope.cancel()
+        await anyio.sleep(0)
+        completed.append("read")
+        return user
+
+    monkeypatch.setattr(sockets, "get_session", transaction)
+    monkeypatch.setattr(sockets, "get_user_by_id", lookup)
+    with anyio.CancelScope() as scope:
+        if operation == "message":
+            assert await persisted_session_is_valid(session)
+        else:
+            await worker.broadcast(session.booth_id, {"type": "booth:state"})
+
+    assert completed == ["read", "closed"]
+    assert not session.revoked
+
+
+@pytest.mark.anyio
+async def test_cancelled_booth_socket_finishes_disconnect_cleanup(monkeypatch):
+    completed = []
+
+    async def disconnect():
+        scope.cancel()
+        raise WebSocketDisconnect(code=1000)
+
+    async def release(session, *, immediate):
+        await anyio.sleep(0)
+        completed.append("released")
+
+    socket = AsyncMock()
+    socket.receive_text.side_effect = disconnect
+    monkeypatch.setattr(handlers, "resolve_ws_auth", AsyncMock(return_value={}))
+    monkeypatch.setattr(handlers, "resolve_booth_role", AsyncMock(return_value=None))
+    monkeypatch.setattr(handlers, "get_booth_language_name", AsyncMock(return_value="English"))
+    monkeypatch.setattr(handlers, "release_participant", release)
+    with anyio.CancelScope() as scope:
+        await handlers.ws_booth(socket, "test-1-en")
+
+    assert completed == ["released"]
