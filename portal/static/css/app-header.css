@@ -241,7 +241,9 @@
     order: 3;
     flex: 0 0 100%;
     min-width: 0;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
     padding: 8px 0 2px;
   }
   .app-header.has-js-primary-nav .app-header-nav {
@@ -253,6 +255,7 @@
     max-height: calc(100dvh - 90px);
     overflow-y: auto;
     overscroll-behavior: contain;
+    overflow-x: hidden;
     padding: 8px 0 2px;
     border-top: 1px solid var(--ah-border);
   }
