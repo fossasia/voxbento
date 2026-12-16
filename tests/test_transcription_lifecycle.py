@@ -95,8 +95,14 @@ def mock_ffmpeg_subprocess():
 @pytest.mark.parametrize("log_level", [logging.DEBUG, logging.WARNING], ids=["debug", "quiet"])
 async def test_ffmpeg_stderr_drains_through_invalid_utf8_and_progress(caplog, monkeypatch, log_level):
     booth_id = "ffmpeg-stderr-encoding"
-    progress: dict[str, float] = {}
-    monkeypatch.setattr(transcription_process, "audio_progress", progress)
+    progress_writes: list[str] = []
+
+    class RecordingProgress(dict[str, float]):
+        def __setitem__(self, key: str, value: float) -> None:
+            progress_writes.append(key)
+            super().__setitem__(key, value)
+
+    monkeypatch.setattr(transcription_process, "audio_progress", RecordingProgress())
 
     stderr = asyncio.StreamReader()
     stderr.feed_data(b"title: Test\xfftitle\nout_time_us=1000\nwarning: \xfe\nout_time_us=2000\n")
@@ -107,7 +113,7 @@ async def test_ffmpeg_stderr_drains_through_invalid_utf8_and_progress(caplog, mo
     with caplog.at_level(log_level, logger="portal.transcription.process"):
         await asyncio.wait_for(ffmpeg._log_stderr(), timeout=1)
 
-    assert booth_id in progress
+    assert progress_writes == [booth_id, booth_id]
     assert stderr.at_eof()
     if log_level == logging.DEBUG:
         assert "title: Test\ufffdtitle" in caplog.text
