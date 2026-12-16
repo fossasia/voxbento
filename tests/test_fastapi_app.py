@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 # Force auth off for all tests — setdefault would not override an already-set env var,
@@ -246,6 +248,79 @@ def test_home_renders_home_page():
     res = client.get("/")
     assert res.status_code == 200, res.text
     assert b"VoxBento" in res.content
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+HOME_TEMPLATES = ("portal/templates/home.html", "portal/templates/_demo_modal.html")
+HOME_SCRIPTS = ("portal/static/js/home.js", "portal/static/js/demo-player.js")
+# Classes on the home page that no stylesheet styles: Tailwind's ``group`` marker, hooks the
+# scripts look up, and names no stylesheet has ever defined (the Tailwind CDN skipped them too).
+HOME_UNSTYLED_CLASSES = {
+    "group",
+    "hero-check",
+    "mobile-nav-link",
+    "animate-fade-in-up",
+    "animate-float",
+    "brutal-btn-secondary",
+    "demo-lang-btn",
+    "hero-lang-row",
+    "live-demo__field-body",
+}
+
+
+def css_class_selector(name: str) -> str:
+    """The selector Tailwind writes for a class name, escaped the way its compiled CSS has it."""
+    escaped = "".join(
+        "\\2c " if char == "," else char if char.isalnum() or char in "_-" else f"\\{char}" for char in name
+    )
+    if name[0].isdigit():
+        escaped = f"\\3{name[0]} {escaped[1:]}"
+    return f".{escaped}"
+
+
+def home_page_classes() -> set[str]:
+    """Every class the home page's markup uses or its scripts add, remove or toggle."""
+    classes: set[str] = set()
+    for template in HOME_TEMPLATES:
+        markup = (REPO_ROOT / template).read_text(encoding="utf-8")
+        for attribute in re.findall(r'\bclass="([^"{}]*)"', markup):
+            classes.update(attribute.split())
+    for script in HOME_SCRIPTS:
+        source = (REPO_ROOT / script).read_text(encoding="utf-8")
+        arguments = re.findall(r"classList\.(?:add|remove|toggle|replace)\(([^)]*)\)", source)
+        arguments += re.findall(r"Tokens\s*=\s*\[([^\]]*)\]", source)
+        for argument in arguments:
+            classes.update(re.findall(r"[\"']([^\"']+)[\"']", argument))
+    return classes
+
+
+def test_home_page_does_not_load_the_tailwind_cdn():
+    """The home page serves its Tailwind utilities from a static file, linked last (#244)."""
+    res = client.get("/")
+
+    assert res.status_code == 200, res.text
+    assert "cdn.tailwindcss.com" not in res.text
+    assert "tailwind.config" not in res.text
+    head = res.text.split("</head>", 1)[0]
+    stylesheets = re.findall(r'<link rel="stylesheet" href="([^"]+)"', head)
+    # The CDN inserted its styles after every stylesheet, so the compiled file keeps that place.
+    assert "/static/css/home-utilities.css?" in stylesheets[-1]
+
+
+def test_every_home_page_class_has_a_style():
+    """A class added to the home page without regenerating home-utilities.css would do nothing."""
+    markup = (REPO_ROOT / "portal/templates/home.html").read_text(encoding="utf-8")
+    stylesheets = re.findall(r"<link rel=\"stylesheet\" href=\"\{\{ url_for\('static', path='([^']+)'\)", markup)
+    css = "".join((REPO_ROOT / "portal/static" / path).read_text(encoding="utf-8") for path in stylesheets)
+
+    unstyled = sorted(
+        name
+        for name in home_page_classes() - HOME_UNSTYLED_CLASSES
+        if not re.search(re.escape(css_class_selector(name)) + r"(?![\w\\-])", css)
+    )
+
+    assert "css/home-utilities.css" in stylesheets
+    assert not unstyled, f"Regenerate portal/static/css/home-utilities.css (see its header) for: {unstyled}"
 
 
 def test_interpreter_booth_requires_auth():
