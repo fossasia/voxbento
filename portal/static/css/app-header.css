@@ -183,8 +183,8 @@
 }
 
 
-/* Responsive primary navigation (#647). Desktop keeps the existing inline
-   links; narrow screens use an accessible disclosure button and stacked menu. */
+/* Responsive primary navigation (#647). The menu stays available without JS:
+   only enable the collapsed disclosure after its event handlers are installed. */
 .app-header-menu-toggle {
   display: none;
   width: 44px;
@@ -200,7 +200,7 @@
   display: block;
   width: 20px;
   height: 2px;
-  margin: 4px auto;
+  margin: 2px auto;
   border-radius: 2px;
   background: currentColor;
   transition: transform 150ms ease, opacity 150ms ease;
@@ -228,30 +228,42 @@
   }
   .app-header-left { flex: 1 1 auto; min-width: 0; }
   .app-header-menu-toggle {
-    display: inline-flex;
+    display: none;
     flex: 0 0 44px;
     flex-direction: column;
     justify-content: center;
     order: 2;
   }
+  .app-header.has-js-primary-nav .app-header-menu-toggle {
+    display: inline-flex;
+  }
   .app-header-nav {
-    display: none;
-    order: 4;
+    order: 3;
     flex: 0 0 100%;
     min-width: 0;
+    flex-wrap: wrap;
+    padding: 8px 0 2px;
+  }
+  .app-header.has-js-primary-nav .app-header-nav {
+    display: none;
     flex-direction: column;
     align-items: stretch;
     gap: 2px;
+    max-height: calc(100vh - 90px);
+    max-height: calc(100dvh - 90px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 8px 0 2px;
     border-top: 1px solid var(--ah-border);
   }
-  .app-header-nav.is-open { display: flex; }
+  .app-header.has-js-primary-nav .app-header-nav.is-open { display: flex; }
   .app-header-nav a {
     width: 100%;
     min-height: 44px;
     white-space: normal;
   }
-  .app-header .app-user { order: 3; margin-left: 0; }
+  /* Keep visual order aligned with DOM/tab order: nav links, then user menu. */
+  .app-header .app-user { order: 4; margin-left: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
