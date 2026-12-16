@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import re
 import signal
 import subprocess  # nosec B404
@@ -280,6 +281,11 @@ class RelayManager:
             except ProcessLookupError:
                 pass
 
+    def _retry_delay(self, attempt: int) -> float:
+        """Return equal-jitter exponential backoff to avoid synchronized relay restarts."""
+        ceiling = min(BACKOFF_MAX_SECS, self.backoff_base * 2 ** min(attempt - 1, 5))
+        return random.uniform(ceiling / 2, ceiling)
+
     def _supervise(self, relay: Relay) -> None:
         attempt = 0
         secrets_ = [relay.destination, relay.destination.rstrip("/").rsplit("/", 1)[-1]]
@@ -309,7 +315,7 @@ class RelayManager:
                     relay.restarts,
                     relay.reason,
                 )
-                relay.stop.wait(min(BACKOFF_MAX_SECS, self.backoff_base * 2 ** min(attempt - 1, 5)))
+                relay.stop.wait(self._retry_delay(attempt))
                 continue
             with self.lock:
                 if relay.stop.is_set():
@@ -375,7 +381,7 @@ class RelayManager:
             logger.warning(
                 "relay exited relay_id=%s restarts=%s reason=%s", relay.relay_id, relay.restarts, relay.reason
             )
-            relay.stop.wait(min(BACKOFF_MAX_SECS, self.backoff_base * 2 ** min(attempt - 1, 5)))
+            relay.stop.wait(self._retry_delay(attempt))
 
 
 def make_handler(manager: RelayManager, control_secret: str):

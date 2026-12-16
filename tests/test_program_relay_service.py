@@ -354,6 +354,23 @@ def test_slow_startup_is_not_mistaken_for_a_stall(relay_service, tmp_path):
     assert wait_for(lambda: manager.relays["7"].state == "live", timeout=6)
     assert manager.relays["7"].restarts == 0
 
+
+def test_spawn_retry_backoff_uses_equal_jitter(relay_service, monkeypatch):
+    _, manager = relay_service
+    bounds = []
+
+    def uniform(lower, upper):
+        bounds.append((lower, upper))
+        return lower
+
+    monkeypatch.setattr(service.random, "uniform", uniform)
+    manager.backoff_base = 2.0
+
+    assert manager._retry_delay(1) == 1.0
+    assert manager._retry_delay(5) == 15.0
+    assert bounds == [(1.0, 2.0), (15.0, 30.0)]
+
+
 def test_transient_spawn_eagain_retries_and_recovers(relay_service):
     _, manager = relay_service
     original_spawn = manager.spawn
@@ -376,7 +393,9 @@ def test_transient_spawn_eagain_retries_and_recovers(relay_service):
 
 def test_stop_during_transient_spawn_backoff_prevents_another_attempt(relay_service):
     _, manager = relay_service
-    manager.backoff_base = 2.0
+    # The minimum jittered delay must exceed the supervisor's bounded join time.
+    join_timeout = service.TERMINATE_TIMEOUT_SECS * 2 + 1
+    manager.backoff_base = (join_timeout + 1) * 2
     attempts = 0
 
     def unavailable_once(*args, **kwargs):
@@ -386,10 +405,12 @@ def test_stop_during_transient_spawn_backoff_prevents_another_attempt(relay_serv
 
     manager.spawn = unavailable_once
     assert manager.ensure("7", "relay-test/7/floor", DESTINATION, "a" * 32)[0] == 200
-    assert wait_for(lambda: manager.relays["7"].state == "retrying")
+    relay = manager.relays["7"]
+    assert wait_for(lambda: relay.state == "retrying")
     assert attempts == 1
     assert manager.stop("7") is True
-    time.sleep(0.1)
+    assert relay.thread is not None
+    assert not relay.thread.is_alive()
     assert attempts == 1
 
 
