@@ -151,6 +151,10 @@ test('navigation remains visible without JavaScript and DOM order matches mobile
   assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*display:\s*none/s);
   assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-menu-toggle\s*\{[^}]*display:\s*inline-flex/s);
 
+  const responsiveCss = css.slice(css.indexOf('/* Responsive primary navigation'));
+  assert.match(responsiveCss, /\.app-header-nav\s*\{[^}]*flex-wrap:\s*nowrap/s);
+  assert.match(responsiveCss, /\.app-header-nav\s*\{[^}]*overflow-x:\s*auto/s);
+
   const togglePosition = template.indexOf('data-app-nav-toggle');
   const navPosition = template.indexOf('<nav class="app-header-nav"');
   const userMenuPosition = template.indexOf('{{ user_menu_dropdown() }}');
