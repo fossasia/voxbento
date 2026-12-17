@@ -452,6 +452,20 @@ async def test_counts_kept_after_a_failed_save_respect_the_cap(meter, monkeypatc
     assert "usage_counters_full" in caplog.text
 
 
+@pytest.mark.anyio
+async def test_failed_flush_keeps_accepted_listening_when_another_service_records(meter, monkeypatch):
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    meter.record(usage.LISTENING, 10, event_id=1)
+
+    async def fails(batch, now):
+        meter.record(usage.SPEECH, 1, event_id=1)
+        raise OSError("down")
+
+    monkeypatch.setattr(usage, "save_usage", fails)
+    assert await meter.flush() == 0
+    assert [(key.service, amount) for key, amount in meter.pending().items()] == [(usage.LISTENING, 10)]
+
+
 def test_record_repr():
     record = UsageRecord(event_id=1, service="speech", quantity=1.5)
     assert repr(record) == "<UsageRecord event=1 service='speech' quantity=1.5>"
@@ -1552,3 +1566,60 @@ def test_workspace_paths_map_to_usage_handlers():
     assert workspace_to_admin_path("/workspace/events/4/usage/") == "/admin/events/4/usage/"
     assert workspace_to_admin_path("/workspace/events/4/usage/export") == "/admin/events/4/usage/export"
     assert workspace_to_admin_path("/workspace/events/4/usage/other") is None
+
+
+@pytest.mark.anyio
+async def test_recovered_listening_survives_pending_capacity_after_listener_leaves(
+    event_setup, sampler, clock, meter, monkeypatch
+):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 2)
+    clock.now = HOUR + timedelta(minutes=59, seconds=55)
+    live.append(_whep("listener", clock.now, f"conf/{event_setup['room']}/de"))
+    await tracker.sample()
+    usage.whep_sessions.side_effect = httpx.ConnectError("outage")
+    clock.advance(5)
+    await tracker.sample()
+    usage.whep_sessions.side_effect = lambda: list(live)
+    clock.advance(5)
+    await tracker.sample()
+
+    await meter.flush()
+    live.clear()
+    await tracker.sample()
+    await meter.flush()
+    rows = await saved()
+    assert sum(row[7] for row in rows if row[2] == usage.LISTENING) == 10
+    assert sum(row[7] for row in rows if row[2] == usage.LISTENERS) == 1
+
+
+@pytest.mark.anyio
+async def test_long_listening_recovery_yields_while_splitting(sampler, clock, meter, monkeypatch):
+    tracker, live = sampler
+    live.append(_whep("listener", clock.now))
+    await tracker.sample()
+    usage.whep_sessions.side_effect = httpx.ConnectError("outage")
+    clock.advance(100 * 3600)
+    await tracker.sample()
+    usage.whep_sessions.side_effect = lambda: list(live)
+    clock.advance(300 * 3600)
+
+    original_record = meter.record
+    writes = 0
+    observed = []
+
+    def record(service, amount, **kwargs):
+        nonlocal writes
+        if service == usage.LISTENING:
+            writes += 1
+            if writes == 1:
+                asyncio.get_running_loop().call_soon(lambda: observed.append(writes))
+        return original_record(service, amount, **kwargs)
+
+    monkeypatch.setattr(meter, "record", record)
+    await tracker.sample()
+    await asyncio.sleep(0)
+    assert sum(value for key, value in meter.pending().items() if key.service == usage.LISTENING) == 400 * 3600
+    # Upstream records a single bucket and has no split work during which to yield.
+    if writes > 1:
+        assert observed and observed[0] < writes

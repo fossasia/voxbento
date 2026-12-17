@@ -32,6 +32,7 @@ import asyncio
 import logging
 import math
 import re
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Container, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -79,6 +80,7 @@ SHUTDOWN_FLUSH_ATTEMPTS = 3
 SHUTDOWN_RETRY_DELAY_SECS = 0.5
 
 LISTENING_SAMPLE_SECS = 15.0
+LISTENING_BATCH_SIZE = 128
 # Added to a WHEP URL by staff players (booth page, Mission Control).
 MONITOR_QUERY = "monitor=1"
 MEDIAMTX_TIMEOUT_SECS = 3.0
@@ -138,8 +140,8 @@ class UsageMeter:
         model: str = "",
         language_code: str = "",
         at: datetime | None = None,
-    ) -> None:
-        """Record usage in the hour containing ``at``, defaulting to the meter clock."""
+    ) -> bool | None:
+        """Record usage at ``at`` or the meter clock. False means retry after a save."""
         if not math.isfinite(amount) or amount <= 0 or (event_id is None and not event_slug):
             return
         if room_id is not None and not 0 < room_id <= _MAX_ID:
@@ -156,11 +158,12 @@ class UsageMeter:
         )
         if key not in self._pending and len(self._pending) >= MAX_PENDING_KEYS:
             self._full.failed()
-            return
+            return False
         self._pending[key] = self._pending.get(key, 0.0) + amount
+        return True
 
     def request_flush(self) -> None:
-        """Save soon rather than at the next interval (a transcription worker stopped)."""
+        """Save soon rather than at the next interval."""
         if self._wake is not None:
             self._wake.set()
 
@@ -188,7 +191,11 @@ class UsageMeter:
             if not self._pending:
                 return 0
             # Swapped before the save awaits: counts recorded while it runs go to the next one.
-            batch, self._pending = self._pending, {}
+            batch = self._pending
+            # Reserve listening slots until the save settles, so new counters cannot
+            # displace accepted listening time when a failed batch is restored.
+            listening_keys = [key for key in batch if key.service == LISTENING]
+            self._pending = dict.fromkeys(listening_keys, 0.0)
             save = asyncio.ensure_future(save_usage(batch, self.clock()))
             try:
                 written = await asyncio.shield(save)
@@ -204,6 +211,10 @@ class UsageMeter:
                 logger.debug("Usage flush failed", exc_info=True)
                 self._put_back(batch)
                 return 0
+            finally:
+                for key in listening_keys:
+                    if self._pending[key] == 0:
+                        del self._pending[key]
         self._outage.recovered()
         self._full.recovered()
         return written
@@ -476,44 +487,80 @@ class ListeningSampler:
     _voice: dict[object, datetime] = field(default_factory=dict)
     # WHEP sessions missing from the last sample.
     _missed: set[object] = field(default_factory=set)
+    # Observed intervals are kept until metered, even if the session goes away.
+    _unrecorded: dict[tuple[object, _Channel], deque[tuple[datetime, datetime]]] = field(default_factory=dict)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
         self.started_at = self.clock()
 
-    def _credit(
-        self, credited: dict[object, datetime], sessions: Iterable[tuple[object, datetime, _Channel]], now: datetime
+    async def _credit(
+        self, previous: dict[object, datetime], sessions: Iterable[tuple[object, datetime, _Channel]], now: datetime
     ) -> dict[object, datetime]:
         seen: dict[object, datetime] = {}
-        for ident, connected_at, channel in sessions:
+        for index, (ident, connected_at, channel) in enumerate(sessions):
+            if index and index % LISTENING_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
             if ident in seen:
                 continue  # listed twice: MediaMTX pages its list with separate requests
-            where = {
-                "event_slug": channel.event_slug,
-                "room_id": channel.room_id,
-                "provider": channel.provider,
-                "language_code": channel.language_code,
-            }
-            since = credited.get(ident)
+            since = previous.get(ident)
             if since is None:
                 since = max(connected_at, self.started_at)
                 if connected_at >= self.started_at:
-                    self.meter.record(LISTENERS, 1, **where)
+                    self.meter.record(
+                        LISTENERS,
+                        1,
+                        event_slug=channel.event_slug,
+                        room_id=channel.room_id,
+                        provider=channel.provider,
+                        language_code=channel.language_code,
+                    )
             seen[ident] = max(since, now)
-            # Credit the half-open interval [since, now) to the hours it spans.
-            since = since.astimezone(timezone.utc)
-            while since < now:
-                bucket = _hour(since)
-                end = min(now, bucket + timedelta(hours=1))
-                self.meter.record(LISTENING, (end - since).total_seconds(), at=bucket, **where)
-                since = end
+            if since < now:
+                intervals = self._unrecorded.setdefault((ident, channel), deque())
+                if intervals and intervals[-1][1] == since:
+                    intervals[-1] = (intervals[-1][0], now)
+                else:
+                    intervals.append((since.astimezone(timezone.utc), now))
         return seen
 
+    async def _record_listening(self) -> None:
+        written = 0
+        for key, intervals in list(self._unrecorded.items()):
+            _, channel = key
+            while intervals:
+                since, until = intervals[0]
+                bucket = _hour(since)
+                end = min(until, bucket + timedelta(hours=1))
+                accepted = self.meter.record(
+                    LISTENING,
+                    (end - since).total_seconds(),
+                    event_slug=channel.event_slug,
+                    room_id=channel.room_id,
+                    provider=channel.provider,
+                    language_code=channel.language_code,
+                    at=bucket,
+                )
+                if accepted is False:
+                    self.meter.request_flush()
+                    return
+                if end == until:
+                    intervals.popleft()
+                else:
+                    intervals[0] = (end, until)
+                written += 1
+                if written % LISTENING_BATCH_SIZE == 0:
+                    await asyncio.sleep(0)
+            del self._unrecorded[key]
+
     async def sample(self, voice_subscriptions: Iterable[tuple[object, int, str, str, datetime]] = ()) -> None:
-        now = self.clock()
-        self._voice = self._credit(self._voice, voice_sessions(voice_subscriptions), now)
-        if not settings.mediamtx_api_base:
-            return
+        now = self.clock().astimezone(timezone.utc)
+        self._voice = await self._credit(self._voice, voice_sessions(voice_subscriptions), now)
+        if settings.mediamtx_api_base:
+            await self._sample_webrtc(now)
+        await self._record_listening()
+
+    async def _sample_webrtc(self, now: datetime) -> None:
         try:
             items = await whep_sessions()
         except (httpx.HTTPError, ValueError, TypeError):
@@ -523,7 +570,7 @@ class ListeningSampler:
             return
         self._outage.recovered()
         sessions = [session for item in items if (session := listener_session(item)) is not None]
-        listed = self._credit(self._webrtc, sessions, now)
+        listed = await self._credit(self._webrtc, sessions, now)
         # Pages are separate requests, so a session can slip past one sample when others leave. It keeps
         # its mark for one sample, or coming back would credit it from when it connected a second time.
         missed = {ident: since for ident, since in self._webrtc.items() if ident not in listed}
@@ -531,9 +578,13 @@ class ListeningSampler:
         self._missed = set(missed)
 
     async def run(self, interval: float = LISTENING_SAMPLE_SECS) -> None:
-        while True:
-            await asyncio.sleep(interval)
-            await self.sample(tts_manager.subscriptions())
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                await self.sample(tts_manager.subscriptions())
+        finally:
+            if self._unrecorded:
+                logger.warning("usage_listening_shutdown_unrecorded sessions=%d", len(self._unrecorded))
 
 
 # ── Report ────────────────────────────────────────────────────────────────────
