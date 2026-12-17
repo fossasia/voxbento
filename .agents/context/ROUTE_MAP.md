@@ -90,6 +90,12 @@ event or membership changes. New-event creation checks and locks
 the grant's original event; a deleted authorizing event returns 404. Active Admins
 and trusted confidential clients retain their management access.
 
+`PATCH /api/v1/events/{event_slug}/rooms/{room_id}/settings` requires
+`rooms:write` and current event-management access. It applies the supplied room
+name and floor transcription or translation settings and returns the saved
+configuration. If an Eventyay ID and an internal ID match different rooms in
+the event, the caller must set `room_id_kind` to `eventyay` or `internal`.
+
 `DELETE /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires
 `rooms:write` and current event-management access. It uses the shared
 room-deletion helper to clear self-relay and incoming relay references and delete

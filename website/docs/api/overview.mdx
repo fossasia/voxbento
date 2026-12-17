@@ -39,6 +39,7 @@ The tables below list every REST and WebSocket endpoint exposed by the Voxbento 
 | `/api/v1/events/{event_slug}` | `GET` | Bearer (OAuth access token with `events:read` scope) | Retrieve event details via REST API v1 |
 | `/api/v1/events/{event_slug}/attendance` | `GET` | Bearer (OAuth access token with `events:read` scope) | Retrieve interpreter attendance and working duration metrics (JSON or CSV) |
 | `/api/v1/events/{event_slug}/rooms` | `GET` | Bearer | List event rooms and configurations |
+| `/api/v1/events/{event_slug}/rooms/{room_id}/settings` | `PATCH` | Bearer (OAuth access token with `rooms:write` scope) | Update selected room and floor caption settings |
 | `/api/v1/events/{event_slug}/rooms/{room_id}/booths` | `GET` | Bearer | List booths configured for a specific room |
 | `/api/v1/events/{event_slug}/rooms/{room_id}/status` | `GET` | Bearer | Operational status of room media and transcription |
 | `/api/v1/events/{event_slug}/rooms/{room_id}/booths/{language_code}/transcripts/export` | `GET` | Bearer (OAuth access token with `transcripts:read` scope) | Export a booth's transcript segments in chronological order; add `?target_lang=xx` for its translations. A removed booth's kept transcript can still be exported by its language code |
@@ -50,6 +51,18 @@ The tables below list every REST and WebSocket endpoint exposed by the Voxbento 
 | `/ws/booth/{booth_id}` | Optional JWT via `?token=` query parameter or session cookie | Real-time booth coordination — join, leave, chat, handoffs, and publish tickets |
 | `/ws/captions/{booth_id}` | Protected (`BOOTH_ACCESS_TOKEN` / session token or cookie in production; open in dev when unset) | Live caption and translated caption feed for listeners |
 | `/ws/tts/{room_id}/{language_code}/{booth_id}` | Pre-authorized (token or join code) | Direct-push synthetic audio stream with framed binary bundle messages |
+
+## Update room settings
+
+Send a JSON object with at least one field to `PATCH /api/v1/events/{event_slug}/rooms/{room_id}/settings`. The token needs `rooms:write` and current event-management access.
+
+The accepted fields are `name`, `enable_transcription`, `transcription_provider`, `transcription_model`, `source_language`, `enable_translation`, `translation_provider`, and `translation_model`. Omitted fields keep their saved values unless an engine selection requires a default model. Supply a two-letter language code for `source_language` or `null` to clear it.
+
+For example, send `{"transcription_model":"small"}` to change the model in a room using built-in Whisper. The response contains `status`, the internal `room_id`, and the saved `settings` using the same field names. Invalid fields or settings return HTTP 422.
+
+An active floor transcription worker picks up changes to its provider, model, or source language the next time it starts. To switch models during an event, restart floor transcription after saving.
+
+For a numeric identifier that matches two different rooms, the API returns HTTP 409. Add `?room_id_kind=internal` for the VoxBento room ID or `?room_id_kind=eventyay` for the Eventyay room ID.
 
 ## The Captions WebSocket Broadcast
 
@@ -113,4 +126,3 @@ Use `mediamtx_ok` to determine whether the media server is reachable before star
   ### [Events & Booths](./booths/events.mdx)
 
     Create and list in-memory booths scoped to a specific event slug.
-  
