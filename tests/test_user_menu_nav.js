@@ -241,6 +241,22 @@ test('focus leaving the disclosure controls closes the menu', () => {
   assert.equal(h.nav.classList.contains('is-open'), false);
 });
 
+test('clicking non-focusable navigation padding keeps the menu open', () => {
+  const h = createHarness();
+  h.button.dispatch('click', {}, h.document);
+  h.link.focus();
+
+  h.nav.dispatch('pointerdown', { target: h.nav }, h.document);
+  h.link.dispatch('focusout', { target: h.link, relatedTarget: null }, h.document);
+  assert.equal(h.button.getAttribute('aria-expanded'), 'true');
+  assert.equal(h.nav.classList.contains('is-open'), true);
+
+  h.nav.dispatch('pointerup', { target: h.nav }, h.document);
+  h.nav.dispatch('click', { target: h.nav }, h.document);
+  assert.equal(h.button.getAttribute('aria-expanded'), 'true');
+  assert.equal(h.nav.classList.contains('is-open'), true);
+});
+
 test('clicking outside the header closes the menu', () => {
   const h = createHarness();
   h.button.dispatch('click', {}, h.document);
