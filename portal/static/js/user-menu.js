@@ -62,10 +62,24 @@ function initPrimaryNavigation(button) {
   // Handle Escape from every control in the header, including the user menu.
   header.addEventListener('keydown', closeOnEscape);
 
+  // A pointer press on non-focusable panel padding can move focus to the body.
+  // Track that interaction so the resulting null relatedTarget does not collapse the menu.
+  let pointerDownInsideNav = false;
+  nav.addEventListener('pointerdown', () => {
+    pointerDownInsideNav = true;
+  });
+  document.addEventListener('pointerup', () => {
+    pointerDownInsideNav = false;
+  });
+  document.addEventListener('pointercancel', () => {
+    pointerDownInsideNav = false;
+  });
+
   // Keep the disclosure open while focus moves between its toggle and links.
   header.addEventListener('focusout', (event) => {
     if (!isOpen()) return;
     const nextFocus = event.relatedTarget;
+    if (pointerDownInsideNav && !nextFocus) return;
     if (nextFocus && (button.contains(nextFocus) || nav.contains(nextFocus))) return;
     setOpen(false);
   });
