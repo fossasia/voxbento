@@ -5,8 +5,9 @@ a UTC hour; nothing on the live path touches the database. ``UsageMeter.flush``
 adds the counters to ``usage_records`` in one transaction every ``FLUSH_INTERVAL_SECS``,
 soon after a transcription worker stops, and at shutdown, so a crash loses at most one
 interval while saves succeed. A failed save is logged once per outage (``portal.outage_log``)
-and its counts are kept for the next save, up to ``MAX_PENDING_KEYS`` counters; a crash during
-a database outage loses everything since the last save that worked.
+and its counts are kept for the next save. The retry batch and new counters each hold
+at most ``MAX_PENDING_KEYS`` keys. A crash during a database outage loses everything
+since the last save that worked.
 
 What is counted:
 
@@ -32,7 +33,7 @@ import asyncio
 import logging
 import math
 import re
-from collections import deque
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Container, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -81,6 +82,7 @@ SHUTDOWN_RETRY_DELAY_SECS = 0.5
 
 LISTENING_SAMPLE_SECS = 15.0
 LISTENING_BATCH_SIZE = 128
+MAX_UNRECORDED_INTERVALS = 20000
 # Added to a WHEP URL by staff players (booth page, Mission Control).
 MONITOR_QUERY = "monitor=1"
 MEDIAMTX_TIMEOUT_SECS = 3.0
@@ -119,6 +121,7 @@ class UsageKey:
 class UsageMeter:
     clock: Callable[[], datetime] = utc_now
     _pending: dict[UsageKey, float] = field(default_factory=dict)
+    _retry: dict[UsageKey, float] = field(default_factory=dict)
     # Made by ``run``, on the loop that waits on it.
     _wake: asyncio.Event | None = None
     # Held from taking a batch out of ``_pending`` until its save has ended.
@@ -172,7 +175,10 @@ class UsageMeter:
 
         Read it with the saved rows inside ``settled()``, or a batch being saved is in neither.
         """
-        return dict(self._pending)
+        totals = dict(self._retry)
+        for key, amount in self._pending.items():
+            totals[key] = totals.get(key, 0.0) + amount
+        return totals
 
     @asynccontextmanager
     async def settled(self) -> AsyncIterator[None]:
@@ -188,43 +194,31 @@ class UsageMeter:
     async def flush(self) -> int:
         """Add the counters to the database. Returns how many rows were written."""
         async with self._saving:
-            if not self._pending:
+            if self._retry:
+                batch, self._retry = self._retry, {}
+            elif self._pending:
+                batch, self._pending = self._pending, {}
+            else:
                 return 0
-            # Swapped before the save awaits: counts recorded while it runs go to the next one.
-            batch = self._pending
-            # Reserve listening slots until the save settles, so new counters cannot
-            # displace accepted listening time when a failed batch is restored.
-            listening_keys = [key for key in batch if key.service == LISTENING]
-            self._pending = dict.fromkeys(listening_keys, 0.0)
             save = asyncio.ensure_future(save_usage(batch, self.clock()))
             try:
                 written = await asyncio.shield(save)
             except asyncio.CancelledError:
-                # Shutdown while a save runs: let it finish, as its commit may already be done.
-                # Only a save that failed goes back for the shutdown save, so none is saved twice.
+                # Let an in-flight save settle, as its transaction may already have committed.
                 await asyncio.gather(save, return_exceptions=True)
                 if save.cancelled() or save.exception() is not None:
-                    self._put_back(batch)
+                    self._retry = batch
                 raise
             except (SQLAlchemyError, OSError):
                 self._outage.failed()
                 logger.debug("Usage flush failed", exc_info=True)
-                self._put_back(batch)
+                self._retry = batch
                 return 0
-            finally:
-                for key in listening_keys:
-                    if self._pending[key] == 0:
-                        del self._pending[key]
         self._outage.recovered()
         self._full.recovered()
+        if self._pending:
+            self.request_flush()
         return written
-
-    def _put_back(self, batch: dict[UsageKey, float]) -> None:
-        for key, amount in batch.items():
-            if key in self._pending or len(self._pending) < MAX_PENDING_KEYS:
-                self._pending[key] = self._pending.get(key, 0.0) + amount
-            else:
-                self._full.failed()
 
     async def run(self, interval: float = FLUSH_INTERVAL_SECS) -> None:
         self._wake = wake = asyncio.Event()
@@ -238,14 +232,17 @@ class UsageMeter:
                 wake.clear()
                 await self.flush()
         finally:
-            for attempt in range(SHUTDOWN_FLUSH_ATTEMPTS):
-                if attempt:
-                    await asyncio.sleep(SHUTDOWN_RETRY_DELAY_SECS)
+            failures = 0
+            while self._pending or self._retry:
                 await self.flush()
-                if not self._pending:
+                if not self._retry:
+                    failures = 0
+                    continue
+                failures += 1
+                if failures >= SHUTDOWN_FLUSH_ATTEMPTS:
+                    logger.warning("usage_shutdown_flush_failed unsaved=%d", len(self.pending()))
                     break
-            else:
-                logger.warning("usage_shutdown_flush_failed unsaved=%d", len(self._pending))
+                await asyncio.sleep(SHUTDOWN_RETRY_DELAY_SECS)
 
 
 async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
@@ -488,7 +485,9 @@ class ListeningSampler:
     # WHEP sessions missing from the last sample.
     _missed: set[object] = field(default_factory=set)
     # Observed intervals are kept until metered, even if the session goes away.
-    _unrecorded: dict[tuple[object, _Channel], deque[tuple[datetime, datetime]]] = field(default_factory=dict)
+    _unrecorded: OrderedDict[tuple[_Channel, datetime, datetime], int] = field(default_factory=OrderedDict)
+    _rejected_seconds: float = 0.0
+    _overflow: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_queue_full"))
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
@@ -500,6 +499,7 @@ class ListeningSampler:
         seen: dict[object, datetime] = {}
         for index, (ident, connected_at, channel) in enumerate(sessions):
             if index and index % LISTENING_BATCH_SIZE == 0:
+                await self._record_listening()
                 await asyncio.sleep(0)
             if ident in seen:
                 continue  # listed twice: MediaMTX pages its list with separate requests
@@ -517,41 +517,69 @@ class ListeningSampler:
                     )
             seen[ident] = max(since, now)
             if since < now:
-                intervals = self._unrecorded.setdefault((ident, channel), deque())
-                if intervals and intervals[-1][1] == since:
-                    intervals[-1] = (intervals[-1][0], now)
+                key = (channel, since.astimezone(timezone.utc), now)
+                if key in self._unrecorded or len(self._unrecorded) < MAX_UNRECORDED_INTERVALS:
+                    self._unrecorded[key] = self._unrecorded.get(key, 0) + 1
                 else:
-                    intervals.append((since.astimezone(timezone.utc), now))
+                    # Keep already queued observations. At capacity, account for rejected seconds in the logs.
+                    self._overflow.failed()
+                    self._rejected_seconds += (now - since).total_seconds()
         return seen
 
     async def _record_listening(self) -> None:
         written = 0
-        for key, intervals in list(self._unrecorded.items()):
-            _, channel = key
-            while intervals:
-                since, until = intervals[0]
-                bucket = _hour(since)
-                end = min(until, bucket + timedelta(hours=1))
-                accepted = self.meter.record(
-                    LISTENING,
-                    (end - since).total_seconds(),
-                    event_slug=channel.event_slug,
-                    room_id=channel.room_id,
-                    provider=channel.provider,
-                    language_code=channel.language_code,
-                    at=bucket,
-                )
-                if accepted is False:
-                    self.meter.request_flush()
-                    return
-                if end == until:
-                    intervals.popleft()
-                else:
-                    intervals[0] = (end, until)
-                written += 1
-                if written % LISTENING_BATCH_SIZE == 0:
-                    await asyncio.sleep(0)
+        while self._unrecorded:
+            key = next(iter(self._unrecorded))
+            channel, since, until = key
+            listeners = self._unrecorded[key]
+            bucket = _hour(since)
+            end = min(until, bucket + timedelta(hours=1))
+            accepted = self.meter.record(
+                LISTENING,
+                (end - since).total_seconds() * listeners,
+                event_slug=channel.event_slug,
+                room_id=channel.room_id,
+                provider=channel.provider,
+                language_code=channel.language_code,
+                at=bucket,
+            )
+            if accepted is False:
+                self.meter.request_flush()
+                return
             del self._unrecorded[key]
+            if end < until:
+                remainder = (channel, end, until)
+                self._unrecorded[remainder] = self._unrecorded.get(remainder, 0) + listeners
+                self._unrecorded.move_to_end(remainder, last=False)
+            written += 1
+            if written % LISTENING_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
+        self._report_rejected()
+
+    def _report_rejected(self) -> None:
+        if self._rejected_seconds:
+            logger.warning("usage_listening_rejected seconds=%s", self._rejected_seconds)
+            self._rejected_seconds = 0
+            self._overflow.recovered()
+
+    async def _drain_on_shutdown(self) -> None:
+        failed_saves = 0
+        while self._unrecorded:
+            await self._record_listening()
+            if not self._unrecorded:
+                break
+            if await self.meter.flush():
+                failed_saves = 0
+            else:
+                failed_saves += 1
+                if failed_saves >= SHUTDOWN_FLUSH_ATTEMPTS:
+                    seconds = sum(
+                        (until - since).total_seconds() * count for (_, since, until), count in self._unrecorded.items()
+                    )
+                    logger.warning("usage_listening_shutdown_unrecorded seconds=%s", seconds)
+                    break
+                await asyncio.sleep(SHUTDOWN_RETRY_DELAY_SECS)
+        self._report_rejected()
 
     async def sample(self, voice_subscriptions: Iterable[tuple[object, int, str, str, datetime]] = ()) -> None:
         now = self.clock().astimezone(timezone.utc)
@@ -583,8 +611,7 @@ class ListeningSampler:
                 await asyncio.sleep(interval)
                 await self.sample(tts_manager.subscriptions())
         finally:
-            if self._unrecorded:
-                logger.warning("usage_listening_shutdown_unrecorded sessions=%d", len(self._unrecorded))
+            await self._drain_on_shutdown()
 
 
 # ── Report ────────────────────────────────────────────────────────────────────

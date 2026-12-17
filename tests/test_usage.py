@@ -310,6 +310,9 @@ async def test_a_failed_save_is_logged_once_and_its_counts_are_kept(event_setup,
         assert await meter.flush() == 1
     assert [record.getMessage() for record in caplog.records].count("usage_flush_failed") == 1
     assert "usage_flush_failed recovered failures=2" in caplog.text
+    assert [row[7] for row in await saved()] == [1.0]
+    assert sum(meter.pending().values()) == 2
+    assert await meter.flush() == 1
     assert [row[7] for row in await saved()] == [3.0]
 
 
@@ -437,7 +440,7 @@ async def test_the_loop_saves_every_interval(event_setup, meter):
 
 
 @pytest.mark.anyio
-async def test_counts_kept_after_a_failed_save_respect_the_cap(meter, monkeypatch, caplog):
+async def test_failed_save_keeps_one_retry_batch_and_one_pending_batch(meter, monkeypatch):
     monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
 
     async def fails(batch, now):
@@ -446,10 +449,9 @@ async def test_counts_kept_after_a_failed_save_respect_the_cap(meter, monkeypatc
 
     monkeypatch.setattr(usage, "save_usage", fails)
     meter.record(usage.SPEECH, 1, event_id=1, language_code="de")
-    with caplog.at_level(logging.WARNING, logger="portal.usage"):
-        await meter.flush()
-    assert [key.language_code for key in meter.pending()] == ["fr"]
-    assert "usage_counters_full" in caplog.text
+    for _ in range(3):
+        assert await meter.flush() == 0
+    assert [(key.language_code, amount) for key, amount in meter.pending().items()] == [("de", 1), ("fr", 3)]
 
 
 @pytest.mark.anyio
@@ -463,7 +465,10 @@ async def test_failed_flush_keeps_accepted_listening_when_another_service_record
 
     monkeypatch.setattr(usage, "save_usage", fails)
     assert await meter.flush() == 0
-    assert [(key.service, amount) for key, amount in meter.pending().items()] == [(usage.LISTENING, 10)]
+    assert [(key.service, amount) for key, amount in meter.pending().items()] == [
+        (usage.LISTENING, 10),
+        (usage.SPEECH, 1),
+    ]
 
 
 def test_record_repr():
@@ -505,6 +510,7 @@ async def test_the_app_starts_and_stops_the_usage_tasks(monkeypatch):
     monkeypatch.setattr(fastapi_app.settings, "debug", True)
 
     running = {}
+    stopped = []
 
     def tracked(name):
         async def run(*args, **kwargs):
@@ -512,6 +518,9 @@ async def test_the_app_starts_and_stops_the_usage_tasks(monkeypatch):
             try:
                 await asyncio.Event().wait()
             finally:
+                if name == "listening":
+                    await asyncio.sleep(0)  # draining can suspend before the meter's final save
+                stopped.append(name)
                 running[name] = "stopped"
 
         return run
@@ -521,7 +530,8 @@ async def test_the_app_starts_and_stops_the_usage_tasks(monkeypatch):
     async with fastapi_app.app.router.lifespan_context(fastapi_app.app):
         await asyncio.sleep(0)
         assert running == {"meter": "running", "listening": "running"}
-    assert running == {"meter": "stopped", "listening": "stopped"}, "shutdown ends both, so the meter saves"
+    assert running == {"meter": "stopped", "listening": "stopped"}
+    assert stopped == ["listening", "meter"]
 
 
 def test_request_flush_before_the_loop_starts_is_harmless():
@@ -1623,3 +1633,80 @@ async def test_long_listening_recovery_yields_while_splitting(sampler, clock, me
     # Upstream records a single bucket and has no split work during which to yield.
     if writes > 1:
         assert observed and observed[0] < writes
+
+
+@pytest.mark.anyio
+async def test_review_retained_intervals_are_bounded_during_usage_outage(sampler, clock, meter, monkeypatch, caplog):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "MAX_UNRECORDED_INTERVALS", 3, raising=False)
+    monkeypatch.setattr(usage, "save_usage", AsyncMock(side_effect=OSError("database unavailable")))
+    meter.record(usage.SPEECH, 1, event_id=1)
+    for index in range(10):
+        live[:] = [_whep(str(index), clock.now)]
+        clock.advance(1)
+        await tracker.sample()
+        await meter.flush()
+    assert len(tracker._unrecorded) == 3
+    monkeypatch.setattr(usage, "save_usage", AsyncMock(return_value=1))
+    await meter.flush()
+    await meter.flush()
+    live.clear()
+    await tracker.sample()
+    assert listening(meter)[("listening", "webrtc", "de", 4)] == 3
+    assert "usage_listening_rejected seconds=7.0" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_review_successful_listening_save_leaves_room_for_other_services(meter, monkeypatch):
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    batches = []
+
+    async def save(batch, now):
+        batches.append(batch)
+        if len(batches) == 1:
+            meter.record(usage.SPEECH, 7, event_id=1)
+        return len(batch)
+
+    monkeypatch.setattr(usage, "save_usage", save)
+    meter.record(usage.LISTENING, 10, event_id=1)
+    await meter.flush()
+    await meter.flush()
+    actual = [(key.service, amount) for batch in batches for key, amount in batch.items()]
+    assert actual == [(usage.LISTENING, 10), (usage.SPEECH, 7)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("capacity", [1, 10])
+async def test_review_shutdown_saves_sampled_voice_while_mediamtx_poll_is_pending(
+    sampler, clock, meter, monkeypatch, capacity
+):
+    tracker, _ = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", capacity)
+    polling = asyncio.Event()
+    batches = []
+
+    async def poll():
+        polling.set()
+        await asyncio.Future()
+
+    async def save(batch, now):
+        batches.append(batch)
+        return len(batch)
+
+    monkeypatch.setattr(usage, "whep_sessions", poll)
+    monkeypatch.setattr(usage, "save_usage", save)
+    subscribed = [(object(), 4, "de", "conf-4-floor", clock.now)]
+    monkeypatch.setattr(usage.tts_manager, "subscriptions", lambda: subscribed)
+    clock.advance(15)
+    meter_task = asyncio.create_task(meter.run(interval=3600))
+    sampler_task = asyncio.create_task(tracker.run(interval=0))
+    try:
+        await asyncio.wait_for(polling.wait(), timeout=2)
+    finally:
+        sampler_task.cancel()
+        await asyncio.gather(sampler_task, return_exceptions=True)
+        meter_task.cancel()
+        await asyncio.gather(meter_task, return_exceptions=True)
+    actual = {key.service: amount for batch in batches for key, amount in batch.items()}
+    assert actual == {usage.LISTENERS: 1, usage.LISTENING: 15}
