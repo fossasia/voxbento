@@ -235,12 +235,12 @@ test('navigation remains visible without JavaScript and DOM order matches mobile
   assert.match(responsiveCss, /\.app-area\s*\{[^}]*white-space:\s*normal/s);
 
   assert.equal(mobileMediaBlocks.length, 2, 'both shared-header mobile media blocks must remain present');
-  assert.match(responsiveMobileCss, /(?:^|\n)\s*\.app-header-nav\\s*\\{[^}]*flex-wrap:\\s*nowrap/s);
-  assert.doesNotMatch(responsiveMobileCss, /(?:^|\n)\s*\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
-  assert.doesNotMatch(responsiveMobileCss, /\\.app-header:not\\(\\.has-js-primary-nav\\)\\s+\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
-  assert.match(responsiveMobileCss, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
-  assert.match(responsiveMobileCss, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\.is-open\\s*\\{\\s*display:\\s*flex\\s*;?\\s*\\}/s);
-  assert.doesNotMatch(cssOutsideMobileMedia, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
+  assert.match(responsiveMobileCss, /(?:^|\n)\s*\.app-header-nav\s*\{[^}]*flex-wrap:\s*nowrap/s);
+  assert.doesNotMatch(responsiveMobileCss, /(?:^|\n)\s*\.app-header-nav\s*\{[^}]*display:\s*none/s);
+  assert.doesNotMatch(responsiveMobileCss, /\.app-header:not\(\.has-js-primary-nav\)\s+\.app-header-nav\s*\{[^}]*display:\s*none/s);
+  assert.match(responsiveMobileCss, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*display:\s*none/s);
+  assert.match(responsiveMobileCss, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\.is-open\s*\{\s*display:\s*flex\s*;?\s*\}/s);
+  assert.doesNotMatch(cssOutsideMobileMedia, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*display:\s*none/s);
 
   const togglePosition = template.indexOf('data-app-nav-toggle');
   const headerPosition = template.indexOf('<header class="app-header">');
@@ -258,7 +258,7 @@ test('navigation remains visible without JavaScript and DOM order matches mobile
 
 test('menu opens and closes while keeping ARIA state synchronized', () => {
   const h = createHarness();
-  assert.match(css, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\.is-open\\s*\\{\\s*display:\\s*flex\\s*;?\\s*\\}/s);
+  assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\.is-open\s*\{\s*display:\s*flex\s*;?\s*\}/s);
   assert.equal(h.header.classList.contains('has-js-primary-nav'), true);
   h.button.dispatch('click', {}, h.document);
   assert.equal(h.button.getAttribute('aria-expanded'), 'true');
@@ -355,7 +355,7 @@ test('selecting a navigation link closes the menu', () => {
 test('JavaScript and CSS use matching 768px mobile navigation breakpoints', () => {
   const h = createHarness();
   assert.equal(h.mediaQueryExpression, '(min-width: 768px)');
-  assert.match(responsiveMobileCss, /@media \\(max-width: 767px\\)/);
+  assert.match(responsiveMobileCss, /@media \(max-width: 767px\)/);
 });
 
 test('switching to desktop width closes an open mobile menu', () => {
