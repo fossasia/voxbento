@@ -10,6 +10,19 @@ const root = path.join(__dirname, '..');
 const css = fs.readFileSync(path.join(root, 'portal/static/css/app-header.css'), 'utf8');
 const template = fs.readFileSync(path.join(root, 'portal/templates/_app_header.html'), 'utf8');
 const source = fs.readFileSync(path.join(root, 'portal/static/js/user-menu.js'), 'utf8');
+const toggleMarkup = template.match(/<button\b(?=[^>]*data-app-nav-toggle)[^>]*>/s)?.[0] || '';
+const navMarkup = template.match(/<nav\b(?=[^>]*class="app-header-nav")[^>]*>/s)?.[0] || '';
+
+function markupAttribute(markup, name) {
+  return markup.match(new RegExp('\\b' + name + '="([^"]*)"'))?.[1] ?? null;
+}
+
+const toggleAttributes = {
+  'aria-controls': markupAttribute(toggleMarkup, 'aria-controls'),
+  'aria-expanded': markupAttribute(toggleMarkup, 'aria-expanded'),
+  'aria-label': markupAttribute(toggleMarkup, 'aria-label'),
+};
+const primaryNavId = markupAttribute(navMarkup, 'id');
 
 class FakeElement {
   constructor(tagName, { classes = [], attributes = {} } = {}) {
@@ -85,6 +98,7 @@ class FakeElement {
       target: properties.target || this,
       key: properties.key,
       matches: properties.matches,
+      relatedTarget: properties.relatedTarget || null,
       defaultPrevented: false,
       preventDefault() {
         this.defaultPrevented = true;
@@ -114,14 +128,16 @@ function createHarness() {
   };
   const header = new FakeElement('header', { classes: ['app-header'] });
   header.ownerDocument = document;
-  const button = header.append(new FakeElement('button', {
-    attributes: { 'aria-controls': 'app-primary-navigation', 'aria-expanded': 'false' },
-  }));
+  const button = header.append(new FakeElement('button', { attributes: toggleAttributes }));
   button.ownerDocument = document;
-  const nav = header.append(new FakeElement('nav'));
+  const nav = header.append(new FakeElement('nav', { attributes: { id: primaryNavId } }));
   nav.ownerDocument = document;
   const link = nav.append(new FakeElement('a'));
   link.ownerDocument = document;
+  const secondLink = nav.append(new FakeElement('a'));
+  secondLink.ownerDocument = document;
+  const userMenuControl = header.append(new FakeElement('button'));
+  userMenuControl.ownerDocument = document;
   const outside = new FakeElement('div');
   outside.ownerDocument = document;
   const mediaListeners = [];
@@ -133,9 +149,9 @@ function createHarness() {
 
   document.querySelectorAll = (selector) => (
     selector === '[data-user-menu]' ? [] :
-      selector === '[data-app-nav-toggle]' ? [button] : []
+      selector === '[data-app-nav-toggle]' && toggleMarkup ? [button] : []
   );
-  document.getElementById = (id) => id === 'app-primary-navigation' ? nav : null;
+  document.getElementById = (id) => id && id === primaryNavId ? nav : null;
 
   vm.runInNewContext(source, {
     document,
@@ -143,7 +159,7 @@ function createHarness() {
     Element: FakeElement,
   });
 
-  return { document, header, button, nav, link, outside, mediaListeners };
+  return { document, header, button, nav, link, secondLink, userMenuControl, outside, mediaListeners };
 }
 
 test('navigation remains visible without JavaScript and DOM order matches mobile focus order', () => {
@@ -156,6 +172,13 @@ test('navigation remains visible without JavaScript and DOM order matches mobile
   assert.match(responsiveCss, /\.app-header-nav\s*\{[^}]*overflow-x:\s*auto/s);
   assert.match(responsiveCss, /\.app-header:not\(\.has-js-primary-nav\)\s+\.app-header-nav a\s*\{[^}]*flex:\s*0 0 auto/s);
   assert.match(responsiveCss, /\.app-header\.has-js-primary-nav\s+\.app-header-nav a\s*\{[^}]*white-space:\s*normal/s);
+
+  assert.match(toggleMarkup, /aria-controls="app-primary-navigation"/);
+  assert.match(toggleMarkup, /aria-expanded="false"/);
+  assert.match(toggleMarkup, /aria-label="Open navigation"/);
+  assert.match(navMarkup, /id="app-primary-navigation"/);
+  assert.match(responsiveCss, /\.app-header-left\s*\{[^}]*min-width:\s*0[^}]*gap:\s*8px/s);
+  assert.match(responsiveCss, /\.app-area\s*\{[^}]*white-space:\s*normal/s);
 
   const togglePosition = template.indexOf('data-app-nav-toggle');
   const navPosition = template.indexOf('<nav class="app-header-nav"');
@@ -188,6 +211,36 @@ test('Escape closes the menu and returns focus to the toggle', () => {
   assert.equal(h.document.activeElement, h.button);
 });
 
+test('Escape closes the menu when focus is on another header control', () => {
+  const h = createHarness();
+  h.button.dispatch('click', {}, h.document);
+  h.userMenuControl.focus();
+  const event = h.userMenuControl.dispatch('keydown', { key: 'Escape' }, h.document);
+
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(h.button.getAttribute('aria-expanded'), 'false');
+  assert.equal(h.document.activeElement, h.button);
+});
+
+test('focus moving within the toggle and navigation keeps the menu open', () => {
+  const h = createHarness();
+  h.button.dispatch('click', {}, h.document);
+  h.link.focus();
+  h.link.dispatch('focusout', { target: h.link, relatedTarget: h.secondLink }, h.document);
+
+  assert.equal(h.button.getAttribute('aria-expanded'), 'true');
+});
+
+test('focus leaving the disclosure controls closes the menu', () => {
+  const h = createHarness();
+  h.button.dispatch('click', {}, h.document);
+  h.link.focus();
+  h.link.dispatch('focusout', { target: h.link, relatedTarget: h.userMenuControl }, h.document);
+
+  assert.equal(h.button.getAttribute('aria-expanded'), 'false');
+  assert.equal(h.nav.classList.contains('is-open'), false);
+});
+
 test('clicking outside the header closes the menu', () => {
   const h = createHarness();
   h.button.dispatch('click', {}, h.document);
@@ -214,6 +267,17 @@ test('switching to desktop width closes an open mobile menu', () => {
 
   assert.equal(h.button.getAttribute('aria-expanded'), 'false');
   assert.equal(h.nav.classList.contains('is-open'), false);
+});
+
+test('breakpoint changes move focus away from controls that become hidden', () => {
+  const h = createHarness();
+  h.button.focus();
+  h.mediaListeners[0]({ matches: true });
+  assert.equal(h.document.activeElement, h.link);
+
+  h.link.focus();
+  h.mediaListeners[0]({ matches: false });
+  assert.equal(h.document.activeElement, h.button);
 });
 
 test('non-Element click targets do not throw in the delegated link handler', () => {
