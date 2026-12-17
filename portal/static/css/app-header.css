@@ -251,8 +251,8 @@
     flex-direction: column;
     align-items: stretch;
     gap: 2px;
-    max-height: calc(100vh - 90px);
-    max-height: calc(100dvh - 90px);
+    max-height: calc(100vh - 105px);
+    max-height: calc(100dvh - 105px);
     overflow-y: auto;
     overscroll-behavior: contain;
     overflow-x: hidden;
@@ -260,7 +260,12 @@
     border-top: 1px solid var(--ah-border);
   }
   .app-header.has-js-primary-nav .app-header-nav.is-open { display: flex; }
-  .app-header-nav a {
+  /* Keep the no-JavaScript fallback as a single, horizontally scrollable row. */
+  .app-header:not(.has-js-primary-nav) .app-header-nav a {
+    flex: 0 0 auto;
+  }
+  /* The disclosure layout is enabled only after its handlers initialize. */
+  .app-header.has-js-primary-nav .app-header-nav a {
     width: 100%;
     min-height: 44px;
     white-space: normal;
