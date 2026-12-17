@@ -225,8 +225,8 @@ test('non-Element click targets do not throw in the delegated link handler', () 
 });
 
 test('mobile menu scrolls on short screens and hamburger bars fit the button', () => {
-  assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*max-height:\s*calc\(100vh\s*-\s*105px\)/s);
-  assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*max-height:\s*calc\(100dvh\s*-\s*105px\)/s);
+  assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*max-height:\s*calc\(100vh\s*-\s*125px\)/s);
+  assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*max-height:\s*calc\(100dvh\s*-\s*125px\)/s);
   assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*overflow-y:\s*auto/s);
   assert.match(css, /\.app-header-menu-toggle\s+span\s*\{[^}]*margin:\s*2px auto/s);
 });
