@@ -251,8 +251,8 @@
     flex-direction: column;
     align-items: stretch;
     gap: 2px;
-    max-height: calc(100vh - 105px);
-    max-height: calc(100dvh - 105px);
+    max-height: calc(100vh - 125px);
+    max-height: calc(100dvh - 125px);
     overflow-y: auto;
     overscroll-behavior: contain;
     overflow-x: hidden;
