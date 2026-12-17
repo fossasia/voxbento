@@ -210,9 +210,17 @@ function createHarness() {
     Element: FakeElement,
   });
 
+  function setViewportWidth(width) {
+    const breakpoint = Number(mediaQueryExpression.match(/min-width:\s*(\d+)px/)?.[1]);
+    if (!Number.isFinite(breakpoint)) throw new Error('Unexpected media query: ' + mediaQueryExpression);
+    const matches = width >= breakpoint;
+    mediaListeners.forEach((listener) => listener({ matches }));
+  }
+
   return {
     document, header, button, nav, link, secondLink, userMenuControl,
-    outside, body, mediaListeners, get mediaQueryExpression() { return mediaQueryExpression; },
+    outside, body, mediaListeners, setViewportWidth,
+    get mediaQueryExpression() { return mediaQueryExpression; },
   };
 }
 
@@ -356,6 +364,18 @@ test('JavaScript and CSS use matching 768px mobile navigation breakpoints', () =
   const h = createHarness();
   assert.equal(h.mediaQueryExpression, '(min-width: 768px)');
   assert.match(responsiveMobileCss, /@media \(max-width: 767px\)/);
+
+  h.setViewportWidth(767);
+  h.button.focus();
+  h.button.dispatch('click', {}, h.document);
+  assert.equal(h.button.getAttribute('aria-expanded'), 'true');
+
+  h.setViewportWidth(768);
+  assert.equal(h.button.getAttribute('aria-expanded'), 'false');
+  assert.equal(h.document.activeElement, h.link);
+
+  h.setViewportWidth(767);
+  assert.equal(h.document.activeElement, h.button);
 });
 
 test('switching to desktop width closes an open mobile menu', () => {
