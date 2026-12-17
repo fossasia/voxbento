@@ -235,8 +235,8 @@ test('navigation remains visible without JavaScript and DOM order matches mobile
   assert.match(responsiveCss, /\.app-area\s*\{[^}]*white-space:\s*normal/s);
 
   assert.equal(mobileMediaBlocks.length, 2, 'both shared-header mobile media blocks must remain present');
-  assert.match(responsiveMobileCss, /(?:^|\\n)\\s*\\.app-header-nav\\s*\\{[^}]*flex-wrap:\\s*nowrap/s);
-  assert.doesNotMatch(responsiveMobileCss, /(?:^|\\n)\\s*\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
+  assert.match(responsiveMobileCss, /(?:^|\n)\s*\.app-header-nav\\s*\\{[^}]*flex-wrap:\\s*nowrap/s);
+  assert.doesNotMatch(responsiveMobileCss, /(?:^|\n)\s*\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
   assert.doesNotMatch(responsiveMobileCss, /\\.app-header:not\\(\\.has-js-primary-nav\\)\\s+\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
   assert.match(responsiveMobileCss, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
   assert.match(responsiveMobileCss, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\.is-open\\s*\\{\\s*display:\\s*flex\\s*;?\\s*\\}/s);
