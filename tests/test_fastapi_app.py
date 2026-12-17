@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import re
@@ -278,13 +279,132 @@ def css_class_selector(name: str) -> str:
     return f".{escaped}"
 
 
+# A class attribute, double- or single-quoted. Its value may hold Jinja tags, and quotes inside
+# a tag do not end the attribute.
+CLASS_ATTRIBUTE = re.compile(
+    r"""
+    (?<![\w:-]) class \s* = \s*
+    (?:
+        " ( (?: \{\{.*?\}\} | \{%.*?%\} | \{\#.*?\#\} | [^"{] | \{(?![{%\#]) )* ) "
+      | ' ( (?: \{\{.*?\}\} | \{%.*?%\} | \{\#.*?\#\} | [^'{] | \{(?![{%\#]) )* ) '
+    )
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+JINJA_TAG = re.compile(r"\{\{(.*?)\}\}|\{%.*?%\}|\{#.*?#\}", re.DOTALL)
+STRING_LITERAL = re.compile(r"\"[^\"]*\"|'[^']*'")
+# Stand-ins for an {{ expression }} and a {% statement %} or {# comment #} while a class attribute
+# is split into words.
+EXPRESSION_MARK = "\x00"
+STATEMENT_MARK = "\x01"
+# Splits a conditional expression into its parts: output if condition else output if condition ...
+CONDITIONAL_KEYWORD = re.compile(r"\b(if|else)\b")
+# An output that is one quoted string (numbered \x02<n>\x03 by expression_classes), maybe in parentheses.
+QUOTED_OUTPUT = re.compile(r"\s*\(?\s*\x02(\d+)\x03\s*\)?\s*")
+
+
+def expression_classes(expression: str) -> set[str] | None:
+    """The classes an ``{{ expression }}`` can render, or None when an output is not a quoted string.
+
+    Reads ``'a'``, ``'a' if c``, ``'a' if c else 'b'`` and longer chains, skipping the conditions.
+    Anything else that can be rendered (a variable, filter, call, ``~``, ``+``, ``%`` or ``format``)
+    gives None, because its value cannot be known here. ``expression`` is the text between ``{{``
+    and ``}}`` without whitespace-control markers.
+    """
+    literals = [literal.group(0)[1:-1] for literal in STRING_LITERAL.finditer(expression)]
+    numbers = itertools.count()
+    # Numbering the strings first keeps an "if" or "else" inside one from splitting the expression.
+    masked = STRING_LITERAL.sub(lambda _: f"\x02{next(numbers)}\x03", expression)
+    parts = CONDITIONAL_KEYWORD.split(masked)
+    # parts alternate: output, keyword, condition or output, keyword, ... An output is the first
+    # part and every part after an "else"; the part after an "if" is a condition.
+    outputs = [parts[0]] + [part for keyword, part in zip(parts[1::2], parts[2::2]) if keyword == "else"]
+    classes: set[str] = set()
+    for output in outputs:
+        quoted = QUOTED_OUTPUT.fullmatch(output)
+        if quoted is None:
+            return None
+        classes.update(literals[int(quoted.group(1))].split())
+    return classes
+
+
+def template_classes(markup: str) -> set[str]:
+    """Every class a template's class attributes can render, read the way Tailwind reads templates.
+
+    Text outside Jinja tags and the quoted outputs of ``{{ }}`` expressions are class names, so both
+    branches of an ``{% if %}`` or a conditional expression count; comments are skipped. Whitespace
+    control (``{{-``, ``-}}``, ``{%-`` ...) strips the neighbouring whitespace as Jinja does.
+    Raises ValueError, naming each attribute, when a class cannot be read: an expression whose
+    output is not a quoted string (``{{ extra }}``), or a class name built from pieces
+    (``bg-{{ color }}-500``). Tailwind compiles only class names written out in full.
+    """
+    classes: set[str] = set()
+    problems: list[str] = []
+    for attribute in CLASS_ATTRIBUTE.finditer(markup):
+        value = attribute.group(1) if attribute.group(1) is not None else attribute.group(2)
+        shown = " ".join(attribute.group(0).split())
+        expressions: list[str] = []
+        marked: list[str] = []
+        position = 0
+        trim_next = False
+        for tag in JINJA_TAG.finditer(value):
+            raw = tag.group(0)
+            text = value[position : tag.start()]
+            if trim_next:  # the previous tag ended with "-": no whitespace after it renders
+                text = text.lstrip()
+            if raw[2] == "-":  # this tag starts with "-": no whitespace before it renders
+                text = text.rstrip()
+            marked.append(text)
+            trim_next = raw[-3] == "-"
+            if tag.group(1) is not None:
+                expression = tag.group(1)
+                expression = expression[1:] if expression[:1] in ("-", "+") else expression
+                expression = expression[:-1] if trim_next else expression
+                expressions.append(expression)
+                marked.append(EXPRESSION_MARK)
+            else:  # {% %} and {# #} render nothing themselves, but text either side can still meet
+                marked.append(STATEMENT_MARK)
+            position = tag.end()
+        marked.append(value[position:].lstrip() if trim_next else value[position:])
+
+        for word in "".join(marked).split():
+            # Each piece renders as a unit; the pieces of a word are separated by {% %} or {# #} tags.
+            pieces = word.split(STATEMENT_MARK)
+            filled = [piece for piece in pieces if piece]
+            # An expression's output touching other text or output, or text before or after an
+            # {% if %} touching the text inside it, renders as a single class name made of both.
+            glued_to_output = any(EXPRESSION_MARK in piece and piece != EXPRESSION_MARK for piece in filled)
+            glued_across_tags = len(filled) > 1 and bool(pieces[0] or pieces[-1])
+            if glued_to_output or glued_across_tags:
+                problems.append(f"{shown}: builds a class name from pieces")
+            else:
+                classes.update(piece for piece in filled if piece != EXPRESSION_MARK)
+
+        for expression in expressions:
+            rendered = expression_classes(expression)
+            if rendered is None:
+                problems.append(f"{shown}: {{{{ {expression.strip()} }}}} is not a quoted string")
+            else:
+                classes.update(rendered)
+    if problems:
+        raise ValueError(
+            "This test cannot read every class in these attributes, so it cannot check that they are styled:\n  "
+            + "\n  ".join(dict.fromkeys(problems))
+            + "\nWrite each class out as a quoted string, e.g. {{ 'bg-red-500' if error else 'bg-blue-500' }},"
+            " so Tailwind compiles it and this test checks it."
+        )
+    return classes
+
+
 def home_page_classes() -> set[str]:
     """Every class the home page's markup uses or its scripts add, remove or toggle."""
     classes: set[str] = set()
     for template in HOME_TEMPLATES:
         markup = (REPO_ROOT / template).read_text(encoding="utf-8")
-        for attribute in re.findall(r'\bclass="([^"{}]*)"', markup):
-            classes.update(attribute.split())
+        try:
+            classes.update(template_classes(markup))
+        except ValueError as error:
+            raise ValueError(f"{template}: {error}") from error
     for script in HOME_SCRIPTS:
         source = (REPO_ROOT / script).read_text(encoding="utf-8")
         arguments = re.findall(r"classList\.(?:add|remove|toggle|replace)\(([^)]*)\)", source)
@@ -307,20 +427,97 @@ def test_home_page_does_not_load_the_tailwind_cdn():
     assert "/static/css/home-utilities.css?" in stylesheets[-1]
 
 
-def test_every_home_page_class_has_a_style():
-    """A class added to the home page without regenerating home-utilities.css would do nothing."""
+def home_page_stylesheets() -> list[str]:
+    """The static paths of the stylesheets home.html links, in order."""
     markup = (REPO_ROOT / "portal/templates/home.html").read_text(encoding="utf-8")
-    stylesheets = re.findall(r"<link rel=\"stylesheet\" href=\"\{\{ url_for\('static', path='([^']+)'\)", markup)
-    css = "".join((REPO_ROOT / "portal/static" / path).read_text(encoding="utf-8") for path in stylesheets)
+    return re.findall(r"<link rel=\"stylesheet\" href=\"\{\{ url_for\('static', path='([^']+)'\)", markup)
 
-    unstyled = sorted(
+
+def home_page_css() -> str:
+    """The text of every stylesheet home.html links."""
+    return "".join((REPO_ROOT / "portal/static" / path).read_text(encoding="utf-8") for path in home_page_stylesheets())
+
+
+def unstyled_classes(classes: set[str], css: str) -> list[str]:
+    """The classes no rule in ``css`` styles, apart from the known unstyled ones."""
+    return sorted(
         name
-        for name in home_page_classes() - HOME_UNSTYLED_CLASSES
+        for name in classes - HOME_UNSTYLED_CLASSES
         if not re.search(re.escape(css_class_selector(name)) + r"(?![\w\\-])", css)
     )
 
-    assert "css/home-utilities.css" in stylesheets
+
+def test_every_home_page_class_has_a_style():
+    """A class added to the home page without regenerating home-utilities.css would do nothing."""
+    unstyled = unstyled_classes(home_page_classes(), home_page_css())
+
+    assert "css/home-utilities.css" in home_page_stylesheets()
     assert not unstyled, f"Regenerate portal/static/css/home-utilities.css (see its header) for: {unstyled}"
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected"),
+    [
+        ('<p class="p-4 mt-2">', {"p-4", "mt-2"}),
+        ("<p class='p-4 mt-2'>", {"p-4", "mt-2"}),
+        ("<p class=\"p-4 {{ 'bg-brand-600' if on else 'bg-white' }}\">", {"p-4", "bg-brand-600", "bg-white"}),
+        ('<p class="p-4 {% if on %}ring-2{% else %}ring-0{% endif %}">', {"p-4", "ring-2", "ring-0"}),
+        ('<p class="{{ "a b" if on }}">', {"a", "b"}),
+        ("<p class='{{ \"shadow\" if on }} p-4'>", {"shadow", "p-4"}),
+        ('<p class="p-4 {# not mt-8 #}">', {"p-4"}),
+        ("<p class=\"{{ 'bg-white' if theme == 'light' else 'bg-black' }}\">", {"bg-white", "bg-black"}),
+        ('<p class="p-4\n   {% if on %}\n   mt-2\n   {% endif %}">', {"p-4", "mt-2"}),
+        ('<p data-class="not-a-class" class="p-4">', {"p-4"}),
+        ("<p class=\"{{ 'ring-2' if on }}\">", {"ring-2"}),
+        ("<p class=\"{{ 'a' if x else 'b' if y else 'c' }}\">", {"a", "b", "c"}),
+        ("<p class=\"{{ ('p-4' if on else '') }}\">", {"p-4"}),
+        ("<p class=\"{{ 'bg-white' if 'dark' not in theme else 'bg-black' }}\">", {"bg-white", "bg-black"}),
+        ("<p class=\"{{ 'if-else' if on else 'else-if' }}\">", {"if-else", "else-if"}),
+        ("<p class=\"{{- 'p-4' -}}\">", {"p-4"}),
+        ('<p class="p-4 {%- if on %} ring-2{% endif %}">', {"p-4", "ring-2"}),
+        ('<p class="{% if on -%}\n  ring-2\n{%- endif %} p-4">', {"ring-2", "p-4"}),
+    ],
+)
+def test_template_classes_reads_html_and_jinja(markup: str, expected: set[str]):
+    """Class names written in HTML or inside Jinja tags are all found, so none escapes the style check."""
+    assert template_classes(markup) == expected
+
+
+@pytest.mark.parametrize(
+    ("markup", "reason"),
+    [
+        ('<p class="{{ extra }} mt-2">', "{{ extra }} is not a quoted string"),
+        ("<p class=\"{{ extra|default('') }}\">", "{{ extra|default('') }} is not a quoted string"),
+        ("<p class=\"{{ 'ring-2' if on else extra }}\">", "{{ 'ring-2' if on else extra }} is not a quoted string"),
+        ("<p class=\"{{ 'bg-' ~ color }}\">", "is not a quoted string"),
+        ("<p class=\"{{ 'bg-' + color }}\">", "is not a quoted string"),
+        ("<p class=\"{{ 'bg-%s-500' % color }}\">", "is not a quoted string"),
+        ("<p class=\"{{ 'bg-{}-500'.format(color) }}\">", "is not a quoted string"),
+        ('<p class="{% for c in classes %}{{ c }}{% endfor %}">', "{{ c }} is not a quoted string"),
+        ('<p class="bg-{{ color }}-500">', "builds a class name from pieces"),
+        ('<p class="p-4 text-{% if big %}lg{% else %}sm{% endif %}">', "builds a class name from pieces"),
+        ("<p class=\"{{ 'p-4' }}{{ 'mt-2' }}\">", "builds a class name from pieces"),
+        # Whitespace control removes the space between two classes, gluing them into one.
+        ("<p class=\"p-4 {{- 'ring-2' }}\">", "builds a class name from pieces"),
+        ("<p class=\"{{ 'ring-2' -}} p-4\">", "builds a class name from pieces"),
+        ('<p class="p-4 {%- if on -%} ring-2{% endif %}">', "builds a class name from pieces"),
+        ('<p class="p-4 {#- note -#} mt-2">', "builds a class name from pieces"),
+    ],
+)
+def test_template_classes_rejects_classes_it_cannot_read(markup: str, reason: str):
+    """A class whose name is unknown or assembled at render time fails, naming the attribute and why."""
+    with pytest.raises(ValueError) as error:
+        template_classes(markup)
+
+    assert f"{markup[3:-1]}: " in str(error.value)
+    assert reason in str(error.value)
+
+
+def test_style_check_reports_a_class_inside_a_jinja_expression():
+    """A Jinja-rendered class missing from home-utilities.css fails the check, as a plain one does."""
+    markup = "<div class=\"bg-brand-600 {{ 'mt-[13px]' if wide else 'hidden' }}\"></div>"
+
+    assert unstyled_classes(template_classes(markup), home_page_css()) == ["mt-[13px]"]
 
 
 def test_interpreter_booth_requires_auth():
