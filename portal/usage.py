@@ -1,7 +1,7 @@
 """What each event uses: transcription, translation, AI voice and listening (#1166).
 
 Services call ``record`` where the work happens. It only adds to an in-memory counter for
-the current UTC hour; nothing on the live path touches the database. ``UsageMeter.flush``
+a UTC hour; nothing on the live path touches the database. ``UsageMeter.flush``
 adds the counters to ``usage_records`` in one transaction every ``FLUSH_INTERVAL_SECS``,
 soon after a transcription worker stops, and at shutdown, so a crash loses at most one
 interval while saves succeed. A failed save is logged once per outage (``portal.outage_log``)
@@ -137,7 +137,9 @@ class UsageMeter:
         provider: str = "",
         model: str = "",
         language_code: str = "",
+        at: datetime | None = None,
     ) -> None:
+        """Record usage in the hour containing ``at``, defaulting to the meter clock."""
         if not math.isfinite(amount) or amount <= 0 or (event_id is None and not event_slug):
             return
         if room_id is not None and not 0 < room_id <= _MAX_ID:
@@ -150,7 +152,7 @@ class UsageMeter:
             provider=(provider or "")[:_PROVIDER_LEN],
             model=(model or "")[:_MODEL_LEN],
             language_code=(language_code or "")[:_LANGUAGE_LEN],
-            period_start=_hour(self.clock()),
+            period_start=_hour(at if at is not None else self.clock()),
         )
         if key not in self._pending and len(self._pending) >= MAX_PENDING_KEYS:
             self._full.failed()
@@ -497,8 +499,14 @@ class ListeningSampler:
                 since = max(connected_at, self.started_at)
                 if connected_at >= self.started_at:
                     self.meter.record(LISTENERS, 1, **where)
-            self.meter.record(LISTENING, (now - since).total_seconds(), **where)
             seen[ident] = max(since, now)
+            # Credit the half-open interval [since, now) to the hours it spans.
+            since = since.astimezone(timezone.utc)
+            while since < now:
+                bucket = _hour(since)
+                end = min(now, bucket + timedelta(hours=1))
+                self.meter.record(LISTENING, (end - since).total_seconds(), at=bucket, **where)
+                since = end
         return seen
 
     async def sample(self, voice_subscriptions: Iterable[tuple[object, int, str, str, datetime]] = ()) -> None:

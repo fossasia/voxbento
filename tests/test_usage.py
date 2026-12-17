@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import csv
 import json
 import logging
 import os
@@ -1148,6 +1149,61 @@ async def test_a_failed_sample_is_logged_once_and_the_gap_is_credited_after(samp
         await sampler.sample()
     assert caplog.text.count("usage_listening_sample_failed") == 2  # the outage and its recovery
     assert listening(meter)[("listening", "webrtc", "de", 4)] == 60.0, "the session stayed connected throughout"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("seconds_after_boundary", [0, 5])
+async def test_listening_sample_splits_at_utc_hour(sampler, clock, meter, seconds_after_boundary):
+    tracker, live = sampler
+    boundary = HOUR + timedelta(hours=1)
+    clock.now = boundary - timedelta(seconds=10)
+    live.append(_whep("listener", clock.now))
+    await tracker.sample()
+    clock.now = boundary + timedelta(seconds=seconds_after_boundary)
+    await tracker.sample()
+
+    actual = {key.period_start: value for key, value in meter.pending().items() if key.service == usage.LISTENING}
+    expected = {HOUR: 10}
+    if seconds_after_boundary:
+        expected[boundary] = seconds_after_boundary
+    assert actual == expected
+    assert sum(actual.values()) == 10 + seconds_after_boundary
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("persisted", [False, True], ids=["pending", "flushed"])
+async def test_listening_usage_csv_splits_poll_recovery_at_utc_midnight(event_setup, sampler, clock, meter, persisted):
+    tracker, live = sampler
+    midnight = datetime(2026, 11, 11, tzinfo=timezone.utc)
+    clock.now = midnight - timedelta(minutes=2)
+    live.append(_whep("listener", clock.now, f"conf/{event_setup['room']}/de"))
+    await tracker.sample()
+
+    usage.whep_sessions.side_effect = httpx.ConnectError("MediaMTX unavailable")
+    for _ in range(8):
+        clock.advance(15)
+        await tracker.sample()
+    assert not any(key.service == usage.LISTENING for key in meter.pending())
+
+    usage.whep_sessions.side_effect = lambda: list(live)
+    clock.advance(15)
+    await tracker.sample()
+    assert sum(value for key, value in meter.pending().items() if key.service == usage.LISTENING) == 135
+    assert sum(value for key, value in meter.pending().items() if key.service == usage.LISTENERS) == 1
+    if persisted:
+        await meter.flush()
+        assert not meter.pending()
+
+    async with client() as http:
+        response = await http.get(
+            f"/workspace/events/{event_setup['event']}/usage/export",
+            params={"start": "2026-11-10", "end": "2026-11-11"},
+            cookies=cookies(event_setup["owner"], "owner@example.com"),
+        )
+    assert response.status_code == 200
+    rows = csv.DictReader(response.text.lstrip("\ufeff").splitlines())
+    actual = [(row["Date (UTC)"], row["Amount"]) for row in rows if row["Service"] == "Listening"]
+    assert actual == [("2026-11-10", "2.00"), ("2026-11-11", "0.25")]
 
 
 @pytest.mark.anyio
