@@ -4,11 +4,13 @@ import os
 import signal
 import sys
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from portal.config import settings
+from portal.transcription import process as transcription_process
 from portal.transcription.process import FfmpegProcess
 from portal.transcription.providers.base import ProviderConfig
 from portal.transcription.providers.local import LocalProvider
@@ -87,6 +89,35 @@ def mock_ffmpeg_subprocess():
         yield
     finally:
         FfmpegProcess.__aenter__ = old_cmd
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("log_level", [logging.DEBUG, logging.WARNING], ids=["debug", "quiet"])
+async def test_ffmpeg_stderr_drains_through_invalid_utf8_and_progress(caplog, monkeypatch, log_level):
+    booth_id = "ffmpeg-stderr-encoding"
+    progress_writes: list[str] = []
+
+    class RecordingProgress(dict[str, float]):
+        def __setitem__(self, key: str, value: float) -> None:
+            progress_writes.append(key)
+            super().__setitem__(key, value)
+
+    monkeypatch.setattr(transcription_process, "audio_progress", RecordingProgress())
+
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"title: Test\xfftitle\nout_time_us=1000\nwarning: \xfe\nout_time_us=2000\n")
+    stderr.feed_eof()
+    ffmpeg = FfmpegProcess("rtsp://example.test/floor", "16000", booth_id)
+    ffmpeg.process = SimpleNamespace(stderr=stderr)
+
+    with caplog.at_level(log_level, logger="portal.transcription.process"):
+        await asyncio.wait_for(ffmpeg._log_stderr(), timeout=1)
+
+    assert progress_writes == [booth_id, booth_id]
+    assert stderr.at_eof()
+    if log_level == logging.DEBUG:
+        assert "title: Test\ufffdtitle" in caplog.text
+        assert "out_time_us=2000" in caplog.text
 
 
 @pytest.mark.anyio
