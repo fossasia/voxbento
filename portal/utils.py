@@ -265,12 +265,13 @@ def get_client_ip(request: Request) -> str:
 # The IDs an INTEGER column holds (signed 64-bit) in both SQLite and PostgreSQL.
 MIN_DB_ID = -(2**63)
 MAX_DB_ID = 2**63 - 1
-# What an ``int`` path parameter accepts: a sign, digits with underscores, and a zero fraction.
-_INT_PATH_VALUE = re.compile(r"\s*([+-]?)([0-9_]+)(?:\.0*)?\s*", re.ASCII)
+# What an ``int`` path parameter accepts, once stripped: a sign, digits with underscores, a zero fraction.
+_INT_PATH_VALUE = re.compile(r"([+-]?)([0-9_]+)(?:\.0*)?", re.ASCII)
 
 
 def _is_out_of_range_id(value: str) -> bool:
-    match = _INT_PATH_VALUE.fullmatch(value)
+    # str.strip() drops the same surrounding whitespace the int parser does, no-break spaces included.
+    match = _INT_PATH_VALUE.fullmatch(value.strip())
     if match is None:
         return False
     sign, digits = match.group(1), match.group(2).replace("_", "").lstrip("0")

@@ -83,12 +83,22 @@ async def test_the_largest_id_a_column_can_hold_still_reaches_the_page(seeded):
         f"-{TOO_BIG + 1}",
         f"+{TOO_BIG}",
         f"%20{TOO_BIG}",
+        f"%C2%A0{TOO_BIG}%C2%A0",
         f"{TOO_BIG:_}",
         f"{TOO_BIG}.0",
         f"000{TOO_BIG}",
         "9" * 5000,
     ],
-    ids=["negative", "plus-sign", "leading-space", "underscores", "decimal-point", "leading-zeros", "5000-digits"],
+    ids=[
+        "negative",
+        "plus-sign",
+        "leading-space",
+        "no-break-spaces",
+        "underscores",
+        "decimal-point",
+        "leading-zeros",
+        "5000-digits",
+    ],
 )
 async def test_every_spelling_of_an_out_of_range_id_is_not_found(seeded, event_id):
     async with _client() as http:
