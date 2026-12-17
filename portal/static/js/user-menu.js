@@ -59,8 +59,8 @@ function initPrimaryNavigation(button) {
     }
   }
 
-  // Handle Escape from every control in the header, including the user menu.
-  header.addEventListener('keydown', closeOnEscape);
+  // Listen at document scope so Escape still works if a panel-padding click moves focus to body.
+  document.addEventListener('keydown', closeOnEscape);
 
   // A pointer press on non-focusable panel padding can move focus to the body.
   // Track that interaction so the resulting null relatedTarget does not collapse the menu.
