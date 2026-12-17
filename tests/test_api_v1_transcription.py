@@ -12,12 +12,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import portal.routers.api_v1 as api_v1
 from portal.database import create_booth, create_event, create_room
 from portal.models import Base, TranscriptSegment, TranscriptTranslation
-from portal.transcription.worker import active_workers
+from portal.transcription.worker import State, WorkerCapacityError, active_workers
 
 EVENT_SLUG = "pycon2026"
 ROOM_ID = 3
@@ -1127,3 +1128,145 @@ async def test_export_vtt_and_srt_headers_when_truncated(event):
     assert res_srt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
     assert "First cue" in res_srt.body.decode("utf-8")
     assert "Second cue" not in res_srt.body.decode("utf-8")
+
+
+# ── start ─────────────────────────────────────────────────────────────────────
+
+
+async def _booth_for_start(session, *, provider="local", enabled=True):
+    """Create an event, a room and an English booth with transcription settings."""
+    event = await create_event(session, slug=EVENT_SLUG, display_name="PyCon 2026")
+    room = await create_room(session, event_id=event.id, display_name="Hall A")
+    booth = await create_booth(session, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    booth.transcription_enabled = enabled
+    booth.transcription_provider = provider
+    booth.transcription_model = "tiny"
+    await session.flush()
+    return event, room
+
+
+@pytest.mark.anyio
+async def test_start_runs_the_worker_with_the_booth_settings(real_db):
+    """Start used to look the booth id up in the in-memory registry and call the
+    worker with two of its arguments, so every request was a 500."""
+    _, room = await _booth_for_start(real_db)
+    worker = AsyncMock(return_value=True)
+
+    with patch.object(api_v1, "start_transcription_worker", worker):
+        response = await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    booth_id = f"{EVENT_SLUG}-{room.id}-en"
+    assert response == {"status": "started", "booth_id": booth_id, "provider": "local", "model": "tiny"}
+    worker.assert_awaited_once()
+    args, kwargs = worker.call_args
+    assert len(args) == 7
+    assert args[:3] == (EVENT_SLUG, "en", booth_id)
+    assert args[3] is api_v1.broadcast_transcription
+    assert args[4:6] == ("local", "tiny")
+    # Local Whisper needs no key.
+    assert args[6].get_key() is None
+    assert kwargs == {"room_id": room.id}
+
+
+@pytest.mark.anyio
+async def test_start_for_a_booth_in_another_room_is_a_404(real_db):
+    event, _ = await _booth_for_start(real_db)
+    other_room = await create_room(real_db, event_id=event.id, display_name="Hall B")
+    worker = AsyncMock(return_value=True)
+
+    with patch.object(api_v1, "start_transcription_worker", worker):
+        with pytest.raises(HTTPException) as exc:
+            await api_v1.start_transcription(EVENT_SLUG, other_room.id, "en", db=real_db, token=object())
+
+    assert exc.value.status_code == 404
+    worker.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_start_does_not_run_a_worker_when_transcription_is_disabled(real_db):
+    _, room = await _booth_for_start(real_db, enabled=False)
+    worker = AsyncMock(return_value=True)
+
+    with patch.object(api_v1, "start_transcription_worker", worker):
+        response = await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    assert response["status"] == "disabled"
+    worker.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_start_does_not_run_a_worker_for_the_provider_none(real_db):
+    """The worker would run local Whisper for "none", the provider of a booth without captions."""
+    _, room = await _booth_for_start(real_db, provider="none")
+    worker = AsyncMock(return_value=True)
+
+    with patch.object(api_v1, "start_transcription_worker", worker):
+        response = await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    assert response["status"] == "disabled"
+    worker.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_start_reports_the_settings_of_a_worker_already_running(real_db):
+    """A running worker keeps its settings, so the answer gives those, not the saved ones."""
+    _, room = await _booth_for_start(real_db)
+    booth_id = f"{EVENT_SLUG}-{room.id}-en"
+    active_workers[booth_id] = SimpleNamespace(state=State.RUNNING, provider_name="local", model_size="base")
+    worker = AsyncMock(return_value=False)
+
+    try:
+        with patch.object(api_v1, "start_transcription_worker", worker):
+            response = await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    finally:
+        active_workers.pop(booth_id, None)
+
+    assert response == {"status": "already_running", "booth_id": booth_id, "provider": "local", "model": "base"}
+
+
+@pytest.mark.anyio
+async def test_start_does_not_wait_for_a_worker_that_is_stopping(real_db):
+    """Waiting would hold the event's write lock while the old worker's cleanup needs it."""
+    _, room = await _booth_for_start(real_db)
+    booth_id = f"{EVENT_SLUG}-{room.id}-en"
+    still_running = MagicMock()
+    still_running.done.return_value = False
+    active_workers[booth_id] = SimpleNamespace(state=State.STOPPING, task=still_running)
+    worker = AsyncMock(return_value=True)
+
+    try:
+        with patch.object(api_v1, "start_transcription_worker", worker), pytest.raises(HTTPException) as exc:
+            await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    finally:
+        active_workers.pop(booth_id, None)
+
+    assert exc.value.status_code == 409
+    worker.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_start_with_an_external_provider_needs_the_event_to_allow_it(real_db):
+    _, room = await _booth_for_start(real_db, provider="openai")
+    worker = AsyncMock(return_value=True)
+
+    with patch.object(api_v1, "start_transcription_worker", worker):
+        with pytest.raises(HTTPException) as exc:
+            await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "External API transcription is disabled for this event."
+    worker.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_start_at_worker_capacity_is_a_429(real_db):
+    _, room = await _booth_for_start(real_db)
+    worker = AsyncMock(
+        side_effect=WorkerCapacityError("System at maximum capacity (1 concurrent transcription booths).")
+    )
+
+    with patch.object(api_v1, "start_transcription_worker", worker):
+        with pytest.raises(HTTPException) as exc:
+            await api_v1.start_transcription(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+
+    assert exc.value.status_code == 429
