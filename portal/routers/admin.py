@@ -2124,7 +2124,7 @@ async def admin_edit_room(request: Request, event_id: int, room_id: int):
     form_section = form.get("form_section", "").strip()
 
     try:
-        async with get_session() as session:
+        async with room_lock(room_id), get_session() as session:
             room = await get_room_by_id(session, room_id)
             if room is None or room.event_id != event_id:
                 raise HTTPException(status_code=404, detail="Room not found.")
