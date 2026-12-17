@@ -154,6 +154,8 @@ test('navigation remains visible without JavaScript and DOM order matches mobile
   const responsiveCss = css.slice(css.indexOf('/* Responsive primary navigation'));
   assert.match(responsiveCss, /\.app-header-nav\s*\{[^}]*flex-wrap:\s*nowrap/s);
   assert.match(responsiveCss, /\.app-header-nav\s*\{[^}]*overflow-x:\s*auto/s);
+  assert.match(responsiveCss, /\.app-header:not\(\.has-js-primary-nav\)\s+\.app-header-nav a\s*\{[^}]*flex:\s*0 0 auto/s);
+  assert.match(responsiveCss, /\.app-header\.has-js-primary-nav\s+\.app-header-nav a\s*\{[^}]*white-space:\s*normal/s);
 
   const togglePosition = template.indexOf('data-app-nav-toggle');
   const navPosition = template.indexOf('<nav class="app-header-nav"');
@@ -223,7 +225,7 @@ test('non-Element click targets do not throw in the delegated link handler', () 
 });
 
 test('mobile menu scrolls on short screens and hamburger bars fit the button', () => {
-  assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*max-height:\s*calc\(100vh\s*-\s*90px\)/s);
+  assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*max-height:\s*calc\(100vh\s*-\s*105px\)/s);
   assert.match(css, /\.app-header\.has-js-primary-nav\s+\.app-header-nav\s*\{[^}]*overflow-y:\s*auto/s);
   assert.match(css, /\.app-header-menu-toggle\s+span\s*\{[^}]*margin:\s*2px auto/s);
 });
