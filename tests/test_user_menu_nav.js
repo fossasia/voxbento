@@ -24,6 +24,48 @@ const toggleAttributes = {
 };
 const primaryNavId = markupAttribute(navMarkup, 'id');
 
+function findMediaBlocks(source, mediaRule) {
+  const blocks = [];
+  let cursor = 0;
+
+  while (true) {
+    const start = source.indexOf(mediaRule, cursor);
+    if (start < 0) break;
+    const open = source.indexOf('{', start);
+    if (open < 0) break;
+
+    let depth = 0;
+    let close = -1;
+    for (let index = open; index < source.length; index += 1) {
+      if (source[index] === '{') depth += 1;
+      if (source[index] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          close = index;
+          break;
+        }
+      }
+    }
+    if (close < 0) break;
+
+    blocks.push({
+      start,
+      end: close + 1,
+      text: source.slice(start, close + 1),
+    });
+    cursor = close + 1;
+  }
+
+  return blocks;
+}
+
+const mobileMediaBlocks = findMediaBlocks(css, '@media (max-width: 767px)');
+const cssOutsideMobileMedia = mobileMediaBlocks.reduceRight(
+  (remaining, block) => remaining.slice(0, block.start) + remaining.slice(block.end),
+  css
+);
+const responsiveMobileCss = mobileMediaBlocks.at(-1)?.text || '';
+
 class FakeElement {
   constructor(tagName, { classes = [], attributes = {} } = {}) {
     this.tagName = tagName.toUpperCase();
@@ -140,7 +182,11 @@ function createHarness() {
   userMenuControl.ownerDocument = document;
   const outside = new FakeElement('div');
   outside.ownerDocument = document;
+  const body = new FakeElement('body');
+  body.ownerDocument = document;
+  document.body = body;
   const mediaListeners = [];
+  let mediaQueryExpression = null;
   const mediaQuery = {
     addEventListener(type, handler) {
       if (type === 'change') mediaListeners.push(handler);
@@ -155,11 +201,19 @@ function createHarness() {
 
   vm.runInNewContext(source, {
     document,
-    window: { matchMedia: () => mediaQuery },
+    window: {
+      matchMedia: (query) => {
+        mediaQueryExpression = query;
+        return mediaQuery;
+      },
+    },
     Element: FakeElement,
   });
 
-  return { document, header, button, nav, link, secondLink, userMenuControl, outside, mediaListeners };
+  return {
+    document, header, button, nav, link, secondLink, userMenuControl,
+    outside, body, mediaListeners, get mediaQueryExpression() { return mediaQueryExpression; },
+  };
 }
 
 test('navigation remains visible without JavaScript and DOM order matches mobile focus order', () => {
@@ -180,15 +234,31 @@ test('navigation remains visible without JavaScript and DOM order matches mobile
   assert.match(responsiveCss, /\.app-header-left\s*\{[^}]*min-width:\s*0[^}]*gap:\s*8px/s);
   assert.match(responsiveCss, /\.app-area\s*\{[^}]*white-space:\s*normal/s);
 
+  assert.equal(mobileMediaBlocks.length, 2, 'both shared-header mobile media blocks must remain present');
+  assert.match(responsiveMobileCss, /(?:^|\\n)\\s*\\.app-header-nav\\s*\\{[^}]*flex-wrap:\\s*nowrap/s);
+  assert.doesNotMatch(responsiveMobileCss, /(?:^|\\n)\\s*\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
+  assert.doesNotMatch(responsiveMobileCss, /\\.app-header:not\\(\\.has-js-primary-nav\\)\\s+\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
+  assert.match(responsiveMobileCss, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
+  assert.match(responsiveMobileCss, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\.is-open\\s*\\{\\s*display:\\s*flex\\s*;?\\s*\\}/s);
+  assert.doesNotMatch(cssOutsideMobileMedia, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\s*\\{[^}]*display:\\s*none/s);
+
   const togglePosition = template.indexOf('data-app-nav-toggle');
+  const headerPosition = template.indexOf('<header class="app-header">');
+  const headerEndPosition = template.indexOf('</header>', headerPosition);
   const navPosition = template.indexOf('<nav class="app-header-nav"');
   const userMenuPosition = template.indexOf('{{ user_menu_dropdown() }}');
-  assert.ok(togglePosition >= 0 && togglePosition < navPosition);
+  assert.ok(headerPosition >= 0 && headerEndPosition > headerPosition);
+  assert.ok(
+    togglePosition > headerPosition && togglePosition < headerEndPosition,
+    'navigation toggle must be nested inside the shared header'
+  );
+  assert.ok(navPosition > headerPosition && navPosition < headerEndPosition);
   assert.ok(navPosition < userMenuPosition, 'nav links must precede the user menu in DOM/tab order');
 });
 
 test('menu opens and closes while keeping ARIA state synchronized', () => {
   const h = createHarness();
+  assert.match(css, /\\.app-header\\.has-js-primary-nav\\s+\\.app-header-nav\\.is-open\\s*\\{\\s*display:\\s*flex\\s*;?\\s*\\}/s);
   assert.equal(h.header.classList.contains('has-js-primary-nav'), true);
   h.button.dispatch('click', {}, h.document);
   assert.equal(h.button.getAttribute('aria-expanded'), 'true');
@@ -255,6 +325,13 @@ test('clicking non-focusable navigation padding keeps the menu open', () => {
   h.nav.dispatch('click', { target: h.nav }, h.document);
   assert.equal(h.button.getAttribute('aria-expanded'), 'true');
   assert.equal(h.nav.classList.contains('is-open'), true);
+
+  h.body.focus();
+  const escapeEvent = h.body.dispatch('keydown', { key: 'Escape' }, h.document);
+  assert.equal(escapeEvent.defaultPrevented, true);
+  assert.equal(h.button.getAttribute('aria-expanded'), 'false');
+  assert.equal(h.nav.classList.contains('is-open'), false);
+  assert.equal(h.document.activeElement, h.button);
 });
 
 test('clicking outside the header closes the menu', () => {
@@ -273,6 +350,12 @@ test('selecting a navigation link closes the menu', () => {
 
   assert.equal(h.button.getAttribute('aria-expanded'), 'false');
   assert.equal(h.nav.classList.contains('is-open'), false);
+});
+
+test('JavaScript and CSS use matching 768px mobile navigation breakpoints', () => {
+  const h = createHarness();
+  assert.equal(h.mediaQueryExpression, '(min-width: 768px)');
+  assert.match(responsiveMobileCss, /@media \\(max-width: 767px\\)/);
 });
 
 test('switching to desktop width closes an open mobile menu', () => {
