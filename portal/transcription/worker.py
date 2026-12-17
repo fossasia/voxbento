@@ -106,14 +106,9 @@ class TranscriptionWorkerSession:
     async def wait_until_stopped(self):
         """Wait for the session task to finish without letting a cancelled caller cut its cleanup short."""
         if self.task:
-            try:
-                await asyncio.shield(self.task)
-            except asyncio.CancelledError:
-                # The worker's own cancellation is how stop() ends it; the caller's must propagate.
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise
-            except Exception as e:
+            # wait() neither cancels the task nor raises its outcome, so only the caller's own cancellation propagates.
+            await asyncio.wait([self.task])
+            if not self.task.cancelled() and (e := self.task.exception()):
                 logger.error(f"[{self.booth_id}][{self.session_id}] Task ended with exception: {e}")
 
     def _count_audio(self, seconds: float) -> None:
@@ -342,19 +337,25 @@ async def wait_for_worker_start(booth_id: str, timeout: float = 3.0) -> bool:
 
 
 async def stop_transcription_worker(booth_id: str):
+    def forget(_task=None):
+        # Only if it hasn't been replaced
+        if active_workers.get(booth_id) is session:
+            active_workers.pop(booth_id)
+
     session = None
     async with active_workers_lock:
         session = active_workers.get(booth_id)
         if session:
             session.stop()
+            # Tied to the task, not to this caller, which may be cancelled while it waits.
+            if session.task:
+                session.task.add_done_callback(forget)
+            else:
+                forget()
 
     # We dropped the lock so we don't hold it across an await.
     if session:
         await session.wait_until_stopped()
-        # Clean up only if it hasn't been replaced
-        async with active_workers_lock:
-            if active_workers.get(booth_id) is session:
-                active_workers.pop(booth_id)
         if session.room_id is not None:
             # Imported here: meeting analysis reads room setup, which imports this package.
             from portal.meeting_analysis.auto import schedule_auto_report
