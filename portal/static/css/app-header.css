@@ -226,7 +226,16 @@
     align-items: center;
     gap: 8px 12px;
   }
-  .app-header-left { flex: 1 1 auto; min-width: 0; }
+  .app-header-left { flex: 1 1 auto; min-width: 0; gap: 8px; }
+  .app-area {
+    height: auto;
+    min-height: 22px;
+    max-width: 100%;
+    padding: 4px 8px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
   .app-header-menu-toggle {
     display: none;
     flex: 0 0 44px;
