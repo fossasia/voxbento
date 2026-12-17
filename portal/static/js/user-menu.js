@@ -59,8 +59,16 @@ function initPrimaryNavigation(button) {
     }
   }
 
-  button.addEventListener('keydown', closeOnEscape);
-  nav.addEventListener('keydown', closeOnEscape);
+  // Handle Escape from every control in the header, including the user menu.
+  header.addEventListener('keydown', closeOnEscape);
+
+  // Keep the disclosure open while focus moves between its toggle and links.
+  header.addEventListener('focusout', (event) => {
+    if (!isOpen()) return;
+    const nextFocus = event.relatedTarget;
+    if (nextFocus && (button.contains(nextFocus) || nav.contains(nextFocus))) return;
+    setOpen(false);
+  });
 
   document.addEventListener('click', (event) => {
     if (isOpen()
@@ -78,7 +86,16 @@ function initPrimaryNavigation(button) {
 
   const desktopQuery = window.matchMedia('(min-width: 768px)');
   desktopQuery.addEventListener('change', (event) => {
-    if (event.matches) setOpen(false);
+    const activeElement = document.activeElement;
+    const toggleHadFocus = button.contains(activeElement);
+    const navHadFocus = nav.contains(activeElement);
+
+    setOpen(false);
+    if (event.matches && toggleHadFocus) {
+      nav.querySelector('a')?.focus();
+    } else if (!event.matches && navHadFocus) {
+      button.focus();
+    }
   });
 
   // CSS keeps the links visible until all disclosure handlers are ready.
