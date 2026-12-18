@@ -215,22 +215,25 @@ for (const pauseAt of ['enumeration', 'replacement']) {
 // The WHIP offer must carry the gathered ICE candidates: the sender does not trickle them.
 const publishCode = senderCode.slice(senderCode.indexOf('async function publish('), senderCode.indexOf('function liveState()'))
 
-function fakePeer({ completes }) {
+const OFFER_SDP = 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n'
+const CANDIDATE = 'a=candidate:1 1 udp 2122260223 192.168.1.20 54321 typ host\r\n'
+
+// A peer whose gathering finishes only when the test calls completeGathering().
+function fakePeer() {
   const listeners = new Set()
   return {
     iceGatheringState: 'new',
     localDescription: null,
     addTrack() {},
-    async createOffer() { return { type: 'offer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' } },
+    async createOffer() { return { type: 'offer', sdp: OFFER_SDP } },
     async setLocalDescription(description) {
       this.localDescription = { ...description }
       this.iceGatheringState = 'gathering'
-      if (!completes) return
-      setTimeout(() => {
-        this.localDescription.sdp += 'a=candidate:1 1 udp 2122260223 192.168.1.20 54321 typ host\r\n'
-        this.iceGatheringState = 'complete'
-        listeners.forEach(listener => listener())
-      }, 5)
+    },
+    completeGathering() {
+      this.localDescription.sdp += CANDIDATE
+      this.iceGatheringState = 'complete'
+      listeners.forEach(listener => listener())
     },
     async setRemoteDescription() {},
     addEventListener(type, listener) { if (type === 'icegatheringstatechange') listeners.add(listener) },
@@ -240,44 +243,71 @@ function fakePeer({ completes }) {
   }
 }
 
-async function publishWith(peer, timeoutMs) {
+// A clock that fires a timer only when the test calls fire(), so no assertion depends on real time.
+function fakeClock() {
+  const timers = new Map()
+  let next = 1
+  return {
+    setTimeout(callback, ms) { timers.set(next, { callback, ms }); return next++ },
+    clearTimeout(id) { timers.delete(id) },
+    pending: () => [...timers.values()],
+    fire() { const [id, timer] = [...timers.entries()][0]; timers.delete(id); timer.callback() },
+  }
+}
+
+const settle = () => new Promise(resolve => setImmediate(resolve))
+
+function startPublish(peer, clock) {
   const posted = []
   const context = {
     RTCPeerConnection: function RTCPeerConnection() { return peer },
     stream: { getAudioTracks: () => [fakeTrack()] },
     generation: 1,
-    ICE_GATHERING_TIMEOUT_MS: timeoutMs,
+    ICE_GATHERING_TIMEOUT_MS: 2000,
     StaleConnect: class StaleConnect extends Error {},
     SenderError: class SenderError extends Error {},
     handleConnectionChange() {},
-    setTimeout,
-    clearTimeout,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
     console,
     async fetch(url, options) {
-      posted.push(options.body)
+      posted.push({ body: options.body, gatheringState: peer.iceGatheringState, pendingTimers: clock.pending().length })
       return { ok: true, headers: { get: () => '/floor/whip/session' }, text: async () => 'v=0\r\n' }
     },
   }
   runInNewContext(publishCode, context)
-  const started = Date.now()
-  await context.publish('/floor/whip', 'sender-secret', 1)
-  return { body: posted[0], elapsed: Date.now() - started, context }
+  const done = context.publish('/floor/whip', 'sender-secret', 1)
+  return { posted, context, done }
 }
 
 {
-  const peer = fakePeer({ completes: true })
-  const { body, elapsed, context } = await publishWith(peer, 2000)
-  assert(body.includes('a=candidate:'), 'the WHIP offer includes the gathered ICE candidates')
-  assert(elapsed < 1000, 'the sender posts as soon as ICE gathering completes')
+  const peer = fakePeer()
+  const clock = fakeClock()
+  const { posted, context, done } = startPublish(peer, clock)
+  await settle()
+  assert(posted.length === 0, 'the sender does not post its offer while ICE gathering is in progress')
+  assert(clock.pending().length === 1 && clock.pending()[0].ms === 2000, 'the sender arms the gathering timeout')
+  peer.completeGathering()
+  await done
+  assert(posted.length === 1, 'the sender posts its offer once ICE gathering completes')
+  assert(posted[0].gatheringState === 'complete', 'the sender posts only after ICE gathering completes')
+  assert(posted[0].pendingTimers === 0, 'the sender posts on completion without waiting for the timeout')
+  assert(posted[0].body === OFFER_SDP + CANDIDATE, 'the WHIP offer is the whole local description with the gathered ICE candidates')
   assert(peer.listenerCount() === 0, 'the ICE gathering listener is removed after gathering completes')
   assert(context.pc === peer, 'the negotiated peer becomes the active sender connection')
 }
 
 {
-  const peer = fakePeer({ completes: false })
-  const { body, elapsed } = await publishWith(peer, 30)
-  assert(typeof body === 'string' && body.startsWith('v=0'), 'the sender still posts its offer when ICE gathering does not finish')
-  assert(elapsed >= 25, 'the sender waits for the gathering timeout before posting an incomplete offer')
+  const peer = fakePeer()
+  const clock = fakeClock()
+  const { posted, done } = startPublish(peer, clock)
+  await settle()
+  assert(posted.length === 0, 'the sender does not post its offer before the gathering timeout')
+  clock.fire()
+  await done
+  assert(posted.length === 1, 'the sender still posts its offer when ICE gathering does not finish')
+  assert(posted[0].gatheringState === 'gathering', 'the sender posts on timeout while gathering is still in progress')
+  assert(posted[0].body === OFFER_SDP, 'the offer posted on timeout is the whole local description gathered so far')
   assert(peer.listenerCount() === 0, 'the ICE gathering listener is removed after the timeout')
 }
 
