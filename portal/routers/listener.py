@@ -490,7 +490,7 @@ async def _embed_listener_impl(
     )
 
     # Security headers
-    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_widget_frame_policy()
+    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_embed_frame_policy()
     response_headers = {
         "Cache-Control": "no-store, private",
         "Referrer-Policy": "no-referrer",
