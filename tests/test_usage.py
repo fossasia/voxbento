@@ -1100,6 +1100,46 @@ async def test_listening_time_is_credited_between_samples(sampler, clock, meter)
 
 
 @pytest.mark.anyio
+async def test_listener_connection_count_recovers_after_departure_without_changing_hour(sampler, clock, meter, monkeypatch):
+    """A rejected connection survives a listener departure and keeps the original UTC hour."""
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    sampler, live = sampler
+    meter.record(usage.SPEECH, 1, event_slug="busy", room_id=1)  # occupy the only pending key
+    live.append(_whep("new", T0 + timedelta(seconds=4)))
+    clock.advance(10)
+    await sampler.sample()
+    assert not any(key.service == usage.LISTENERS for key in meter.pending())
+    assert sum(sampler._deferred_connections.values()) == 1
+
+    live.clear()  # the original socket is no longer available to retry
+    meter._pending.clear()  # model a completed successful save
+    clock.advance(3600)  # recovery is in a different UTC hour
+    await sampler.sample()
+    connections = [(key.period_start, amount) for key, amount in meter.pending().items() if key.service == usage.LISTENERS]
+    assert connections == [(HOUR, 1)]
+    assert sampler._deferred_connections == {}
+
+
+@pytest.mark.anyio
+async def test_rejected_connection_count_is_queued_only_once(sampler, clock, meter, monkeypatch):
+    """Repeated sightings of a session must not duplicate its deferred connection count."""
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    sampler, live = sampler
+    meter.record(usage.SPEECH, 1, event_slug="busy", room_id=1)
+    live.append(_whep("same", T0 + timedelta(seconds=4)))
+    for _ in range(3):
+        clock.advance(10)
+        await sampler.sample()
+    assert sum(sampler._deferred_connections.values()) == 1
+
+    meter._pending.clear()
+    await sampler.sample()
+    assert sum(amount for key, amount in meter.pending().items() if key.service == usage.LISTENERS) == 1
+    await sampler.sample()
+    assert sum(amount for key, amount in meter.pending().items() if key.service == usage.LISTENERS) == 1
+
+
+@pytest.mark.anyio
 async def test_a_session_listed_twice_in_one_sample_is_credited_once(sampler, clock, meter):
     """MediaMTX pages its list with separate requests, so a session can show up on two pages."""
     sampler, live = sampler
