@@ -137,7 +137,9 @@ class UsageMeter:
         provider: str = "",
         model: str = "",
         language_code: str = "",
-    ) -> None:
+        at: datetime | None = None,
+    ) -> bool | None:
+        """Record a counter; False means its key was rejected at capacity."""
         if not math.isfinite(amount) or amount <= 0 or (event_id is None and not event_slug):
             return
         if room_id is not None and not 0 < room_id <= _MAX_ID:
@@ -150,12 +152,13 @@ class UsageMeter:
             provider=(provider or "")[:_PROVIDER_LEN],
             model=(model or "")[:_MODEL_LEN],
             language_code=(language_code or "")[:_LANGUAGE_LEN],
-            period_start=_hour(self.clock()),
+            period_start=_hour(at if at is not None else self.clock()),
         )
         if key not in self._pending and len(self._pending) >= MAX_PENDING_KEYS:
             self._full.failed()
-            return
+            return False
         self._pending[key] = self._pending.get(key, 0.0) + amount
+        return True
 
     def request_flush(self) -> None:
         """Save soon rather than at the next interval (a transcription worker stopped)."""
@@ -474,10 +477,34 @@ class ListeningSampler:
     _voice: dict[object, datetime] = field(default_factory=dict)
     # WHEP sessions missing from the last sample.
     _missed: set[object] = field(default_factory=set)
+    # Aggregate rejected connection counts by channel and original hour, not by live session object.
+    _deferred_connections: dict[tuple[_Channel, datetime], int] = field(default_factory=dict)
+    _connection_overflow: OutageLog = field(
+        default_factory=lambda: OutageLog(logger, "usage_listener_connections_retry_full")
+    )
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
         self.started_at = self.clock()
+
+    def _retry_connections(self) -> None:
+        """Retry counts from earlier samples, including listeners which have since departed."""
+        for (channel, hour), count in list(self._deferred_connections.items()):
+            accepted = self.meter.record(
+                LISTENERS,
+                count,
+                event_slug=channel.event_slug,
+                room_id=channel.room_id,
+                provider=channel.provider,
+                language_code=channel.language_code,
+                at=hour,
+            )
+            if accepted is False:
+                self.meter.request_flush()
+                break
+            del self._deferred_connections[(channel, hour)]
+        if not self._deferred_connections:
+            self._connection_overflow.recovered()
 
     def _credit(
         self, credited: dict[object, datetime], sessions: Iterable[tuple[object, datetime, _Channel]], now: datetime
@@ -496,13 +523,21 @@ class ListeningSampler:
             if since is None:
                 since = max(connected_at, self.started_at)
                 if connected_at >= self.started_at:
-                    self.meter.record(LISTENERS, 1, **where)
+                    accepted = self.meter.record(LISTENERS, 1, at=now, **where)
+                    if accepted is False:
+                        key = (channel, _hour(now))
+                        if key in self._deferred_connections or len(self._deferred_connections) < MAX_PENDING_KEYS:
+                            self._deferred_connections[key] = self._deferred_connections.get(key, 0) + 1
+                        else:
+                            # The storage bound is explicit: never retain live WebSocket/session identities.
+                            self._connection_overflow.failed()
             self.meter.record(LISTENING, (now - since).total_seconds(), **where)
             seen[ident] = max(since, now)
         return seen
 
     async def sample(self, voice_subscriptions: Iterable[tuple[object, int, str, str, datetime]] = ()) -> None:
         now = self.clock()
+        self._retry_connections()
         self._voice = self._credit(self._voice, voice_sessions(voice_subscriptions), now)
         if not settings.mediamtx_api_base:
             return
