@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from fastapi_app import app
 from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token
+from portal.config import settings
 from portal.database import (
     configure,
     create_booth,
@@ -174,7 +175,7 @@ def test_widget_enable_rotate_disable_and_permissions():
     assert anyio.run(read_key) is None
 
 
-def test_widget_routes_auth_headers_channels_and_session_refresh():
+def test_widget_routes_auth_headers_channels_and_session_refresh(monkeypatch):
     fx = _seed_widget_fixture("widget-play")
     owner_cookies, csrf = _csrf_cookie_and_token(fx.owner_token, fx.event_id, fx.room_id)
 
@@ -245,3 +246,12 @@ def test_widget_routes_auth_headers_channels_and_session_refresh():
     )
     assert booth_page.status_code == 200
     assert 'id="booth-widget-builder"' in booth_page.text
+
+    # When EMBED_ALLOWED_ORIGINS is set, widget routes still allow 'self' for admin live previews
+    monkeypatch.setattr(settings, "embed_allowed_origins", "https://partner.example.com")
+    res_scoped = client.get(f"/widget/{fx.event_slug}/{fx.room_id}?key={key}")
+    assert res_scoped.status_code == 200
+    assert res_scoped.headers.get("content-security-policy") == "frame-ancestors 'self' https://partner.example.com"
+    res_booth_scoped = client.get(f"/widget/{fx.event_slug}/{fx.room_id}/es?key={key}")
+    assert res_booth_scoped.status_code == 200
+    assert res_booth_scoped.headers.get("content-security-policy") == "frame-ancestors 'self' https://partner.example.com"

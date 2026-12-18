@@ -387,6 +387,14 @@ def _build_embed_frame_policy() -> tuple[str, list[str], str]:
     return frame_ancestors, allowed_origins_list, postmessage_target_origin
 
 
+def _build_widget_frame_policy() -> tuple[str, list[str], str]:
+    """Build widget frame policy, always allowing 'self' so admin live previews load."""
+    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_embed_frame_policy()
+    if allowed_origins_list and "'self'" not in frame_ancestors.split():
+        frame_ancestors = f"frame-ancestors 'self' {' '.join(allowed_origins_list)}"
+    return frame_ancestors, allowed_origins_list, postmessage_target_origin
+
+
 def _build_embed_context(
     event_slug: str,
     language_code: str,
@@ -482,7 +490,7 @@ async def _embed_listener_impl(
     )
 
     # Security headers
-    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_embed_frame_policy()
+    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_widget_frame_policy()
     response_headers = {
         "Cache-Control": "no-store, private",
         "Referrer-Policy": "no-referrer",
@@ -733,7 +741,7 @@ async def widget_room_player(
     safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(
         theme, font, primary_color, custom_css_url
     )
-    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_embed_frame_policy()
+    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_widget_frame_policy()
     response_headers = {
         "Cache-Control": "no-store, private",
         "Referrer-Policy": "no-referrer",
@@ -807,7 +815,7 @@ async def widget_channel_player(
     safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(
         theme, font, primary_color, custom_css_url
     )
-    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_embed_frame_policy()
+    frame_ancestors, allowed_origins_list, postmessage_target_origin = _build_widget_frame_policy()
     response_headers = {
         "Cache-Control": "no-store, private",
         "Referrer-Policy": "no-referrer",
