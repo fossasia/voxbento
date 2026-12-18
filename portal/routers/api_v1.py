@@ -822,11 +822,12 @@ async def _create_missing_languages_and_booths(
     existing_booths: dict[str, DBBooth],
     existing_langs: dict[str, RoomTranslationLanguage],
     token: OAuthToken,
+    *,
+    restore_disabled_targets: bool,
 ) -> None:
-    """Create missing translation languages and booths inside savepoints."""
+    """Restore explicitly requested targets and create missing languages and booths."""
     from sqlalchemy.exc import IntegrityError
 
-    # Create Missing Booths & Languages
     for code in requested_langs:
         if code not in existing_langs:
             try:
@@ -835,6 +836,8 @@ async def _create_missing_languages_and_booths(
                     await db.flush()
             except IntegrityError:
                 pass
+        elif restore_disabled_targets and not existing_langs[code].enabled:
+            existing_langs[code].enabled = True
 
         if code not in existing_booths:
             try:
@@ -862,6 +865,8 @@ async def _sync_target_languages_and_booths(
     eventyay_room_id: str,
     requested_langs: set[str],
     token: OAuthToken,
+    *,
+    restore_disabled_targets: bool,
 ) -> list[str]:
     """Reconcile requested target languages with the room's persisted booths and translation languages.
 
@@ -877,7 +882,15 @@ async def _sync_target_languages_and_booths(
         db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
     )
     await _create_missing_languages_and_booths(
-        db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
+        db,
+        event,
+        room,
+        eventyay_room_id,
+        requested_langs,
+        existing_booths,
+        existing_langs,
+        token,
+        restore_disabled_targets=restore_disabled_targets,
     )
     return removed_codes
 
@@ -919,13 +932,14 @@ async def upsert_room(
     await _verify_token_rbac(db, token, event, manage=True, lock_event=True, write_lock=True)
 
     payload_dict = payload.model_dump(exclude_unset=True)
+    restore_disabled_targets = payload_dict.get("enable_translation") is True
     room, action, status_code_ret = await _create_or_update_base_room(db, event, eventyay_room_id, payload_dict)
 
     removed_codes: list[str] = []
     if "target_languages" in payload_dict and payload_dict["target_languages"] is not None:
         requested_langs = set(payload_dict["target_languages"])
         removed_codes = await _sync_target_languages_and_booths(
-            db, event, room, eventyay_room_id, requested_langs, token
+            db, event, room, eventyay_room_id, requested_langs, token, restore_disabled_targets=restore_disabled_targets
         )
 
     # Audit Logging
