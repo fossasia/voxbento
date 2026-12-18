@@ -355,13 +355,17 @@ def pipeline_problem(room: Room, event: Event) -> str | None:
 
 
 async def media_path(path: str) -> MediaPath | None:
-    response = await get_http_client().get(
-        f"{settings.mediamtx_api_base}/v3/paths/get/{path}", timeout=MEDIA_CONTROL_TIMEOUT
-    )
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    return MediaPath.model_validate(response.json())
+    try:
+        async with asyncio.timeout(MEDIA_CONTROL_TIMEOUT):
+            response = await get_http_client().get(
+                f"{settings.mediamtx_api_base}/v3/paths/get/{path}", timeout=MEDIA_CONTROL_TIMEOUT
+            )
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return MediaPath.model_validate(response.json())
+    except TimeoutError as exc:
+        raise httpx.TimeoutException("MediaMTX path lookup timed out") from exc
 
 
 async def _scan_media_paths(
@@ -983,6 +987,7 @@ async def reconcile_once() -> None:
                 "degraded",
                 "Media control or processing unavailable; retrying automatically.",
             )
+            current.ingest_state, current.ingest_reason = current.state, current.reason
             if room_id in relay_rooms:
                 # Not in ``wanted``, so sync stops the relay; never keep reporting a stale "live".
                 program_relay.relay_health[room_id] = program_relay.RelayHealth(

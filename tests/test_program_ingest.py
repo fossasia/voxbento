@@ -1379,3 +1379,74 @@ async def test_media_paths_propagates_cancellation_and_preserves_fast_paths(envi
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.anyio
+async def test_media_path_enforces_overall_deadline_on_slow_chunked_response(environment, monkeypatch):
+    monkeypatch.setattr(ingest, "MEDIA_CONTROL_TIMEOUT", 0.06)
+
+    class SlowChunkStream(httpx.AsyncByteStream):
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        async def __aiter__(self):
+            mid = len(self._payload) // 2
+            await asyncio.sleep(0.04)
+            yield self._payload[:mid]
+            await asyncio.sleep(0.04)
+            yield self._payload[mid:]
+
+    def handler(_request):
+        payload = b'{"name":"program-test/1/floor","ready":true}'
+        return httpx.Response(200, stream=SlowChunkStream(payload))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(httpx.TimeoutException):
+            await ingest.media_path("program-test/1/floor")
+
+    started = asyncio.Event()
+
+    class HangingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            await asyncio.sleep(10)
+            yield b"{}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, stream=HangingStream()))
+    ) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        task = asyncio.create_task(ingest.media_path("program-test/1/floor"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.anyio
+async def test_reconcile_once_per_room_failure_updates_ingest_health_fields(environment, monkeypatch):
+    client, event, rooms, media, *_ = environment
+    room = rooms[0]
+    await connect_whip(client, event, room, media)
+    await ingest.reconcile_once()
+
+    connected = (await client.get(admin_url(event, room))).json()
+    assert connected["state"] == "processing"
+    assert connected["health"]["ingest"]["state"] == "connected"
+
+    def failing_get(request):
+        if "/paths/list" in request.url.path:
+            return httpx.Response(200, json={"pageCount": 0, "itemCount": 0, "items": []})
+        if "/paths/get/" in request.url.path:
+            return httpx.Response(500)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(failing_get)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        await ingest.reconcile_once()
+
+    degraded = (await client.get(admin_url(event, room))).json()
+    assert degraded["state"] == "degraded"
+    assert degraded["health"]["ingest"]["state"] == "degraded"
+    assert degraded["health"]["ingest"]["reason"] == "Media control or processing unavailable; retrying automatically."
