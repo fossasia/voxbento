@@ -486,6 +486,8 @@ class TranslationWorker:
         arrived_at: float | None = None,
     ) -> list:
         """Construct the async translation and broadcast tasks for a resolved job."""
+        from portal.websockets.manager import tts_manager
+
         tasks = []
         batch_targets = []
         entry = get_translation_model(job.model)
@@ -539,7 +541,7 @@ class TranslationWorker:
                         seq,
                         target_booth_id,
                         job.source_booth_id,
-                        synthesize_audio=audience == LISTENERS,
+                        synthesize_audio=tts_manager.has_audio_listeners(job.room.id, lang.language_code, booth_id_str),
                         recheck_audience=True,
                         arrived_at=arrived_at,
                     )
@@ -647,7 +649,7 @@ class TranslationWorker:
                     # left while it waited, and then nothing runs or is sent for it (#1189).
                     audience = _audience(room.id, lang_code, booth_id_str, target_booth_id)
                     nobody_listens = audience is None
-                    synthesize_audio = audience == LISTENERS
+                    synthesize_audio = tts_manager.has_audio_listeners(room.id, lang_code, booth_id_str)
                 if not downloading and not nobody_listens:
                     started = time.monotonic()
                     try:
@@ -692,6 +694,7 @@ class TranslationWorker:
                 target_booth_id,
                 synthesize_audio,
                 lambda: (record(FAILED if translated_text is None else TRANSLATED), job.close()),
+                recheck_audience=recheck_audience,
             )
 
         except StaleTranslationJob as stale:
@@ -724,6 +727,8 @@ class TranslationWorker:
         target_booth_id: str | None,
         synthesize_audio: bool,
         delivered: Callable[[], None],
+        *,
+        recheck_audience: bool = False,
     ) -> None:
         from portal.websockets.manager import tts_manager
 
@@ -788,6 +793,8 @@ class TranslationWorker:
         # synthesis below does not hold back new segments.
         delivered()
 
+        if recheck_audience:
+            synthesize_audio = tts_manager.has_audio_listeners(room.id, lang_code, booth_id_str)
         if not synthesize_audio:
             return
 
@@ -812,7 +819,16 @@ class TranslationWorker:
 
         # Broadcast Stage 2 (Audio Ready)
         await tts_manager.broadcast_bundle(
-            room.id, lang_code, booth_id_str, audio_bytes, uuid_segment_id, seq, text, translated_text, error
+            room.id,
+            lang_code,
+            booth_id_str,
+            audio_bytes,
+            uuid_segment_id,
+            seq,
+            text,
+            translated_text,
+            error,
+            audio_only=True,
         )
 
     async def _translate_batch_and_broadcast(
