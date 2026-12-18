@@ -1100,7 +1100,9 @@ async def test_listening_time_is_credited_between_samples(sampler, clock, meter)
 
 
 @pytest.mark.anyio
-async def test_listener_connection_count_recovers_after_departure_without_changing_hour(sampler, clock, meter, monkeypatch):
+async def test_listener_connection_count_recovers_after_departure_without_changing_hour(
+    sampler, clock, meter, monkeypatch
+):
     """A rejected connection survives a listener departure and keeps the original UTC hour."""
     monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
     sampler, live = sampler
@@ -1115,7 +1117,11 @@ async def test_listener_connection_count_recovers_after_departure_without_changi
     meter._pending.clear()  # model a completed successful save
     clock.advance(3600)  # recovery is in a different UTC hour
     await sampler.sample()
-    connections = [(key.period_start, amount) for key, amount in meter.pending().items() if key.service == usage.LISTENERS]
+    connections = [
+        (key.period_start, amount)
+        for key, amount in meter.pending().items()
+        if key.service == usage.LISTENERS
+    ]
     assert connections == [(HOUR, 1)]
     assert sampler._deferred_connections == {}
 
