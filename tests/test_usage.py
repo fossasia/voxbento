@@ -1710,3 +1710,34 @@ async def test_review_shutdown_saves_sampled_voice_while_mediamtx_poll_is_pendin
         await asyncio.gather(meter_task, return_exceptions=True)
     actual = {key.service: amount for batch in batches for key, amount in batch.items()}
     assert actual == {usage.LISTENERS: 1, usage.LISTENING: 15}
+
+
+@pytest.mark.anyio
+async def test_shutdown_drains_valid_listening_after_zero_row_saves(event_setup, sampler, clock, meter, monkeypatch):
+    tracker, _ = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "SHUTDOWN_RETRY_DELAY_SECS", 0)
+    # Each missing room fills a batch but successfully saves zero rows.
+    for room_id in [4321, 4322, 4323, event_setup["room"]]:
+        channel = usage._Channel("conf", room_id, "de", usage.WEBRTC)
+        tracker._unrecorded[channel, clock.now, clock.now + timedelta(seconds=15)] = 1
+
+    await tracker._drain_on_shutdown()
+    await meter.flush()
+    assert [(row[1], row[7]) for row in await saved()] == [(event_setup["room"], 15.0)]
+
+
+@pytest.mark.anyio
+async def test_shutdown_listening_limits_database_failures(sampler, clock, monkeypatch, caplog):
+    tracker, _ = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "SHUTDOWN_RETRY_DELAY_SECS", 0)
+    save = AsyncMock(side_effect=OSError("database unavailable"))
+    monkeypatch.setattr(usage, "save_usage", save)
+    for room_id in (1, 2, 3):
+        channel = usage._Channel("conf", room_id, "de", usage.WEBRTC)
+        tracker._unrecorded[channel, clock.now, clock.now + timedelta(seconds=15)] = 1
+
+    await asyncio.wait_for(tracker._drain_on_shutdown(), timeout=2)
+    assert save.await_count == usage.SHUTDOWN_FLUSH_ATTEMPTS
+    assert "usage_listening_shutdown_unrecorded" in caplog.text

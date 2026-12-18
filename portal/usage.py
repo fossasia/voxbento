@@ -191,6 +191,11 @@ class UsageMeter:
 
     # ── Persistence (background) ──────────────────────────────────────────────
 
+    @property
+    def retry_pending(self) -> bool:
+        """A failed save retained its batch for retry."""
+        return bool(self._retry)
+
     async def flush(self) -> int:
         """Add the counters to the database. Returns how many rows were written."""
         async with self._saving:
@@ -568,7 +573,9 @@ class ListeningSampler:
             await self._record_listening()
             if not self._unrecorded:
                 break
-            if await self.meter.flush():
+            await self.meter.flush()
+            # A successful batch can write zero rows when its rooms were deleted.
+            if not self.meter.retry_pending:
                 failed_saves = 0
             else:
                 failed_saves += 1
