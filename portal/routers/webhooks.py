@@ -23,11 +23,12 @@ from portal.models import (
     WebhookDelivery,
     WebhookSubscription,
 )
+from portal.utils import reject_unstorable_path_ids
 from portal.webhooks.events import SUPPORTED_EVENT_TYPES, validate_event_types
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/webhooks", tags=["Webhooks"])
+router = APIRouter(prefix="/api/v1/webhooks", tags=["Webhooks"], dependencies=[Depends(reject_unstorable_path_ids)])
 
 require_webhooks_manage = require_oauth_scope("webhooks:manage")
 

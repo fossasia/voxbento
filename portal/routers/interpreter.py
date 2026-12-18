@@ -26,10 +26,11 @@ from portal.roles import INTERPRETER, ROLE_RANK, can_go_live, can_set_active, hi
 from portal.room_setup import AUDIO_DESK, AUDIO_ENCODER, AUDIO_MEETING, floor_feed_choice
 from portal.usage import MONITOR_QUERY
 from portal.user_menu import resolve_user_menu, user_menu_context
-from portal.utils import _ensure_mediamtx_path, _make_jitsi_url, safe_redirect
+from portal.utils import _ensure_mediamtx_path, _make_jitsi_url, reject_unstorable_path_ids, safe_redirect
 
 # Loads the signed-in person once per request for the shared header and user menu.
-router = APIRouter(dependencies=[Depends(resolve_user_menu)])
+# An id far too large for a database column is a missing row, not a server error (#1588).
+router = APIRouter(dependencies=[Depends(resolve_user_menu), Depends(reject_unstorable_path_ids)])
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
 

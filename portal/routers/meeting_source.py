@@ -11,8 +11,9 @@ from portal.auth import require_admin_csrf, require_event_owner
 from portal.config import settings
 from portal.database import get_event_by_id, get_room_by_id, get_session
 from portal.program_ingest import room_lock
+from portal.utils import reject_unstorable_path_ids
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(reject_unstorable_path_ids)])
 
 
 class MeetingChange(BaseModel):

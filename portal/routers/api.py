@@ -57,13 +57,15 @@ from portal.utils import (
     _ensure_mediamtx_path,
     _require_access,
     _resolve_whip_url,
+    reject_unstorable_path_ids,
     verify_same_origin,
 )
 from portal.websockets.manager import broadcast_transcription
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api")
+# An id far too large for a database column is a missing row, not a server error (#1588).
+router = APIRouter(prefix="/api", dependencies=[Depends(reject_unstorable_path_ids)])
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
