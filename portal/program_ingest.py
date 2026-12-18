@@ -401,6 +401,8 @@ async def _scan_media_paths(
             expected_pages = page_count
             expected_items = item_count
             if expected_pages == 0:
+                if time.monotonic() >= deadline:
+                    raise httpx.TimeoutException("MediaMTX path list timed out")
                 return paths, (0, 0, ()), None
         elif page_count != expected_pages:
             return None, None, "Inconsistent MediaMTX path list pageCount"
@@ -411,6 +413,8 @@ async def _scan_media_paths(
             paths[path.name] = path
             ordered_names.append(path.name)
         page += 1
+    if time.monotonic() >= deadline:
+        raise httpx.TimeoutException("MediaMTX path list timed out")
     if len(paths) != expected_items or len(ordered_names) != expected_items:
         return None, None, "Inconsistent MediaMTX path list itemCount"
     return paths, (expected_pages or 0, expected_items or 0, tuple(ordered_names)), None
@@ -421,16 +425,20 @@ async def media_paths() -> dict[str, MediaPath]:
     deadline = time.monotonic() + MEDIA_CONTROL_TIMEOUT
     prev_signature: tuple[int, int, tuple[str, ...]] | None = None
     last_error = "Inconsistent MediaMTX path list snapshot"
-    for _ in range(MEDIA_LIST_MAX_ATTEMPTS):
-        paths, signature, error = await _scan_media_paths(deadline)
-        if error is not None or paths is None or signature is None:
-            last_error = error or last_error
-            prev_signature = None
-            continue
-        if signature[0] <= 1 or signature == prev_signature:
-            return paths
-        prev_signature = signature
-        last_error = "Inconsistent MediaMTX path list snapshot"
+    try:
+        async with asyncio.timeout(MEDIA_CONTROL_TIMEOUT):
+            for _ in range(MEDIA_LIST_MAX_ATTEMPTS):
+                paths, signature, error = await _scan_media_paths(deadline)
+                if error is not None or paths is None or signature is None:
+                    last_error = error or last_error
+                    prev_signature = None
+                    continue
+                if signature[0] <= 1 or signature == prev_signature:
+                    return paths
+                prev_signature = signature
+                last_error = "Inconsistent MediaMTX path list snapshot"
+    except TimeoutError as exc:
+        raise httpx.TimeoutException("MediaMTX path list timed out") from exc
     raise ValueError(last_error)
 
 
@@ -693,6 +701,9 @@ async def reconcile_room(room: Room, event: Event, path: MediaPath | None) -> tu
     path_name = make_mediamtx_path(event.slug, room.id, "floor")
     booth_id = make_booth_id(event.slug, room.id, "floor")
     now = time.monotonic()
+    if path is None and room.program_session_id:
+        # Page-boundary shifts across matching scans can omit a live path; verify before disconnecting.
+        path = await media_path(path_name)
     # A short-lived sender secret gates new publishes, not an already-connected session.
     session_live = bool(path and path.source and room.program_session_id and path.source.id == room.program_session_id)
     # Switching RTMPS ingest off also ends a feed that is already live.

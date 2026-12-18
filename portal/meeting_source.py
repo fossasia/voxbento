@@ -32,6 +32,7 @@ from portal.program_ingest import (
     MediaPath,
     configure_source,
     deleted_floor_workers,
+    media_path,
     media_paths,
     pipeline_problem,
     room_lock,
@@ -290,11 +291,7 @@ def status(room: Room) -> dict:
         state = current.state if current else "starting"
         reason = current.reason if current else "Launching the meeting agent."
     else:
-        state = (
-            current.state
-            if current and current.reason == EMPTY_ROOM_REASON
-            else "stopped"
-        )
+        state = current.state if current and current.reason == EMPTY_ROOM_REASON else "stopped"
         reason = (
             current.reason
             if current and current.reason == EMPTY_ROOM_REASON
@@ -410,6 +407,13 @@ async def reconcile_room(
     if not media_known:
         current.state, current.reason = "degraded", "Media control unavailable; retrying automatically."
         return
+    if path is None:
+        try:
+            # Page-boundary shifts across matching scans can omit a live path; verify before counting no-audio.
+            path = await media_path(make_mediamtx_path(event.slug, room.id, "floor"))
+        except (httpx.HTTPError, ValueError):
+            current.state, current.reason = "degraded", "Media control unavailable; retrying automatically."
+            return
     if path and path.ready and path.source and path.bytesReceived != current.last_bytes:
         current.last_bytes = path.bytesReceived
         current.last_progress = now

@@ -984,3 +984,142 @@ async def test_deleted_event_worker_is_stopped_when_its_health_record_is_gone(en
     env["stop"].reset_mock()
     await meeting._stop_deleted_event_workers({env["room_id"]})
     env["stop"].assert_awaited_once_with(env["booth_id"])
+
+
+@pytest.mark.anyio
+async def test_page_boundary_shift_does_not_restart_healthy_meeting_agent(env, monkeypatch):
+    await env["client"].post(env["url"], json={"action": "connect"})
+    env["agents"].rooms[env["key"]]["stage"] = "in_meeting"
+    env["media"][env["path"]] = {
+        "name": env["path"],
+        "ready": True,
+        "source": {"type": "ffmpeg", "id": "s1"},
+        "bytesReceived": 10,
+    }
+    env["media_calls"].clear()
+    await meeting.reconcile_once()
+    assert meeting.health[env["room_id"]].state == "processing"
+    assert not any("/paths/get/" in path for path in env["media_calls"])
+
+    page0_items = [{"name": f"other/{idx:04d}/floor", "ready": True} for idx in range(1000)]
+    shifted_later_item = {"name": "other/1000/floor", "ready": True}
+    active_item = {
+        "name": env["path"],
+        "ready": True,
+        "source": {"type": "ffmpeg", "id": "s1"},
+        "bytesReceived": 20,
+    }
+    list_pages = []
+    get_paths = []
+
+    def shifted_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "floor-bot":
+            return env["agents"].handle(request)
+        if "/paths/list" in request.url.path:
+            page = request.url.params.get("page")
+            list_pages.append(page)
+            if page == "0":
+                return httpx.Response(200, json={"pageCount": 2, "itemCount": 1001, "items": page0_items})
+            return httpx.Response(200, json={"pageCount": 2, "itemCount": 1001, "items": [shifted_later_item]})
+        if "/paths/get/" in request.url.path:
+            name = request.url.path.split("/paths/get/")[1]
+            get_paths.append(name)
+            return httpx.Response(200, json=active_item) if name == env["path"] else httpx.Response(404)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(shifted_transport)) as control:
+        monkeypatch.setattr(meeting, "get_http_client", lambda: control)
+        monkeypatch.setattr(ingest, "get_http_client", lambda: control)
+        env["stop"].reset_mock()
+        env["clock"].now += 31
+        await meeting.reconcile_once()
+
+    assert list_pages == ["0", "1", "0", "1"]
+    assert get_paths == [env["path"]]
+    assert meeting.health[env["room_id"]].state == "processing"
+    assert meeting.health[env["room_id"]].restarts == 0
+    assert len(env["agents"].starts) == 1
+    env["stop"].assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_genuinely_missing_meeting_agent_path_still_restarts_after_no_audio_timeout(env):
+    await env["client"].post(env["url"], json={"action": "connect"})
+    env["agents"].rooms[env["key"]]["stage"] = "in_meeting"
+    env["media_calls"].clear()
+    await meeting.reconcile_once()
+    assert f"/v3/paths/get/{env['path']}" in env["media_calls"]
+    assert meeting.health[env["room_id"]].state == "joined"
+    assert len(env["agents"].starts) == 1
+
+    env["clock"].now += 31
+    await meeting.reconcile_once()
+    current = meeting.health[env["room_id"]]
+    assert current.state == "reconnecting"
+    assert "no meeting audio reached" in current.reason
+    assert current.failure == "no_audio"
+    env["stop"].assert_awaited_once_with(env["booth_id"])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "get_outcome",
+    [
+        httpx.Response(500),
+        httpx.ReadTimeout("timeout"),
+        httpx.ConnectError("mediamtx down"),
+        httpx.Response(200, content=b"{not-json"),
+        httpx.Response(200, json={"unexpected": True}),
+    ],
+)
+async def test_inconclusive_meeting_agent_path_verification_never_restarts_agent(env, monkeypatch, get_outcome):
+    await env["client"].post(env["url"], json={"action": "connect"})
+    env["agents"].rooms[env["key"]]["stage"] = "in_meeting"
+    env["media"][env["path"]] = {
+        "name": env["path"],
+        "ready": True,
+        "source": {"type": "ffmpeg", "id": "s1"},
+        "bytesReceived": 10,
+    }
+    await meeting.reconcile_once()
+    assert meeting.health[env["room_id"]].state == "processing"
+
+    recovered = False
+    active_item = {
+        "name": env["path"],
+        "ready": True,
+        "source": {"type": "ffmpeg", "id": "s1"},
+        "bytesReceived": 20,
+    }
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "floor-bot":
+            return env["agents"].handle(request)
+        if "/paths/list" in request.url.path:
+            return httpx.Response(200, json={"pageCount": 0, "itemCount": 0, "items": []})
+        if "/paths/get/" in request.url.path:
+            if recovered:
+                return httpx.Response(200, json=active_item)
+            if isinstance(get_outcome, Exception):
+                raise get_outcome
+            return get_outcome
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as control:
+        monkeypatch.setattr(meeting, "get_http_client", lambda: control)
+        monkeypatch.setattr(ingest, "get_http_client", lambda: control)
+        env["stop"].reset_mock()
+        env["clock"].now += 31
+        await meeting.reconcile_once()
+        current = meeting.health[env["room_id"]]
+        assert current.state == "degraded"
+        assert "Media control unavailable" in current.reason
+        assert current.restarts == 0
+        assert len(env["agents"].starts) == 1
+        env["stop"].assert_not_awaited()
+
+        recovered = True
+        await meeting.reconcile_once()
+        assert meeting.health[env["room_id"]].state == "processing"
+        assert len(env["agents"].starts) == 1
+        env["stop"].assert_not_awaited()
