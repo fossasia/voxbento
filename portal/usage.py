@@ -491,12 +491,43 @@ class ListeningSampler:
     _missed: set[object] = field(default_factory=set)
     # Observed intervals are kept until metered, even if the session goes away.
     _unrecorded: OrderedDict[tuple[_Channel, datetime, datetime], int] = field(default_factory=OrderedDict)
+    # Retain counts by first observation hour, independently of session lifetime.
+    _deferred_connections: OrderedDict[tuple[_Channel, datetime], int] = field(default_factory=OrderedDict)
+    _connection_overflow: OutageLog = field(
+        default_factory=lambda: OutageLog(logger, "usage_listener_connections_retry_full")
+    )
     _rejected_seconds: float = 0.0
     _overflow: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_queue_full"))
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
         self.started_at = self.clock()
+
+    def _record_connections(self, channel: _Channel, hour: datetime, count: int) -> bool:
+        accepted = self.meter.record(
+            LISTENERS,
+            count,
+            event_slug=channel.event_slug,
+            room_id=channel.room_id,
+            provider=channel.provider,
+            language_code=channel.language_code,
+            at=hour,
+        )
+        return accepted is not False
+
+    async def _retry_connections(self) -> int:
+        written = 0
+        while self._deferred_connections:
+            key, count = next(iter(self._deferred_connections.items()))
+            if not self._record_connections(*key, count):
+                self.meter.request_flush()
+                return written
+            del self._deferred_connections[key]
+            written += 1
+            if written % LISTENING_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
+        self._connection_overflow.recovered()
+        return written
 
     async def _credit(
         self, previous: dict[object, datetime], sessions: Iterable[tuple[object, datetime, _Channel]], now: datetime
@@ -512,14 +543,15 @@ class ListeningSampler:
             if since is None:
                 since = max(connected_at, self.started_at)
                 if connected_at >= self.started_at:
-                    self.meter.record(
-                        LISTENERS,
-                        1,
-                        event_slug=channel.event_slug,
-                        room_id=channel.room_id,
-                        provider=channel.provider,
-                        language_code=channel.language_code,
-                    )
+                    hour = _hour(now)
+                    if not self._record_connections(channel, hour, 1):
+                        connection = (channel, hour)
+                        pending = self._deferred_connections
+                        if connection in pending or len(pending) < MAX_PENDING_KEYS:
+                            pending[connection] = pending.get(connection, 0) + 1
+                        else:
+                            self._connection_overflow.failed()
+                        self.meter.request_flush()
             seen[ident] = max(since, now)
             if since < now:
                 key = (channel, since.astimezone(timezone.utc), now)
@@ -531,7 +563,7 @@ class ListeningSampler:
                     self._rejected_seconds += (now - since).total_seconds()
         return seen
 
-    async def _record_listening(self) -> None:
+    async def _record_listening(self) -> int:
         written = 0
         while self._unrecorded:
             key = next(iter(self._unrecorded))
@@ -550,7 +582,7 @@ class ListeningSampler:
             )
             if accepted is False:
                 self.meter.request_flush()
-                return
+                return written
             del self._unrecorded[key]
             if end < until:
                 remainder = (channel, end, until)
@@ -560,6 +592,7 @@ class ListeningSampler:
             if written % LISTENING_BATCH_SIZE == 0:
                 await asyncio.sleep(0)
         self._report_rejected()
+        return written
 
     def _report_rejected(self) -> None:
         if self._rejected_seconds:
@@ -568,28 +601,37 @@ class ListeningSampler:
             self._overflow.recovered()
 
     async def _drain_on_shutdown(self) -> None:
-        failed_saves = 0
-        while self._unrecorded:
-            await self._record_listening()
-            if not self._unrecorded:
+        failed_saves = stalled = 0
+        while self._deferred_connections or self._unrecorded:
+            accepted = await self._retry_connections()
+            accepted += await self._record_listening()
+            if not self._deferred_connections and not self._unrecorded:
                 break
             await self.meter.flush()
             # A successful batch can write zero rows when its rooms were deleted.
-            if not self.meter.retry_pending:
-                failed_saves = 0
-            else:
-                failed_saves += 1
-                if failed_saves >= SHUTDOWN_FLUSH_ATTEMPTS:
-                    seconds = sum(
-                        (until - since).total_seconds() * count for (_, since, until), count in self._unrecorded.items()
-                    )
-                    logger.warning("usage_listening_shutdown_unrecorded seconds=%s", seconds)
-                    break
+            # Bound consecutive refusals separately, even if every flush succeeds.
+            failed_saves = failed_saves + 1 if self.meter.retry_pending else 0
+            if accepted:
+                stalled = 0
+            elif not self.meter.retry_pending:
+                stalled += 1
+            if max(failed_saves, stalled) >= SHUTDOWN_FLUSH_ATTEMPTS:
+                seconds = sum(
+                    (until - since).total_seconds() * count for (_, since, until), count in self._unrecorded.items()
+                )
+                logger.warning(
+                    "usage_listening_shutdown_unrecorded seconds=%s connections=%s",
+                    seconds,
+                    sum(self._deferred_connections.values()),
+                )
+                break
+            if failed_saves or stalled:
                 await asyncio.sleep(SHUTDOWN_RETRY_DELAY_SECS)
         self._report_rejected()
 
     async def sample(self, voice_subscriptions: Iterable[tuple[object, int, str, str, datetime]] = ()) -> None:
         now = self.clock().astimezone(timezone.utc)
+        await self._retry_connections()
         self._voice = await self._credit(self._voice, voice_sessions(voice_subscriptions), now)
         if settings.mediamtx_api_base:
             await self._sample_webrtc(now)

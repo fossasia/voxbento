@@ -1741,3 +1741,99 @@ async def test_shutdown_listening_limits_database_failures(sampler, clock, monke
     await asyncio.wait_for(tracker._drain_on_shutdown(), timeout=2)
     assert save.await_count == usage.SHUTDOWN_FLUSH_ATTEMPTS
     assert "usage_listening_shutdown_unrecorded" in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("hours", [1, 15], ids=["hour", "midnight"])
+async def test_new_connection_after_split_fills_meter(event_setup, sampler, clock, meter, monkeypatch, hours):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 2)
+    boundary = HOUR + timedelta(hours=hours)
+    path = f"conf/{event_setup['room']}/de"
+    clock.now = boundary - timedelta(seconds=5)
+    live.append(_whep("active", clock.now, path))
+    await tracker.sample()
+    await meter.flush()
+    clock.advance(10)
+    await tracker.sample()  # The active listener now occupies both hourly keys.
+    live.append(_whep("new", clock.now, path))
+    for _ in range(2):
+        clock.advance(1)
+        await tracker.sample()
+    await meter.flush()
+    for _ in range(2):
+        clock.advance(1)
+        await tracker.sample()
+    await meter.flush()
+
+    rows = await saved()
+    assert sum(row[7] for row in rows if row[2] == usage.LISTENING) == 18
+    assert [(row[8], row[7]) for row in rows if row[2] == usage.LISTENERS] == [
+        (boundary - timedelta(hours=1), 1),
+        (boundary, 1),
+    ]
+    assert {row[8]: row[7] for row in rows if row[2] == usage.LISTENING} == {
+        boundary - timedelta(hours=1): 5,
+        boundary: 13,
+    }
+
+
+@pytest.mark.anyio
+async def test_deferred_connections_survive_departure_and_reconnect(event_setup, sampler, clock, meter, monkeypatch):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    meter.record(usage.SPEECH, 1, event_id=event_setup["event"])
+    midnight = HOUR + timedelta(hours=15)
+    clock.now = midnight - timedelta(seconds=5)
+    path = f"conf/{event_setup['room']}/de"
+    live.extend(_whep(name, clock.now, path) for name in ("first", "second"))
+    for _ in range(3):
+        clock.advance(1)
+        await tracker.sample()
+    live.clear()
+    await tracker.sample()
+    await tracker.sample()
+    clock.advance(3)
+    await meter.flush()
+    await tracker.sample()
+    await meter.flush()
+    live.append(_whep("reconnected", clock.now, path))
+    clock.advance(2)
+    await tracker.sample()
+    await tracker._drain_on_shutdown()
+    await meter.flush()
+
+    rows = await saved()
+    assert {(row[2], row[8]): row[7] for row in rows if row[2] != usage.SPEECH} == {
+        (usage.LISTENERS, midnight - timedelta(hours=1)): 2,
+        (usage.LISTENING, midnight - timedelta(hours=1)): 6,
+        (usage.LISTENERS, midnight): 1,
+        (usage.LISTENING, midnight): 2,
+    }
+
+
+@pytest.mark.anyio
+async def test_shutdown_retries_bounded_voice_connections(sampler, clock, meter, monkeypatch, caplog):
+    tracker, _ = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "save_usage", AsyncMock(return_value=1))
+    meter.record(usage.SPEECH, 1, event_id=1)
+    await tracker.sample([(object(), room, "de", f"conf-{room}-floor", clock.now) for room in (4, 5, 4)])
+    assert "usage_listener_connections_retry_full" in caplog.text
+    await tracker._drain_on_shutdown()
+    assert [(key.room_id, value) for key, value in meter.pending().items()] == [(4, 2)]
+
+
+@pytest.mark.anyio
+async def test_shutdown_stops_when_meter_keeps_rejecting_connections(sampler, clock, meter, monkeypatch, caplog):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "SHUTDOWN_RETRY_DELAY_SECS", 0)
+    monkeypatch.setattr(meter, "record", lambda *args, **kwargs: False)
+    live.append(_whep("blocked", clock.now))
+    await tracker.sample()
+    # A finite side effect also catches a tight loop that never yields to asyncio.
+    flush = AsyncMock(side_effect=[0] * usage.SHUTDOWN_FLUSH_ATTEMPTS)
+    monkeypatch.setattr(meter, "flush", flush)
+    await tracker._drain_on_shutdown()
+    assert flush.await_count == usage.SHUTDOWN_FLUSH_ATTEMPTS
+    assert "usage_listening_shutdown_unrecorded seconds=0 connections=1" in caplog.text
