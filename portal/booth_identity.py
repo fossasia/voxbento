@@ -287,6 +287,22 @@ def validate_instance(instance: str) -> BoothInstance:
     return normalised  # type: ignore[return-value]
 
 
+# Every id column is a SQL INTEGER, so a path id outside this range cannot name a row.
+SQL_INTEGER_MIN = -(2**63)
+SQL_INTEGER_MAX = 2**63 - 1
+_INTEGER_TEXT = re.compile(r"[+-]?\d+")
+
+
+def is_unstorable_id(value: str) -> bool:
+    """True when ``value`` reads as an integer no SQL INTEGER column can hold.
+
+    URL ids arrive as text. FastAPI and Python's ``int`` accept any number of digits, but
+    binding one to an INTEGER column fails, so a value this large can never name a row
+    (#1588). Values that are not integers at all are not this function's concern.
+    """
+    return bool(_INTEGER_TEXT.fullmatch(value)) and not SQL_INTEGER_MIN <= int(value) <= SQL_INTEGER_MAX
+
+
 def validate_room_id(room_id: int) -> int:
     """Validate a room ID.
 

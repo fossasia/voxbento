@@ -43,10 +43,10 @@ from portal.meeting_analysis.worker import (
 from portal.models import MeetingReport
 from portal.room_setup import language_name
 from portal.routers.admin import room_in_event, templates
-from portal.utils import safe_redirect, verify_same_origin
+from portal.utils import reject_unstorable_path_ids, safe_redirect, verify_same_origin
 from portal.workspace_routing import management_url
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(reject_unstorable_path_ids)])
 
 
 class _Refused(Exception):

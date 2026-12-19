@@ -31,8 +31,9 @@ from portal.globals import booths
 from portal.models import Event, InterpreterAttendance, InviteToken, User
 from portal.room_setup import language_name
 from portal.routers.admin import templates
+from portal.utils import reject_unstorable_path_ids
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(reject_unstorable_path_ids)])
 templates.env.filters["duration"] = format_duration
 
 

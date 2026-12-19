@@ -46,6 +46,7 @@ from portal.auth import (
     resolve_request_principal,
 )
 from portal.booth_identity import (
+    is_unstorable_id,
     make_booth_id,
     make_mediamtx_path,
     validate_booth_language_code,
@@ -219,7 +220,14 @@ from portal.user_admin import ERROR_MESSAGES as USER_ADMIN_ERRORS
 from portal.user_admin import FIELDS as USER_ACCESS_FIELDS
 from portal.user_admin import AccessChange, UserAdminError, delete_user_account, is_last_active_admin, set_user_access
 from portal.user_menu import resolve_user_menu, user_menu_context
-from portal.utils import _check_mediamtx, _make_jitsi_url, get_client_ip, safe_redirect, verify_same_origin
+from portal.utils import (
+    _check_mediamtx,
+    _make_jitsi_url,
+    get_client_ip,
+    reject_unstorable_path_ids,
+    safe_redirect,
+    verify_same_origin,
+)
 from portal.websockets.manager import broadcast_transcription, manager
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
 from portal.workspace_routing import management_template_context, management_url
@@ -277,7 +285,8 @@ async def _send_admin_invite(session, user: User, role_name: str, context_name: 
 
 
 # Loads the signed-in person once per request for the shared header and user menu.
-router = APIRouter(dependencies=[Depends(resolve_user_menu)])
+# An id far too large for a database column is a missing row, not a server error (#1588).
+router = APIRouter(dependencies=[Depends(resolve_user_menu), Depends(reject_unstorable_path_ids)])
 
 
 def _email_sample_context(key: str) -> dict[str, object]:
@@ -1637,6 +1646,12 @@ async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id
         if not event:
             raise HTTPException(status_code=404, detail="Event not found")
 
+        # ``room_id`` arrives as text because the same URL also carries Eventyay's external
+        # room ids, which are stored as strings. Convert it only when it can name a row: a
+        # number too large for an id column cannot, and converting it would fail in the
+        # query instead of answering like any other missing room (#1588).
+        internal_id = int(room_id) if room_id.isdigit() and not is_unstorable_id(room_id) else None
+
         room = None
         if lookup_type in ("eventyay", "external"):
             room = (
@@ -1649,15 +1664,21 @@ async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id
                 .first()
             )
         elif lookup_type in ("id", "internal", "pk"):
-            if room_id.isdigit():
+            if internal_id is not None:
                 room = (
-                    (await session.execute(select(Room).where(Room.id == int(room_id), Room.event_id == event.id)))
+                    (await session.execute(select(Room).where(Room.id == internal_id, Room.event_id == event.id)))
                     .scalars()
                     .first()
                 )
         else:
             # Disambiguate when no explicit lookup type is provided
-            if not room_id.isdigit():
+            if internal_id is not None:
+                room = (
+                    (await session.execute(select(Room).where(Room.id == internal_id, Room.event_id == event.id)))
+                    .scalars()
+                    .first()
+                )
+            if room is None:
                 room = (
                     (
                         await session.execute(
@@ -1667,22 +1688,10 @@ async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id
                     .scalars()
                     .first()
                 )
-            else:
-                internal_room = (
-                    (await session.execute(select(Room).where(Room.id == int(room_id), Room.event_id == event.id)))
-                    .scalars()
-                    .first()
-                )
-                ext_room = (
-                    (
-                        await session.execute(
-                            select(Room).where(Room.eventyay_room_id == str(room_id), Room.event_id == event.id)
-                        )
-                    )
-                    .scalars()
-                    .first()
-                )
-                room = internal_room or ext_room
+
+        if room is None and is_unstorable_id(room_id):
+            # No id column can hold this value, so the redirect target could never resolve.
+            raise HTTPException(status_code=404, detail="Room not found")
 
         target_room_id = room.id if room else room_id
         return safe_redirect(

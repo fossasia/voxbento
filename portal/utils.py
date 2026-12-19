@@ -12,6 +12,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials
 
 from portal.auth import decode_token, is_listener_token
+from portal.booth_identity import is_unstorable_id
 from portal.config import settings
 from portal.globals import booths, get_http_client
 from portal.outage_log import OutageLog
@@ -259,3 +260,21 @@ def get_client_ip(request: Request) -> str:
     parsed directly from raw request headers.
     """
     return request.client.host if request.client else "unknown"
+
+
+async def reject_unstorable_path_ids(request: Request) -> None:
+    """Answer 404 for a path ID that no SQL INTEGER column could hold (#1588).
+
+    FastAPI parses ``*_id: int`` with no size limit, so a URL carrying a 19+ digit id
+    reaches the first query and raises ``OverflowError``, which the catch-all handler
+    turns into a 500. An ID that cannot exist is a missing row, so answer 404 like any
+    other unknown id. Only path parameters the route itself declares as ``int`` are
+    checked: the same router also serves string ids and slugs, which are left alone.
+    """
+    route = request.scope.get("route")
+    dependant = getattr(route, "dependant", None)
+    for param in dependant.path_params if dependant else ():
+        if param.field_info.annotation is not int:
+            continue
+        if is_unstorable_id(request.path_params.get(param.name, "")):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")

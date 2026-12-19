@@ -19,11 +19,12 @@ from portal.globals import asset_version_context
 from portal.models import DeveloperAccount, OAuthAuditLog, OAuthClient, WebhookSubscription
 from portal.notifications import queue_notification
 from portal.user_menu import resolve_user_menu, user_menu_context
+from portal.utils import reject_unstorable_path_ids
 
 logger = logging.getLogger(__name__)
 
 # Loads the signed-in person once per request for the shared header and user menu.
-router = APIRouter(dependencies=[Depends(resolve_user_menu)])
+router = APIRouter(dependencies=[Depends(resolve_user_menu), Depends(reject_unstorable_path_ids)])
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
 templates = Jinja2Templates(

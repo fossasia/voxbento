@@ -26,8 +26,10 @@ from portal.program_ingest import (
     open_sender_session,
     room_lock,
 )
+from portal.utils import reject_unstorable_path_ids
 
-router = APIRouter()
+# An id far too large for a database column is a missing row, not a server error (#1588).
+router = APIRouter(dependencies=[Depends(reject_unstorable_path_ids)])
 logger = logging.getLogger(__name__)
 
 

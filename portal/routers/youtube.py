@@ -25,9 +25,9 @@ from portal.database import get_event_by_id, get_room_by_id, get_session
 from portal.models import YouTubeConnection
 from portal.program_ingest import room_lock
 from portal.routers.program_ingest import _check_origin
-from portal.utils import safe_redirect
+from portal.utils import reject_unstorable_path_ids, safe_redirect
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(reject_unstorable_path_ids)])
 logger = logging.getLogger(__name__)
 
 EVENT_PATH = "/admin/events/{event_id}/youtube"

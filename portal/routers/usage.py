@@ -19,8 +19,9 @@ from portal.models import Event, UsageRecord
 from portal.room_setup import language_name
 from portal.routers.admin import templates
 from portal.routers.attendance import _csv_text
+from portal.utils import reject_unstorable_path_ids
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(reject_unstorable_path_ids)])
 
 SERVICE_LABELS = {
     usage.TRANSCRIPTION: "Transcription",

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 import jwt
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.templating import Jinja2Templates
 from starlette.responses import JSONResponse, Response
 
@@ -31,7 +31,7 @@ from portal.database import (
 from portal.globals import _JS_CACHE_BUST, asset_version_context
 from portal.join_code_limit import JoinCodeThrottled, join_codes_match, verify_join_code
 from portal.overlay_channels import overlay_channels
-from portal.utils import _ensure_mediamtx_path
+from portal.utils import _ensure_mediamtx_path, reject_unstorable_path_ids
 
 # Allowlists for embed theming params — no free-text values accepted.
 _ALLOWED_THEMES = {"dark", "light"}
@@ -42,7 +42,7 @@ _DEFAULT_PRIMARY = "3b82f6"  # VoxBento blue
 _BASE_DIR = Path(__file__).resolve().parent.parent
 templates = Jinja2Templates(directory=str(_BASE_DIR / "templates"), context_processors=[asset_version_context])
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(reject_unstorable_path_ids)])
 
 
 def _client_ip(request: Request) -> str:
