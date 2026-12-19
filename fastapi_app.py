@@ -49,6 +49,7 @@ from portal.routers.usage import router as usage_router
 from portal.routers.webhooks import router as webhooks_router
 from portal.routers.youtube import router as youtube_router
 from portal.security_headers import SecurityHeadersMiddleware, apply_security_headers, forwarded_https
+from portal.utils import reject_out_of_range_ids
 from portal.websockets.handlers import router as ws_router
 from portal.workspace_routing import WorkspaceRoutingMiddleware
 
@@ -241,7 +242,15 @@ class AdminCSRFMiddleware(BaseHTTPMiddleware):
         return response
 
 
-app = FastAPI(title="Voxbento", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(
+    title="Voxbento",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    dependencies=[Depends(reject_out_of_range_ids)],
+)
 app.add_middleware(WorkspaceRoutingMiddleware)
 app.add_middleware(AdminCSRFMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)

@@ -10,6 +10,7 @@ import jwt as pyjwt
 from fastapi import HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials
+from starlette.requests import HTTPConnection
 
 from portal.auth import decode_token, is_listener_token
 from portal.config import settings
@@ -259,3 +260,39 @@ def get_client_ip(request: Request) -> str:
     parsed directly from raw request headers.
     """
     return request.client.host if request.client else "unknown"
+
+
+# The IDs an INTEGER column holds (signed 64-bit) in both SQLite and PostgreSQL.
+MIN_DB_ID = -(2**63)
+MAX_DB_ID = 2**63 - 1
+# What an ``int`` path parameter accepts, once stripped: a sign, digits with underscores, a zero fraction.
+_INT_PATH_VALUE = re.compile(r"([+-]?)([0-9_]+)(?:\.0*)?", re.ASCII)
+
+
+def _is_out_of_range_id(value: str) -> bool:
+    # str.strip() drops the same surrounding whitespace the int parser does, no-break spaces included.
+    match = _INT_PATH_VALUE.fullmatch(value.strip())
+    if match is None:
+        return False
+    sign, digits = match.group(1), match.group(2).replace("_", "").lstrip("0")
+    # Longer than any 64-bit number; this also keeps int() away from its limit on very long strings.
+    if len(digits) > 19:
+        return True
+    return not MIN_DB_ID <= int(f"{sign}{digits or 0}") <= MAX_DB_ID
+
+
+async def reject_out_of_range_ids(connection: HTTPConnection) -> None:
+    """Answer 404 for an integer ID in the URL path that no row can have.
+
+    Path parameters typed ``int`` accept any number of digits, and a query with a number
+    outside the range of the column raises instead of finding nothing. Text IDs are left alone.
+    """
+    if connection.scope["type"] != "http":
+        return
+    dependant = getattr(connection.scope.get("route"), "dependant", None)
+    if dependant is None:
+        return
+    for param in dependant.path_params:
+        value = connection.path_params.get(param.name)
+        if param.field_info.annotation is int and isinstance(value, str) and _is_out_of_range_id(value):
+            raise HTTPException(status_code=404, detail="Not found.")
