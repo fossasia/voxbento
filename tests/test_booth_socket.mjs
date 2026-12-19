@@ -4,12 +4,14 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { createBackoff, finalCloseMessage } from '../portal/static/js/booth-reconnect.js'
 import { micIsActive, watchMicTracks } from '../portal/static/js/mic-activity.js'
-
 const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', import.meta.url), 'utf8')
   .replace(/^import .* from '\.\/booth-reconnect.js'\r?\n/, '')
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
+const template = readFileSync(new URL('../portal/templates/interpreter_booth.html', import.meta.url), 'utf8')
+assert.match(template, /id='toggle-mic'[^>]*aria-label='Microphone'[^>]*aria-pressed='false'/)
+assert.match(template, /<span class='header-btn-label' id='mute-label'>MICROPHONE<\/span>/)
 function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } = {}) {
   const timers = new Map()
   const sockets = []
@@ -46,9 +48,22 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     };
     joinMonitoringFeed = () => events.push('monitor-started');
     stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
-    renderMicControls = () => {};
+    elements.toggleMic = {
+      attributes: {},
+      classList: { toggle: () => {} },
+      querySelector: () => null,
+      setAttribute(name, value) {
+      this.attributes[name] = value
+    },
+  }
+  elements.micState = { textContent: '' }
+  elements.muteLabel = { textContent: '' }
+  elements.ingestStatus = {}
+  elements.micDeviceSelect = {}
+  elements.listenerUrlRow = { classList: { add: () => {}, remove: () => {} } }
+  elements.listenerUrlDisplay = { textContent: '' }
     startMicMeter = () => {};
-    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
+    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, renderMicControls, micButton: elements.toggleMic, micLabel: elements.muteLabel };
   `, context)
   return { ...context.api, timers, sockets, events }
 }
@@ -99,6 +114,8 @@ for (const code of [4001, 4003]) {
   revoked.state.micMuted = false
   revoked.state.ingestConnected = true
   revoked.sockets[0].close(code)
+  assert.equal(revoked.state.micMuted, true, `${code} resets the mute state`)
+  assert.equal(revoked.micButton.attributes['aria-pressed'], 'false', `${code} resets the accessible pressed state`)
   assert.equal(revoked.state.stopReconnecting, true)
   assert.equal(revoked.timers.size, 0, `${code} must not retry`)
   assert.equal(track.enabled, false, `${code} immediately mutes the microphone`)
@@ -209,7 +226,31 @@ for (let attempt = 0; attempt < 3; attempt++) {
   requests.at(-1).resolve(stream)
   assert.equal(await retry, stream)
 }
+// The microphone button exposes its mute state accessibly.
+{
+  // The microphone button exposes its mute state accessibly.
 
+  const mic = harness()
+
+  mic.state.joined = true
+  mic.state.participantId = 'interpreter-1'
+  mic.state.activeInterpreterId = 'interpreter-1'
+
+  mic.state.micMuted = true
+  mic.renderMicControls()
+
+  assert.equal(mic.micButton.attributes['aria-label'], 'Microphone')
+  assert.equal(mic.micButton.attributes['aria-pressed'], 'false')
+  assert.equal(mic.micLabel.textContent, 'MICROPHONE')
+
+  mic.state.micMuted = false
+  mic.renderMicControls()
+
+  assert.equal(mic.micButton.attributes['aria-label'], 'Microphone')
+  assert.equal(mic.micButton.attributes['aria-pressed'], 'true')
+  assert.equal(mic.micLabel.textContent, 'MICROPHONE')
+
+}
 console.log('Booth socket lifecycle checks passed')
 
 // Switching floor sources must release the old player so both feeds never play together.
