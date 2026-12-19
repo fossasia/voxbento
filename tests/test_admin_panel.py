@@ -88,6 +88,13 @@ async def admin_cookie(seeded_admin):
 
 
 @pytest.fixture
+def allow_event_creation(monkeypatch):
+    from portal.routers import admin
+
+    monkeypatch.setattr(admin, "check_rate_limit", lambda *args, **kwargs: True)
+
+
+@pytest.fixture
 async def seed_event():
     """Seed an event, room, and booth."""
     from portal.database import create_booth, create_event, create_room, get_session
@@ -1319,6 +1326,219 @@ class TestEventCRUD:
         async with _client() as c:
             resp = await c.get("/admin/events/", cookies=admin_cookie)
         assert b"NewCon 2026" in resp.content
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("display_name", "expected_slug"),
+        [
+            ("Hyderabad AI Conference", "hyderabad-ai-conference"),
+            ("Café Día", "cafe-dia"),
+            ("AI—Conference", "ai-conference"),
+            ("AI😀Summit", "ai-summit"),
+            ("東京国際会議", None),
+            ("హైదరాబాద్ సమావేశం", None),
+            ("a" * 75, "a" * 64),
+            (
+                "FOSSASIA Summit 2027 Asia Pacific Open Source Technology Conference Bangkok",
+                "fossasia-summit-2027-asia-pacific-open-source-technology",
+            ),
+            ("a" * 64, "a" * 64),
+            ("a" * 60 + " Four", "a" * 60),
+            ("a" * 60 + " xyz more", "a" * 60 + "-xyz"),
+        ],
+    )
+    async def test_setup_creates_event_with_generated_slug(
+        self, admin_cookie, allow_event_creation, display_name, expected_slug
+    ):
+        from portal.models import Event
+
+        async with _client() as c:
+            response = await c.post(
+                "/admin/setup",
+                data={"display_name": display_name},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 303
+        assert response.headers["location"].endswith("/setup/rooms")
+        async with get_session() as session:
+            event = await session.scalar(select(Event).where(Event.display_name == display_name))
+
+        assert event is not None
+        if expected_slug is None:
+            assert re.fullmatch(r"event-[a-f0-9]+", event.slug)
+        else:
+            assert event.slug == expected_slug
+        assert len(event.slug) <= 64
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("first_name", "second_name", "first_slug", "second_slug"),
+        [
+            ("Collision Summit", "Collision Summit", "collision-summit", "collision-summit-2"),
+            ("東京国際会議 2026", "大阪会議 2026", "2026", "2026-2"),
+            ("a" * 64, "a" * 64, "a" * 64, "a" * 62 + "-2"),
+        ],
+    )
+    async def test_setup_adds_suffix_for_generated_slug_collision(
+        self, admin_cookie, allow_event_creation, first_name, second_name, first_slug, second_slug
+    ):
+        from portal.models import Event
+
+        async with _client() as c:
+            first = await c.post(
+                "/admin/setup", data={"display_name": first_name}, cookies=admin_cookie, follow_redirects=False
+            )
+            second = await c.post(
+                "/admin/setup", data={"display_name": second_name}, cookies=admin_cookie, follow_redirects=False
+            )
+
+        assert first.status_code == 303
+        assert second.status_code == 303
+        async with get_session() as session:
+            slugs = list((await session.scalars(select(Event.slug).order_by(Event.id))).all())
+
+        assert slugs == [first_slug, second_slug]
+
+    @pytest.mark.anyio
+    async def test_setup_tries_multiple_occupied_generated_suffixes(self, admin_cookie, allow_event_creation):
+        from portal.database import create_event
+        from portal.models import Event
+
+        async with get_session() as session:
+            for suffix in ("", "-2", "-3"):
+                await create_event(
+                    session,
+                    slug=f"busy-event{suffix}",
+                    display_name=f"Existing Event {suffix or 'base'}",
+                )
+
+        async with _client() as c:
+            response = await c.post(
+                "/admin/setup",
+                data={"display_name": "Busy Event"},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 303
+        async with get_session() as session:
+            event = await session.scalar(select(Event).where(Event.display_name == "Busy Event"))
+
+        assert event is not None
+        assert event.slug == "busy-event-4"
+
+    @pytest.mark.anyio
+    async def test_setup_avoids_slug_held_by_soft_deleted_event(self, admin_cookie, allow_event_creation):
+        from portal.database import create_event
+        from portal.models import Event
+
+        async with get_session() as session:
+            deleted_event = await create_event(session, slug="reused-event", display_name="Old Event")
+            deleted_event.deleted_at = datetime.now(timezone.utc)
+
+        async with _client() as c:
+            response = await c.post(
+                "/admin/setup",
+                data={"display_name": "Reused Event"},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 303
+        async with get_session() as session:
+            event = await session.scalar(select(Event).where(Event.display_name == "Reused Event"))
+
+        assert event is not None
+        assert event.slug == "reused-event-2"
+
+    @pytest.mark.anyio
+    async def test_setup_stops_after_bounded_generated_slug_collisions(self, admin_cookie, monkeypatch):
+        from portal.database import create_event
+        from portal.routers import admin
+
+        max_attempts = 4
+        monkeypatch.setattr(admin, "_MAX_GENERATED_SLUG_ATTEMPTS", max_attempts)
+        async with get_session() as session:
+            for attempt in range(1, max_attempts + 1):
+                slug = "exhaust" if attempt == 1 else f"exhaust-{attempt}"
+                await create_event(session, slug=slug, display_name=f"Existing {attempt}")
+
+        async with _client() as c:
+            response = await c.post(
+                "/admin/setup",
+                data={"display_name": "Exhaust"},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 400
+        assert "Could not generate an available URL slug" in response.text
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("manual_slug", "error"),
+        [
+            ("a" * 65, "Event slug must not exceed 64 characters (got 65)."),
+            ("bad slug", "Event slug must contain only lowercase alphanumeric characters and hyphens"),
+        ],
+    )
+    async def test_setup_shows_specific_manual_slug_validation_error(self, admin_cookie, manual_slug, error):
+        async with _client() as c:
+            response = await c.post(
+                "/admin/setup",
+                data={"display_name": "Manual Event", "slug": manual_slug},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 400
+        assert error in response.text
+        assert 'class="create-panel" open' in response.text
+        assert 'value="Manual Event"' in response.text
+        assert f'value="{manual_slug}"' in response.text
+
+    @pytest.mark.anyio
+    async def test_setup_keeps_duplicate_manual_slug_and_explains_conflict(self, admin_cookie):
+        from portal.database import create_event
+
+        async with get_session() as session:
+            await create_event(session, slug="manual-event", display_name="Existing Event")
+
+        async with _client() as c:
+            response = await c.post(
+                "/admin/setup",
+                data={"display_name": "Manual Event", "slug": "Manual-Event"},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 400
+        assert "An event with the slug" in response.text
+        assert "already exists." in response.text
+        assert 'class="create-panel" open' in response.text
+        assert 'value="manual-event"' in response.text
+
+    @pytest.mark.anyio
+    async def test_setup_preserves_a_valid_manual_slug(self, admin_cookie, allow_event_creation):
+        from portal.models import Event
+
+        async with _client() as c:
+            response = await c.post(
+                "/admin/setup",
+                data={"display_name": "Manual Event", "slug": "chosen-slug"},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 303
+        assert response.headers["location"].endswith("/setup/rooms")
+        async with get_session() as session:
+            event = await session.scalar(select(Event).where(Event.display_name == "Manual Event"))
+
+        assert event is not None
+        assert event.slug == "chosen-slug"
 
     @pytest.mark.anyio
     async def test_event_detail(self, admin_cookie, seed_event):

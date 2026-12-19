@@ -1,6 +1,6 @@
 /**
- * Unit tests for the API key and OAuth app dialogs (#1243): portal/static/js/modal-dialog.js,
- * portal/static/js/developer.js and the API key dialogs in portal/static/js/admin.js.
+ * Unit tests for modal dialogs and one-time form submission in portal/static/js/admin.js,
+ * portal/static/js/modal-dialog.js and portal/static/js/developer.js.
  *
  * Run with: node tests/test_modal_dialogs.mjs
  */
@@ -73,6 +73,7 @@ class FakeDialog extends FakeElement {
 let elements = {};
 let selectors = {};
 let lists = {};
+let documentHandlers = {};
 let windowHandlers = {};
 
 function resetDom() {
@@ -87,7 +88,7 @@ function resetDom() {
     getElementById: (id) => elements[id] || null,
     querySelector: (selector) => selectors[selector] || null,
     querySelectorAll: (selector) => lists[selector] || [],
-    addEventListener() {},
+    addEventListener: (type, handler) => (documentHandlers[type] ||= []).push(handler),
     createElement: () => new FakeElement(),
     execCommand: () => false,
   };
@@ -103,6 +104,7 @@ function register(id, element, parent) {
 }
 
 const fireWindow = (type, extra = {}) => (windowHandlers[type] || []).forEach((handler) => handler({ type, ...extra }));
+const fireDocument = (type, extra = {}) => (documentHandlers[type] || []).forEach((handler) => handler({ type, ...extra }));
 const fade = () => new Promise((resolve) => setTimeout(resolve, 250));
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -555,6 +557,26 @@ for (const [label, execCommand] of [
 // ---------------------------------------------------------------------------
 // admin.js: event API key dialogs
 // ---------------------------------------------------------------------------
+
+test('event setup: a second submit is prevented and Continue disables after the first submit', async () => {
+  resetDom();
+  const form = new FakeElement('event-setup-form');
+  const submitButton = new FakeElement('continue');
+  form.children['button[type="submit"], input[type="submit"]'] = submitButton;
+  lists['form[data-submit-once]'] = [form];
+  fireDocument('DOMContentLoaded');
+
+  assert.equal(form.dispatch('submit').defaultPrevented, false, 'the first submit goes through');
+  assert.equal(form.dispatch('submit').defaultPrevented, true, 'a second submit is blocked');
+  assert.equal(submitButton.disabled, false, 'Continue remains enabled for the initial submission');
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(submitButton.disabled, true, 'Continue disables after the initial submit proceeds');
+
+  fireWindow('pageshow', { persisted: true });
+  assert.equal(submitButton.disabled, false, 'a cached form becomes usable again');
+  assert.equal(form.dispatch('submit').defaultPrevented, false, 'a cached form can create another event');
+});
 
 function response(status, body) {
   return {
