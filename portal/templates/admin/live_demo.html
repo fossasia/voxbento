@@ -50,7 +50,7 @@
 <p class="alert alert-danger" role="alert">{{ error }}</p>
 {% elif request.query_params.get('saved') %}
 <p class="alert alert-success" role="status">Saved. The home page uses these settings within a few seconds; runs already in progress finish as they started.</p>
-{% elif request.query_params.get('loading') %}
+{% elif request.query_params.get('loading') and models_loading %}
 <p class="alert alert-success" role="status">Loading the models in the background. The first time, this downloads about 1 GB. Reload this page to see when they are ready.</p>
 {% endif %}
 

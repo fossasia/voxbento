@@ -442,6 +442,20 @@ async def test_the_models_page_says_when_nothing_was_translated(monkeypatch, wor
 
 
 @pytest.mark.anyio
+async def test_the_models_page_shows_the_configured_memory_budget(monkeypatch, world):
+    monkeypatch.setattr(models_router.settings, "local_translation_memory_mb", 2048)
+    monkeypatch.setattr(models_router, "loaded_model_ids", lambda: ["nllb-200-distilled-600M"])
+
+    async with client(world["admin"]) as c:
+        loaded_html = (await c.get("/admin/translation-models/")).text
+        monkeypatch.setattr(models_router, "loaded_model_ids", lambda: [])
+        empty_html = (await c.get("/admin/translation-models/")).text
+
+    assert "About 600 MB in total (of 2048 MB per-process budget)." in loaded_html
+    assert "None. A model loads when a room first translates with it (per-process budget: 2048 MB)." in empty_html
+
+
+@pytest.mark.anyio
 async def test_a_room_translating_past_the_first_hundred_booths_still_gets_its_status(world):
     async with get_session() as s:
         event_id = (await s.get(Room, world["room"])).event_id
