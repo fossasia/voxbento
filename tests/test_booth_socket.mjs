@@ -254,3 +254,201 @@ console.log('Booth socket lifecycle checks passed')
   selector.onchange()
   assert.equal(hls.src, undefined)
 }
+
+// Copying the listener URL falls back to execCommand when navigator.clipboard is missing or
+// rejected, shows failure feedback when both fail, and guards rapid repeated clicks (#1456).
+{
+  function makeClickable(initialText = '') {
+    const handlers = {}
+    return {
+      textContent: initialText,
+      focused: 0,
+      addEventListener(type, fn) { handlers[type] = fn },
+      focus() { this.focused++ },
+      async click() {
+        await handlers.click?.()
+        await new Promise((resolve) => setImmediate(resolve))
+      },
+    }
+  }
+
+  function clipboardHarness({ clipboard, execCommand, url = 'https://example.test/listener/pycon' } = {}) {
+    const timers = new Map()
+    const cleared = []
+    const errors = []
+    const appended = []
+    const removed = []
+    let timerId = 0
+    const copyBtn = makeClickable('Copy')
+    const urlDisplay = { textContent: url }
+    const stub = () => ({ addEventListener() {} })
+    const docElements = {
+      'interpreter-portal': { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } },
+      'handover-btn': stub(),
+      'chat-form': stub(),
+      'toggle-mic': stub(),
+      'mic-device-select': stub(),
+      'show-virtual-devices': stub(),
+      'mic-test-btn': stub(),
+      'preflight-retry': stub(),
+      'listener-url-display': urlDisplay,
+      'copy-listener-url': copyBtn,
+    }
+    const createdTextarea = {
+      value: '',
+      style: {},
+      focused: false,
+      selected: false,
+      focus() { this.focused = true },
+      select() { this.selected = true },
+      remove() { removed.push(this) },
+    }
+    const doc = {
+      getElementById: (id) => docElements[id] ?? null,
+      addEventListener() {},
+      createElement: (tag) => {
+        assert.equal(tag, 'textarea')
+        return createdTextarea
+      },
+      body: {
+        appendChild(node) { appended.push(node) },
+      },
+    }
+    if (execCommand !== undefined) {
+      doc.execCommand = execCommand
+    }
+    const context = vm.createContext({
+      console: { log: console.log, warn: console.warn, error: (...args) => errors.push(args) },
+      URL,
+      Promise,
+      createBackoff,
+      finalCloseMessage,
+      micIsActive,
+      watchMicTracks,
+      document: doc,
+      localStorage: { getItem: () => null },
+      window: { location: { protocol: 'https:', host: 'example.test' }, addEventListener() {} },
+      navigator: clipboard !== undefined ? { clipboard } : {},
+      setTimeout: (fn, delay) => { timers.set(++timerId, { id: timerId, fn, delay }); return timerId },
+      clearTimeout: (id) => { if (id) cleared.push(id); timers.delete(id) },
+    })
+    vm.runInContext(source + '\nbindEventHandlers()', context)
+    return { copyBtn, urlDisplay, timers, cleared, errors, appended, removed, createdTextarea }
+  }
+
+  // 1. Standard navigator.clipboard.writeText path
+  {
+    const written = []
+    const h = clipboardHarness({
+      clipboard: { writeText: async (text) => { written.push(text) } },
+    })
+    await h.copyBtn.click()
+    assert.deepEqual(written, ['https://example.test/listener/pycon'], 'copies via navigator.clipboard when available')
+    assert.equal(h.copyBtn.textContent, 'Copied!')
+    assert.equal(h.timers.size, 1)
+    const [timer] = [...h.timers.values()]
+    assert.equal(timer.delay, 2000)
+    timer.fn()
+    assert.equal(h.copyBtn.textContent, 'Copy')
+  }
+
+  // 2. Missing navigator.clipboard (plain HTTP LAN origin) falls back to textarea + execCommand
+  {
+    const calls = []
+    const h = clipboardHarness({
+      execCommand: (cmd) => {
+        calls.push([cmd, h.createdTextarea.value, h.createdTextarea.focused, h.createdTextarea.selected])
+        return true
+      },
+    })
+    await h.copyBtn.click()
+    assert.deepEqual(calls, [['copy', 'https://example.test/listener/pycon', true, true]])
+    assert.equal(h.appended.length, 1, 'textarea is appended to document.body')
+    assert.equal(h.createdTextarea.style.position, 'fixed')
+    assert.equal(h.createdTextarea.style.opacity, '0')
+    assert.equal(h.removed.length, 1, 'textarea is removed in finally')
+    assert.equal(h.copyBtn.focused, 1, 'focus returns to copy button')
+    assert.equal(h.copyBtn.textContent, 'Copied!')
+    assert.equal(h.errors.length, 0)
+  }
+
+  // 3. Rejected navigator.clipboard.writeText logs error and falls back to execCommand
+  {
+    const denied = new Error('NotAllowedError')
+    let fallbackUsed = false
+    const h = clipboardHarness({
+      clipboard: { writeText: async () => { throw denied } },
+      execCommand: () => { fallbackUsed = true; return true },
+    })
+    await h.copyBtn.click()
+    assert.equal(fallbackUsed, true)
+    assert.equal(h.copyBtn.textContent, 'Copied!')
+    assert.equal(h.errors.length, 1, 'clipboard rejection is logged')
+  }
+
+  // 4. Both clipboard and execCommand failing shows 'Copy failed' then resets to 'Copy'
+  for (const execCommand of [() => false, () => { throw new Error('blocked') }, undefined]) {
+    const h = clipboardHarness({
+      clipboard: { writeText: async () => { throw new Error('denied') } },
+      execCommand,
+    })
+    await h.copyBtn.click()
+    assert.equal(h.copyBtn.textContent, 'Copy failed')
+    assert.ok(h.errors.length >= 2, 'logs both clipboard and fallback failure')
+    const [timer] = [...h.timers.values()]
+    timer.fn()
+    assert.equal(h.copyBtn.textContent, 'Copy')
+  }
+
+  // 5. Rapid repeated clicks clear earlier reset timer and preserve original 'Copy' label
+  {
+    const h = clipboardHarness({
+      clipboard: { writeText: async () => {} },
+    })
+    await h.copyBtn.click()
+    assert.equal(h.copyBtn.textContent, 'Copied!')
+    const firstTimerId = [...h.timers.keys()][0]
+
+    await h.copyBtn.click()
+    assert.ok(h.cleared.includes(firstTimerId), 'second click clears the pending reset timer')
+    assert.equal(h.timers.size, 1)
+    assert.equal(h.copyBtn.textContent, 'Copied!')
+    const secondTimer = [...h.timers.values()][0]
+    secondTimer.fn()
+    assert.equal(h.copyBtn.textContent, 'Copy', 'resets to original Copy label, not Copied!')
+  }
+
+  // 6. Overlapping async clipboard attempts: older rejection must not overwrite newer success
+  {
+    const pending = []
+    const h = clipboardHarness({
+      clipboard: { writeText: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) },
+      execCommand: () => false,
+    })
+    const firstClick = h.copyBtn.click()
+    const secondClick = h.copyBtn.click()
+    pending[1].resolve()
+    await secondClick
+    assert.equal(h.copyBtn.textContent, 'Copied!')
+
+    pending[0].reject(new Error('stale rejection'))
+    await firstClick
+    assert.equal(h.copyBtn.textContent, 'Copied!', 'stale attempt does not overwrite newer feedback')
+    assert.equal(h.timers.size, 1)
+  }
+
+  // 7. Empty / whitespace-only URL does nothing
+  {
+    let called = false
+    const h = clipboardHarness({
+      url: '   ',
+      clipboard: { writeText: async () => { called = true } },
+    })
+    await h.copyBtn.click()
+    assert.equal(called, false)
+    assert.equal(h.copyBtn.textContent, 'Copy')
+    assert.equal(h.timers.size, 0)
+  }
+
+  console.log('Listener URL clipboard fallback checks passed')
+}
