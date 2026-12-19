@@ -123,6 +123,7 @@ class UsageMeter:
     _saving: asyncio.Lock = field(default_factory=asyncio.Lock)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_flush_failed"))
     _full: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_counters_full"))
+    _drain_callbacks: list[Callable[[], None]] = field(default_factory=list)
 
     # ── Live path (synchronous, never touches the database) ───────────────────
 
@@ -231,6 +232,10 @@ class UsageMeter:
                 if attempt:
                     await asyncio.sleep(SHUTDOWN_RETRY_DELAY_SECS)
                 await self.flush()
+                for cb in self._drain_callbacks:
+                    cb()
+                if self._pending:
+                    await self.flush()
                 if not self._pending:
                     break
             else:
@@ -483,6 +488,7 @@ class ListeningSampler:
 
     def __post_init__(self) -> None:
         self.started_at = self.clock()
+        self.meter._drain_callbacks.append(self._retry_pending_listeners)
 
     def _credit(
         self, credited: dict[object, datetime], sessions: Iterable[tuple[object, datetime, _Channel]], now: datetime
