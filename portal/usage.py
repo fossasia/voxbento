@@ -137,11 +137,12 @@ class UsageMeter:
         provider: str = "",
         model: str = "",
         language_code: str = "",
-    ) -> None:
+        period_start: datetime | None = None,
+    ) -> bool:
         if not math.isfinite(amount) or amount <= 0 or (event_id is None and not event_slug):
-            return
+            return False
         if room_id is not None and not 0 < room_id <= _MAX_ID:
-            return  # not a room that can exist; saving it would fail every later save
+            return False  # not a room that can exist; saving it would fail every later save
         key = UsageKey(
             event_id=event_id,
             event_slug=None if event_id is not None else event_slug,
@@ -150,12 +151,13 @@ class UsageMeter:
             provider=(provider or "")[:_PROVIDER_LEN],
             model=(model or "")[:_MODEL_LEN],
             language_code=(language_code or "")[:_LANGUAGE_LEN],
-            period_start=_hour(self.clock()),
+            period_start=_hour(period_start if period_start is not None else self.clock()),
         )
         if key not in self._pending and len(self._pending) >= MAX_PENDING_KEYS:
             self._full.failed()
-            return
+            return False
         self._pending[key] = self._pending.get(key, 0.0) + amount
+        return True
 
     def request_flush(self) -> None:
         """Save soon rather than at the next interval (a transcription worker stopped)."""
@@ -474,6 +476,9 @@ class ListeningSampler:
     _voice: dict[object, datetime] = field(default_factory=dict)
     # WHEP sessions missing from the last sample.
     _missed: set[object] = field(default_factory=set)
+    # Refused LISTENERS counts held for retry without retaining session/WebSocket objects.
+    _pending_listeners: dict[tuple[str, int | None, str, str, datetime], int] = field(default_factory=dict)
+    _retry_full: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listener_retry_full"))
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
@@ -496,13 +501,44 @@ class ListeningSampler:
             if since is None:
                 since = max(connected_at, self.started_at)
                 if connected_at >= self.started_at:
-                    self.meter.record(LISTENERS, 1, **where)
+                    period = _hour(now)
+                    if not self.meter.record(LISTENERS, 1, period_start=period, **where):
+                        retry_key = (
+                            channel.event_slug,
+                            channel.room_id,
+                            channel.provider,
+                            channel.language_code,
+                            period,
+                        )
+                        if retry_key in self._pending_listeners or len(self._pending_listeners) < MAX_PENDING_KEYS:
+                            self._pending_listeners[retry_key] = self._pending_listeners.get(retry_key, 0) + 1
+                        else:
+                            self._retry_full.failed()
             self.meter.record(LISTENING, (now - since).total_seconds(), **where)
             seen[ident] = max(since, now)
         return seen
 
+    def _retry_pending_listeners(self) -> None:
+        if not self._pending_listeners:
+            return
+        for retry_key, count in list(self._pending_listeners.items()):
+            event_slug, room_id, provider, language_code, period = retry_key
+            if self.meter.record(
+                LISTENERS,
+                count,
+                event_slug=event_slug,
+                room_id=room_id,
+                provider=provider,
+                language_code=language_code,
+                period_start=period,
+            ):
+                del self._pending_listeners[retry_key]
+        if len(self._pending_listeners) < MAX_PENDING_KEYS:
+            self._retry_full.recovered()
+
     async def sample(self, voice_subscriptions: Iterable[tuple[object, int, str, str, datetime]] = ()) -> None:
         now = self.clock()
+        self._retry_pending_listeners()
         self._voice = self._credit(self._voice, voice_sessions(voice_subscriptions), now)
         if not settings.mediamtx_api_base:
             return
