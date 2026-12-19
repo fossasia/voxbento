@@ -12,12 +12,15 @@ from unittest.mock import AsyncMock, patch
 # so use an unconditional assignment to guarantee a deterministic baseline.
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from fastapi.websockets import WebSocketDisconnect
 
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
+from portal.database import get_session
+from portal.models import Room
 
 client = TestClient(app)
 
@@ -2025,6 +2028,55 @@ def test_create_event_booth_duplicate_returns_existing():
     res = client.post("/api/events/duptest/booths", json={"language_code": "fr", "language": "French"})
     assert res.status_code == 201
     assert res.json()["booth_id"] == "duptest-1-fr"
+
+
+@pytest.mark.parametrize(
+    ("case", "room_fields", "expected_name"),
+    [
+        ("omitted", {}, "Main Plenary Hall"),
+        ("null", {"room_name": None}, "Main Plenary Hall"),
+        ("empty", {"room_name": ""}, "Main Plenary Hall"),
+        ("rename", {"room_name": "Renamed Hall"}, "Renamed Hall"),
+    ],
+)
+def test_create_event_booth_preserves_existing_room_name(case, room_fields, expected_name):
+    """An optional room name must not overwrite a saved name when omitted or empty."""
+    url = f"/api/events/room-name-{case}/booths"
+    first = client.post(url, json={"language_code": "en", "room_name": "Main Plenary Hall"})
+    assert first.status_code == 201, first.text
+    room_id = first.json()["room_id"]
+
+    second = client.post(url, json={"language_code": "fr", "room_id": room_id, **room_fields})
+    assert second.status_code == 201, second.text
+    assert second.json()["room_id"] == room_id
+    assert second.json()["language_code"] == "fr"
+
+    async def saved_name():
+        async with get_session() as session:
+            room = await session.get(Room, room_id)
+            assert room is not None
+            return room.display_name
+
+    assert anyio.run(saved_name) == expected_name
+
+
+@pytest.mark.parametrize(
+    ("case", "room_fields", "expected_name"),
+    [("implicit", {}, "Main Room"), ("explicit", {"room_id": 99}, "Room 99")],
+)
+def test_create_event_booth_keeps_new_room_default_name(case, room_fields, expected_name):
+    """New rooms still receive their usual fallback names."""
+    response = client.post(f"/api/events/new-room-{case}/booths", json={"language_code": "en", **room_fields})
+    assert response.status_code == 201, response.text
+    room_id = response.json()["room_id"]
+
+    async def saved_name():
+        async with get_session() as session:
+            room = await session.get(Room, room_id)
+            assert room is not None
+            return room.display_name
+
+    assert anyio.run(saved_name) == expected_name
 
 
 def test_create_event_booth_gives_each_room_it_adds_a_meeting_of_its_own():
