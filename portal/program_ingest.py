@@ -43,6 +43,9 @@ room_locks: dict[int, asyncio.Lock] = {}
 capacity_lock = asyncio.Lock()
 FLOOR_PATH = re.compile(r"([a-z0-9]+(?:-[a-z0-9]+)*)/([1-9][0-9]*)/floor")
 MEDIA_CONTROL_TIMEOUT = 3.0
+MEDIA_LIST_PAGE_SIZE = 1000
+MEDIA_LIST_MAX_PAGES = 50
+MEDIA_LIST_MAX_ATTEMPTS = 4
 # A freshly minted sender session may still be negotiating; reject duplicate starts within this window.
 SENDER_PENDING_SECS = 15.0
 
@@ -83,10 +86,11 @@ class MediaPath(BaseModel):
         normalized = dict(value)
         if "available" not in normalized:
             normalized["available"] = normalized.get("ready", False)
-        if not normalized.get("tracks") and normalized.get("tracks2"):
-            normalized["tracks"] = [
-                track.get("codec", "") for track in normalized["tracks2"] if isinstance(track, dict)
-            ]
+        tracks2 = normalized.get("tracks2")
+        if tracks2 is not None and not isinstance(tracks2, list):
+            raise ValueError("Invalid MediaMTX path tracks2")
+        if not normalized.get("tracks") and tracks2:
+            normalized["tracks"] = [track.get("codec", "") for track in tracks2 if isinstance(track, dict)]
         if "inboundBytes" not in normalized and "bytesReceived" in normalized:
             normalized["inboundBytes"] = normalized["bytesReceived"]
         return normalized
@@ -351,26 +355,95 @@ def pipeline_problem(room: Room, event: Event) -> str | None:
 
 
 async def media_path(path: str) -> MediaPath | None:
-    response = await get_http_client().get(
-        f"{settings.mediamtx_api_base}/v3/paths/get/{path}", timeout=MEDIA_CONTROL_TIMEOUT
-    )
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    return MediaPath.model_validate(response.json())
+    try:
+        async with asyncio.timeout(MEDIA_CONTROL_TIMEOUT):
+            response = await get_http_client().get(
+                f"{settings.mediamtx_api_base}/v3/paths/get/{path}", timeout=MEDIA_CONTROL_TIMEOUT
+            )
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return MediaPath.model_validate(response.json())
+    except TimeoutError as exc:
+        raise httpx.TimeoutException("MediaMTX path lookup timed out") from exc
+
+
+async def _scan_media_paths(
+    deadline: float,
+) -> tuple[dict[str, MediaPath], tuple[int, int, tuple[str, ...]], None] | tuple[None, None, str]:
+    paths: dict[str, MediaPath] = {}
+    ordered_names: list[str] = []
+    page = 0
+    expected_pages: int | None = None
+    expected_items: int | None = None
+    while expected_pages is None or page < expected_pages:
+        if page >= MEDIA_LIST_MAX_PAGES:
+            raise ValueError("MediaMTX path list exceeds maximum page limit")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise httpx.TimeoutException("MediaMTX path list timed out")
+        response = await get_http_client().get(
+            f"{settings.mediamtx_api_base}/v3/paths/list",
+            params={"itemsPerPage": MEDIA_LIST_PAGE_SIZE, "page": page},
+            timeout=remaining,
+        )
+        response.raise_for_status()
+        body = response.json()
+        if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+            raise ValueError("Invalid MediaMTX path list")
+        page_count = body.get("pageCount")
+        if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count < 0:
+            raise ValueError("Invalid MediaMTX path list pageCount")
+        item_count = body.get("itemCount")
+        if isinstance(item_count, bool) or not isinstance(item_count, int) or item_count < 0:
+            raise ValueError("Invalid MediaMTX path list itemCount")
+        if (page_count == 0) != (item_count == 0) or (page_count == 0 and body["items"]):
+            raise ValueError("Invalid MediaMTX path list pageCount")
+        if page_count > MEDIA_LIST_MAX_PAGES:
+            raise ValueError("MediaMTX path list exceeds maximum page limit")
+        if expected_pages is None:
+            expected_pages = page_count
+            expected_items = item_count
+            if expected_pages == 0:
+                if time.monotonic() >= deadline:
+                    raise httpx.TimeoutException("MediaMTX path list timed out")
+                return paths, (0, 0, ()), None
+        elif page_count != expected_pages:
+            return None, None, "Inconsistent MediaMTX path list pageCount"
+        elif item_count != expected_items:
+            return None, None, "Inconsistent MediaMTX path list itemCount"
+        for item in body["items"]:
+            path = MediaPath.model_validate(item)
+            paths[path.name] = path
+            ordered_names.append(path.name)
+        page += 1
+    if time.monotonic() >= deadline:
+        raise httpx.TimeoutException("MediaMTX path list timed out")
+    if len(paths) != expected_items or len(ordered_names) != expected_items:
+        return None, None, "Inconsistent MediaMTX path list itemCount"
+    return paths, (expected_pages or 0, expected_items or 0, tuple(ordered_names)), None
 
 
 async def media_paths() -> dict[str, MediaPath]:
-    """Read every active path once so idle rooms do not generate repeated 404 logs."""
-    response = await get_http_client().get(
-        f"{settings.mediamtx_api_base}/v3/paths/list?itemsPerPage=1000", timeout=MEDIA_CONTROL_TIMEOUT
-    )
-    response.raise_for_status()
-    body = response.json()
-    if not isinstance(body, dict) or not isinstance(body.get("items"), list):
-        raise ValueError("Invalid MediaMTX path list")
-    paths = [MediaPath.model_validate(item) for item in body["items"]]
-    return {path.name: path for path in paths}
+    """Read every active path across all MediaMTX pages so idle rooms do not generate repeated 404 logs."""
+    deadline = time.monotonic() + MEDIA_CONTROL_TIMEOUT
+    prev_signature: tuple[int, int, tuple[str, ...]] | None = None
+    last_error = "Inconsistent MediaMTX path list snapshot"
+    try:
+        async with asyncio.timeout(MEDIA_CONTROL_TIMEOUT):
+            for _ in range(MEDIA_LIST_MAX_ATTEMPTS):
+                paths, signature, error = await _scan_media_paths(deadline)
+                if error is not None or paths is None or signature is None:
+                    last_error = error or last_error
+                    prev_signature = None
+                    continue
+                if signature[0] <= 1 or signature == prev_signature:
+                    return paths
+                prev_signature = signature
+                last_error = "Inconsistent MediaMTX path list snapshot"
+    except TimeoutError as exc:
+        raise httpx.TimeoutException("MediaMTX path list timed out") from exc
+    raise ValueError(last_error)
 
 
 async def kick(path: str, source: MediaSource | None) -> None:
@@ -632,6 +705,9 @@ async def reconcile_room(room: Room, event: Event, path: MediaPath | None) -> tu
     path_name = make_mediamtx_path(event.slug, room.id, "floor")
     booth_id = make_booth_id(event.slug, room.id, "floor")
     now = time.monotonic()
+    if path is None and room.program_session_id:
+        # Page-boundary shifts across matching scans can omit a live path; verify before disconnecting.
+        path = await media_path(path_name)
     # A short-lived sender secret gates new publishes, not an already-connected session.
     session_live = bool(path and path.source and room.program_session_id and path.source.id == room.program_session_id)
     # Switching RTMPS ingest off also ends a feed that is already live.
@@ -911,6 +987,7 @@ async def reconcile_once() -> None:
                 "degraded",
                 "Media control or processing unavailable; retrying automatically.",
             )
+            current.ingest_state, current.ingest_reason = current.state, current.reason
             if room_id in relay_rooms:
                 # Not in ``wanted``, so sync stops the relay; never keep reporting a stale "live".
                 program_relay.relay_health[room_id] = program_relay.RelayHealth(
