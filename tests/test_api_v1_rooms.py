@@ -18,6 +18,8 @@ os.environ.setdefault("ADMIN_PASSWORD", "test-admin-pass")
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from portal import database, models
+
 ACCESS_TOKEN = "test-room-sync-token"
 
 
@@ -302,6 +304,86 @@ async def test_partial_update_keeps_languages_and_booths():
 
     assert resp.status_code == 200
     assert await _languages_and_booths(room_id) == (["de", "fr"], ["de", "fr"])
+
+
+async def _room_with_disabled_spanish(*, translation_enabled: bool = False, tts_enabled: bool = False):
+    """A deselected language still has a translation row, but no interpreter booth."""
+    event = await _seed()
+    async with database.get_session() as s:
+        room = await database.create_room(s, event_id=event.id, display_name="Hall", eventyay_room_id="hall")
+        room.floor_language_code = "en"
+        room.floor_transcription_enabled = True
+        room.floor_translation_enabled = translation_enabled
+        room.floor_translation_provider = "local"
+        room.floor_translation_model = "nllb-200-distilled-600M"
+        room.floor_tts_enabled = tts_enabled
+        room.floor_tts_provider = "supertonic"
+        room.floor_tts_voice = "F2"
+        spanish = models.RoomTranslationLanguage(
+            room_id=room.id, language_code="es", language_name="Spanish", enabled=False, tts_enabled=tts_enabled
+        )
+        s.add(spanish)
+        await s.flush()
+        return f"/api/v1/events/{event.slug}/rooms/hall", room.id, spanish.id
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("targets", "tts_enabled"), [(["es"], False), (["es", "fr"], True)])
+async def test_room_sync_restores_requested_targets_in_place(targets, tts_enabled):
+    url, room_id, spanish_id = await _room_with_disabled_spanish(tts_enabled=tts_enabled)
+    payload = {"enable_translation": True, "target_languages": targets}
+
+    async with _client() as c:
+        for _ in range(2):  # The retry must preserve both the restored and newly created targets.
+            resp = await c.put(url, json=payload, headers=_auth())
+            assert resp.status_code == 200, resp.text
+            assert await _languages_and_booths(room_id) == (targets, targets)
+            async with database.get_session() as s:
+                room = await database.get_room_by_id(s, room_id)
+                assert room.floor_translation_enabled
+                assert room.floor_tts_enabled is tts_enabled
+                assert (room.floor_tts_provider, room.floor_tts_voice) == ("supertonic", "F2")
+                spanish = await s.get(models.RoomTranslationLanguage, spanish_id)
+                assert (spanish.language_code, spanish.language_name) == ("es", "Spanish")
+                assert spanish.tts_enabled is tts_enabled
+                assert sorted(lang.language_code for lang in room.translation_languages if lang.enabled) == targets
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("payload", "expected_booths", "room_enabled"),
+    [
+        ({"enable_translation": True}, [], True),
+        ({"enable_translation": True, "target_languages": None}, [], True),
+        ({"enable_translation": False, "target_languages": ["es"]}, ["es"], False),
+        ({"target_languages": ["es"]}, ["es"], True),
+        ({"enable_translation": None, "target_languages": ["es"]}, ["es"], True),
+    ],
+)
+async def test_room_sync_keeps_spanish_disabled_without_both_fields(payload, expected_booths, room_enabled):
+    url, room_id, spanish_id = await _room_with_disabled_spanish(translation_enabled=True)
+    async with _client() as c:
+        resp = await c.put(url, json=payload, headers=_auth())
+
+    assert resp.status_code == 200, resp.text
+    assert await _languages_and_booths(room_id) == (["es"], expected_booths)
+    async with database.get_session() as s:
+        assert not (await s.get(models.RoomTranslationLanguage, spanish_id)).enabled
+        assert (await s.get(models.Room, room_id)).floor_translation_enabled is room_enabled
+
+
+@pytest.mark.anyio
+async def test_room_sync_rejects_unsupported_target_before_restoring_spanish():
+    url, room_id, spanish_id = await _room_with_disabled_spanish()
+    async with _client() as c:
+        resp = await c.put(url, json={"enable_translation": True, "target_languages": ["es", "br"]}, headers=_auth())
+
+    assert resp.status_code == 422
+    assert "Breton" in resp.json()["detail"]
+    assert await _languages_and_booths(room_id) == (["es"], [])
+    async with database.get_session() as s:
+        assert not (await s.get(models.Room, room_id)).floor_translation_enabled
+        assert not (await s.get(models.RoomTranslationLanguage, spanish_id)).enabled
 
 
 @pytest.mark.anyio
