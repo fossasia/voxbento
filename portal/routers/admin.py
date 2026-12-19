@@ -81,6 +81,7 @@ from portal.database import (
     get_open_hosting_request,
     get_room_by_id,
     get_session,
+    get_source_language_spellings,
     get_user_by_email,
     get_user_by_id,
     list_all_booths_for_events,
@@ -4412,37 +4413,71 @@ async def api_admin_get_transcripts(
     event_id: int,
     room_id: int,
     language_code: str,
-    target_lang: str = Query(None),
+    target_lang: str | None = Query(None, min_length=1),
     admin: bool = Depends(require_owner_or_coordinator),
 ):
-    from sqlalchemy import select
+    from sqlalchemy import case, func, select
 
     from portal.database import get_session
+    from portal.translations.model_languages import resolve_translation_language
+
+    # Booth codes are stored lowercase; translation codes are the ones room setup offers (as in the API v1 export).
+    try:
+        language_code = validate_language_code(language_code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     async with get_session() as session:
         # require_owner_or_coordinator only checks access to event_id, so the room must belong to it.
         room = await get_room_by_id(session, room_id)
         if room is None or room.event_id != event_id:
             raise HTTPException(status_code=404, detail="Room not found.")
+        spellings = await get_source_language_spellings(session, room_id, language_code)
 
         if target_lang:
+            saved_codes = await session.scalars(
+                select(BoothTranslationLanguage.language_code)
+                .join(DBBooth, BoothTranslationLanguage.booth_id == DBBooth.id)
+                .where(DBBooth.room_id == room_id, DBBooth.language_code.in_(spellings))
+            )
+            # The transcripts page also offers floor translations into the room's own languages.
+            room_codes = [language.language_code for language in room.translation_languages]
+            try:
+                target_lang = resolve_translation_language(target_lang, [*saved_codes.all(), *room_codes])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             stmt = (
                 select(TranscriptTranslation)
                 .join(TranscriptSegment)
                 .where(
                     TranscriptSegment.room_id == room_id,
-                    TranscriptSegment.language_code == language_code,
-                    TranscriptTranslation.language_code == target_lang,
+                    TranscriptSegment.language_code.in_(spellings),
+                    # Translations saved before codes were normalized can be in any case.
+                    func.lower(TranscriptTranslation.language_code) == target_lang,
                 )
-                .order_by(TranscriptSegment.created_at)
+                .order_by(
+                    TranscriptSegment.created_at,
+                    TranscriptSegment.id,
+                    # A segment can have the same language saved twice ("es" and "ES"): keep the lowercase one.
+                    case((TranscriptTranslation.language_code == target_lang, 0), else_=1),
+                    TranscriptTranslation.id,
+                )
             )
             result = await session.execute(stmt)
-            translations = result.scalars().all()
+            translations = []
+            seen_segments = set()
+            for translation in result.scalars().all():
+                if translation.segment_id not in seen_segments:
+                    seen_segments.add(translation.segment_id)
+                    translations.append(translation)
             return [{"id": t.id, "text": t.text, "created_at": t.created_at.isoformat()} for t in translations]
         else:
             stmt = (
                 select(TranscriptSegment)
-                .where(TranscriptSegment.room_id == room_id, TranscriptSegment.language_code == language_code)
+                .where(
+                    TranscriptSegment.room_id == room_id,
+                    TranscriptSegment.language_code.in_(spellings),
+                )
                 .order_by(TranscriptSegment.created_at)
             )
             result = await session.execute(stmt)
