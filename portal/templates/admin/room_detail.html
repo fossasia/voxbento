@@ -377,23 +377,26 @@
       <div class="alert alert-warning ai-vocabulary-alert"><strong>Some rows were skipped:</strong> {{ vocabulary_warnings }}</div>
     {% endif %}
 
-    <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/upload" enctype="multipart/form-data" class="room-upload">
+    <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/upload" enctype="multipart/form-data" class="room-upload" id="vocabulary-upload">
       <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
-      <div class="field-row">
-        <div class="field">
-          <label for="vocabulary_file">Glossary file (CSV)</label>
-          <input type="file" id="vocabulary_file" name="vocabulary_file" accept=".csv,text/csv" required>
-          <span class="hint">A spreadsheet saved as CSV with the columns source_term, target_language and target_term. Up to 2 MB.{% if not uses_ai %} For captions only, use <code>all</code> as target_language and repeat the term as target_term.{% endif %}</span>
-        </div>
-        <div class="field">
-          <label for="import_mode">When uploading</label>
-          <select id="import_mode" name="import_mode">
-            <option value="append">Add to the current glossary</option>
-            <option value="replace">Replace the current glossary</option>
-          </select>
-        </div>
+      <div class="field">
+        <label for="vocabulary_file">Glossary file (CSV)</label>
+        <input type="file" id="vocabulary_file" name="vocabulary_file" accept=".csv,text/csv" aria-describedby="vocabulary-drop-hint vocabulary-help vocabulary-filename vocabulary-error" required>
       </div>
-      <div class="room-save-bar"><button type="submit" class="btn btn-primary">Upload</button></div>
+      <div class="field">
+        <label for="import_mode">When uploading</label>
+        <select id="import_mode" name="import_mode">
+          <option value="append">Add to the current glossary</option>
+          <option value="replace">Replace the current glossary</option>
+        </select>
+      </div>
+      <button type="submit" class="btn btn-primary">Upload</button>
+      <span class="room-upload-filename" id="vocabulary-filename" role="status"></span>
+      <div class="room-upload-help">
+        <span id="vocabulary-drop-hint" hidden>Drop one CSV file here or use the file picker.</span>
+        <span id="vocabulary-help">A spreadsheet saved as CSV with the columns source_term, target_language and target_term. Up to 2 MB.{% if not uses_ai %} For captions only, use <code>all</code> as target_language and repeat the term as target_term.{% endif %}</span>
+      </div>
+      <div class="alert alert-danger room-upload-error" id="vocabulary-error" role="alert" hidden></div>
     </form>
 
     {% if vocabulary_entries %}
