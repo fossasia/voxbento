@@ -41,7 +41,7 @@ def translations(monkeypatch):
     """Record the (transcript row, seq, segment UUID) each caption hands to translation."""
     calls: list[tuple[int, int, str]] = []
 
-    async def record(self, room_id, segment_id, text, booth_id_str, uuid_segment_id="", seq=0):
+    async def record(self, room_id, segment_id, text, booth_id_str, uuid_segment_id="", seq=0, *, resolution_turn=None):
         calls.append((segment_id, seq, uuid_segment_id))
 
     monkeypatch.setattr(TranslationWorker, "handle_translation", record)
