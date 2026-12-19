@@ -251,8 +251,26 @@ async def test_only_the_glossary_spellings_are_taken_from_the_prompted_text(answ
         (" Jitsi.", " Gypsy."),
         # Nothing was heard without the prompt, so nothing is added.
         (" VoxBento.", ""),
+        # The plain text heard an ordinary word whole; the prompt alone can't turn it into a term.
+        (" Welcome to this Eventyay.", " Welcome to this event."),
+        (" Open MediaMTX now.", " Open media now."),
+        # A split name can't take the real word next to it.
+        (" Welcome to Eventyay.", " Welcome to event today."),
+        # Part of a name is not the name.
+        (" Please welcome Hong Phuc Dang.", " Please welcome Hong Kong."),
     ],
-    ids=["swallowed", "replaced", "copied prompt", "finished sentence", "too unlike", "nothing heard"],
+    ids=[
+        "swallowed",
+        "replaced",
+        "copied prompt",
+        "finished sentence",
+        "too unlike",
+        "nothing heard",
+        "ordinary word",
+        "shorter word",
+        "word next to a split",
+        "other name",
+    ],
 )
 async def test_the_plain_text_is_used_when_the_prompt_changed_what_was_said(answers, prompted, plain):
     assert await _chunk(answers, prompted, plain) == plain.strip()

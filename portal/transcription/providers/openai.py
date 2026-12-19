@@ -57,6 +57,8 @@ SILENCE_RMS = 60.0
 # synthetic speech in four languages, this had fewer word errors than no prompt on every one.
 MIN_TERM_LIKENESS = 0.6
 MAX_EXTRA_WORDS = 2
+# A split or joined name keeps about as many letters as the term: "summit" is not "Summit Hall".
+MIN_SPLIT_LENGTH = 0.75
 # A chunk waits for the slower of its two answers, and the 3 s chunks queue up behind it: on a slow
 # Whisper host the worker started dropping audio. So the prompted answer gets this long after the
 # plain one, and the plain text is the caption without it.
@@ -135,6 +137,38 @@ def _span(text: str, words: list[re.Match[str]], a: int, b: int, terms: Sequence
     return start, end, None
 
 
+def _ordinary(word: str) -> bool:
+    """Written like a dictionary word: letters only, and no capital after the first one."""
+    return word.isalpha() and word[1:] == word[1:].lower()
+
+
+def _heard_as_term(words: list[str], keys: list[str], term_keys: list[str]) -> bool:
+    """Whether the plain text's ``words`` look like a mishearing of the term rather than other words.
+
+    The prompt pulls Whisper toward the terms, so the prompted text alone can't overrule what the
+    plain text heard: "event" stays when the prompted text says "Eventyay". The plain words count as
+    the term when they are its letters written another way, when Whisper split or joined a name it
+    didn't know ("event yeah"), when part of the term is among them ("Hong Phuc Dong"), or when one
+    is written like a name rather than a word ("MediaMTS"). Each word must also be mostly the term's
+    letters, so a split doesn't take a real word next to it: "event today" is not "Eventyay".
+    """
+    joined, term_key = "".join(keys), "".join(term_keys)
+    if joined == term_key:
+        return True
+    taken = [False] * len(joined)
+    for block in difflib.SequenceMatcher(None, joined, term_key, autojunk=False).get_matching_blocks():
+        taken[block.a : block.a + block.size] = [True] * block.size
+    at = 0
+    for key in keys:
+        if 2 * sum(taken[at : at + len(key)]) < len(key):
+            return False
+        at += len(key)
+    if len(keys) != len(term_keys):
+        # Split or joined, the plain text still holds about as many letters as the term.
+        return min(len(joined), len(term_key)) >= MIN_SPLIT_LENGTH * max(len(joined), len(term_key))
+    return any(key in term_keys for key in keys) or not all(_ordinary(word) for word in words)
+
+
 def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
     """The plain text, with each glossary term of the prompted text in place of the plain words that stand for it."""
     wanted = {_letters(term) for term in terms} - {""}
@@ -167,7 +201,12 @@ def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
             # out the misheard letter, so the term takes the plain letters it lines up with.
             runs = [(lo, hi)] if lo < hi <= lo + most_words else []
         else:
-            runs = [(a, b) for a in range(lo, hi) for b in range(a + 1, hi + 1) if b - a <= most_words]
+            runs = [
+                (a, b)
+                for a in range(lo, hi)
+                for b in range(a + 1, hi + 1)
+                if b - a <= most_words and _heard_as_term([m.group() for m in q[a:b]], qk[a:b], pk[j : j + size])
+            ]
         # The run of plain words that looks most like the term.
         best = max(
             ((difflib.SequenceMatcher(None, "".join(qk[a:b]), term_key).ratio(), a, b) for a, b in runs),
