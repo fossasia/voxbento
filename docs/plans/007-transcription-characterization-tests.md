@@ -33,7 +33,7 @@ a safety net so those refactors don't silently break captioning behaviour.
 ## Current state
 
 Files and their roles:
-- `portal/transcription/aggregator.py` — `CaptionAggregator` class: `handle_partial`, `handle_chunk`, `handle_final`, `handle_clear`. Forced finalization at 50 words or 15 s. State keyed by `booth_id` in `self.states: dict[str, CaptionState]`.
+- `portal/transcription/aggregator.py` — `CaptionAggregator` class: `handle_partial`, `handle_chunk`, `handle_final`, `handle_clear`. Forced finalization at 50 words or 15 s. State keyed by `booth_id` in `self.states: dict[str, CaptionStream]` (splitting rules live in `portal/transcription/caption_stream.py`).
 - `portal/transcription/providers/base.py` — `TranscriptionProvider` base class with `process_chunk` and `run_stream`. Also: `pcm_to_wav(pcm_data, sample_rate)` utility function and `ProviderConfig(api_key)` dataclass.
 - `portal/transcription/providers/openai.py` — `OpenAIProvider`: `process_chunk` sends WAV to OpenAI REST, `run_stream` handles both batch whisper-1 and realtime websocket.
 - `portal/transcription/providers/local.py` — `LocalProvider`: model caching with `_loaded_models`, reference-counting via `increment_model_ref`/`decrement_model_ref`, `get_model(size)`, and LRU eviction.
@@ -101,7 +101,7 @@ from __future__ import annotations
 
 import asyncio
 import pytest
-from portal.transcription.aggregator import CaptionAggregator, CaptionState
+from portal.transcription.aggregator import CaptionAggregator
 
 
 async def collect_broadcasts(booth_id, message, received: list):

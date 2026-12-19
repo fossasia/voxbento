@@ -80,7 +80,8 @@ Jitsi Meet Floor Conference
 | `portal/transcription/__init__.py` | Re-exports public API; holds `shared_http_client` (AsyncClient) |
 | `portal/transcription/constants.py` | `ProviderEnum`, `ALLOWED_MODELS` dict |
 | `portal/transcription/worker.py` | `transcription_worker`, `start_transcription_worker`, `stop_transcription_worker`; `active_workers`/`active_processes` dicts |
-| `portal/transcription/aggregator.py` | `CaptionAggregator`, `CaptionState` — partial/final merging, forced finalization; `RunningTranscript` for providers that resend the whole segment |
+| `portal/transcription/caption_stream.py` | `CaptionStream` — pure caption segmentation (sentence split, forced finalization); returns `PartialCaption` / `FinalCaption` / `ClearCaption` events, no I/O |
+| `portal/transcription/aggregator.py` | `CaptionAggregator` — runs one `CaptionStream` per booth and performs the side effects of its events (broadcast, floor/booth `seq`, YouTube, persistence, translation/TTS hand-off); `RunningTranscript` for providers that resend the whole segment |
 | `portal/transcription/providers/base.py` | `TranscriptionProvider` ABC, `ProviderConfig`, `BoothTranscriptionState`, `pcm_to_wav`, `get_api_key` |
 | `portal/transcription/vocabulary.py` | Glossary source terms for recognition (`select_terms`, `load_vocabulary_terms`); read once per worker start into `ProviderConfig.terms` (#1164) |
 | `portal/transcription/providers/local.py` | `LocalProvider` — faster-whisper CPU; model cache + LRU eviction; passes `config.terms` as `hotwords` |
@@ -159,6 +160,22 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 ---
 
 ## CaptionAggregator Logic
+
+Caption splitting and side effects are separate layers:
+
+- `CaptionStream` (`caption_stream.py`) is synchronous and pure. `partial`, `chunk` and `clear`
+  update the booth's pending text and return a list of events. `interim` returns a preview only and
+  never changes pending text. `finish(text)` returns one `FinalCaption` built from `text`, or from the
+  pending words when `text` is blank; it returns `None` only when both are blank.
+  `restore` reopens a final whose publication failed. Limits (5-word sentence minimum, 50 words,
+  15 seconds) are constructor arguments. Test it without a DB.
+- `CaptionAggregator` keeps the public `handle_*` API used by providers and the live demo and feeds
+  the stream. Within one batch of events it publishes finals in the order the stream produced them;
+  concurrent handlers for the same booth can interleave, so a newer final may go out before a batch's
+  remaining final. Once a final has been
+  published, the rest of the batch shows the stream's current state (pending words or a clear)
+  instead of forwarding the older partial or clear it emitted. Change splitting rules in
+  `CaptionStream`; change what happens to a caption in `CaptionAggregator`.
 
 | Method | Input | Behavior |
 |---|---|---|
