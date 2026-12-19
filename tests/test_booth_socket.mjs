@@ -4,13 +4,17 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { createBackoff, finalCloseMessage } from '../portal/static/js/booth-reconnect.js'
 import { micIsActive, watchMicTracks } from '../portal/static/js/mic-activity.js'
+import { createCoughKey, isCoughShortcut, isTypingTarget, micTrackEnabled } from '../portal/static/js/cough-key.js'
 
 const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', import.meta.url), 'utf8')
   .replace(/^import .* from '\.\/booth-reconnect.js'\r?\n/, '')
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
+  .replace(/^import .* from '\.\/cough-key.js'\r?\n/m, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } = {}) {
+const coughKeyModule = { createCoughKey, isCoughShortcut, isTypingTarget, micTrackEnabled }
+
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), realBoothState = false } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
@@ -26,6 +30,7 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
   }
   const context = vm.createContext({
     console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
+    ...coughKeyModule,
     document: { getElementById: (id) => id === 'interpreter-portal'
       ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } } : null },
     localStorage: { getItem: () => null },
@@ -40,15 +45,21 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     setBadge = (_, label) => events.push(label);
     showError = (message) => events.push(message);
     acquireJwt = async () => {};
-    applyBoothState = (payload) => {
+    if (!${realBoothState}) applyBoothState = (payload) => {
       state.activeInterpreterId = payload.active_interpreter_id;
       state.broadcastUnlocked = payload.broadcast_unlocked;
     };
+    setBoothVolume = () => {};
+    startBoothAudioListening = () => {};
+    attemptRelayStart = () => events.push('publish-starting');
     joinMonitoringFeed = () => events.push('monitor-started');
     stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
     renderMicControls = () => {};
     startMicMeter = () => {};
-    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
+    globalThis.api = {
+      state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream,
+      applyBoothState, coughKey, syncMicTracks, toggleMicMute, elements, bindCoughButton, bindCoughShortcuts,
+    };
   `, context)
   return { ...context.api, timers, sockets, events }
 }
@@ -210,6 +221,261 @@ for (let attempt = 0; attempt < 3; attempt++) {
   assert.equal(await retry, stream)
 }
 
+// The cough key (#1395) only cuts the microphone track; Mute and a handover always win over it.
+{
+  /** Something that takes event listeners, like `document`, `window` or the Cough button. */
+  function eventTarget(props = {}) {
+    const handlers = {}
+    return {
+      ...props,
+      addEventListener(type, fn) { (handlers[type] ??= []).push(fn) },
+      fire(type, event = {}) {
+        const full = { preventDefault() {}, stopPropagation() {}, ...event }
+        for (const fn of handlers[type] || []) fn(full)
+        return full
+      },
+    }
+  }
+
+  async function liveBooth({ broadcastUnlocked = true, getUserMedia } = {}) {
+    const booth = harness({ realBoothState: true, ...(getUserMedia ? { getUserMedia } : {}) })
+    booth.state.joinRequested = true
+    const opening = booth.connectWebSocket()
+    booth.sockets[0].open()
+    await opening
+    booth.sockets[0].message({ type: 'booth:joined', participant_id: 'me', state: {
+      active_interpreter_id: 'me', broadcast_unlocked: broadcastUnlocked, participants: [],
+    } })
+    booth.state.micMuted = false
+    const track = { enabled: true }
+    booth.state.micStream = { getAudioTracks: () => [track] }
+    booth.syncMicTracks()
+    booth.state.ingestConnected = true
+    // The C key: the booth's own listeners, on stand-ins for document and window.
+    const doc = eventTarget({ activeElement: null, hidden: false })
+    const win = eventTarget()
+    booth.bindCoughShortcuts(doc, win)
+    const keyC = (type, event = {}) => doc.fire(type, { code: 'KeyC', ...event })
+    // The Cough button.
+    const button = eventTarget()
+    booth.elements.coughBtn = button
+    booth.bindCoughButton()
+    return { booth, track, doc, win, keyC, button }
+  }
+
+  {
+    const { booth, track, keyC } = await liveBooth()
+    assert.equal(track.enabled, true)
+    const sent = booth.sockets[0].sent.length
+    keyC('keydown')
+    assert.equal(track.enabled, false, 'holding C cuts the microphone')
+    assert.equal(booth.currentMicActive(), true, 'the interpreter is still live while coughing')
+    keyC('keydown', { repeat: true })
+    keyC('keydown', { repeat: true })
+    assert.equal(track.enabled, false, 'key repeat keeps the cough held')
+    keyC('keyup')
+    assert.equal(track.enabled, true, 'letting go of C brings the microphone back')
+    assert.equal(booth.sockets[0].sent.length, sent, 'a cough sends nothing to the server')
+  }
+
+  {
+    const { track, doc, keyC } = await liveBooth()
+    keyC('keydown', { ctrlKey: true })
+    assert.equal(track.enabled, true, 'Ctrl+C still copies and does not cough')
+    doc.activeElement = { tagName: 'TEXTAREA' }
+    keyC('keydown')
+    assert.equal(track.enabled, true, 'typing a C in the chat box does not cough')
+  }
+
+  {
+    const { track, win, keyC } = await liveBooth()
+    keyC('keydown')
+    win.fire('blur')
+    assert.equal(track.enabled, true, 'switching to another window ends the cough')
+  }
+
+  {
+    const { track, doc, keyC } = await liveBooth()
+    keyC('keydown')
+    doc.hidden = true
+    doc.fire('visibilitychange')
+    assert.equal(track.enabled, true, 'hiding the tab ends the cough')
+  }
+
+  {
+    // Clicking into the floor monitor while holding C: its keyup stays inside the iframe.
+    const { booth, track, doc, keyC } = await liveBooth()
+    keyC('keydown')
+    doc.activeElement = { tagName: 'IFRAME' }
+    doc.fire('focusout')
+    assert.equal(track.enabled, false, 'the focus check waits for focus to settle')
+    for (const timer of booth.timers.values()) if (timer.delay === 0) timer.fn()
+    assert.equal(track.enabled, true, 'focusing the floor monitor ends the cough')
+  }
+
+  {
+    const { track, button } = await liveBooth()
+    button.fire('pointerdown', { button: 2, pointerId: 1 })
+    assert.equal(track.enabled, true, 'a right click does not cough')
+    button.fire('pointerdown', { button: 0, pointerId: 1 })
+    assert.equal(track.enabled, false, 'holding the button cuts the microphone')
+    button.fire('pointerup', { pointerId: 1 })
+    assert.equal(track.enabled, true)
+
+    button.fire('pointerdown', { button: 0, pointerId: 2 })
+    button.fire('pointercancel', { pointerId: 2 })
+    assert.equal(track.enabled, true, 'a cancelled touch ends the cough')
+
+    button.fire('pointerdown', { button: 0, pointerId: 3 })
+    button.fire('pointerleave', { pointerId: 3 })
+    assert.equal(track.enabled, true, 'sliding off the button ends the cough')
+  }
+
+  {
+    // A touch is captured to the button; the capture is let go so sliding off still ends the cough.
+    const { track, button } = await liveBooth()
+    const captured = new Set([7])
+    button.hasPointerCapture = (id) => captured.has(id)
+    button.releasePointerCapture = (id) => captured.delete(id)
+    button.fire('pointerdown', { button: 0, pointerId: 7 })
+    assert.equal(captured.has(7), false, 'the touch is no longer captured to the button')
+    button.fire('pointerleave', { pointerId: 7 })
+    assert.equal(track.enabled, true)
+  }
+
+  {
+    // Space and Enter on the focused button are held separately.
+    const { track, button } = await liveBooth()
+    button.fire('keydown', { code: 'Space' })
+    button.fire('keydown', { code: 'Enter' })
+    button.fire('keyup', { code: 'Space' })
+    assert.equal(track.enabled, false, 'Enter still holds the cough after Space is let go')
+    button.fire('keyup', { code: 'Enter' })
+    assert.equal(track.enabled, true)
+    button.fire('keydown', { code: 'Space' })
+    button.fire('keydown', { code: 'Enter' })
+    button.fire('blur')
+    assert.equal(track.enabled, true, 'leaving the button lets go of both keys')
+  }
+
+  {
+    // A microphone muted on the device has nothing to cough over, and muting it mid-cough ends it.
+    const { booth, keyC } = await liveBooth()
+    const listeners = []
+    const device = {
+      enabled: true, muted: false, readyState: 'live',
+      addEventListener: (_, fn) => listeners.push(fn), removeEventListener() {},
+    }
+    booth.state.micStream = { getAudioTracks: () => [device] }
+    booth.watchMicDevice(booth.state.micStream)
+    keyC('keydown')
+    assert.equal(device.enabled, false)
+    device.muted = true
+    listeners.forEach((fn) => fn())
+    assert.equal(booth.coughKey.isHeld(), false, 'a device mute ends the cough')
+    keyC('keyup')
+    keyC('keydown')
+    assert.equal(booth.coughKey.isHeld(), false, 'the cough key does nothing while the device is muted')
+  }
+
+  {
+    // A new stream that opens already muted on the device ends a cough held from before it.
+    const silent = { enabled: true, muted: true, readyState: 'live', addEventListener() {}, removeEventListener() {} }
+    const { booth, keyC } = await liveBooth({ getUserMedia: async () => ({ getAudioTracks: () => [silent] }) })
+    keyC('keydown')
+    booth.state.micStream = null
+    await booth.ensureMicStream()
+    assert.equal(booth.coughKey.isHeld(), false, 'a device-muted new stream ends the cough')
+  }
+
+  {
+    const { track, keyC, button } = await liveBooth()
+    keyC('keydown')
+    button.fire('pointerdown', { button: 0, pointerId: 1 })
+    keyC('keyup')
+    assert.equal(track.enabled, false, 'the cough lasts while any source is held')
+    button.fire('pointerup', { pointerId: 1 })
+    assert.equal(track.enabled, true)
+  }
+
+  {
+    const { booth, track, keyC, button } = await liveBooth({ broadcastUnlocked: false })
+    keyC('keydown')
+    button.fire('pointerdown', { button: 0, pointerId: 1 })
+    assert.equal(booth.coughKey.isHeld(), false, 'the cough key does nothing while broadcast is locked')
+    assert.equal(track.enabled, true)
+  }
+
+  {
+    // A handover in the middle of a cough, before the publish connected: the passive
+    // interpreter's microphone must stay off once the cough is let go.
+    const { booth, track, keyC } = await liveBooth()
+    booth.state.ingestConnected = false
+    keyC('keydown')
+    booth.applyBoothState({ active_interpreter_id: 'backup', broadcast_unlocked: true, participants: [] })
+    assert.equal(booth.state.micMuted, true)
+    assert.equal(booth.coughKey.isHeld(), false, 'a handover ends the cough')
+    keyC('keyup')
+    assert.equal(track.enabled, false, 'letting go after a handover leaves the microphone off')
+    keyC('keydown')
+    assert.equal(booth.coughKey.isHeld(), false, 'a passive interpreter cannot cough')
+  }
+
+  {
+    // Publishing again opens a new microphone stream, whose tracks start on: a held cough
+    // must silence it from the start.
+    const fresh = { enabled: true, addEventListener() {}, removeEventListener() {} }
+    const { booth, keyC } = await liveBooth({
+      getUserMedia: async () => ({ getAudioTracks: () => [fresh] }),
+    })
+    keyC('keydown')
+    booth.state.micStream = null
+    await booth.ensureMicStream()
+    assert.equal(fresh.enabled, false, 'a new stream keeps a held cough silent')
+    keyC('keyup')
+    assert.equal(fresh.enabled, true)
+  }
+
+  {
+    // Mission Control locking the broadcast mid-cough ends the cough; the track stays off
+    // until the publish has stopped.
+    const { booth, track, keyC } = await liveBooth()
+    keyC('keydown')
+    booth.applyBoothState({ active_interpreter_id: 'me', broadcast_unlocked: false, participants: [] })
+    assert.equal(booth.coughKey.isHeld(), false, 'locking the broadcast ends the cough')
+    assert.equal(track.enabled, false, 'the microphone stays off while the publish stops')
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(booth.state.relayingOut, false, 'the publish stopped')
+    keyC('keyup')
+    keyC('keydown')
+    assert.equal(booth.coughKey.isHeld(), false, 'no cough while locked')
+  }
+
+  {
+    const { booth, track, keyC } = await liveBooth()
+    keyC('keydown')
+    await booth.toggleMicMute()
+    assert.equal(booth.state.micMuted, true)
+    assert.equal(booth.coughKey.isHeld(), false, 'pressing Mute ends the cough')
+    keyC('keyup')
+    assert.equal(track.enabled, false, 'letting go after Mute leaves the microphone muted')
+    keyC('keydown')
+    assert.equal(booth.coughKey.isHeld(), false, 'the cough key does nothing while muted')
+    assert.equal(track.enabled, false)
+  }
+
+  {
+    // A revoked session mutes for good, whatever the cough key is doing.
+    const { booth, track, keyC } = await liveBooth()
+    keyC('keydown')
+    booth.sockets[0].close(4003)
+    assert.equal(booth.coughKey.isHeld(), false)
+    keyC('keyup')
+    assert.equal(track.enabled, false)
+  }
+}
+
 console.log('Booth socket lifecycle checks passed')
 
 // Switching floor sources must release the old player so both feeds never play together.
@@ -227,7 +493,7 @@ console.log('Booth socket lifecycle checks passed')
     'jitsi-frame': frame,
   }
   const context = vm.createContext({
-    URL, URLSearchParams, createBackoff, localStorage: { getItem: () => null },
+    URL, URLSearchParams, createBackoff, ...coughKeyModule, localStorage: { getItem: () => null },
     document: { getElementById: (id) => elements[id] },
     createWhepClient: () => ({
       start: ({ whepUrl }) => switches.push(whepUrl),
