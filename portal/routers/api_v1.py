@@ -1315,6 +1315,24 @@ def _sanitize_srt_text(text: str) -> str:
     return re.sub(r"(\r?\n\s*){2,}", "\n", text.strip())
 
 
+def _cue_times(items: list[Any], number: int, origin_utc: datetime, sep: str) -> tuple[str, str]:
+    """Return the formatted start and end of cue ``number`` (1-based).
+
+    A cue ends when the next line starts, or after 5 s. Both ends are rounded to whole
+    milliseconds first, and the end is kept at least 1 ms after the start: a gap under
+    1 ms would otherwise round to ``start == end``, which strict subtitle players drop.
+    """
+    start_sec = max(0.0, (_to_utc(items[number - 1].created_at) - origin_utc).total_seconds())
+    end_sec = start_sec + 5.0
+    if number < len(items):
+        next_start_sec = (_to_utc(items[number].created_at) - origin_utc).total_seconds()
+        if next_start_sec > start_sec:
+            end_sec = min(end_sec, next_start_sec)
+    start_ms = round(start_sec * 1000)
+    end_ms = max(round(end_sec * 1000), start_ms + 1)
+    return _format_playback_time(start_ms / 1000, sep), _format_playback_time(end_ms / 1000, sep)
+
+
 def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
     """Serialize transcript items to WebVTT format using playback elapsed offsets."""
     if not items:
@@ -1324,16 +1342,7 @@ def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
     origin_utc = _to_utc(origin)
     lines = ["WEBVTT", ""]
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=".")
-        end = _format_playback_time(end_sec, sep=".")
+        start, end = _cue_times(items, i, origin_utc, sep=".")
         cue_text = _sanitize_vtt_text(item.text)
         lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
@@ -1348,16 +1357,7 @@ def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
     origin_utc = _to_utc(origin)
     lines: list[str] = []
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=",")
-        end = _format_playback_time(end_sec, sep=",")
+        start, end = _cue_times(items, i, origin_utc, sep=",")
         cue_text = _sanitize_srt_text(item.text)
         lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)

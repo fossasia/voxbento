@@ -1127,3 +1127,43 @@ async def test_export_vtt_and_srt_headers_when_truncated(event):
     assert res_srt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
     assert "First cue" in res_srt.body.decode("utf-8")
     assert "Second cue" not in res_srt.body.decode("utf-8")
+
+
+def _cue_spans_ms(body: str) -> list[tuple[int, int]]:
+    """Return (start_ms, end_ms) for every "start --> end" line in a VTT or SRT body."""
+
+    def to_ms(stamp: str) -> int:
+        hms, ms = stamp.replace(",", ".").split(".")
+        h, m, sec = (int(x) for x in hms.split(":"))
+        return ((h * 60 + m) * 60 + sec) * 1000 + int(ms)
+
+    spans = []
+    for line in body.splitlines():
+        if " --> " in line:
+            start, end = line.split(" --> ")
+            spans.append((to_ms(start), to_ms(end)))
+    return spans
+
+
+@pytest.mark.parametrize("serialize", [api_v1._to_vtt, api_v1._to_srt])
+@pytest.mark.parametrize(
+    "offsets",
+    [
+        [0.0, 0.0004],  # next line starts less than 1 ms later: both ends round to 0 ms
+        [0.0004, 0.0009],  # sub-millisecond gap that straddles a rounding boundary
+        [0.0, 0.0],  # two lines with the same timestamp
+        [0.0, 0.0004, 0.0005, 7.0],  # a run of tiny gaps followed by a normal one
+    ],
+)
+def test_export_cues_always_end_after_they_start(serialize, offsets):
+    """Strict subtitle players drop a cue whose end is not after its start."""
+    origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    items = [
+        SimpleNamespace(created_at=origin + timedelta(seconds=offset), text=f"line {i}")
+        for i, offset in enumerate(offsets)
+    ]
+
+    spans = _cue_spans_ms(serialize(items, origin))
+
+    assert len(spans) == len(items)
+    assert all(end > start for start, end in spans), spans
