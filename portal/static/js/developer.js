@@ -117,6 +117,74 @@ export function initDeveloperDashboard() {
   document.querySelectorAll('[data-copy-text]').forEach((button) => {
     button.addEventListener('click', () => copyToClipboard(button));
   });
+
+  // Handle forms requiring user confirmation and prevent double-submission (e.g. secret rotation, deletion)
+  const confirmDialog = document.getElementById('modal-confirm-action');
+  const confirmMessage = document.getElementById('modal-confirm-message');
+  const confirmSubmitBtn = document.getElementById('modal-confirm-submit');
+  const confirmCancelBtn = confirmDialog?.querySelector('[data-dialog-close]');
+  let pendingConfirmForm = null;
+
+  if (confirmDialog && confirmSubmitBtn && confirmCancelBtn) {
+    wireDialog(confirmDialog);
+    confirmCancelBtn.addEventListener('click', () => {
+      pendingConfirmForm = null;
+    });
+    confirmDialog.addEventListener('close', () => {
+      pendingConfirmForm = null;
+    });
+    confirmSubmitBtn.addEventListener('click', () => {
+      const targetForm = pendingConfirmForm;
+      pendingConfirmForm = null;
+      closeDialog(confirmDialog);
+      if (targetForm) {
+        targetForm.dataset.confirmed = 'true';
+        targetForm.requestSubmit();
+      }
+    });
+  }
+
+  document.querySelectorAll('form[data-confirm]').forEach((form) => {
+    let submitting = false;
+    form.addEventListener('submit', (event) => {
+      if (submitting) {
+        event.preventDefault();
+        return;
+      }
+      const message = form.dataset.confirm;
+      if (message && form.dataset.confirmed !== 'true') {
+        event.preventDefault();
+        if (confirmDialog && confirmMessage) {
+          pendingConfirmForm = form;
+          confirmMessage.textContent = message;
+          openDialog(confirmDialog, confirmCancelBtn);
+        }
+        return;
+      }
+      delete form.dataset.confirmed;
+      submitting = true;
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        if (form.classList.contains('dev-rotate-form')) {
+          submitBtn.textContent = 'Rotating...';
+        }
+      }
+    });
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) {
+        submitting = false;
+        delete form.dataset.confirmed;
+        const submitBtn = form.querySelector('button[type="submit"]');
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          if (form.classList.contains('dev-rotate-form')) {
+            submitBtn.textContent = 'Rotate Secret';
+          }
+        }
+      }
+    });
+  });
 }
 
 if (typeof document !== 'undefined') initDeveloperDashboard();
