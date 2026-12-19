@@ -6,7 +6,7 @@ import logging
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
@@ -1315,7 +1315,14 @@ def _sanitize_srt_text(text: str) -> str:
     return re.sub(r"(\r?\n\s*){2,}", "\n", text.strip())
 
 
-def _cue_times(items: list[Any], number: int, origin_utc: datetime, sep: str) -> tuple[str, str]:
+class _TimedText(Protocol):
+    """The two fields a transcript row needs to become a subtitle cue."""
+
+    created_at: datetime
+    text: str
+
+
+def _cue_times(items: list[_TimedText], number: int, origin_utc: datetime, sep: str) -> tuple[str, str]:
     """Return the formatted start and end of cue ``number`` (1-based).
 
     A cue ends when the next line starts, or after 5 s. Both ends are rounded to whole
@@ -1333,7 +1340,7 @@ def _cue_times(items: list[Any], number: int, origin_utc: datetime, sep: str) ->
     return _format_playback_time(start_ms / 1000, sep), _format_playback_time(end_ms / 1000, sep)
 
 
-def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
+def _to_vtt(items: list[_TimedText], origin: datetime | None = None) -> str:
     """Serialize transcript items to WebVTT format using playback elapsed offsets."""
     if not items:
         return "WEBVTT\n\n"
@@ -1348,7 +1355,7 @@ def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
     return "\n".join(lines)
 
 
-def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
+def _to_srt(items: list[_TimedText], origin: datetime | None = None) -> str:
     """Serialize transcript items to SubRip (SRT) format using playback elapsed offsets."""
     if not items:
         return ""

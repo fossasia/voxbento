@@ -1167,3 +1167,38 @@ def test_export_cues_always_end_after_they_start(serialize, offsets):
 
     assert len(spans) == len(items)
     assert all(end > start for start, end in spans), spans
+
+
+@pytest.mark.parametrize(
+    ("offsets", "expected"),
+    [
+        # 100 us apart: the earlier cue gets 1 ms, the next keeps its own start and the usual 5 s
+        ([0.0, 0.0001], ["00:00:00.000 --> 00:00:00.001", "00:00:00.000 --> 00:00:05.000"]),
+        # 600 us and 1400 us both round to 1 ms; only the earlier cue's end moves, and by 1 ms
+        (
+            [0.0, 0.0006, 0.0014],
+            [
+                "00:00:00.000 --> 00:00:00.001",
+                "00:00:00.001 --> 00:00:00.002",
+                "00:00:00.001 --> 00:00:05.001",
+            ],
+        ),
+        # identical timestamps already had a positive duration (5 s), and that stays as it was
+        ([0.0, 0.0], ["00:00:00.000 --> 00:00:05.000", "00:00:00.000 --> 00:00:05.000"]),
+        # segments 1 ms or more apart keep the existing timing
+        ([0.0, 2.0], ["00:00:00.000 --> 00:00:02.000", "00:00:02.000 --> 00:00:07.000"]),
+    ],
+)
+def test_export_cue_times_match_the_issue_examples(offsets, expected):
+    """Exact VTT and SRT cue times, so a change to the timing rules shows up in review."""
+    origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    items = [
+        SimpleNamespace(created_at=origin + timedelta(seconds=offset), text=f"line {i}")
+        for i, offset in enumerate(offsets)
+    ]
+
+    vtt = [line for line in api_v1._to_vtt(items, origin).splitlines() if "-->" in line]
+    srt = [line for line in api_v1._to_srt(items, origin).splitlines() if "-->" in line]
+
+    assert vtt == expected
+    assert srt == [line.replace(".", ",") for line in expected]
