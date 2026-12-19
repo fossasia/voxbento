@@ -420,6 +420,19 @@ hosting, active or verified status, when their password is set, changed,
 removed or reset, and when their account is deleted. Team invitation links last
 7 days. Shareable booth invite links send no email.
 
+## Webhook delivery
+
+Developer webhooks are queued as delivery rows. The worker claims due rows in a
+short transaction that marks them `delivering` with a five-minute lease, sends
+each request with no database transaction open, and saves the result in another
+short transaction. A slow receiver therefore never holds the SQLite write lock
+that other requests need. A result is saved only while the worker still holds
+the claim; if a worker stops before saving, the delivery is claimed again when
+the lease runs out. Delivery is at least once, so receivers should ignore a
+`delivery_id` they have already handled. Failed attempts are retried with
+back-off up to four attempts, and five deliveries in a row that end dead turn
+the subscription off.
+
 ## Security Layers
 
 Publishing audio to a booth is protected by three independent enforcement layers:
