@@ -11,7 +11,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -49,6 +48,7 @@ from portal.routers.usage import router as usage_router
 from portal.routers.webhooks import router as webhooks_router
 from portal.routers.youtube import router as youtube_router
 from portal.security_headers import SecurityHeadersMiddleware, apply_security_headers, forwarded_https
+from portal.static_files import PortalStaticFiles
 from portal.websockets.handlers import router as ws_router
 from portal.workspace_routing import WorkspaceRoutingMiddleware
 
@@ -331,7 +331,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
             )
         if exc.status_code == 404:
             return templates.TemplateResponse(
-                request, "404.html", {"request": request, "detail": detail_msg}, status_code=404
+                request, "404.html", {"request": request, "detail": detail_msg}, status_code=404, headers=headers
             )
         if exc.status_code == 429:
             return templates.TemplateResponse(
@@ -408,7 +408,10 @@ async def general_exception_handler(request: Request, exc: Exception):
     return response
 
 
-app.mount("/static", StaticFiles(directory=_BASE_DIR / "portal" / "static"), name="static")
+# PortalStaticFiles makes browsers revalidate JavaScript responses served after this change, so a later
+# deploy cannot pair a new entry script with a stale imported module (#1486). Browsers may still reuse
+# JavaScript cached before this change until its heuristic freshness ends.
+app.mount("/static", PortalStaticFiles(directory=_BASE_DIR / "portal" / "static"), name="static")
 
 app.include_router(public_router)
 
