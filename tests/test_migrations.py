@@ -288,3 +288,43 @@ def test_051_keeps_transcripts_when_a_booth_is_deleted() -> None:
 
         _run(db_path, migration.downgrade)
         assert _booth_fk_ondelete(db_path) == "CASCADE"
+
+
+def test_055_adds_and_drops_room_submission_id(tmp_path) -> None:
+    import pytest
+
+    migration = _load_migration("055_add_room_submission_id.py")
+    db_path = str(tmp_path / "m055.db")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO events (id) VALUES (1)")
+        conn.execute(
+            "CREATE TABLE rooms (id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, display_name VARCHAR(200) NOT NULL)"
+        )
+        conn.execute("INSERT INTO rooms (id, event_id, display_name) VALUES (1, 1, 'Existing Room')")
+        conn.execute("INSERT INTO rooms (id, event_id, display_name) VALUES (2, 1, 'Another Existing Room')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    _run(db_path, migration.upgrade)
+    assert "submission_id" in _columns(db_path, "rooms")
+    assert "uq_room_event_submission_id" in _index_columns(db_path, "rooms")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO rooms (id, event_id, display_name, submission_id) VALUES (3, 1, 'Claimed', 'sub-1')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO rooms (id, event_id, display_name, submission_id) VALUES (4, 1, 'Dup', 'sub-1')"
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _run(db_path, migration.downgrade)
+    assert "submission_id" not in _columns(db_path, "rooms")
+    assert "uq_room_event_submission_id" not in _index_columns(db_path, "rooms")
