@@ -1496,3 +1496,90 @@ def test_workspace_paths_map_to_usage_handlers():
     assert workspace_to_admin_path("/workspace/events/4/usage/") == "/admin/events/4/usage/"
     assert workspace_to_admin_path("/workspace/events/4/usage/export") == "/admin/events/4/usage/export"
     assert workspace_to_admin_path("/workspace/events/4/usage/other") is None
+
+
+@pytest.mark.anyio
+async def test_refused_listener_count_is_retried_after_capacity_recovers_even_if_departed(monkeypatch):
+    t0 = datetime(2026, 6, 9, 10, 0, 0, tzinfo=timezone.utc)
+    now = [t0]
+    meter = usage.UsageMeter(clock=lambda: now[0])
+    sampler = usage.ListeningSampler(meter, clock=lambda: now[0])
+
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage.settings, "mediamtx_api_base", "http://mediamtx.test:9997")
+    assert meter.record("transcription", 5.0, event_slug="other-event") is True
+
+    # A new WHEP listener connects at 10:30, while the meter is at capacity.
+    now[0] = datetime(2026, 6, 9, 10, 30, 0, tzinfo=timezone.utc)
+    sessions = [
+        [
+            {
+                "id": "whep-1",
+                "path": "conf/14/en",
+                "state": "read",
+                "peerConnectionEstablished": True,
+                "created": now[0].isoformat(),
+            }
+        ],
+        [],
+    ]
+
+    async def fake_whep_sessions():
+        return sessions.pop(0)
+
+    monkeypatch.setattr(usage, "whep_sessions", fake_whep_sessions)
+    await sampler.sample()
+    assert all(key.service != usage.LISTENERS for key in meter._pending)
+    assert len(sampler._pending_listeners) == 1
+
+    # The listener departs and capacity recovers in the next UTC hour (11:05).
+    meter._pending.clear()
+    now[0] = datetime(2026, 6, 9, 11, 5, 0, tzinfo=timezone.utc)
+    await sampler.sample()
+
+    listener_keys = [key for key in meter.pending() if key.service == usage.LISTENERS]
+    assert len(listener_keys) == 1
+    assert listener_keys[0].period_start == datetime(2026, 6, 9, 10, 0, 0, tzinfo=timezone.utc)
+    assert meter.pending()[listener_keys[0]] == 1
+
+
+@pytest.mark.anyio
+async def test_listener_retry_storage_is_bounded(monkeypatch):
+    t0 = datetime(2026, 6, 9, 10, 0, 0, tzinfo=timezone.utc)
+    meter = usage.UsageMeter(clock=lambda: t0)
+    sampler = usage.ListeningSampler(meter, clock=lambda: t0)
+
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage.settings, "mediamtx_api_base", "http://mediamtx.test:9997")
+    assert meter.record("transcription", 5.0, event_slug="other-event") is True
+
+    batches = [
+        [
+            {
+                "id": "whep-1",
+                "path": "conf-a/1/en",
+                "state": "read",
+                "peerConnectionEstablished": True,
+                "created": t0.isoformat(),
+            }
+        ],
+        [
+            {
+                "id": "whep-2",
+                "path": "conf-b/2/fr",
+                "state": "read",
+                "peerConnectionEstablished": True,
+                "created": t0.isoformat(),
+            }
+        ],
+    ]
+
+    async def fake_whep_sessions():
+        return batches.pop(0)
+
+    monkeypatch.setattr(usage, "whep_sessions", fake_whep_sessions)
+    await sampler.sample()
+    await sampler.sample()
+
+    assert len(sampler._pending_listeners) == 1
+    assert sampler._retry_full.failures == 1

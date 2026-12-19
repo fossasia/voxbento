@@ -123,6 +123,8 @@ class UsageMeter:
     _saving: asyncio.Lock = field(default_factory=asyncio.Lock)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_flush_failed"))
     _full: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_counters_full"))
+    _drain_callbacks: list[Callable[[], None]] = field(default_factory=list)
+    _pending_samplers: list[ListeningSampler] = field(default_factory=list)
 
     # ── Live path (synchronous, never touches the database) ───────────────────
 
@@ -137,11 +139,12 @@ class UsageMeter:
         provider: str = "",
         model: str = "",
         language_code: str = "",
-    ) -> None:
+        period_start: datetime | None = None,
+    ) -> bool:
         if not math.isfinite(amount) or amount <= 0 or (event_id is None and not event_slug):
-            return
+            return False
         if room_id is not None and not 0 < room_id <= _MAX_ID:
-            return  # not a room that can exist; saving it would fail every later save
+            return False  # not a room that can exist; saving it would fail every later save
         key = UsageKey(
             event_id=event_id,
             event_slug=None if event_id is not None else event_slug,
@@ -150,12 +153,13 @@ class UsageMeter:
             provider=(provider or "")[:_PROVIDER_LEN],
             model=(model or "")[:_MODEL_LEN],
             language_code=(language_code or "")[:_LANGUAGE_LEN],
-            period_start=_hour(self.clock()),
+            period_start=_hour(period_start if period_start is not None else self.clock()),
         )
         if key not in self._pending and len(self._pending) >= MAX_PENDING_KEYS:
             self._full.failed()
-            return
+            return False
         self._pending[key] = self._pending.get(key, 0.0) + amount
+        return True
 
     def request_flush(self) -> None:
         """Save soon rather than at the next interval (a transcription worker stopped)."""
@@ -167,7 +171,21 @@ class UsageMeter:
 
         Read it with the saved rows inside ``settled()``, or a batch being saved is in neither.
         """
-        return dict(self._pending)
+        merged = dict(self._pending)
+        for sampler in self._pending_samplers:
+            for (event_slug, room_id, provider, language_code, period), count in sampler._pending_listeners.items():
+                key = UsageKey(
+                    event_id=None,
+                    event_slug=event_slug,
+                    room_id=room_id,
+                    service=LISTENERS,
+                    provider=(provider or "")[:_PROVIDER_LEN],
+                    model="",
+                    language_code=(language_code or "")[:_LANGUAGE_LEN],
+                    period_start=period,
+                )
+                merged[key] = merged.get(key, 0.0) + count
+        return merged
 
     @asynccontextmanager
     async def settled(self) -> AsyncIterator[None]:
@@ -229,6 +247,10 @@ class UsageMeter:
                 if attempt:
                     await asyncio.sleep(SHUTDOWN_RETRY_DELAY_SECS)
                 await self.flush()
+                for cb in self._drain_callbacks:
+                    cb()
+                if self._pending:
+                    await self.flush()
                 if not self._pending:
                     break
             else:
@@ -474,10 +496,15 @@ class ListeningSampler:
     _voice: dict[object, datetime] = field(default_factory=dict)
     # WHEP sessions missing from the last sample.
     _missed: set[object] = field(default_factory=set)
+    # Refused LISTENERS counts held for retry without retaining session/WebSocket objects.
+    _pending_listeners: dict[tuple[str, int | None, str, str, datetime], int] = field(default_factory=dict)
+    _retry_full: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listener_retry_full"))
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_listening_sample_failed"))
 
     def __post_init__(self) -> None:
         self.started_at = self.clock()
+        self.meter._drain_callbacks.append(self._retry_pending_listeners)
+        self.meter._pending_samplers.append(self)
 
     def _credit(
         self, credited: dict[object, datetime], sessions: Iterable[tuple[object, datetime, _Channel]], now: datetime
@@ -496,13 +523,48 @@ class ListeningSampler:
             if since is None:
                 since = max(connected_at, self.started_at)
                 if connected_at >= self.started_at:
-                    self.meter.record(LISTENERS, 1, **where)
+                    period = _hour(now)
+                    if (
+                        not self.meter.record(LISTENERS, 1, period_start=period, **where)
+                        and channel.event_slug
+                        and (channel.room_id is None or 0 < channel.room_id <= _MAX_ID)
+                    ):
+                        retry_key = (
+                            channel.event_slug,
+                            channel.room_id,
+                            channel.provider,
+                            channel.language_code,
+                            period,
+                        )
+                        if retry_key in self._pending_listeners or len(self._pending_listeners) < MAX_PENDING_KEYS:
+                            self._pending_listeners[retry_key] = self._pending_listeners.get(retry_key, 0) + 1
+                        else:
+                            self._retry_full.failed()
             self.meter.record(LISTENING, (now - since).total_seconds(), **where)
             seen[ident] = max(since, now)
         return seen
 
+    def _retry_pending_listeners(self) -> None:
+        if not self._pending_listeners:
+            return
+        for retry_key, count in list(self._pending_listeners.items()):
+            event_slug, room_id, provider, language_code, period = retry_key
+            if self.meter.record(
+                LISTENERS,
+                count,
+                event_slug=event_slug,
+                room_id=room_id,
+                provider=provider,
+                language_code=language_code,
+                period_start=period,
+            ):
+                del self._pending_listeners[retry_key]
+        if len(self._pending_listeners) < MAX_PENDING_KEYS:
+            self._retry_full.recovered()
+
     async def sample(self, voice_subscriptions: Iterable[tuple[object, int, str, str, datetime]] = ()) -> None:
         now = self.clock()
+        self._retry_pending_listeners()
         self._voice = self._credit(self._voice, voice_sessions(voice_subscriptions), now)
         if not settings.mediamtx_api_base:
             return
@@ -514,6 +576,7 @@ class ListeningSampler:
             logger.debug("Listening sample failed", exc_info=True)
             return
         self._outage.recovered()
+        now = self.clock()
         sessions = [session for item in items if (session := listener_session(item)) is not None]
         listed = self._credit(self._webrtc, sessions, now)
         # Pages are separate requests, so a session can slip past one sample when others leave. It keeps
