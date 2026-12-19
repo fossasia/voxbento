@@ -150,7 +150,7 @@ Received when another participant sends a message.
 When a `room_coordinator` clicks "Set Active" in the UI, here is the exact sequence of technical events:
 
 1. **WS Request:** Coordinator sends `booth:set-active` with the target's ID.
-2. **Server Auth:** The `_handle_set_active` backend function verifies the coordinator has `BOOTH_SET_ACTIVE` permissions.
+2. **Server Auth:** The `handle_set_active` backend function verifies the coordinator has `BOOTH_SET_ACTIVE` permissions.
 3. **State Update:** The server updates the in-memory `BoothRegistry` and immediately broadcasts a new `booth:state` to all clients.
 4. **Active Interpreter Notification:** The incoming interpreter's client sees they are now the `active_interpreter_id`.
 5. **Publish Ticket Request:** The browser sends `{"type": "booth:request-publish-ticket"}` over the WebSocket.
