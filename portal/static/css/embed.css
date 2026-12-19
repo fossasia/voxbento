@@ -5,18 +5,18 @@
 html, body {
   height: 100%;
   font-family: var(--font);
-  background: var(--bg);
+  background: transparent;
   color: var(--text);
   font-size: 14px;
 }
 
 body {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 16px;
-  gap: 12px;
+  padding: 8px;
 }
 
 /* ── Player card ─────────────────────────────────────────────────────── */
@@ -24,12 +24,13 @@ body {
   width: 100%;
   max-width: 480px;
   background: var(--surface);
-  border: 1.5px solid var(--border);
-  border-radius: 12px;
-  padding: 20px 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--vb-radius-md);
+  box-shadow: var(--vb-shadow-sm);
+  padding: 14px 16px 10px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
 }
 
 .player.headless {
@@ -40,82 +41,236 @@ body {
   display: none;
 }
 
-/* ── Status bar ──────────────────────────────────────────────────────── */
-.status-row {
+/* ── Top row: play button · channel · status ─────────────────────────── */
+.player-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--muted);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  gap: 10px;
+  min-height: 36px;
 }
 
-.status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--muted);
-  flex-shrink: 0;
-  transition: background 0.3s;
+.channel-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
 }
-.status-dot.live       { background: #22c55e; box-shadow: 0 0 6px #22c55e88; }
-.status-dot.error      { background: #ef4444; }
-.status-dot.connecting { background: var(--primary); animation: pulse 1.2s infinite; }
+
+.status-row {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* 4-bar level meter */
+.status-dot {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.status-dot span {
+  display: block;
+  width: 2px;
+  height: 4px;
+  border-radius: 1px;
+  background: var(--muted);
+  transition: background 0.2s, height 0.2s;
+}
+
+.status-dot.live span,
+.status-dot.captions span {
+  background: var(--live-text);
+  height: 8px;
+}
+
+.status-dot.error span {
+  background: var(--error-text);
+  height: 3px;
+}
+
+.status-dot.live + .status-text,
+.status-dot.captions + .status-text {
+  color: var(--live-text);
+}
+
+.status-dot.error + .status-text {
+  color: var(--error-text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .status-dot.connecting span {
+    animation: pulse 1.2s infinite;
+  }
+  .status-dot.live.playing span:nth-child(1) { animation: meter 0.9s ease-in-out infinite 0s; }
+  .status-dot.live.playing span:nth-child(2) { animation: meter 0.9s ease-in-out infinite 0.15s; }
+  .status-dot.live.playing span:nth-child(3) { animation: meter 0.9s ease-in-out infinite 0.3s; }
+  .status-dot.live.playing span:nth-child(4) { animation: meter 0.9s ease-in-out infinite 0.45s; }
+}
 
 @keyframes pulse {
   0%, 100% { opacity: 1; }
-  50%       { opacity: 0.35; }
+  50%      { opacity: 0.35; }
 }
 
-/* ── Play button ─────────────────────────────────────────────────────── */
+@keyframes meter {
+  0%, 100% { height: 4px; }
+  50%      { height: 12px; }
+}
+
+/* ── Round play button (36px visual, 44px tap target) ────────────────── */
+.play-btn[hidden] {
+  display: none;
+}
+
 .play-btn {
-  display: flex;
+  position: relative;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  width: 100%;
-  padding: 12px 20px;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
   border: none;
-  border-radius: 8px;
+  border-radius: 999px;
   background: var(--primary);
   color: #fff;
   font-family: var(--font);
-  font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
   cursor: pointer;
-  transition: opacity 0.15s, transform 0.1s;
-  letter-spacing: 0.02em;
+  transition: background-color 0.15s, transform 0.1s;
 }
-.play-btn:hover:not(:disabled) { opacity: 0.88; transform: translateY(-1px); }
-.play-btn:active:not(:disabled) { transform: translateY(0); }
-.play-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
-/* ── Captions ─────────────────────────────────────────────────────────── */
-.captions-box {
-  min-height: 52px;
-  max-height: 160px;
-  overflow-y: auto;
-  padding: 10px 14px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+.play-btn::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
+
+@media (hover: hover) {
+  .play-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--primary) 85%, black);
+  }
+}
+
+.play-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.play-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.play-btn:focus-visible,
+.footer a:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* ── Message line (ended / playback blocked) ─────────────────────────── */
+.embed-message {
   font-size: 13px;
-  line-height: 1.55;
+  color: var(--error-text);
+  line-height: 1.4;
+}
+
+/* ── Captions (borderless, collapses when empty) ─────────────────────── */
+.captions-box {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 300ms ease;
+}
+
+.captions-box.empty {
+  grid-template-rows: 0fr;
+}
+
+.captions-inner {
+  overflow-y: auto;
+  max-height: 72px;
+  font-size: 15px;
+  line-height: 1.5;
   color: var(--text);
   word-wrap: break-word;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, black 22%);
+  mask-image: linear-gradient(to bottom, transparent, black 22%);
 }
-.captions-box.empty #embed-caption-placeholder { display: block; color: var(--muted); font-style: italic; }
-.captions-box:not(.empty) #embed-caption-placeholder { display: none; }
-.embed-caption-current { color: var(--primary); }
+
+.embed-caption-history {
+  color: var(--older-text);
+}
+
+.embed-caption-history > div:last-child {
+  color: var(--text);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+.embed-caption-current {
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .embed-caption-history > div {
+    animation: caption-in 260ms cubic-bezier(.23, 1, .32, 1);
+  }
+}
+
+@keyframes caption-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
 
 /* ── Branding footer ─────────────────────────────────────────────────── */
 .footer {
   font-size: 11px;
   color: var(--muted);
-  opacity: 0.7;
-  text-align: center;
+  text-align: right;
 }
-.footer a { color: var(--primary); text-decoration: none; }
-.footer a:hover { text-decoration: underline; }
+
+.footer a {
+  color: var(--muted);
+  text-decoration: none;
+  border-radius: 3px;
+}
+
+.footer a:hover {
+  text-decoration: underline;
+}
+
+/* ── Narrow iframe support ───────────────────────────────────────────── */
+@container (max-width: 280px) {
+  .player {
+    padding: 10px 12px 8px;
+  }
+  .status-text {
+    display: none;
+  }
+}
