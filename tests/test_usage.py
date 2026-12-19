@@ -1529,7 +1529,8 @@ async def test_refused_listener_count_is_retried_after_capacity_recovers_even_if
 
     monkeypatch.setattr(usage, "whep_sessions", fake_whep_sessions)
     await sampler.sample()
-    assert all(key.service != usage.LISTENERS for key in meter.pending())
+    assert all(key.service != usage.LISTENERS for key in meter._pending)
+    assert len(sampler._pending_listeners) == 1
 
     # The listener departs and capacity recovers in the next UTC hour (11:05).
     meter._pending.clear()

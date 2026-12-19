@@ -124,6 +124,7 @@ class UsageMeter:
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_flush_failed"))
     _full: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_counters_full"))
     _drain_callbacks: list[Callable[[], None]] = field(default_factory=list)
+    _pending_samplers: list[ListeningSampler] = field(default_factory=list)
 
     # ── Live path (synchronous, never touches the database) ───────────────────
 
@@ -170,7 +171,21 @@ class UsageMeter:
 
         Read it with the saved rows inside ``settled()``, or a batch being saved is in neither.
         """
-        return dict(self._pending)
+        merged = dict(self._pending)
+        for sampler in self._pending_samplers:
+            for (event_slug, room_id, provider, language_code, period), count in sampler._pending_listeners.items():
+                key = UsageKey(
+                    event_id=None,
+                    event_slug=event_slug,
+                    room_id=room_id,
+                    service=LISTENERS,
+                    provider=(provider or "")[:_PROVIDER_LEN],
+                    model="",
+                    language_code=(language_code or "")[:_LANGUAGE_LEN],
+                    period_start=period,
+                )
+                merged[key] = merged.get(key, 0.0) + count
+        return merged
 
     @asynccontextmanager
     async def settled(self) -> AsyncIterator[None]:
@@ -489,6 +504,7 @@ class ListeningSampler:
     def __post_init__(self) -> None:
         self.started_at = self.clock()
         self.meter._drain_callbacks.append(self._retry_pending_listeners)
+        self.meter._pending_samplers.append(self)
 
     def _credit(
         self, credited: dict[object, datetime], sessions: Iterable[tuple[object, datetime, _Channel]], now: datetime
