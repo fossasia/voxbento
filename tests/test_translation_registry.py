@@ -185,7 +185,8 @@ def test_an_unregistered_model_name_is_used_as_the_repository_as_before():
     assert _hf_source("someone/their-nllb-build") == ("someone/their-nllb-build", "main")
 
 
-def test_a_download_asks_for_the_registry_entrys_repository_and_revision():
+def test_a_download_asks_for_the_registry_entrys_repository_and_revision(monkeypatch):
+    monkeypatch.setattr("portal.translations.providers.local._download_progress", {})
     with patch("huggingface_hub.snapshot_download") as download:
         trigger_download(NLLB)
 
