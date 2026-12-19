@@ -502,7 +502,11 @@ class ListeningSampler:
                 since = max(connected_at, self.started_at)
                 if connected_at >= self.started_at:
                     period = _hour(now)
-                    if not self.meter.record(LISTENERS, 1, period_start=period, **where):
+                    if (
+                        not self.meter.record(LISTENERS, 1, period_start=period, **where)
+                        and channel.event_slug
+                        and (channel.room_id is None or 0 < channel.room_id <= _MAX_ID)
+                    ):
                         retry_key = (
                             channel.event_slug,
                             channel.room_id,
@@ -550,6 +554,7 @@ class ListeningSampler:
             logger.debug("Listening sample failed", exc_info=True)
             return
         self._outage.recovered()
+        now = self.clock()
         sessions = [session for item in items if (session := listener_session(item)) is not None]
         listed = self._credit(self._webrtc, sessions, now)
         # Pages are separate requests, so a session can slip past one sample when others leave. It keeps

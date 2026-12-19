@@ -1549,10 +1549,36 @@ async def test_listener_retry_storage_is_bounded(monkeypatch):
     sampler = usage.ListeningSampler(meter, clock=lambda: t0)
 
     monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage.settings, "mediamtx_api_base", "http://mediamtx.test:9997")
     assert meter.record("transcription", 5.0, event_slug="other-event") is True
 
-    await sampler.sample([(object(), 1, "en", "conf-a", t0)])
-    await sampler.sample([(object(), 2, "fr", "conf-b", t0)])
+    batches = [
+        [
+            {
+                "id": "whep-1",
+                "path": "conf-a/1/en",
+                "state": "read",
+                "peerConnectionEstablished": True,
+                "created": t0.isoformat(),
+            }
+        ],
+        [
+            {
+                "id": "whep-2",
+                "path": "conf-b/2/fr",
+                "state": "read",
+                "peerConnectionEstablished": True,
+                "created": t0.isoformat(),
+            }
+        ],
+    ]
+
+    async def fake_whep_sessions():
+        return batches.pop(0)
+
+    monkeypatch.setattr(usage, "whep_sessions", fake_whep_sessions)
+    await sampler.sample()
+    await sampler.sample()
 
     assert len(sampler._pending_listeners) == 1
     assert sampler._retry_full.failures == 1
