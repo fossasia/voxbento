@@ -31,6 +31,7 @@ from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
 from portal.globals import booths
 from portal.interpreter_assist import (
+    DELIVERY_TIMEOUT_SECONDS,
     FLOOR_LANGUAGE,
     GLOSSARY_LOOKUP_TIMEOUT_SECONDS,
     BoothGlossary,
@@ -747,20 +748,43 @@ tts_manager = TTSConnectionManager()
 glossary_cache = GlossaryCache()
 #: Longest a join waits for the booth's glossary; a slower read follows as booth:glossary.
 JOIN_GLOSSARY_TIMEOUT = GLOSSARY_LOOKUP_TIMEOUT_SECONDS
+#: Longest a glossary edit's push waits for one booth's read, and then for its send. A booth that
+#: stalls on either misses this push; the room's other booths still get the new glossary.
+GLOSSARY_PUSH_READ_TIMEOUT = GLOSSARY_LOOKUP_TIMEOUT_SECONDS
+GLOSSARY_PUSH_SEND_TIMEOUT = DELIVERY_TIMEOUT_SECONDS
 floor_caption_relay = FloorCaptionRelay(
     send=manager.broadcast, booth_ids_in_room=manager.booth_ids_in_room, glossary=glossary_cache
 )
 
 
 async def notify_glossary_changed(event_slug: str, room_id: int) -> None:
-    """Send the new glossary to every booth of the room that is open now."""
+    """Send the new glossary to every booth of the room that is open now, each booth on its own."""
     glossary_cache.invalidate_room(event_slug, room_id)
-    for booth_id in manager.booth_ids_in_room(event_slug, room_id):
-        glossary = await glossary_cache.refresh(booth_id)
-        if glossary is None:
-            # The read failed: interpreters keep the list they have rather than an empty one.
-            continue
-        await manager.broadcast(booth_id, dict(glossary.message()))
+    booth_ids = list(manager.booth_ids_in_room(event_slug, room_id))
+    await asyncio.gather(*(_push_glossary(booth_id) for booth_id in booth_ids))
+
+
+async def _push_glossary(booth_id: str) -> None:
+    """One booth's share of a glossary push: a slow read or send here never delays another booth."""
+    read = asyncio.create_task(glossary_cache.refresh(booth_id))
+    track_task(read)  # logs a failure; a slow read still finishes and fills the cache
+    try:
+        glossary = await asyncio.wait_for(asyncio.shield(read), GLOSSARY_PUSH_READ_TIMEOUT)
+    except TimeoutError:
+        logger.warning("Glossary read for booth %s timed out; it keeps its previous glossary", booth_id)
+        return
+    except Exception:
+        # Already logged by track_task; the room's other booths carry on.
+        return
+    if glossary is None:
+        # The read failed: interpreters keep the list they have rather than an empty one.
+        return
+    try:
+        await asyncio.wait_for(manager.broadcast(booth_id, dict(glossary.message())), GLOSSARY_PUSH_SEND_TIMEOUT)
+    except TimeoutError:
+        logger.warning("Glossary push to booth %s timed out", booth_id)
+    except Exception:
+        logger.exception("Glossary push to booth %s failed", booth_id)
 
 
 async def _join_glossary(ws: WebSocket, booth_id: str) -> GlossaryMessage:

@@ -688,6 +688,61 @@ async def test_a_failed_refresh_after_an_edit_does_not_empty_the_booth(monkeypat
 
 
 @pytest.mark.anyio
+async def test_a_booth_whose_glossary_read_stalls_does_not_hold_up_a_healthy_booth(monkeypatch):
+    from portal.websockets import manager as manager_module
+
+    stalled = asyncio.Event()  # never set: the first booth's read hangs
+
+    async def loader(booth_id: str) -> BoothGlossary:
+        if booth_id == "conf-1-de":
+            await stalled.wait()
+        return BoothGlossary(terms=(_term(1, "keynote", "discours"),))
+
+    sent: list[tuple[str, dict]] = []
+
+    async def broadcast(booth_id: str, message: dict) -> None:
+        sent.append((booth_id, message))
+
+    monkeypatch.setattr(manager_module, "glossary_cache", GlossaryCache(loader=loader))
+    monkeypatch.setattr(manager_module, "GLOSSARY_PUSH_READ_TIMEOUT", 0.05)
+    # The stalled booth comes first, so a sequential push would never reach the healthy one.
+    monkeypatch.setattr(manager_module.manager, "booth_ids_in_room", lambda slug, room: ["conf-1-de", "conf-1-fr"])
+    monkeypatch.setattr(manager_module.manager, "broadcast", broadcast)
+
+    await asyncio.wait_for(manager_module.notify_glossary_changed("conf", 1), 1)
+
+    assert [(booth_id, m["terms"][0]["target_term"]) for booth_id, m in sent] == [("conf-1-fr", "discours")]
+    stalled.set()  # let the background read finish so the test leaves no task behind
+    await asyncio.sleep(0)
+
+
+@pytest.mark.anyio
+async def test_a_booth_whose_socket_stalls_does_not_hold_up_a_healthy_booth(monkeypatch):
+    from portal.websockets import manager as manager_module
+
+    async def loader(_booth_id: str) -> BoothGlossary:
+        return BoothGlossary(terms=(_term(1, "keynote", "discours"),))
+
+    delivered: list[str] = []
+
+    async def broadcast(booth_id: str, message: dict) -> None:
+        if booth_id == "conf-1-de":
+            await asyncio.Event().wait()  # a socket that never drains
+        delivered.append(booth_id)
+
+    monkeypatch.setattr(manager_module, "glossary_cache", GlossaryCache(loader=loader))
+    monkeypatch.setattr(manager_module, "GLOSSARY_PUSH_SEND_TIMEOUT", 0.05)
+    monkeypatch.setattr(manager_module.manager, "booth_ids_in_room", lambda slug, room: ["conf-1-de", "conf-1-fr"])
+    monkeypatch.setattr(manager_module.manager, "broadcast", broadcast)
+
+    await asyncio.wait_for(manager_module.notify_glossary_changed("conf", 1), 1)
+
+    assert delivered == ["conf-1-fr"]
+    # Both booths' reads finished, so the stalled booth's next join or caption has the new glossary.
+    assert manager_module.glossary_cache.peek("conf-1-de").terms[0].target_term == "discours"
+
+
+@pytest.mark.anyio
 async def test_a_slow_glossary_read_does_not_hold_up_the_join(monkeypatch):
     from portal.websockets import manager as manager_module
 
