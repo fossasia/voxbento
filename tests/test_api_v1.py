@@ -59,7 +59,12 @@ async def event_api_access() -> tuple[str, int]:
         session.add(oauth_client)
         await session.flush()
 
+        from tests.oauth_helpers import ensure_consent_grant
+
         session.add(EventMembership(user_id=user.id, event_id=event.id, role="event_owner"))
+        await ensure_consent_grant(
+            session, client_id=oauth_client.id, user_id=user.id, event_id=event.id, scopes=["events:write"]
+        )
         session.add(
             OAuthToken(
                 client_id=oauth_client.id,
@@ -223,8 +228,13 @@ async def test_app_creating_an_event_for_another_organizer_adds_only_the_organiz
         app_client = OAuthClient(developer_account_id=account.id, client_id="eventyay-plugin", name="Eventyay plugin")
         session.add(app_client)
         seed = await create_event(session, slug="organizer-seed", display_name="Seed")
+        from tests.oauth_helpers import ensure_consent_grant
+
         session.add(EventMembership(user_id=organizer.id, event_id=seed.id, role="event_owner"))
         await session.flush()
+        await ensure_consent_grant(
+            session, client_id=app_client.id, user_id=organizer.id, event_id=seed.id, scopes=["events:write"]
+        )
         session.add(
             OAuthToken(
                 client_id=app_client.id,
@@ -275,9 +285,14 @@ async def rbac_test_setup():
 
 
 async def _issue_token(client: OAuthClient, user_id: int, event_id: int, scopes: list[str]) -> str:
+    from tests.oauth_helpers import ensure_consent_grant
+
     raw_token = f"token-for-user-{user_id}"
     token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
     async with get_session() as session:
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=user_id, event_id=event_id, scopes=scopes
+        )
         session.add(
             OAuthToken(
                 client_id=client.id,

@@ -118,6 +118,8 @@ textarea.aa-input { min-height: 96px; resize: vertical; }
 .aa-status-row > .aa-btn { flex: none; }
 .aa-pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
 .aa-pill--waiting { background: var(--aa-warning-bg); color: var(--aa-warning-text); }
+.aa-pill--muted { background: var(--aa-surface-2); color: var(--aa-text-secondary); border: 1px solid var(--aa-border); }
+.aa-app-scopes { margin: 6px 0 0; font-size: 0.8125rem; line-height: 1.45; color: var(--aa-text-secondary); }
 
 @media (max-width: 640px) {
   .aa-page { padding-top: 16px; }

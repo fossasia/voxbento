@@ -146,6 +146,49 @@
     </div>
   </section>
 
+  {# ── Connected apps ── #}
+  <section class="aa-card aa-section" aria-labelledby="connected-apps-title">
+    <div class="aa-card-head">
+      <h2 class="aa-card-title" id="connected-apps-title">Connected apps</h2>
+    </div>
+    {% if connected_apps %}
+    {% for app in connected_apps %}
+    <div class="aa-card-row">
+      <div class="aa-status-row">
+        <div>
+          <p class="aa-status-title">
+            {{ app.client_name }}
+            {% if app.client_status != 'active' %}
+            <span class="aa-pill aa-pill--muted">Disabled</span>
+            {% endif %}
+          </p>
+          <p class="aa-status-text">
+            {% if app.organization_name %}{{ app.organization_name }} · {% endif %}
+            Event: <strong>{{ app.event_name }}</strong> ({{ app.event_slug }}) · Granted {{ app.granted_at.strftime('%b %d, %Y') }}
+          </p>
+          {% if app.scope_labels %}
+          <p class="aa-app-scopes">{{ app.scope_labels | join(' · ') }}</p>
+          {% endif %}
+        </div>
+        <button type="button" class="aa-btn" data-reveal="revoke-app-{{ app.grant_id }}" aria-expanded="false" aria-controls="revoke-app-{{ app.grant_id }}">Revoke</button>
+      </div>
+      <form method="post" action="/account/connected-apps/{{ app.grant_id }}/revoke" class="aa-inline-form" id="revoke-app-{{ app.grant_id }}" hidden>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <p class="aa-status-text">Revoking <strong>{{ app.client_name }}</strong> will immediately stop its access to <strong>{{ app.event_name }}</strong>.</p>
+        <div class="aa-actions">
+          <button type="submit" class="aa-btn aa-btn--danger">Confirm revoke</button>
+          <button type="button" class="aa-btn" data-reveal-close="revoke-app-{{ app.grant_id }}">Cancel</button>
+        </div>
+      </form>
+    </div>
+    {% endfor %}
+    {% else %}
+    <div class="aa-card-body">
+      <p class="aa-status-text">You haven't authorized any external apps to manage your events.</p>
+    </div>
+    {% endif %}
+  </section>
+
   {# ── Sign-in ── #}
   <section class="aa-card aa-section" aria-labelledby="signin-title">
     <div class="aa-card-head">

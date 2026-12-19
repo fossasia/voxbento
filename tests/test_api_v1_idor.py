@@ -68,6 +68,10 @@ async def seed_data():
         token_str = "secret_token_a"
         token_hash = hashlib.sha256(token_str.encode()).hexdigest()
 
+        from tests.oauth_helpers import ensure_consent_grant
+
+        scopes = ["events:read", "rooms:read", "booths:read", "events:write", "rooms:write", "booths:write", "sessions:manage", "sessions:read", "transcripts:read", "listeners:provision"]
+        await ensure_consent_grant(s, client_id=client.id, user_id=user.id, event_id=event_a.id, scopes=scopes)
         token = OAuthToken(
             client_id=client.id,
             user_id=user.id,
@@ -218,6 +222,11 @@ class TestApiV1IDOR:
             )
             session.add(client)
             await session.flush()
+            from tests.oauth_helpers import ensure_consent_grant
+
+            await ensure_consent_grant(
+                session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["booths:write", "events:write"]
+            )
             token = OAuthToken(
                 client_id=client.id,
                 user_id=user.id,

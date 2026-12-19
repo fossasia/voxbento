@@ -84,6 +84,11 @@ async def seeded_event_with_room(setup_db):
         session.add(Room(event_id=event.id, display_name="Main Hall"))
         await session.flush()
 
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(
+            session, client_id=client.id, user_id=owner.id, event_id=event.id, scopes=["events:read"]
+        )
         session.add(
             OAuthToken(
                 client_id=client.id,

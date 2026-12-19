@@ -279,6 +279,11 @@ class TestOAuthMultiOrganizer:
 
             from datetime import datetime, timedelta, timezone
 
+            from tests.oauth_helpers import ensure_consent_grant
+
+            await ensure_consent_grant(
+                session, client_id=client.id, user_id=user.id, event_id=event_a.id, scopes=["events:read"]
+            )
             token_record = OAuthToken(
                 client_id=client.id,
                 user_id=user.id,
@@ -323,6 +328,11 @@ class TestOAuthMultiOrganizer:
 
             from datetime import datetime, timedelta, timezone
 
+            from tests.oauth_helpers import ensure_consent_grant
+
+            await ensure_consent_grant(
+                session, client_id=client.id, user_id=user.id, event_id=event_a.id, scopes=["events:read"]
+            )
             token_record = OAuthToken(
                 client_id=client.id,
                 user_id=user.id,
@@ -370,6 +380,11 @@ class TestOAuthMultiOrganizer:
         async with get_session() as session:
             from datetime import datetime, timedelta, timezone
 
+            from tests.oauth_helpers import ensure_consent_grant
+
+            await ensure_consent_grant(
+                session, client_id=client.id, user_id=user.id, event_id=event.id, scopes=["events:read"]
+            )
             auth_code = OAuthAuthorizationCode(
                 client_id=client.id,
                 user_id=user.id,
@@ -426,6 +441,11 @@ class TestOAuthMultiOrganizer:
             client = setup_oauth_clients["confidential_client"]
             user = setup_oauth_clients["user"]
 
+            from tests.oauth_helpers import ensure_consent_grant
+
+            await ensure_consent_grant(
+                session, client_id=client.id, user_id=user.id, event_id=event_a.id, scopes=["events:write"]
+            )
             token_record = OAuthToken(
                 client_id=client.id,
                 user_id=user.id,

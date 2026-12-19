@@ -144,6 +144,9 @@ async def _make_oauth_token(
         s.add(client)
         await s.flush()
 
+        from tests.oauth_helpers import ensure_consent_grant
+
+        await ensure_consent_grant(s, client_id=client.id, user_id=user_id, event_id=event_id, scopes=scopes)
         token = OAuthToken(
             client_id=client.id,
             user_id=user_id,
