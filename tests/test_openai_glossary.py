@@ -276,6 +276,13 @@ async def test_the_plain_text_is_used_when_the_prompt_changed_what_was_said(answ
     assert await _chunk(answers, prompted, plain) == plain.strip()
 
 
+def test_a_glossary_word_keeps_the_case_both_texts_heard():
+    """Real whisper-1 answers: both wrote "us", and US in the glossary must not change it."""
+    plain = "You basically then open it for us and then we will."
+    assert stt.with_glossary_terms(plain, plain, ["US"]) == plain
+    assert stt.with_glossary_terms("Made in the US.", "Made in the us.", ["US"]) == "Made in the US."
+
+
 def test_two_terms_for_the_same_words_swap_once():
     assert stt.with_glossary_terms("VoxBento VoxBento", "Vox Bento", TERMS) == "VoxBento"
 

@@ -53,8 +53,8 @@ SILENCE_RMS = 60.0
 # glossary in. So each spoken chunk is also sent without the prompt, and the caption is the plain
 # text with only the glossary terms taken from the prompted one: a term replaces the plain words it
 # lines up with when their letters are this alike, and they are at most this many words longer.
-# Measured on a real earnings call, a far-field meeting recording, a talk read in a room and
-# synthetic speech in four languages, this had fewer word errors than no prompt on every one.
+# On two real earnings calls with whisper-1 this had no more word errors than no prompt, and added no
+# glossary word that the plain text didn't already have.
 MIN_TERM_LIKENESS = 0.6
 MAX_EXTRA_WORDS = 2
 # A split or joined name keeps about as many letters as the term: "summit" is not "Summit Hall".
@@ -108,6 +108,10 @@ def has_speech(pcm: bytes, sample_rate: int) -> bool:
 
 def _letters(text: str) -> str:
     return re.sub(r"[\W_]+", "", text.casefold())
+
+
+def _cased_letters(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text)
 
 
 def _words(text: str) -> list[re.Match[str]]:
@@ -214,7 +218,13 @@ def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
         )
         same_key = [term for term in terms if _letters(term) == term_key]
         # The glossary's own spelling: Whisper can write the term in another case.
-        spelling = _span(prompted, p, j, j + size, same_key)[2]
+        written_start, written_end, spelling = _span(prompted, p, j, j + size, same_key)
+        if spelling and best and best[2] - best[1] == size and "".join(qk[best[1] : best[2]]) == term_key:
+            # The plain text has the term's words, so only a case the prompted text wrote itself is
+            # evidence: with US in the glossary, "for us" in both texts stays "for us".
+            if _cased_letters(prompted[written_start:written_end]) != _cased_letters(spelling):
+                j += size
+                continue
         if spelling and best and best[0] >= MIN_TERM_LIKENESS:
             plain_start, plain_end, found = _span(plain, q, best[1], best[2], same_key)
             if found and found != spelling and any(_ends(found)):
