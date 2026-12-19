@@ -8,6 +8,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from fastapi_app import app
+from portal.auth import create_user_token
 from portal.models import Event, EventMembership, OAuthAuthorizationCode, OAuthClient, OAuthToken, User
 
 
@@ -475,7 +476,9 @@ class TestOAuthMultiOrganizer:
             session.expunge_all()
             await session.commit()
 
+        owner = setup_oauth_clients["user"]
         async with _client() as c:
+            c.cookies.set("user_token", create_user_token(user_id=owner.id, email=owner.email))
             # 1. Unambiguous by-eventyay URL for eventyay_room_id="10" (which is Room B)
             res1 = await c.get(f"/workspace/events/by-slug/{event.slug}/rooms/by-eventyay/10")
             assert res1.status_code == 303
