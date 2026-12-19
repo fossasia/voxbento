@@ -31,6 +31,7 @@ from portal.database import (
 from portal.globals import _JS_CACHE_BUST, asset_version_context
 from portal.join_code_limit import JoinCodeThrottled, join_codes_match, verify_join_code
 from portal.overlay_channels import overlay_channels
+from portal.room_setup import floor_feed_choice
 from portal.utils import _ensure_mediamtx_path
 
 # Allowlists for embed theming params — no free-text values accepted.
@@ -138,10 +139,16 @@ async def listen_event_page(request: Request, event_slug: str, code: str | None 
             }
         )
 
-        if r.floor_transcription_enabled:
+        # The original floor audio is offered whenever something feeds the floor (audio desk, encoder or
+        # meeting agent), whether or not captions are on (#1082). Rooms with floor captions keep the entry,
+        # since it also carries the floor caption channel.
+        if floor_feed_choice(r) or r.floor_transcription_enabled:
             from portal.booth_identity import make_mediamtx_path
 
             channel_id = make_mediamtx_path(ev.slug, r.id, "floor")
+            # Floor translations and AI voice come from floor captions, so without them the entry is
+            # plain audio and must not offer modes that can never produce output.
+            captions_on = r.floor_transcription_enabled
             booths_data.append(
                 {
                     "id": f"floor_{r.id}",
@@ -151,8 +158,8 @@ async def listen_event_page(request: Request, event_slug: str, code: str | None 
                     "channel_id": channel_id,
                     "whep_url": f"{settings.mediamtx_whip_base}/{channel_id}/whep",
                     "audio_delay_ms": r.audio_delay_ms,
-                    "translation_enabled": r.floor_translation_enabled,
-                    "translation_languages": lang_data,
+                    "translation_enabled": captions_on and r.floor_translation_enabled,
+                    "translation_languages": lang_data if captions_on else [],
                 }
             )
             if r.floor_source != "program_ingest":
