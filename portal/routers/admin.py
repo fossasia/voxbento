@@ -667,10 +667,11 @@ async def mission_control_list(request: Request, user=Depends(require_user), pag
     is_admin, allowed_event_ids = await get_accessible_event_ids(request, user_id=int(user["sub"]))
     async with get_session() as session:
         limit = 20
-        offset = (page - 1) * limit
         total_events = await count_events(session, allowed_event_ids=allowed_event_ids)
+        total_pages = max(1, math.ceil(total_events / limit))
+        page = min(max(page, 1), total_pages)
+        offset = (page - 1) * limit
         accessible_events = await list_events(session, limit=limit, offset=offset, allowed_event_ids=allowed_event_ids)
-    total_pages = max(1, math.ceil(total_events / limit))
     return templates.TemplateResponse(
         request=request,
         name="mission_control/event_list.html",
@@ -825,9 +826,11 @@ async def admin_dashboard(request: Request, page: int = 1):
     user_id = int(user["sub"]) if user and user.get("sub") else None
     allowed_event_ids = await _management_event_ids(request, user_id)
     limit = 20
-    offset = (page - 1) * limit
     async with get_session() as session:
         total_events = await count_events(session, allowed_event_ids=allowed_event_ids)
+        total_pages = max(1, math.ceil(total_events / limit))
+        page = min(max(page, 1), total_pages)
+        offset = (page - 1) * limit
         events = await list_events(session, limit=limit, offset=offset, allowed_event_ids=allowed_event_ids)
         if not admin_flags.get("is_admin") and user:
             if len(events) == 1 and total_events == 1:
@@ -855,7 +858,6 @@ async def admin_dashboard(request: Request, page: int = 1):
                 }
             )
     mediamtx_ok = await _check_mediamtx()
-    total_pages = max(1, math.ceil(total_events / limit))
     return templates.TemplateResponse(
         request=request,
         name="admin/dashboard.html",
@@ -1505,7 +1507,9 @@ async def admin_event_api_settings_post(
     if meeting_analysis_model is not None and len(meeting_analysis_model) > ANALYSIS_MAX_MODEL_LENGTH:
         raise HTTPException(status_code=400, detail="The meeting report model name is too long.")
     if meeting_analysis_model and not _ANALYSIS_MODEL_RE.fullmatch(meeting_analysis_model):
-        raise HTTPException(status_code=400, detail="The meeting report model name has characters a model name can't have.")
+        raise HTTPException(
+            status_code=400, detail="The meeting report model name has characters a model name can't have."
+        )
     async with get_session() as session:
         event = await get_event_by_id(session, event_id)
         if event is None:
@@ -3553,9 +3557,7 @@ async def admin_invite_user(request: Request):
         raise HTTPException(status_code=400, detail="Invalid email address.")
     # The name is optional, but a control-only value (e.g. a lone tab) is not "left blank".
     display_name = ""
-    if not display_name_left_blank(raw_display_name) and not (
-        display_name := clean_display_name(raw_display_name)
-    ):
+    if not display_name_left_blank(raw_display_name) and not (display_name := clean_display_name(raw_display_name)):
         raise HTTPException(status_code=400, detail=INVALID_DISPLAY_NAME)
 
     async with get_session() as session:
