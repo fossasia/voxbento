@@ -48,7 +48,6 @@
       <span>
         <strong>Add VoxBento as an extra destination</strong>
         <small>StreamYard, Restream, vMix, Zoom/Teams live streaming or an OBS multi-output plugin keep sending to YouTube and also send to VoxBento.</small>
-        <small id='program-rtmps-unavailable' class='program-mode-note' hidden>Not switched on for this server yet. Ask the server operator to run <code>scripts/setup-youtube-relay.sh --ingest-only</code>.</small>
       </span>
     </label>
     <label class='program-mode-option'>
@@ -56,10 +55,10 @@
       <span>
         <strong>VoxBento forwards to YouTube</strong>
         <small>OBS sends one stream here; VoxBento passes it to YouTube unchanged. One output, one upload.</small>
-        <small id='program-relay-unavailable' class='program-mode-note' hidden>Not switched on for this server yet. Ask the server operator to run <code>scripts/setup-youtube-relay.sh</code>.</small>
       </span>
     </label>
   </fieldset>
+  <p id='program-mode-note' class='program-mode-note program-mode-fallback' role='status' hidden></p>
 
   <div id='program-relay-risk' class='program-ingest-warning program-relay-risk' role='note' hidden>
     <span class='program-ingest-warning-icon' aria-hidden='true'>!</span>
