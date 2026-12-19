@@ -5,7 +5,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -83,6 +83,8 @@ def session_filter(report: MeetingReport, *, covered_only: bool = False) -> list
     end = report.covered_until if covered_only and report.covered_until is not None else report.session_ended_at
     if end is not None:
         conditions.append(TranscriptSegment.created_at <= end)
+        if covered_only and report.covered_until is not None and report.last_segment_id is not None:
+            conditions.append(or_(TranscriptSegment.created_at < end, TranscriptSegment.id <= report.last_segment_id))
     elif covered_only and report.last_segment_id is not None:
         conditions.append(TranscriptSegment.id <= report.last_segment_id)
     return conditions
@@ -167,7 +169,7 @@ async def _prepare(report_id: int) -> _Job | None:
                 report.error = "The event has no API key for the chosen AI service. Add it on the API keys page."
                 return None
         transcript, truncated = build_transcript(lines)
-        covered = lines[: len(transcript.splitlines())] or lines[:1]
+        last_covered = lines[max(1, len(transcript.splitlines())) - 1]
         context = {
             "event_name": event.display_name,
             "room_name": room.display_name,
@@ -186,8 +188,8 @@ async def _prepare(report_id: int) -> _Job | None:
             ]
         report.status = STATUS_RUNNING
         report.segment_count = len(lines)
-        report.last_segment_id = segments[-1].id
-        report.covered_until = covered[-1].created_at
+        report.last_segment_id = last_covered.segment_id
+        report.covered_until = last_covered.created_at
         report.truncated = truncated
         return _Job(report.provider, report.model, api_key, context, parts, truncated)
 

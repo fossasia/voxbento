@@ -11,6 +11,7 @@ from portal.meeting_analysis.schema import AnalysisResult
 
 
 class Segment(Protocol):
+    id: int
     text: str
     created_at: datetime
 
@@ -19,7 +20,8 @@ class Segment(Protocol):
 class TranscriptLine:
     offset_seconds: int
     text: str
-    created_at: datetime | None = None
+    created_at: datetime
+    segment_id: int
 
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -45,7 +47,9 @@ def transcript_lines(segments: Sequence[Segment], origin: datetime | None = None
     for segment in segments:
         text = _clean(_TRANSCRIPT_TAG.sub(" ", segment.text or ""), 2000)
         if text:
-            lines.append(TranscriptLine(int((segment.created_at - first).total_seconds()), text, segment.created_at))
+            lines.append(
+                TranscriptLine(int((segment.created_at - first).total_seconds()), text, segment.created_at, segment.id)
+            )
     return lines
 
 
