@@ -538,3 +538,8 @@ relay mode, encrypted (migration 028).
 
 - `oauth_authorization_codes`: stores authorization codes with `expires_at: DateTime(tz)`. Exposes `is_expired` property that normalizes SQLite-stripped naive datetimes to UTC-aware before comparison against `utc_now()`.
 - `oauth_tokens`: stores access and refresh token hashes with `expires_at: DateTime(tz)`. Exposes `is_expired` property used across token exchange and `require_oauth_scope` API dependencies to enforce consistent expiry boundaries across SQLite and PostgreSQL backends.
+
+## Migration 055 — Event-Scoped Webhook Subscriptions
+
+- `webhook_subscriptions`: adds nullable `event_id` (`events.id`, `ON DELETE CASCADE`, indexed), nullable `oauth_client_id` (`oauth_clients.id`, `ON DELETE CASCADE`, indexed), and `ix_webhook_subs_dev_event_url` on `(developer_account_id, event_id, target_url)`.
+- Active unscoped subscriptions belonging to approved developers with active `webhooks:manage` OAuth grants are backfilled into isolated per-event rows (preserving `secret_key` so connected integrations continue working); any remaining unscoped rows (`event_id IS NULL`) are deactivated (`is_active = false`) during upgrade so they fail closed.
