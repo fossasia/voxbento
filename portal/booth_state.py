@@ -14,9 +14,9 @@ from portal.booth_identity import (
     make_booth_id,
     make_mediamtx_path,
     parse_booth_id,
+    validate_booth_language_code,
     validate_event_slug,
     validate_instance,
-    validate_language_code,
 )
 from portal.roles import Role, can_go_live, can_set_active, role_label
 from portal.tasks import track_task
@@ -332,9 +332,12 @@ class BoothRegistry:
         placeholders = []
         async with self._lock:
             for record in records:
-                booth = self._get_or_create_booth(
-                    record["booth_id"], record["language"], record["channel_id"], room_id=record["room_id"]
-                )
+                try:
+                    booth = self._get_or_create_booth(
+                        record["booth_id"], record["language"], record["channel_id"], room_id=record["room_id"]
+                    )
+                except ValueError:
+                    continue
                 booth.broadcast_unlocked = bool(record["broadcast_unlocked"])
                 participant_id = record.get("active_participant_id")
                 session_key = record.get("active_session_key")
@@ -388,6 +391,8 @@ class BoothRegistry:
             except ValueError:
                 event_slug = ""
                 language_code = ""
+            else:
+                language_code = validate_booth_language_code(language_code)
             booth = Booth(
                 booth_id=booth_id,
                 event_slug=event_slug,
@@ -422,7 +427,7 @@ class BoothRegistry:
         invalid, or if a booth with the same ID already exists.
         """
         slug = validate_event_slug(event_slug)
-        code = validate_language_code(language_code)
+        code = validate_booth_language_code(language_code)
         inst = validate_instance(instance)
         booth_id = make_booth_id(slug, room_id, code)
         mtx_path = make_mediamtx_path(slug, room_id, code)

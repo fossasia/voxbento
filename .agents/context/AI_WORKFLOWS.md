@@ -90,23 +90,27 @@ uv run pytest tests/ -v
 ## W4: PR Review
 
 For floor-bot dependency upgrades, run
-`uv run pytest tests/test_floor_bot_dependencies.py -q` and
-`python tests/check_floor_bot_image_size.py`. The independent `floor-bot-smoke`
-job in `.github/workflows/tests.yml` builds the actual image and starts its normal
-entrypoint, then exercises `/start`, real Chromium/PulseAudio/FFmpeg audio capture
-through the production Opus publisher and a local MediaMTX RTSP server,
-and `/stop` using `tests/floor_bot_container_smoke.py`. A healthy HTTP server alone
-does not prove that a capture subprocess can launch.
+`uv run pytest tests/test_floor_bot_dependencies.py -q`. Build the image and check
+its complete compressed download size with
+`python tests/check_floor_bot_image_size.py --image voxbento-floor-bot-ci`.
+The independent `floor-bot-smoke` job in `.github/workflows/tests.yml` performs
+both checks, starts the normal entrypoint, then exercises `/start`, real
+Chromium/PulseAudio/FFmpeg audio capture through the production Opus publisher
+and a local MediaMTX RTSP server, and `/stop` using
+`tests/floor_bot_container_smoke.py`. A healthy HTTP server alone does not prove
+that a capture subprocess can launch.
 
-The Linux amd64 compressed base-image budget is 900 MB, allowing headroom above
-the known-good 743 MB image. Larger upgrades require slimming or an explicit
-budget review. This does not replace checking deployment-host free space for
-extraction, cached images, and other services.
+The Linux amd64 compressed download budget is 900 MB for the complete built image,
+including Chromium and its system dependencies. The check runs after the build,
+so it cannot pass by measuring only a small base image while overlooking browser
+layers. This does not replace checking deployment-host free space for extraction,
+cached images, and other services.
 
 Run the real container check locally:
 
 ```bash
 docker build --platform linux/amd64 -t voxbento-floor-bot-ci ./floor-bot
+python tests/check_floor_bot_image_size.py --image voxbento-floor-bot-ci
 docker network create floor-bot-ci
 docker run -d --name floor-bot-mtx --network floor-bot-ci bluenviron/mediamtx:1.18.2
 docker run -d --name floor-bot-ci --network floor-bot-ci \
