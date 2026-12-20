@@ -525,9 +525,10 @@ function makeHarness({ fetchImpl } = {}) {
   assert.equal(room1Badge.hidden, true)
 }
 
-// 5. Notice dialog clear sends the notice_id captured when opened, never clearing an unseen replacement.
+// 5. Notice dialog clear sends the notice_id captured when opened, never clearing an unseen replacement,
+//    and single-booth WS actions report request-status wording rather than claiming server completion.
 {
-  const { boothMap, openBoothNoticeDialog, bindNoticeDialog, Socket, listeners } = makeHarness()
+  const { boothMap, openBoothNoticeDialog, bindNoticeDialog, Socket, listeners, nodes, toasts } = makeHarness()
   const ws = new Socket()
   boothMap.set('ev-1-es', {
     state: {
@@ -544,16 +545,24 @@ function makeHarness({ fetchImpl } = {}) {
 
   // Another coordinator replaces notice-a with notice-b while this dialog is open.
   boothMap.get('ev-1-es').state.coordinator_notice = { notice_id: 'notice-b', body: 'Replacement' }
-  listeners.get('mc-notice-clear-btn:click')()
+  await listeners.get('mc-notice-clear-btn:click')()
 
   assert.deepEqual(ws.sent, [{ type: 'booth:clear-notice', notice_id: 'notice-a' }])
+  assert.equal(toasts[0][0], 'Requested notice clear for Spanish (es).')
+
+  // Single-booth submit also reports request-status wording rather than asserting server acceptance.
+  openBoothNoticeDialog('ev-1-es')
+  nodes['mc-notice-input'].value = 'Check monitor'
+  await listeners.get('mc-notice-form:submit')({ preventDefault() {} })
+  assert.deepEqual(ws.sent[1], { type: 'booth:send-notice', body: 'Check monitor' })
+  assert.equal(toasts[1][0], 'Sending notice to Spanish (es)…')
 
   // If no notice existed when the dialog opened, Clear must not send an ID-less clear.
   boothMap.get('ev-1-es').state.coordinator_notice = null
   openBoothNoticeDialog('ev-1-es')
   boothMap.get('ev-1-es').state.coordinator_notice = { notice_id: 'notice-c', body: 'New' }
-  listeners.get('mc-notice-clear-btn:click')()
-  assert.equal(ws.sent.length, 1)
+  await listeners.get('mc-notice-clear-btn:click')()
+  assert.equal(ws.sent.length, 2)
 }
 
 console.log('Mission Control operational signals checks passed')

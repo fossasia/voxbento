@@ -679,7 +679,7 @@ function bindNoticeDialog() {
         return;
       }
       if (sendBoothSignal(noticeTarget.boothId, { type: 'booth:clear-notice', notice_id: noticeTarget.noticeId })) {
-        showToast(`Cleared notice in ${noticeTarget.label}.`);
+        showToast(`Requested notice clear for ${noticeTarget.label}.`);
         noticeDialog.close();
       }
       return;
@@ -728,7 +728,7 @@ function bindNoticeDialog() {
     }
     if (noticeTarget.mode === 'booth' && noticeTarget.boothId) {
       if (sendBoothSignal(noticeTarget.boothId, { type: 'booth:send-notice', body })) {
-        showToast(`Notice sent to ${noticeTarget.label}.`);
+        showToast(`Sending notice to ${noticeTarget.label}…`);
         noticeDialog.close();
       }
       return;

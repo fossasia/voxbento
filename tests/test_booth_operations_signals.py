@@ -446,6 +446,36 @@ async def test_state_version_remains_monotonic_across_booth_deletion_and_recreat
 
 
 @pytest.mark.anyio
+async def test_state_version_advances_for_handoff_and_chat_without_marking_dirty():
+    """Handoff and chat snapshots must bump state_version while leaving dirty/attendance tracking unchanged."""
+    registry = BoothRegistry()
+    alice = await _join(registry, "Alice")
+    await _join(registry, "Bob")
+    # Drain join dirty records so we can verify handoff/chat do not mark the booth dirty.
+    await registry.take_changes()
+    initial = await registry.get_booth(BOOTH_ID)
+    assert initial is not None
+    v0 = initial["state_version"]
+
+    offered = await registry.initiate_handoff(BOOTH_ID, alice.participant_id, LANGUAGE, CHANNEL_ID)
+    assert offered["handoff_state"] == "offered"
+    assert offered["state_version"] > v0
+
+    canceled = await registry.cancel_handoff(BOOTH_ID, alice.participant_id, LANGUAGE, CHANNEL_ID)
+    assert canceled["handoff_state"] == "idle"
+    assert canceled["state_version"] > offered["state_version"]
+
+    # Calling cancel_handoff while already idle also yields a strictly newer version.
+    idle_repeat = await registry.cancel_handoff(BOOTH_ID, alice.participant_id, LANGUAGE, CHANNEL_ID)
+    assert idle_repeat["handoff_state"] == "idle"
+    assert idle_repeat["state_version"] > canceled["state_version"]
+
+    _, after_chat = await registry.add_chat_message(BOOTH_ID, alice.participant_id, "Ready", LANGUAGE, CHANNEL_ID)
+    assert after_chat["state_version"] > idle_repeat["state_version"]
+    assert await registry.take_changes() == {}
+
+
+@pytest.mark.anyio
 async def test_ws_booth_dispatches_alert_and_notice_messages(monkeypatch):
     """Exercise the real ws_booth loop for interpreter alerts and coordinator notices."""
     registry = BoothRegistry()

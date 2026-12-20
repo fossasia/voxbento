@@ -787,6 +787,7 @@ class BoothRegistry:
             is_active = booth.active_interpreter_id == requester_id
             booth.handoff_state = "offered" if is_active else "requested"
             booth.handoff_initiator_id = requester_id
+            booth.state_version = self._next_version()
             return booth.as_public_dict()
 
     async def accept_handoff(
@@ -861,11 +862,13 @@ class BoothRegistry:
         async with self._lock:
             booth = self._get_or_create_booth(booth_id, language, channel_id)
             if booth.handoff_state == "idle":
+                booth.state_version = self._next_version()
                 return booth.as_public_dict()
             if booth.handoff_initiator_id != requester_id:
                 raise PermissionError("Only the handoff initiator can cancel.")
             booth.handoff_state = "idle"
             booth.handoff_initiator_id = None
+            booth.state_version = self._next_version()
             return booth.as_public_dict()
 
     async def add_chat_message(
@@ -896,6 +899,7 @@ class BoothRegistry:
             booth.chat_messages.append(message)
             if len(booth.chat_messages) > 500:
                 booth.chat_messages = booth.chat_messages[-500:]
+            booth.state_version = self._next_version()
             return asdict(message), booth.as_public_dict()
 
     async def raise_alert(
