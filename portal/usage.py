@@ -251,10 +251,15 @@ class UsageMeter:
                     cb()
                 if self._pending:
                     await self.flush()
-                if not self._pending:
+                if not self._pending and not any(s._pending_listeners for s in self._pending_samplers):
                     break
             else:
-                logger.warning("usage_shutdown_flush_failed unsaved=%d", len(self._pending))
+                unsaved_listeners = sum(len(s._pending_listeners) for s in self._pending_samplers)
+                logger.warning(
+                    "usage_shutdown_flush_failed unsaved=%d unsaved_listeners=%d",
+                    len(self._pending),
+                    unsaved_listeners,
+                )
 
 
 async def save_usage(batch: dict[UsageKey, float], now: datetime) -> int:
@@ -586,9 +591,19 @@ class ListeningSampler:
         self._missed = set(missed)
 
     async def run(self, interval: float = LISTENING_SAMPLE_SECS) -> None:
-        while True:
-            await asyncio.sleep(interval)
-            await self.sample(tts_manager.subscriptions())
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                await self.sample(tts_manager.subscriptions())
+        finally:
+            self._retry_pending_listeners()
+            self._voice.clear()
+            self._webrtc.clear()
+            self._missed.clear()
+            if self._retry_pending_listeners in self.meter._drain_callbacks:
+                self.meter._drain_callbacks.remove(self._retry_pending_listeners)
+            if not self._pending_listeners and self in self.meter._pending_samplers:
+                self.meter._pending_samplers.remove(self)
 
 
 # ── Report ────────────────────────────────────────────────────────────────────

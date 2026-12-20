@@ -1583,3 +1583,52 @@ async def test_listener_retry_storage_is_bounded(monkeypatch):
 
     assert len(sampler._pending_listeners) == 1
     assert sampler._retry_full.failures == 1
+
+
+@pytest.mark.anyio
+async def test_shutdown_drains_queued_listener_counts_after_failed_first_flush(monkeypatch):
+    t0 = datetime(2026, 6, 9, 10, 0, 0, tzinfo=timezone.utc)
+    meter = usage.UsageMeter(clock=lambda: t0)
+    sampler = usage.ListeningSampler(meter, clock=lambda: t0)
+
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "SHUTDOWN_RETRY_DELAY_SECS", 0.0)
+    monkeypatch.setattr(usage.settings, "mediamtx_api_base", "http://mediamtx.test:9997")
+    assert meter.record("transcription", 5.0, event_slug="other-event") is True
+
+    async def fake_whep_sessions():
+        return [
+            {
+                "id": "whep-1",
+                "path": "conf/14/en",
+                "state": "read",
+                "peerConnectionEstablished": True,
+                "created": t0.isoformat(),
+            }
+        ]
+
+    monkeypatch.setattr(usage, "whep_sessions", fake_whep_sessions)
+    await sampler.sample()
+    assert len(sampler._pending_listeners) == 1
+
+    saved_batches: list[dict] = []
+    attempts = 0
+
+    async def fake_save(batch, _now):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("db unavailable")
+        saved_batches.append(dict(batch))
+        return len(batch)
+
+    monkeypatch.setattr(usage, "save_usage", fake_save)
+
+    task = asyncio.create_task(meter.run(interval=60.0))
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert not meter._pending
+    assert not sampler._pending_listeners
+    assert any(key.service == usage.LISTENERS for batch in saved_batches for key in batch)
