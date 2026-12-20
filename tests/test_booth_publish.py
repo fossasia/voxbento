@@ -261,6 +261,72 @@ async def test_reconnected_socket_rejoins_with_its_previous_id(booth):
     assert "ticket" not in await request_ticket(active)
 
 
+async def restart_portal(active: str) -> None:
+    """Forget the booth as a portal restart does, keeping only its saved live record."""
+    booths.get_booth_sync(BOOTH_ID).participants[active].joined_by = "user:1"
+    record = booths.get_booth_sync(BOOTH_ID).live_record()
+    await booths.remove_booth(EVENT, ROOM, "en")
+    await booths.restore([record])
+
+
+@pytest.mark.anyio
+async def test_restored_interpreter_still_needs_a_fresh_single_use_ticket(booth):
+    """Getting the active slot back after a restart does not let anyone publish without a ticket (#783)."""
+    client, (active, _) = booth
+    await restart_portal(active)
+    ws = MockWebSocket()
+    returning = Session(
+        booth_id=BOOTH_ID,
+        participant_id=None,
+        language="English",
+        channel_id=PATH,
+        granted_role="interpreter",
+        session_key="user:1",
+    )
+    await _handle_join(ws, returning, {"role": "interpreter", "display_name": "Active"})
+    joined = next(m for m in ws.sent if m["type"] == "booth:joined")
+    assert joined["participant_id"] == active
+    assert joined["state"]["active_interpreter_id"] == active
+
+    assert await publish(client) == 401
+    reply = await request_ticket(active)
+    assert await publish(client, token=reply["ticket"]) == 204
+    assert await publish(client, token=reply["ticket"]) == 401
+
+
+@pytest.mark.anyio
+async def test_restored_slot_needs_a_granted_role_and_the_same_session(booth):
+    """The saved identity says who was active, not what a session may do."""
+    _, (active, _) = booth
+    await restart_portal(active)
+    ws = MockWebSocket()
+    no_role = Session(
+        booth_id=BOOTH_ID,
+        participant_id=None,
+        language="English",
+        channel_id=PATH,
+        granted_role=None,
+        session_key="user:1",
+    )
+    await _handle_join(ws, no_role, {"role": "interpreter", "display_name": "Active"})
+    assert ws.sent == [{"type": "booth:error", "message": "No role assigned for this session."}]
+
+    stranger = Session(
+        booth_id=BOOTH_ID,
+        participant_id=None,
+        language="English",
+        channel_id=PATH,
+        granted_role="interpreter",
+        session_key="user:2",
+    )
+    await _handle_join(ws, stranger, {"role": "interpreter", "display_name": "Active", "participant_id": active})
+    joined = ws.sent[-1]
+    assert joined["participant_id"] != active
+    assert joined["state"]["active_interpreter_id"] == active
+    assert "ticket" not in await request_ticket(joined["participant_id"])
+    assert booths.get_booth_sync(BOOTH_ID).participants[active].connected is False
+
+
 # ── Ending the WHIP session when its interpreter leaves (#1285) ──────────────
 
 
