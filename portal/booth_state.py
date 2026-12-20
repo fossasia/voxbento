@@ -188,6 +188,18 @@ def _pick_next_interpreter(booth: Booth) -> str | None:
     return None
 
 
+def _disconnected_of_session(booth: Booth, joined_by: str) -> Participant | None:
+    """The record kept for *joined_by* after its socket dropped or the portal restarted, if any.
+
+    Matched on the session key the server derived from the caller's token, never on a
+    client-supplied ID. The active interpreter's record is preferred. A record whose
+    socket is connected is never taken.
+    """
+    records = [p for p in booth.participants.values() if not p.connected and p.joined_by == joined_by]
+    records.sort(key=lambda p: p.participant_id != booth.active_interpreter_id)
+    return records[0] if records else None
+
+
 class BoothRegistry:
     def __init__(self, attendance: AttendanceTracker | None = None) -> None:
         self._booths: dict[str, Booth] = {}
@@ -415,7 +427,7 @@ class BoothRegistry:
                     participant_id = None
             if existing is None and joined_by is not None:
                 # A reloaded tab has no participant ID to name: it is still the same person.
-                existing = self._disconnected_of_session(booth, joined_by)
+                existing = _disconnected_of_session(booth, joined_by)
             if existing is not None:
                 self._reclaim(booth, existing, display_name, role, language, channel_id, connection_id,
                               user_id=user_id, invite_public_id=invite_public_id)
@@ -443,18 +455,6 @@ class BoothRegistry:
                 booth.active_interpreter_id = participant.participant_id
             self._changed(booth)
             return participant, booth.as_public_dict()
-
-    @staticmethod
-    def _disconnected_of_session(booth: Booth, joined_by: str) -> Participant | None:
-        """The record kept for *joined_by* after its socket dropped or the portal restarted, if any.
-
-        Matched on the session key the server derived from the caller's token, never on a
-        client-supplied ID. The active interpreter's record is preferred. A record whose
-        socket is connected is never taken.
-        """
-        records = [p for p in booth.participants.values() if not p.connected and p.joined_by == joined_by]
-        records.sort(key=lambda p: p.participant_id != booth.active_interpreter_id)
-        return records[0] if records else None
 
     @staticmethod
     def _reclaim(
