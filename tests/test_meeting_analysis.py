@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import timedelta
 
@@ -1438,27 +1439,30 @@ async def test_stopping_captions_schedules_an_automatic_report(monkeypatch):
     from portal.meeting_analysis import auto
     from portal.transcription import worker as transcription_worker
 
-    class Stopped:
-        room_id = 7
-        language_code = "floor"
-
-        def stop(self):
-            pass
-
-        async def wait_until_stopped(self):
-            pass
-
     scheduled = []
     monkeypatch.setattr(auto, "schedule_auto_report", lambda *args: scheduled.append(args))
-    monkeypatch.setitem(transcription_worker.active_workers, "summit-7-floor", Stopped())
-    await transcription_worker.stop_transcription_worker("summit-7-floor")
+    booth_id = "summit-7-floor"
+    session = transcription_worker.TranscriptionWorkerSession(
+        "summit", "floor", booth_id, None, "openai", "whisper-1", None, room_id=7
+    )
+
+    async def run_until_stopped():
+        await session.stop_event.wait()
+
+    monkeypatch.setattr(session, "_run_loop", run_until_stopped)
+    monkeypatch.setitem(transcription_worker.active_workers, booth_id, session)
+    session.start()
+    await transcription_worker.stop_transcription_worker(booth_id)
+    await asyncio.sleep(0)
     ((room_id, channel_id, captions_running),) = scheduled
     assert (room_id, channel_id, captions_running()) == (7, "floor", False)
-    transcription_worker.active_workers["summit-7-floor"] = Stopped()
+    await transcription_worker.stop_transcription_worker(booth_id)
+    assert len(scheduled) == 1
+    transcription_worker.active_workers[booth_id] = object()
     try:
         assert captions_running(), "a new worker for the booth means the session goes on"
     finally:
-        transcription_worker.active_workers.pop("summit-7-floor")
+        transcription_worker.active_workers.pop(booth_id)
 
 
 @pytest.mark.anyio
