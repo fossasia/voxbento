@@ -83,8 +83,10 @@ def session_filter(report: MeetingReport, *, covered_only: bool = False) -> list
     end = report.covered_until if covered_only and report.covered_until is not None else report.session_ended_at
     if end is not None:
         conditions.append(TranscriptSegment.created_at <= end)
-        if covered_only and report.covered_until is not None and report.last_segment_id is not None:
-            conditions.append(or_(TranscriptSegment.created_at < end, TranscriptSegment.id <= report.last_segment_id))
+        if covered_only and report.covered_until is not None and report.covered_segment_id is not None:
+            conditions.append(
+                or_(TranscriptSegment.created_at < end, TranscriptSegment.id <= report.covered_segment_id)
+            )
     elif covered_only and report.last_segment_id is not None:
         conditions.append(TranscriptSegment.id <= report.last_segment_id)
     return conditions
@@ -188,7 +190,8 @@ async def _prepare(report_id: int) -> _Job | None:
             ]
         report.status = STATUS_RUNNING
         report.segment_count = len(lines)
-        report.last_segment_id = last_covered.segment_id
+        report.last_segment_id = segments[-1].id
+        report.covered_segment_id = last_covered.segment_id
         report.covered_until = last_covered.created_at
         report.truncated = truncated
         return _Job(report.provider, report.model, api_key, context, parts, truncated)

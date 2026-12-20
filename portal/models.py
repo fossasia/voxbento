@@ -1237,6 +1237,8 @@ class MeetingReport(Base):
     last_segment_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     session_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     session_ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    # Source ID at covered_until. Older reports only recorded the session's last_segment_id.
+    covered_segment_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     covered_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     segment_count: Mapped[int] = mapped_column(Integer, default=0)
     truncated: Mapped[bool] = mapped_column(Boolean, default=False)
