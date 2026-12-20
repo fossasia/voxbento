@@ -12,6 +12,10 @@
 <div class="alert alert-danger alert-flash">
   <strong>Error:</strong> Failed to delete event due to a database error. The event was not deleted.
 </div>
+{% elif request.query_params.get('error') == 'live_booth_active' %}
+<div class="alert alert-danger alert-flash" role="alert">
+  This event cannot be deleted while a broadcast is live. Stop the broadcast first (Mission Control &rarr; Stop broadcast).
+</div>
 {% endif %}
 <div class="toolbar">
   <div>

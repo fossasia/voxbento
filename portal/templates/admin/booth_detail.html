@@ -32,6 +32,8 @@
 
 {% if error_notice %}
 <div class="alert alert-danger" role="alert">{{ error_notice }}</div>
+{% elif request.query_params.get('error') == 'live_booth_active' %}
+<div class="alert alert-danger" role="alert">This booth cannot be deleted while a broadcast is live. Stop the broadcast first (Mission Control &rarr; Stop broadcast).</div>
 {% endif %}
 {% if saved_notice %}
 <div class="alert alert-success" role="status">{{ saved_notice }}</div>

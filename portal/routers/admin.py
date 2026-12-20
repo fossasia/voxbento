@@ -1554,6 +1554,8 @@ async def admin_delete_event(request: Request, event_id: int):
     try:
         async with get_session() as session:
             deleted_booths = await _booth_keys(session, event_id=event_id)
+            if _has_live_booth(deleted_booths):
+                return _live_delete_redirect(request, list_rel="events/", detail_rel=f"events/{event_id}/")
             await revoke_booths_for_deleted_entity(session, level="event", target_id=event_id)
             deleted = await delete_event(session, event_id)
             if not deleted:
@@ -2476,11 +2478,17 @@ async def api_room_translation_health(room_id: int):
     dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
 )
 async def admin_delete_room(request: Request, event_id: int, room_id: int):
-    async with get_session() as session:
+    async with room_lock(room_id), get_session() as session:
         room = await get_room_by_id(session, room_id)
         if room is None or room.event_id != event_id:
             raise HTTPException(status_code=404, detail="Room not found.")
         deleted_booths = await _booth_keys(session, room_id=room_id)
+        if _has_live_booth(deleted_booths):
+            return _live_delete_redirect(
+                request,
+                list_rel=f"events/{event_id}/rooms/",
+                detail_rel=f"events/{event_id}/rooms/{room_id}/",
+            )
         await revoke_booths_for_deleted_entity(session, level="room", target_id=room_id)
         await delete_room(session, room_id)
     await end_deleted_booths(deleted_booths)
@@ -2956,9 +2964,15 @@ async def admin_remove_booth_member(request: Request, event_id: int, room_id: in
 )
 async def admin_delete_booth(request: Request, event_id: int, room_id: int, booth_id: int):
     """Delete an interpretation booth from a room."""
-    async with get_session() as session:
+    async with room_lock(room_id), get_session() as session:
         await booth_in_room(session, event_id, room_id, booth_id)
         deleted_booths = await _booth_keys(session, booth_id=booth_id)
+        if _has_live_booth(deleted_booths):
+            return _live_delete_redirect(
+                request,
+                list_rel=f"events/{event_id}/rooms/{room_id}/booths/",
+                detail_rel=f"events/{event_id}/rooms/{room_id}/booths/{booth_id}/",
+            )
         await revoke_booths_for_deleted_entity(session, level="booth", target_id=booth_id)
         await delete_booth(session, booth_id)
     await end_deleted_booths(deleted_booths)
@@ -3383,6 +3397,29 @@ async def booth_in_room(session, event_id: int, room_id: int, booth_id: int):
     if booth is None or booth.event_id != event_id or booth.room_id != room_id:
         raise HTTPException(status_code=404, detail="Booth not found.")
     return booth
+
+
+LIVE_BOOTH_DELETE_ERROR = "live_booth_active"
+
+
+def _has_live_booth(booth_keys: Iterable[tuple[str, int, str]]) -> bool:
+    """Return True if any booth in ``booth_keys`` currently has a live ingest stream."""
+    for event_slug, room_id, language_code in booth_keys:
+        mem_booth = booths.get_booth_sync(make_booth_id(event_slug, room_id, language_code))
+        if mem_booth is not None and mem_booth.ingest_status == "connected":
+            return True
+    return False
+
+
+def _live_delete_redirect(request: Request, *, list_rel: str, detail_rel: str) -> RedirectResponse:
+    """Redirect back to the detail or list page that started the delete with the live-booth error."""
+    detail_url = management_url(request, detail_rel)
+    referer_path = urllib.parse.urlparse(request.headers.get("referer", "")).path.rstrip("/")
+    target = detail_url if referer_path == detail_url.rstrip("/") else management_url(request, list_rel)
+    return safe_redirect(
+        url=f"{target}?error={LIVE_BOOTH_DELETE_ERROR}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
 
 
 async def _booth_keys(
