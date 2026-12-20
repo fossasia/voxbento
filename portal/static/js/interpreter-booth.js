@@ -306,6 +306,41 @@ function authHeaders() {
   return { Authorization: `Bearer ${state.jwt}` }
 }
 
+// navigator.clipboard is missing on plain http outside localhost, so copy through a
+// hidden textarea, as the admin and developer dashboards already do.
+function copyWithTextarea(text) {
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.focus()
+  textarea.select()
+  try {
+    return document.execCommand('copy')
+  } finally {
+    textarea.remove()
+  }
+}
+
+async function copyText(text) {
+  if (navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch (err) {
+      console.error('navigator.clipboard.writeText rejected, trying the textarea fallback', err)
+    }
+  }
+  try {
+    if (copyWithTextarea(text)) return true
+    console.error('Could not copy the listener URL')
+  } catch (err) {
+    console.error('Could not copy the listener URL', err)
+  }
+  return false
+}
+
 // ── Event binding ─────────────────────────────────────────────────────────────
 
 function bindEventHandlers() {
@@ -411,15 +446,21 @@ function bindEventHandlers() {
   }
 
   if (elements.copyListenerUrl) {
+    // A newer click owns the label, so a late or stale attempt cannot reset it.
+    let copyAttempt = 0
+    let copyResetTimer = null
     elements.copyListenerUrl.addEventListener('click', () => {
       const url = elements.listenerUrlDisplay.textContent
       if (!url) return
-      navigator.clipboard.writeText(url).then(() => {
-        elements.copyListenerUrl.textContent = 'Copied!'
-        setTimeout(() => {
+      const attempt = ++copyAttempt
+      copyText(url).then((copied) => {
+        if (attempt !== copyAttempt) return
+        clearTimeout(copyResetTimer)
+        elements.copyListenerUrl.textContent = copied ? 'Copied!' : 'Copy failed'
+        copyResetTimer = setTimeout(() => {
           elements.copyListenerUrl.textContent = 'Copy'
         }, 2000)
-      }).catch(() => {})
+      })
     })
   }
 
