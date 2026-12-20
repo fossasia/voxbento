@@ -11,13 +11,15 @@ const source = readFileSync(new URL('../portal/static/js/mission-control.js', im
   .replace(/^import .* from '\.\/confirm-dialog\.js';\n/m, '')
   .replace(/^import .* from '\.\/translation-health\.js';\n/m, '')
 
-function makeHarness() {
+function makeHarness({ fetchImpl } = {}) {
   const toasts = []
   const badges = new Map()
   const listeners = new Map()
+  const fetchCalls = []
   const makeNode = (id, extra = {}) => ({
     id,
     hidden: false,
+    disabled: false,
     textContent: '',
     value: '',
     open: false,
@@ -43,6 +45,7 @@ function makeHarness() {
     'mc-notice-count': makeNode('mc-notice-count'),
     'mc-notice-clear-btn': makeNode('mc-notice-clear-btn', { hidden: true }),
     'mc-notice-cancel-btn': makeNode('mc-notice-cancel-btn'),
+    'mc-notice-send-btn': makeNode('mc-notice-send-btn'),
   }
   class Socket {
     static OPEN = 1
@@ -54,9 +57,15 @@ function makeHarness() {
       this.sent.push(JSON.parse(data))
     }
   }
+  const fetchMock = async (url, options = {}) => {
+    fetchCalls.push({ url, options })
+    if (fetchImpl) return fetchImpl(url, options)
+    return { ok: true, json: async () => ({}) }
+  }
   const context = vm.createContext({
     console,
     JSON,
+    fetch: fetchMock,
     WebSocket: Socket,
     createBackoff: () => createBackoff({ random: () => 0.5 }),
     finalCloseMessage,
@@ -66,6 +75,7 @@ function makeHarness() {
     document: {
       readyState: 'loading',
       addEventListener: () => {},
+      querySelector: (selector) => (selector === 'meta[name="csrf-token"]' ? { content: 'csrf-test-token' } : null),
       getElementById: (id) => {
         if (id in nodes) return nodes[id]
         if (id.startsWith('mc-room-alerts-')) {
@@ -86,8 +96,10 @@ function makeHarness() {
     globalThis.mc = {
       boothMap,
       connectWs,
+      applyBoothState,
       sendBoothSignal,
-      broadcastRoomSignal,
+      sendRoomNotice,
+      clearRoomNotices,
       updateRoomAlertBadge,
       openBoothNoticeDialog,
       openRoomNoticeDialog,
@@ -96,7 +108,7 @@ function makeHarness() {
     `,
     Object.assign(context, { toasts }),
   )
-  return { ...context.mc, Socket, toasts, badges, nodes, listeners }
+  return { ...context.mc, Socket, toasts, badges, nodes, listeners, fetchCalls }
 }
 
 // 1. sendBoothSignal sends when open and reports an error toast when disconnected or send throws.
@@ -121,25 +133,138 @@ function makeHarness() {
   assert.equal(toasts[1][1], 'error')
 }
 
-// 2. broadcastRoomSignal continues delivering to other booths if one socket throws.
+// 2. Room notices use the server API even when observer WebSockets are reconnecting,
+//    apply server-returned states with state_version checks, and report server-acknowledged counts.
 {
-  const { boothMap, broadcastRoomSignal, Socket } = makeHarness()
-  const throwingWs = new Socket()
-  throwingWs.send = () => {
-    throw new Error('socket closing')
-  }
-  const healthyWs = new Socket()
-  const offlineWs = new Socket()
-  offlineWs.readyState = 3
+  const serverStates = [
+    {
+      booth_id: 'ev-1-es',
+      room_id: 1,
+      language: 'Spanish',
+      language_code: 'es',
+      state_version: 3,
+      coordinator_notice: { notice_id: 'n-es', body: 'Standby', sender_name: 'Ops' },
+    },
+    {
+      booth_id: 'ev-1-fr',
+      room_id: 1,
+      language: 'French',
+      language_code: 'fr',
+      state_version: 2,
+      coordinator_notice: { notice_id: 'n-fr', body: 'Standby', sender_name: 'Ops' },
+    },
+  ]
+  const harness = makeHarness({
+    fetchImpl: async (url, options) => {
+      if (url === '/api/rooms/1/notices' && options.method === 'POST') {
+        return {
+          ok: true,
+          json: async () => ({
+            updated: 2,
+            total: 2,
+            notice_ids: { 'ev-1-es': 'n-es', 'ev-1-fr': 'n-fr' },
+            states: serverStates,
+          }),
+        }
+      }
+      if (url === '/api/rooms/1/notices' && options.method === 'DELETE') {
+        return {
+          ok: true,
+          json: async () => ({
+            cleared: 1,
+            preserved: 1,
+            total: 2,
+            states: [
+              { ...serverStates[0], state_version: 4, coordinator_notice: null },
+              {
+                ...serverStates[1],
+                state_version: 5,
+                coordinator_notice: { notice_id: 'n-fr-new', body: 'Newer', sender_name: 'Ops' },
+              },
+            ],
+          }),
+        }
+      }
+      return { ok: false, json: async () => ({ detail: 'Unexpected URL' }) }
+    },
+  })
+  const { boothMap, openRoomNoticeDialog, bindNoticeDialog, nodes, listeners, fetchCalls, toasts, Socket } = harness
+  const reconnectingWs = new Socket()
+  reconnectingWs.readyState = 3
 
-  boothMap.set('ev-1-es', { state: { room_id: 1 }, ws: throwingWs })
-  boothMap.set('ev-1-fr', { state: { room_id: 1 }, ws: healthyWs })
-  boothMap.set('ev-1-de', { state: { room_id: 1 }, ws: offlineWs })
-  boothMap.set('ev-2-ja', { state: { room_id: 2 }, ws: new Socket() })
+  boothMap.set('ev-1-es', {
+    state: { booth_id: 'ev-1-es', room_id: 1, room_name: 'Main Hall', state_version: 1, coordinator_notice: null },
+    ws: reconnectingWs,
+    fresh: false,
+    lastStateVersion: 1,
+  })
+  boothMap.set('ev-1-fr', {
+    state: { booth_id: 'ev-1-fr', room_id: 1, room_name: 'Main Hall', state_version: 1, coordinator_notice: null },
+    ws: null,
+    fresh: false,
+    lastStateVersion: 1,
+  })
+  bindNoticeDialog()
 
-  const result = broadcastRoomSignal(1, () => ({ type: 'booth:send-notice', body: 'Standby' }))
-  assert.deepEqual({ ...result }, { sent: 1, failed: 2, total: 3 })
-  assert.deepEqual(healthyWs.sent, [{ type: 'booth:send-notice', body: 'Standby' }])
+  openRoomNoticeDialog({ id: 1, name: 'Main Hall' })
+  nodes['mc-notice-input'].value = 'Standby'
+  await listeners.get('mc-notice-form:submit')({ preventDefault() {} })
+
+  assert.equal(fetchCalls.length, 1)
+  assert.equal(fetchCalls[0].url, '/api/rooms/1/notices')
+  assert.equal(fetchCalls[0].options.method, 'POST')
+  assert.equal(fetchCalls[0].options.headers['X-CSRF-Token'], 'csrf-test-token')
+  assert.deepEqual(JSON.parse(fetchCalls[0].options.body), { body: 'Standby' })
+  // Neither reconnecting observer WS received client-fanned frames.
+  assert.equal(reconnectingWs.sent.length, 0)
+  // Both cards updated from server-acknowledged states without falsifying WS freshness.
+  assert.equal(boothMap.get('ev-1-es').state.coordinator_notice.notice_id, 'n-es')
+  assert.equal(boothMap.get('ev-1-es').state.room_name, 'Main Hall')
+  assert.equal(boothMap.get('ev-1-es').fresh, false)
+  assert.equal(boothMap.get('ev-1-fr').state.coordinator_notice.notice_id, 'n-fr')
+  assert.equal(nodes['mc-notice-dialog'].open, false)
+  assert.equal(toasts[0][0], 'Notice sent to 2 booths in Main Hall.')
+
+  // Reopen room dialog and clear — server reports 1 cleared and 1 newer notice preserved.
+  openRoomNoticeDialog({ id: 1, name: 'Main Hall' })
+  assert.equal(nodes['mc-notice-clear-btn'].hidden, false)
+  await listeners.get('mc-notice-clear-btn:click')()
+
+  assert.equal(fetchCalls.length, 2)
+  assert.equal(fetchCalls[1].options.method, 'DELETE')
+  assert.deepEqual(JSON.parse(fetchCalls[1].options.body), {
+    notice_ids: { 'ev-1-es': 'n-es', 'ev-1-fr': 'n-fr' },
+  })
+  assert.equal(boothMap.get('ev-1-es').state.coordinator_notice, null)
+  assert.equal(boothMap.get('ev-1-fr').state.coordinator_notice.notice_id, 'n-fr-new')
+  assert.equal(toasts[1][0], 'Cleared 1 notice in Main Hall (1 newer notice was kept).')
+  assert.equal(nodes['mc-notice-dialog'].open, false)
+}
+
+// 2b. Failed server room notice request shows an error toast and keeps the dialog open.
+{
+  const harness = makeHarness({
+    fetchImpl: async () => ({
+      ok: false,
+      json: async () => ({ detail: 'Server rejected notice.' }),
+    }),
+  })
+  const { boothMap, openRoomNoticeDialog, bindNoticeDialog, nodes, listeners, toasts } = harness
+  boothMap.set('ev-1-es', {
+    state: { booth_id: 'ev-1-es', room_id: 1, coordinator_notice: null },
+    ws: null,
+    fresh: false,
+    lastStateVersion: 0,
+  })
+  bindNoticeDialog()
+  openRoomNoticeDialog({ id: 1, name: 'Main Hall' })
+  nodes['mc-notice-input'].value = 'Check floor audio'
+  await listeners.get('mc-notice-form:submit')({ preventDefault() {} })
+
+  assert.equal(nodes['mc-notice-dialog'].open, true)
+  assert.equal(nodes['mc-notice-send-btn'].disabled, false)
+  assert.equal(toasts[0][0], 'Server rejected notice.')
+  assert.equal(toasts[0][1], 'error')
 }
 
 // 3. Stale booth:state snapshots with an older state_version are ignored.

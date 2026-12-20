@@ -46,6 +46,7 @@ from portal.auth import (
     resolve_request_principal,
 )
 from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_event_slug, validate_language_code
+from portal.booth_state import COORDINATOR_NOTICE_MAX_LENGTH
 from portal.config import settings
 from portal.crypto import encrypt_val
 from portal.database import (
@@ -215,7 +216,7 @@ from portal.user_admin import FIELDS as USER_ACCESS_FIELDS
 from portal.user_admin import AccessChange, UserAdminError, delete_user_account, is_last_active_admin, set_user_access
 from portal.user_menu import resolve_user_menu, user_menu_context
 from portal.utils import _check_mediamtx, _make_jitsi_url, get_client_ip, safe_redirect, verify_same_origin
-from portal.websockets.manager import broadcast_transcription, manager
+from portal.websockets.manager import broadcast_booth_state, broadcast_transcription, manager
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
 from portal.workspace_routing import management_template_context, management_url
 
@@ -2464,6 +2465,202 @@ async def api_room_translation_health(room_id: int):
         "window_seconds": int(translation_metrics.window),
         "complete": translation_metrics.complete,
     }
+
+
+async def _authorized_room_notice_booths(
+    session: AsyncSession, room: Room, principal: dict
+) -> tuple[list[DBBooth], str]:
+    """Return the booths in *room* that *principal* may send or clear coordinator notices on."""
+    db_booths = await list_booths_for_room(session, room.id)
+    if principal["is_admin"]:
+        return db_booths, roles_module.ADMIN
+    if room.event_id in principal["owned_event_ids"]:
+        return db_booths, roles_module.EVENT_OWNER
+    if room.event_id in principal["whole_event_coordinator_ids"]:
+        return db_booths, roles_module.ROOM_COORDINATOR
+    user_id = principal["user_id"]
+    if user_id is None:
+        return [], ""
+    room_memberships = await list_room_memberships_for_user(session, user_id)
+    if any(rm.room_id == room.id and roles_module.can_set_active(rm.role) for rm in room_memberships):
+        return db_booths, roles_module.ROOM_COORDINATOR
+    booth_memberships = await list_booth_memberships_for_user(session, user_id)
+    allowed_booth_ids = {bm.booth_id for bm in booth_memberships if roles_module.can_set_active(bm.role)}
+    return [db_b for db_b in db_booths if db_b.id in allowed_booth_ids], roles_module.ROOM_COORDINATOR
+
+
+def _room_notice_sender_name(principal: dict, actor_role: str) -> str:
+    user = principal.get("user")
+    display_name = user.display_name.strip() if user is not None and user.display_name else ""
+    if display_name:
+        return display_name
+    return roles_module.role_label(actor_role) if actor_role else "Coordinator"
+
+
+async def _load_room_notice_targets(
+    request: Request, room_id: int, *, forbidden_detail: str
+) -> tuple[list[tuple[str, str, str]], str, str]:
+    """Resolve authorized ``(booth_id, language_name, mediamtx_path)`` targets for a room notice action."""
+    async with get_session() as session:
+        room = await get_room_by_id(session, room_id)
+        if not room:
+            raise HTTPException(status_code=404, detail="Room not found.")
+        event = await get_event_by_id(session, room.event_id)
+        if not event or event.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        principal = await resolve_request_principal(request, session)
+        target_booths, actor_role = await _authorized_room_notice_booths(session, room, principal)
+        if not roles_module.can_set_active(actor_role):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=forbidden_detail)
+        sender_name = _room_notice_sender_name(principal, actor_role)
+        targets = [
+            (
+                make_booth_id(event.slug, room.id, db_b.language_code),
+                db_b.language_name,
+                db_b.mediamtx_path,
+            )
+            for db_b in target_booths
+        ]
+    return targets, actor_role, sender_name
+
+
+@router.post(
+    "/api/rooms/{room_id}/notices",
+    dependencies=[Depends(require_room_event_access), Depends(require_admin_csrf)],
+)
+async def api_send_room_notice(request: Request, room_id: int) -> JSONResponse:
+    """Store and broadcast a live coordinator notice across every authorized booth in a room."""
+    if not verify_same_origin(request):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid request origin.")
+    try:
+        data = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Request body must be valid JSON.") from None
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    body = data.get("body")
+    if not isinstance(body, str):
+        raise HTTPException(status_code=400, detail="Notice body must be a string.")
+    cleaned_body = body.strip()
+    if not cleaned_body:
+        raise HTTPException(status_code=400, detail="Notice body cannot be empty.")
+    if len(cleaned_body) > COORDINATOR_NOTICE_MAX_LENGTH:
+        raise HTTPException(
+            status_code=400, detail=f"Notice must not exceed {COORDINATOR_NOTICE_MAX_LENGTH} characters."
+        )
+
+    targets, actor_role, sender_name = await _load_room_notice_targets(
+        request,
+        room_id,
+        forbidden_detail="Only room coordinators, event owners and Admins can send booth notices.",
+    )
+
+    notice_ids: dict[str, str] = {}
+    states: list[dict] = []
+    for booth_id, language_name, mediamtx_path in targets:
+        try:
+            state = await booths.send_coordinator_notice(
+                booth_id,
+                actor_role,
+                sender_name,
+                cleaned_body,
+                language_name,
+                mediamtx_path,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        await broadcast_booth_state(booth_id, state)
+        notice = state.get("coordinator_notice")
+        if isinstance(notice, dict) and isinstance(notice.get("notice_id"), str):
+            notice_ids[booth_id] = notice["notice_id"]
+        states.append(state)
+
+    return JSONResponse(
+        {
+            "updated": len(notice_ids),
+            "total": len(targets),
+            "notice_ids": notice_ids,
+            "states": states,
+        }
+    )
+
+
+@router.delete(
+    "/api/rooms/{room_id}/notices",
+    dependencies=[Depends(require_room_event_access), Depends(require_admin_csrf)],
+)
+async def api_clear_room_notices(request: Request, room_id: int) -> JSONResponse:
+    """Clear active coordinator notices across authorized booths in a room on the server."""
+    if not verify_same_origin(request):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid request origin.")
+    raw_body = await request.body()
+    expected_notice_ids: dict[str, str] | None = None
+    if raw_body.strip():
+        try:
+            data = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail="Request body must be valid JSON.") from None
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+        raw_ids = data.get("notice_ids")
+        if raw_ids is not None:
+            if not isinstance(raw_ids, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) and bool(k.strip()) and bool(v.strip())
+                for k, v in raw_ids.items()
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="notice_ids must be a mapping of non-empty booth_id to non-empty notice_id.",
+                )
+            expected_notice_ids = raw_ids
+
+    targets, actor_role, _ = await _load_room_notice_targets(
+        request,
+        room_id,
+        forbidden_detail="Only room coordinators, event owners and Admins can clear booth notices.",
+    )
+    booth_ids = [booth_id for booth_id, _, _ in targets]
+
+    cleared = 0
+    preserved = 0
+    attempted = 0
+    states: list[dict] = []
+    for booth_id in booth_ids:
+        if expected_notice_ids is not None:
+            if booth_id not in expected_notice_ids:
+                continue
+            expected_id = expected_notice_ids[booth_id]
+        else:
+            expected_id = None
+        attempted += 1
+        try:
+            state, outcome = await booths.clear_coordinator_notice_with_status(
+                booth_id,
+                actor_role,
+                notice_id=expected_id,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        if outcome == "cleared" and state is not None:
+            cleared += 1
+            await broadcast_booth_state(booth_id, state)
+            states.append(state)
+        elif outcome == "preserved" and state is not None:
+            preserved += 1
+            states.append(state)
+        elif outcome == "absent" and state is not None:
+            states.append(state)
+
+    return JSONResponse(
+        {
+            "cleared": cleared,
+            "preserved": preserved,
+            "total": attempted,
+            "states": states,
+        }
+    )
 
 
 @router.post(

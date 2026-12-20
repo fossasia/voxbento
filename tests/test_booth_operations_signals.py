@@ -8,14 +8,32 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import WebSocketDisconnect
+from httpx import ASGITransport, AsyncClient
 
+from fastapi_app import app
+from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token
+from portal.booth_identity import make_booth_id
 from portal.booth_state import (
     ALERT_NOTE_MAX_LENGTH,
     ALERT_REASONS,
     COORDINATOR_NOTICE_MAX_LENGTH,
     BoothRegistry,
 )
+from portal.database import (
+    configure,
+    create_booth,
+    create_event,
+    create_room,
+    create_user,
+    dispose,
+    get_session,
+    init_db,
+    set_booth_membership,
+    set_event_membership,
+    set_room_membership,
+)
 from portal.roles import ADMIN, EVENT_OWNER, INTERPRETER, ROOM_COORDINATOR
+from portal.routers import admin as admin_router
 from portal.websockets import handlers as ws_handlers
 from portal.websockets import manager as manager_module
 from portal.websockets.manager import (
@@ -515,3 +533,344 @@ def test_booth_and_mission_control_templates_expose_signal_controls():
     assert ".ul-dialog-actions { display: flex; flex-wrap: wrap;" in admin_css
     interp_css = (css_dir / "interpreter.css").read_text(encoding="utf-8")
     assert ".booth-alert-bar [hidden]" in interp_css
+
+
+# ── Server-side room notice HTTP API & unavailable-observer regressions ──────
+
+
+def _csrf_auth(user_token: str, *, origin: str | None = "http://test") -> tuple[dict[str, str], dict[str, str]]:
+    jti = str(decode_token(user_token).get("jti") or "anonymous")
+    csrf = generate_admin_csrf_token(jti)
+    cookies = {"user_token": user_token, ADMIN_CSRF_COOKIE: csrf}
+    headers = {"X-CSRF-Token": csrf}
+    if origin is not None:
+        headers["Origin"] = origin
+    return cookies, headers
+
+
+@pytest.fixture
+async def room_notice_world(monkeypatch):
+    configure("sqlite+aiosqlite://")
+    await init_db()
+    registry = BoothRegistry()
+    conn_mgr = ConnectionManager()
+    list_mgr = ListenerConnectionManager()
+    monkeypatch.setattr(admin_router, "booths", registry)
+    monkeypatch.setattr(manager_module, "booths", registry)
+    monkeypatch.setattr(manager_module, "manager", conn_mgr)
+    monkeypatch.setattr(manager_module, "listener_manager", list_mgr)
+
+    async with get_session() as s:
+        event = await create_event(s, slug="summit", display_name="Summit 2026")
+        hall = await create_room(s, event_id=event.id, display_name="Main Hall")
+        side = await create_room(s, event_id=event.id, display_name="Side Room")
+        es = await create_booth(s, event_id=event.id, room_id=hall.id, language_code="es", language_name="Spanish")
+        fr = await create_booth(s, event_id=event.id, room_id=hall.id, language_code="fr", language_name="French")
+        de = await create_booth(s, event_id=event.id, room_id=side.id, language_code="de", language_name="German")
+
+        owner = await create_user(s, email="owner@example.org", display_name="Event Owner")
+        coord = await create_user(s, email="coord@example.org", display_name="Coord Lead")
+        booth_coord = await create_user(s, email="boothcoord@example.org", display_name="Spanish Coord")
+        interp = await create_user(s, email="interp@example.org", display_name="Alice Interp")
+        outsider = await create_user(s, email="outsider@example.org", display_name="Outsider")
+
+        await set_event_membership(s, user_id=owner.id, event_id=event.id, role=EVENT_OWNER)
+        await set_room_membership(s, user_id=coord.id, room_id=hall.id, role=ROOM_COORDINATOR)
+        await set_booth_membership(s, user_id=booth_coord.id, booth_id=es.id, role=ROOM_COORDINATOR)
+        await set_booth_membership(s, user_id=interp.id, booth_id=es.id, role=INTERPRETER)
+
+        tokens = {
+            "owner": create_user_token(user_id=owner.id, email=owner.email),
+            "coord": create_user_token(user_id=coord.id, email=coord.email),
+            "booth_coord": create_user_token(user_id=booth_coord.id, email=booth_coord.email),
+            "interp": create_user_token(user_id=interp.id, email=interp.email),
+            "outsider": create_user_token(user_id=outsider.id, email=outsider.email),
+        }
+        world = {
+            "hall_id": hall.id,
+            "side_id": side.id,
+            "es_booth_id": make_booth_id(event.slug, hall.id, es.language_code),
+            "fr_booth_id": make_booth_id(event.slug, hall.id, fr.language_code),
+            "de_booth_id": make_booth_id(event.slug, side.id, de.language_code),
+            "es_path": es.mediamtx_path,
+            "fr_path": fr.mediamtx_path,
+            "tokens": tokens,
+            "registry": registry,
+            "conn_mgr": conn_mgr,
+            "list_mgr": list_mgr,
+        }
+    try:
+        yield world
+    finally:
+        await dispose()
+
+
+@pytest.mark.anyio
+async def test_room_notice_server_fanout_delivers_when_observer_connection_unavailable(room_notice_world):
+    """A room notice stored and fanned out on the server reaches online and late-joining
+    interpreters even when Mission Control has no open observer WebSocket for those booths."""
+    registry: BoothRegistry = room_notice_world["registry"]
+    conn_mgr: ConnectionManager = room_notice_world["conn_mgr"]
+    list_mgr: ListenerConnectionManager = room_notice_world["list_mgr"]
+    es_id = room_notice_world["es_booth_id"]
+    fr_id = room_notice_world["fr_booth_id"]
+    de_id = room_notice_world["de_booth_id"]
+
+    # Interpreter Alice is online in ES; zero coordinator observer sockets are connected.
+    alice, _ = await registry.join_participant(
+        booth_id=es_id,
+        display_name="Alice Interp",
+        role=INTERPRETER,
+        language="Spanish",
+        channel_id=room_notice_world["es_path"],
+    )
+    interp_ws = MockWebSocket()
+    conn_mgr.add(
+        interp_ws,
+        Session(
+            booth_id=es_id,
+            participant_id=alice.participant_id,
+            language="Spanish",
+            channel_id=room_notice_world["es_path"],
+            granted_role=INTERPRETER,
+            display_name="Alice Interp",
+        ),
+    )
+    listener_ws = MockWebSocket()
+    list_mgr.add(listener_ws, es_id)
+    initial_es = await registry.get_booth(es_id)
+    assert initial_es is not None
+    await list_mgr.broadcast_booth_state(es_id, initial_es)
+
+    cookies, headers = _csrf_auth(room_notice_world["tokens"]["coord"])
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        res = await http.post(
+            f"/api/rooms/{room_notice_world['hall_id']}/notices",
+            json={"body": "  Keynote starts in 2 min  "},
+            cookies=cookies,
+            headers=headers,
+        )
+
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["updated"] == 2
+    assert payload["total"] == 2
+    assert set(payload["notice_ids"].keys()) == {es_id, fr_id}
+    assert {state["booth_id"] for state in payload["states"]} == {es_id, fr_id}
+
+    # Online interpreter in ES received the notice immediately via server fan-out.
+    es_messages = interp_ws.decoded()
+    assert es_messages[-1]["type"] == "booth:state"
+    es_notice = es_messages[-1]["state"]["coordinator_notice"]
+    assert es_notice["body"] == "Keynote starts in 2 min"
+    assert es_notice["sender_name"] == "Coord Lead"
+    assert es_notice["notice_id"] == payload["notice_ids"][es_id]
+
+    # A late-joining interpreter in FR receives the server-stored notice on join.
+    _, fr_join_state = await registry.join_participant(
+        booth_id=fr_id,
+        display_name="Bob Interp",
+        role=INTERPRETER,
+        language="French",
+        channel_id=room_notice_world["fr_path"],
+    )
+    assert fr_join_state["coordinator_notice"]["body"] == "Keynote starts in 2 min"
+    assert fr_join_state["coordinator_notice"]["notice_id"] == payload["notice_ids"][fr_id]
+
+    # Sibling room's booth was untouched and public listeners never received the notice.
+    assert await registry.get_booth(de_id) is None
+    assert len(listener_ws.decoded()) == 1
+    assert "coordinator_notice" not in listener_ws.decoded()[0]["state"]
+
+
+@pytest.mark.anyio
+async def test_room_notice_clear_respects_notice_ids_and_preserves_newer_replacement(room_notice_world):
+    registry: BoothRegistry = room_notice_world["registry"]
+    conn_mgr: ConnectionManager = room_notice_world["conn_mgr"]
+    es_id = room_notice_world["es_booth_id"]
+    fr_id = room_notice_world["fr_booth_id"]
+
+    alice, _ = await registry.join_participant(
+        booth_id=es_id,
+        display_name="Alice Interp",
+        role=INTERPRETER,
+        language="Spanish",
+        channel_id=room_notice_world["es_path"],
+    )
+    interp_ws = MockWebSocket()
+    conn_mgr.add(
+        interp_ws,
+        Session(
+            booth_id=es_id,
+            participant_id=alice.participant_id,
+            language="Spanish",
+            channel_id=room_notice_world["es_path"],
+            granted_role=INTERPRETER,
+            display_name="Alice Interp",
+        ),
+    )
+
+    cookies, headers = _csrf_auth(room_notice_world["tokens"]["coord"])
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        sent = await http.post(
+            f"/api/rooms/{room_notice_world['hall_id']}/notices",
+            json={"body": "Initial room notice"},
+            cookies=cookies,
+            headers=headers,
+        )
+        assert sent.status_code == 200
+        captured_ids = sent.json()["notice_ids"]
+
+        # Another coordinator replaces FR's notice before the room clear arrives.
+        replaced_fr = await registry.send_coordinator_notice(
+            fr_id, EVENT_OWNER, "Event Owner", "Newer French notice", "French", room_notice_world["fr_path"]
+        )
+        newer_fr_id = replaced_fr["coordinator_notice"]["notice_id"]
+
+        cleared = await http.request(
+            "DELETE",
+            f"/api/rooms/{room_notice_world['hall_id']}/notices",
+            json={"notice_ids": captured_ids},
+            cookies=cookies,
+            headers=headers,
+        )
+        assert cleared.status_code == 200
+        clear_payload = cleared.json()
+        assert clear_payload["cleared"] == 1
+        assert clear_payload["preserved"] == 1
+        assert clear_payload["total"] == 2
+        by_booth = {s["booth_id"]: s for s in clear_payload["states"]}
+        assert by_booth[es_id]["coordinator_notice"] is None
+        assert by_booth[fr_id]["coordinator_notice"]["notice_id"] == newer_fr_id
+        # Online ES interpreter received the clear broadcast.
+        assert interp_ws.decoded()[-1]["state"]["coordinator_notice"] is None
+
+        # Repeating a clear on an already-cleared booth reconciles client state without error.
+        repeat = await http.request(
+            "DELETE",
+            f"/api/rooms/{room_notice_world['hall_id']}/notices",
+            json={"notice_ids": {es_id: captured_ids[es_id]}},
+            cookies=cookies,
+            headers=headers,
+        )
+        assert repeat.status_code == 200
+        repeat_payload = repeat.json()
+        assert repeat_payload["cleared"] == 0
+        assert repeat_payload["preserved"] == 0
+        assert repeat_payload["total"] == 1
+        assert repeat_payload["states"][0]["booth_id"] == es_id
+        assert repeat_payload["states"][0]["coordinator_notice"] is None
+
+
+@pytest.mark.anyio
+async def test_room_notice_booth_scoped_coordinator_cannot_touch_sibling_booths(room_notice_world):
+    registry: BoothRegistry = room_notice_world["registry"]
+    es_id = room_notice_world["es_booth_id"]
+    fr_id = room_notice_world["fr_booth_id"]
+
+    owner_cookies, owner_headers = _csrf_auth(room_notice_world["tokens"]["owner"])
+    booth_coord_cookies, booth_coord_headers = _csrf_auth(room_notice_world["tokens"]["booth_coord"])
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        seed = await http.post(
+            f"/api/rooms/{room_notice_world['hall_id']}/notices",
+            json={"body": "Owner room notice"},
+            cookies=owner_cookies,
+            headers=owner_headers,
+        )
+        assert seed.status_code == 200
+        seed_ids = seed.json()["notice_ids"]
+
+        # Booth-level coordinator assigned only to ES can only update ES, never sibling FR.
+        update = await http.post(
+            f"/api/rooms/{room_notice_world['hall_id']}/notices",
+            json={"body": "Spanish booth update"},
+            cookies=booth_coord_cookies,
+            headers=booth_coord_headers,
+        )
+        assert update.status_code == 200
+        update_payload = update.json()
+        assert update_payload["updated"] == 1
+        assert update_payload["total"] == 1
+        assert list(update_payload["notice_ids"].keys()) == [es_id]
+        es_after = await registry.get_booth(es_id)
+        fr_after = await registry.get_booth(fr_id)
+        assert es_after is not None and es_after["coordinator_notice"]["body"] == "Spanish booth update"
+        assert fr_after is not None and fr_after["coordinator_notice"]["body"] == "Owner room notice"
+
+        # Passing FR's notice_id in DELETE must still ignore FR for this booth-scoped coordinator.
+        clear = await http.request(
+            "DELETE",
+            f"/api/rooms/{room_notice_world['hall_id']}/notices",
+            json={"notice_ids": {es_id: update_payload["notice_ids"][es_id], fr_id: seed_ids[fr_id]}},
+            cookies=booth_coord_cookies,
+            headers=booth_coord_headers,
+        )
+        assert clear.status_code == 200
+        clear_payload = clear.json()
+        assert clear_payload["cleared"] == 1
+        assert clear_payload["total"] == 1
+        es_final = await registry.get_booth(es_id)
+        fr_final = await registry.get_booth(fr_id)
+        assert es_final is not None and es_final["coordinator_notice"] is None
+        assert fr_final is not None and fr_final["coordinator_notice"]["body"] == "Owner room notice"
+
+
+@pytest.mark.anyio
+async def test_room_notice_api_enforces_auth_csrf_origin_and_payload_validation(room_notice_world):
+    hall_url = f"/api/rooms/{room_notice_world['hall_id']}/notices"
+    coord_cookies, coord_headers = _csrf_auth(room_notice_world["tokens"]["coord"])
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        # Unauthenticated, plain interpreter, and outsider users are forbidden.
+        assert (await http.post(hall_url, json={"body": "Hi"}, headers={"Origin": "http://test"})).status_code == 403
+        for role_key in ("interp", "outsider"):
+            c, h = _csrf_auth(room_notice_world["tokens"][role_key])
+            assert (await http.post(hall_url, json={"body": "Hi"}, cookies=c, headers=h)).status_code == 403
+            assert (await http.request("DELETE", hall_url, json={}, cookies=c, headers=h)).status_code == 403
+
+        # Missing CSRF token is rejected.
+        no_csrf_cookies = {"user_token": room_notice_world["tokens"]["coord"]}
+        assert (
+            await http.post(hall_url, json={"body": "Hi"}, cookies=no_csrf_cookies, headers={"Origin": "http://test"})
+        ).status_code == 403
+        assert (
+            await http.request("DELETE", hall_url, json={}, cookies=no_csrf_cookies, headers={"Origin": "http://test"})
+        ).status_code == 403
+
+        # Missing or cross-origin Origin header is rejected.
+        no_origin_cookies, no_origin_headers = _csrf_auth(room_notice_world["tokens"]["coord"], origin=None)
+        bad_origin_cookies, bad_origin_headers = _csrf_auth(
+            room_notice_world["tokens"]["coord"], origin="https://evil.example"
+        )
+        assert (
+            await http.post(hall_url, json={"body": "Hi"}, cookies=no_origin_cookies, headers=no_origin_headers)
+        ).status_code == 403
+        assert (
+            await http.post(hall_url, json={"body": "Hi"}, cookies=bad_origin_cookies, headers=bad_origin_headers)
+        ).status_code == 403
+        assert (
+            await http.request("DELETE", hall_url, json={}, cookies=bad_origin_cookies, headers=bad_origin_headers)
+        ).status_code == 403
+
+        # Malformed payloads return 400.
+        for bad_payload in (
+            {"body": ""},
+            {"body": "   "},
+            {"body": 123},
+            {"body": "x" * (COORDINATOR_NOTICE_MAX_LENGTH + 1)},
+        ):
+            res = await http.post(hall_url, json=bad_payload, cookies=coord_cookies, headers=coord_headers)
+            assert res.status_code == 400
+
+        res = await http.post(
+            hall_url,
+            content="{not-json",
+            cookies=coord_cookies,
+            headers={**coord_headers, "Content-Type": "application/json"},
+        )
+        assert res.status_code == 400
+
+        for bad_delete in ({"notice_ids": "bad"}, {"notice_ids": {"es": 123}}, {"notice_ids": {"es": "  "}}):
+            res = await http.request("DELETE", hall_url, json=bad_delete, cookies=coord_cookies, headers=coord_headers)
+            assert res.status_code == 400

@@ -118,6 +118,8 @@ Interpreters can alert Mission Control about live audio or floor issues, and coo
 - **`booth:send-notice`** (roles with `BOOTH_SET_ACTIVE`): displays a live coordinator notice banner in the booth (`body`, max 240 characters).
 - **`booth:clear-notice`** (roles with `BOOTH_SET_ACTIVE`): clears the active coordinator notice (optional `notice_id` ensures a stale clear never removes a newer notice).
 
+For room-wide announcements from Mission Control, coordinators use the server-side HTTP endpoints `POST /api/rooms/{room_id}/notices` and `DELETE /api/rooms/{room_id}/notices` (CSRF-protected and same-origin checked). The server enforces per-booth coordinator scope, stores or clears the notice in `BoothRegistry`, fans out `booth:state` to every authorized booth in the room—even if a Mission Control observer socket is currently reconnecting—and returns the server-acknowledged counts and updated booth states.
+
 Both `active_alert` and `coordinator_notice` are ephemeral in-memory fields carried on authenticated `booth:state` snapshots and are never sent to public `/ws/captions/{booth_id}` listeners.
 
 ## Inbound Messages (Server to Client)

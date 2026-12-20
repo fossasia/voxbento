@@ -62,6 +62,8 @@ const noticeInput = document.getElementById('mc-notice-input');
 const noticeCount = document.getElementById('mc-notice-count');
 const noticeClearBtn = document.getElementById('mc-notice-clear-btn');
 const noticeCancelBtn = document.getElementById('mc-notice-cancel-btn');
+const noticeSendBtn = document.getElementById('mc-notice-send-btn');
+let noticeRequestInFlight = false;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -289,6 +291,29 @@ function renderTranslationHealth(room) {
 // WebSocket — silent observer mode (no booth:join participant registration)
 // ---------------------------------------------------------------------------
 
+function applyBoothState(boothId, nextState, { fromWs = false } = {}) {
+  const entry = boothMap.get(boothId);
+  if (!entry || !nextState) return false;
+  const incomingVersion = nextState.state_version;
+  if (
+    typeof incomingVersion === 'number' &&
+    typeof entry.lastStateVersion === 'number' &&
+    incomingVersion < entry.lastStateVersion
+  ) {
+    return false;
+  }
+  if (typeof incomingVersion === 'number') {
+    entry.lastStateVersion = incomingVersion;
+  }
+  entry.state = { ...nextState, room_name: nextState.room_name ?? entry.state.room_name };
+  if (fromWs) {
+    entry.fresh = true;
+    clearSwitching(entry);
+  }
+  renderCard(boothId);
+  return true;
+}
+
 function connectWs(boothId) {
   const entry = boothMap.get(boothId);
   if (!entry) return;
@@ -311,21 +336,7 @@ function connectWs(boothId) {
     try { data = JSON.parse(e.data); } catch { return; }
 
     if (data.type === 'booth:state') {
-      const incomingVersion = data.state?.state_version;
-      if (
-        typeof incomingVersion === 'number' &&
-        typeof entry.lastStateVersion === 'number' &&
-        incomingVersion < entry.lastStateVersion
-      ) {
-        return;
-      }
-      if (typeof incomingVersion === 'number') {
-        entry.lastStateVersion = incomingVersion;
-      }
-      entry.state = { ...data.state, room_name: data.state.room_name ?? entry.state.room_name };
-      entry.fresh = true;
-      clearSwitching(entry);
-      renderCard(boothId);
+      applyBoothState(boothId, data.state, { fromWs: true });
     } else if (data.type === 'booth:error') {
       showToast(data.message || 'The booth refused that change.', 'error');
       if (entry.switchingTo) {
@@ -453,28 +464,52 @@ function sendBoothSignal(boothId, payload) {
   return true;
 }
 
-function broadcastRoomSignal(roomId, buildPayload) {
-  let sent = 0;
-  let failed = 0;
-  let total = 0;
-  boothMap.forEach((entry, boothId) => {
-    if (entry.state.room_id !== roomId) return;
-    const payload = buildPayload(entry);
-    if (!payload) return;
-    total += 1;
-    if (!entry.ws || entry.ws.readyState !== WebSocket.OPEN) {
-      failed += 1;
-      return;
-    }
-    try {
-      entry.ws.send(JSON.stringify(payload));
-      sent += 1;
-    } catch (err) {
-      failed += 1;
-      console.warn('Could not deliver room signal to booth', boothId, err);
-    }
+function setNoticeDialogBusy(busy) {
+  noticeRequestInFlight = busy;
+  if (noticeSendBtn) noticeSendBtn.disabled = busy;
+  if (noticeClearBtn) noticeClearBtn.disabled = busy;
+}
+
+async function requestRoomNotices(roomId, { method, payload, fallbackError, invalidResponseError }) {
+  const res = await fetch(`/api/rooms/${roomId}/notices`, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]')?.content || '',
+    },
+    body: JSON.stringify(payload),
   });
-  return { sent, failed, total };
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error((data && data.detail) || fallbackError);
+  }
+  if (!data || typeof data !== 'object') {
+    throw new Error(invalidResponseError);
+  }
+  if (Array.isArray(data.states)) {
+    data.states.forEach((state) => {
+      if (state && state.booth_id) applyBoothState(state.booth_id, state);
+    });
+  }
+  return data;
+}
+
+function sendRoomNotice(roomId, body) {
+  return requestRoomNotices(roomId, {
+    method: 'POST',
+    payload: { body },
+    fallbackError: "Couldn't send the room notice.",
+    invalidResponseError: "Couldn't read the server response for the room notice.",
+  });
+}
+
+function clearRoomNotices(roomId, capturedIds) {
+  return requestRoomNotices(roomId, {
+    method: 'DELETE',
+    payload: { notice_ids: Object.fromEntries(capturedIds.entries()) },
+    fallbackError: "Couldn't clear room notices.",
+    invalidResponseError: "Couldn't read the server response while clearing room notices.",
+  });
 }
 
 function formatSignalTime(timestamp) {
@@ -564,8 +599,8 @@ function bindNoticeDialog() {
     noticeDialog.close();
   });
 
-  noticeClearBtn?.addEventListener('click', () => {
-    if (!noticeTarget) return;
+  noticeClearBtn?.addEventListener('click', async () => {
+    if (!noticeTarget || noticeRequestInFlight) return;
     if (noticeTarget.mode === 'booth' && noticeTarget.boothId) {
       if (!noticeTarget.noticeId) {
         noticeDialog.close();
@@ -578,29 +613,41 @@ function bindNoticeDialog() {
       return;
     }
     if (noticeTarget.mode === 'room' && noticeTarget.roomId !== undefined) {
-      const capturedIds = noticeTarget.noticeIds || new Map();
-      const { sent, failed, total } = broadcastRoomSignal(noticeTarget.roomId, (entry) => {
-        const capturedId = capturedIds.get(entry.state.booth_id);
-        return capturedId ? { type: 'booth:clear-notice', notice_id: capturedId } : null;
-      });
-      if (total === 0) {
+      const target = noticeTarget;
+      const capturedIds = target.noticeIds || new Map();
+      if (capturedIds.size === 0) {
         noticeDialog.close();
-      } else if (sent === 0) {
-        showToast('No connected booths in this room right now.', 'error');
-      } else {
-        showToast(
-          failed > 0
-            ? `Cleared notices in ${sent} of ${total} booths (${failed} unreachable).`
-            : `Cleared notices in ${noticeTarget.label}.`,
-        );
-        noticeDialog.close();
+        return;
+      }
+      setNoticeDialogBusy(true);
+      try {
+        const result = await clearRoomNotices(target.roomId, capturedIds);
+        const cleared = Number(result.cleared) || 0;
+        const preserved = Number(result.preserved) || 0;
+        if (cleared > 0 && preserved > 0) {
+          showToast(
+            `Cleared ${cleared} ${cleared === 1 ? 'notice' : 'notices'} in ${target.label} (${preserved} newer ${preserved === 1 ? 'notice was' : 'notices were'} kept).`,
+          );
+        } else if (cleared > 0) {
+          showToast(`Cleared ${cleared} ${cleared === 1 ? 'notice' : 'notices'} in ${target.label}.`);
+        } else if (preserved > 0) {
+          showToast(`Kept ${preserved} newer ${preserved === 1 ? 'notice' : 'notices'} in ${target.label}.`);
+        } else {
+          showToast(`No active notices remained in ${target.label}.`);
+        }
+        if (noticeTarget === target) noticeDialog.close();
+      } catch (err) {
+        console.warn('Could not clear room notices', target.roomId, err);
+        showToast(err instanceof Error && err.message ? err.message : "Couldn't clear room notices.", 'error');
+      } finally {
+        setNoticeDialogBusy(false);
       }
     }
   });
 
-  noticeForm.addEventListener('submit', (event) => {
+  noticeForm.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (!noticeTarget) return;
+    if (!noticeTarget || noticeRequestInFlight) return;
     const body = noticeInput.value.trim();
     if (!body) {
       showToast('Enter a notice message first.', 'error');
@@ -615,19 +662,26 @@ function bindNoticeDialog() {
       return;
     }
     if (noticeTarget.mode === 'room' && noticeTarget.roomId !== undefined) {
-      const { sent, failed, total } = broadcastRoomSignal(noticeTarget.roomId, () => ({
-        type: 'booth:send-notice',
-        body,
-      }));
-      if (sent === 0) {
-        showToast('No connected booths in this room right now.', 'error');
-      } else {
-        showToast(
-          failed > 0
-            ? `Notice sent to ${sent} of ${total} booths (${failed} unreachable).`
-            : `Notice sent to ${sent} ${sent === 1 ? 'booth' : 'booths'} in ${noticeTarget.label}.`,
-        );
-        noticeDialog.close();
+      const target = noticeTarget;
+      setNoticeDialogBusy(true);
+      try {
+        const result = await sendRoomNotice(target.roomId, body);
+        const updated = Number(result.updated) || 0;
+        const total = Number(result.total) || 0;
+        if (total === 0) {
+          showToast(`No booths available in ${target.label}.`, 'error');
+        } else if (updated < total) {
+          showToast(`Notice sent to ${updated} of ${total} booths in ${target.label}.`);
+          if (noticeTarget === target) noticeDialog.close();
+        } else {
+          showToast(`Notice sent to ${updated} ${updated === 1 ? 'booth' : 'booths'} in ${target.label}.`);
+          if (noticeTarget === target) noticeDialog.close();
+        }
+      } catch (err) {
+        console.warn('Could not send room notice', target.roomId, err);
+        showToast(err instanceof Error && err.message ? err.message : "Couldn't send the room notice.", 'error');
+      } finally {
+        setNoticeDialogBusy(false);
       }
     }
   });

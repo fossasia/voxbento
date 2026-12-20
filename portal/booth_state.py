@@ -1026,6 +1026,31 @@ class BoothRegistry:
             booth.state_version = self._next_version()
             return booth.as_public_dict()
 
+    async def clear_coordinator_notice_with_status(
+        self,
+        booth_id: str,
+        requester_role: str | None,
+        *,
+        notice_id: str | None = None,
+    ) -> tuple[dict | None, str]:
+        """Clear a booth's active coordinator notice and report outcome: ``cleared``, ``preserved``, or ``absent``.
+
+        When *notice_id* is given, a stale ID leaves a newer notice intact and returns ``preserved``.
+        """
+        if not can_set_active(requester_role):
+            raise PermissionError("Only room coordinators, event owners and Admins can clear booth notices.")
+        async with self._lock:
+            booth = self._booths.get(booth_id)
+            if booth is None:
+                return None, "absent"
+            if booth.coordinator_notice is None:
+                return booth.as_public_dict(), "absent"
+            if notice_id is not None and booth.coordinator_notice.notice_id != notice_id:
+                return booth.as_public_dict(), "preserved"
+            booth.coordinator_notice = None
+            booth.state_version = self._next_version()
+            return booth.as_public_dict(), "cleared"
+
     async def clear_coordinator_notice(
         self,
         booth_id: str,
@@ -1037,18 +1062,12 @@ class BoothRegistry:
 
         When *notice_id* is given, a stale ID leaves a newer notice intact.
         """
-        if not can_set_active(requester_role):
-            raise PermissionError("Only room coordinators, event owners and Admins can clear booth notices.")
-        async with self._lock:
-            booth = self._booths.get(booth_id)
-            if booth is None:
-                return None
-            if booth.coordinator_notice is not None and (
-                notice_id is None or booth.coordinator_notice.notice_id == notice_id
-            ):
-                booth.coordinator_notice = None
-                booth.state_version = self._next_version()
-            return booth.as_public_dict()
+        state, _ = await self.clear_coordinator_notice_with_status(
+            booth_id,
+            requester_role,
+            notice_id=notice_id,
+        )
+        return state
 
     async def update_participant_state(
         self,
