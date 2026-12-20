@@ -267,6 +267,189 @@ function makeHarness({ fetchImpl } = {}) {
   assert.equal(toasts[0][1], 'error')
 }
 
+// 2c. Notice IDs for off-grid booths (added after load) are retained for guarded room clears.
+{
+  let deleteCount = 0
+  const harness = makeHarness({
+    fetchImpl: async (url, options) => {
+      if (url === '/api/rooms/1/notices' && options.method === 'POST') {
+        return {
+          ok: true,
+          json: async () => ({
+            updated: 2,
+            total: 2,
+            notice_ids: { 'ev-1-es': 'n-es', 'ev-1-de': 'n-de' },
+            states: [
+              {
+                booth_id: 'ev-1-es',
+                room_id: 1,
+                state_version: 2,
+                coordinator_notice: { notice_id: 'n-es', body: 'Standby' },
+              },
+              {
+                booth_id: 'ev-1-de',
+                room_id: 1,
+                state_version: 2,
+                coordinator_notice: { notice_id: 'n-de', body: 'Standby' },
+              },
+            ],
+          }),
+        }
+      }
+      if (url === '/api/rooms/1/notices' && options.method === 'DELETE') {
+        deleteCount += 1
+        if (deleteCount === 1) {
+          return {
+            ok: true,
+            json: async () => ({
+              cleared: 0,
+              preserved: 1,
+              total: 1,
+              states: [
+                {
+                  booth_id: 'ev-1-de',
+                  room_id: 1,
+                  state_version: 3,
+                  coordinator_notice: { notice_id: 'n-de-2', body: 'Updated' },
+                },
+              ],
+            }),
+          }
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            cleared: 1,
+            preserved: 0,
+            total: 1,
+            states: [{ booth_id: 'ev-1-de', room_id: 1, state_version: 4, coordinator_notice: null }],
+          }),
+        }
+      }
+      return { ok: false, json: async () => ({ detail: 'Unexpected URL' }) }
+    },
+  })
+  const { boothMap, openRoomNoticeDialog, bindNoticeDialog, nodes, listeners, fetchCalls } = harness
+  // Only ev-1-es is in boothMap; ev-1-de was added on the server after Mission Control loaded.
+  boothMap.set('ev-1-es', {
+    state: { booth_id: 'ev-1-es', room_id: 1, room_name: 'Main Hall', state_version: 1, coordinator_notice: null },
+    ws: null,
+    fresh: false,
+    lastStateVersion: 1,
+    wsGeneration: 0,
+  })
+  bindNoticeDialog()
+
+  openRoomNoticeDialog({ id: 1, name: 'Main Hall' })
+  nodes['mc-notice-input'].value = 'Standby'
+  await listeners.get('mc-notice-form:submit')({ preventDefault() {} })
+
+  // Even after the on-grid booth clears individually, the off-grid booth ID remains captured.
+  boothMap.get('ev-1-es').state.coordinator_notice = null
+  openRoomNoticeDialog({ id: 1, name: 'Main Hall' })
+  assert.equal(nodes['mc-notice-clear-btn'].hidden, false)
+  await listeners.get('mc-notice-clear-btn:click')()
+
+  assert.deepEqual(JSON.parse(fetchCalls[1].options.body), { notice_ids: { 'ev-1-de': 'n-de' } })
+
+  // Because the first clear preserved a newer replacement (n-de-2), reopening captures n-de-2.
+  openRoomNoticeDialog({ id: 1, name: 'Main Hall' })
+  assert.equal(nodes['mc-notice-clear-btn'].hidden, false)
+  await listeners.get('mc-notice-clear-btn:click')()
+  assert.deepEqual(JSON.parse(fetchCalls[2].options.body), { notice_ids: { 'ev-1-de': 'n-de-2' } })
+
+  // Once cleared on the server, Clear is hidden again.
+  openRoomNoticeDialog({ id: 1, name: 'Main Hall' })
+  assert.equal(nodes['mc-notice-clear-btn'].hidden, true)
+}
+
+// 2d. A delayed pre-reconnect HTTP response cannot restore an obsolete state_version watermark.
+{
+  let resolveFetch
+  const harness = makeHarness({
+    fetchImpl: () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve
+      }),
+  })
+  const { boothMap, connectWs, sendRoomNotice } = harness
+  const entry = {
+    state: { booth_id: 'ev-1-es', room_id: 1, room_name: 'Main Hall', state_version: 49, coordinator_notice: null },
+    ws: null,
+    whep: null,
+    audioElement: null,
+    currentVolume: 0,
+    pendingFocusId: '',
+    backoff: { next: () => 1000, reset: () => {} },
+    closedMessage: '',
+    switchingTo: '',
+    switchTimer: null,
+    confirming: false,
+    fresh: false,
+    lastStateVersion: 49,
+    wsGeneration: 0,
+  }
+  boothMap.set('ev-1-es', entry)
+  connectWs('ev-1-es')
+  entry.ws.onopen()
+  entry.ws.onmessage({
+    data: JSON.stringify({
+      type: 'booth:state',
+      state: { booth_id: 'ev-1-es', room_id: 1, state_version: 49, coordinator_notice: null },
+    }),
+  })
+
+  const pendingRequest = sendRoomNotice(1, 'Pre-restart notice')
+
+  // Simulate portal restart + observer WS reconnect resetting state_version to 1.
+  connectWs('ev-1-es')
+  entry.ws.onopen()
+  entry.ws.onmessage({
+    data: JSON.stringify({
+      type: 'booth:state',
+      state: { booth_id: 'ev-1-es', room_id: 1, state_version: 1, coordinator_notice: null },
+    }),
+  })
+  assert.equal(entry.lastStateVersion, 1)
+
+  // Now the delayed pre-restart HTTP response arrives carrying state_version 50.
+  resolveFetch({
+    ok: true,
+    json: async () => ({
+      updated: 1,
+      total: 1,
+      notice_ids: { 'ev-1-es': 'old-n' },
+      states: [
+        {
+          booth_id: 'ev-1-es',
+          room_id: 1,
+          state_version: 50,
+          coordinator_notice: { notice_id: 'old-n', body: 'Pre-restart notice' },
+        },
+      ],
+    }),
+  })
+  await pendingRequest
+
+  assert.equal(entry.lastStateVersion, 1)
+  assert.equal(entry.state.coordinator_notice, null)
+
+  // Post-restart state_version 2 is accepted normally instead of being rejected as < 50.
+  entry.ws.onmessage({
+    data: JSON.stringify({
+      type: 'booth:state',
+      state: {
+        booth_id: 'ev-1-es',
+        room_id: 1,
+        state_version: 2,
+        coordinator_notice: { notice_id: 'new-n', body: 'Post-restart notice' },
+      },
+    }),
+  })
+  assert.equal(entry.lastStateVersion, 2)
+  assert.equal(entry.state.coordinator_notice.notice_id, 'new-n')
+}
+
 // 3. Stale booth:state snapshots with an older state_version are ignored.
 {
   const { boothMap, connectWs } = makeHarness()

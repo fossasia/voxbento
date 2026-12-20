@@ -50,6 +50,14 @@ const HANDOFF_LABELS = {
 /** @type {Map<string, BoothEntry>} */
 const boothMap = new Map();
 
+/**
+ * Notice IDs returned by the server for authorized booths in a room that are not
+ * in `boothMap` (e.g. added after Mission Control loaded), so guarded room clears
+ * still include them without falling back to an unconditional clear.
+ * @type {Map<number, Map<string, string>>}
+ */
+const roomOffGridNoticeIds = new Map();
+
 /** @type {{ mode: 'room' | 'booth', roomId?: number, boothId?: string, label: string, noticeId?: string | null, noticeIds?: Map<string, string> } | null} */
 let noticeTarget = null;
 const NOTICE_MAX_LENGTH = 240;
@@ -150,6 +158,7 @@ function init() {
       // Make live waits for a state the server sent on this connection.
       fresh: false,
       lastStateVersion: Number(b.state_version) || 0,
+      wsGeneration: 0,
     });
     renderCard(b.booth_id);
     connectWs(b.booth_id);
@@ -325,6 +334,7 @@ function connectWs(boothId) {
 
   ws.onopen = () => {
     entry.backoff.reset();
+    entry.wsGeneration = (entry.wsGeneration || 0) + 1;
     entry.lastStateVersion = 0;
     // Who is live may have changed while this socket was down.
     ws.send(JSON.stringify({ type: 'booth:get-state' }));
@@ -470,7 +480,54 @@ function setNoticeDialogBusy(busy) {
   if (noticeClearBtn) noticeClearBtn.disabled = busy;
 }
 
-async function requestRoomNotices(roomId, { method, payload, fallbackError, invalidResponseError }) {
+function syncOffGridRoomNoticeIds(roomId, data, { clearedIds = null } = {}) {
+  const tracked = roomOffGridNoticeIds.get(roomId) || new Map();
+  if (data.notice_ids && typeof data.notice_ids === 'object') {
+    Object.entries(data.notice_ids).forEach(([boothId, noticeId]) => {
+      if (boothMap.has(boothId)) {
+        tracked.delete(boothId);
+      } else if (typeof noticeId === 'string' && noticeId) {
+        tracked.set(boothId, noticeId);
+      }
+    });
+  }
+  const seenOffGridInStates = new Set();
+  if (Array.isArray(data.states)) {
+    data.states.forEach((state) => {
+      if (!state || !state.booth_id || boothMap.has(state.booth_id)) return;
+      seenOffGridInStates.add(state.booth_id);
+      const activeId = state.coordinator_notice?.notice_id;
+      if (typeof activeId === 'string' && activeId) {
+        tracked.set(state.booth_id, activeId);
+      } else {
+        tracked.delete(state.booth_id);
+      }
+    });
+  }
+  if (clearedIds) {
+    clearedIds.forEach((sentId, boothId) => {
+      if (!boothMap.has(boothId) && !seenOffGridInStates.has(boothId) && tracked.get(boothId) === sentId) {
+        tracked.delete(boothId);
+      }
+    });
+  }
+  if (tracked.size > 0) {
+    roomOffGridNoticeIds.set(roomId, tracked);
+  } else {
+    roomOffGridNoticeIds.delete(roomId);
+  }
+}
+
+async function requestRoomNotices(
+  roomId,
+  { method, payload, fallbackError, invalidResponseError, clearedIds = null },
+) {
+  const wsGenerationsBefore = new Map();
+  boothMap.forEach((entry, boothId) => {
+    if (entry.state.room_id === roomId) {
+      wsGenerationsBefore.set(boothId, entry.wsGeneration || 0);
+    }
+  });
   const res = await fetch(`/api/rooms/${roomId}/notices`, {
     method,
     headers: {
@@ -486,9 +543,17 @@ async function requestRoomNotices(roomId, { method, payload, fallbackError, inva
   if (!data || typeof data !== 'object') {
     throw new Error(invalidResponseError);
   }
+  syncOffGridRoomNoticeIds(roomId, data, { clearedIds });
   if (Array.isArray(data.states)) {
     data.states.forEach((state) => {
-      if (state && state.booth_id) applyBoothState(state.booth_id, state);
+      if (!state || !state.booth_id) return;
+      const entry = boothMap.get(state.booth_id);
+      if (!entry) return;
+      const expectedGen = wsGenerationsBefore.get(state.booth_id);
+      if (expectedGen !== undefined && (entry.wsGeneration || 0) !== expectedGen) {
+        return;
+      }
+      applyBoothState(state.booth_id, state);
     });
   }
   return data;
@@ -509,6 +574,7 @@ function clearRoomNotices(roomId, capturedIds) {
     payload: { notice_ids: Object.fromEntries(capturedIds.entries()) },
     fallbackError: "Couldn't clear room notices.",
     invalidResponseError: "Couldn't read the server response while clearing room notices.",
+    clearedIds: capturedIds,
   });
 }
 
@@ -546,6 +612,12 @@ function openRoomNoticeDialog(room) {
     const id = entry.state.coordinator_notice?.notice_id;
     if (id) capturedNoticeIds.set(entry.state.booth_id, id);
   });
+  const offGridIds = roomOffGridNoticeIds.get(room.id);
+  if (offGridIds) {
+    offGridIds.forEach((noticeId, boothId) => {
+      if (!boothMap.has(boothId) && noticeId) capturedNoticeIds.set(boothId, noticeId);
+    });
+  }
   noticeTarget = { mode: 'room', roomId: room.id, label: room.name, noticeIds: capturedNoticeIds };
   if (noticeTitle) noticeTitle.textContent = `Announce to ${room.name}`;
   if (noticeTargetDesc) {
