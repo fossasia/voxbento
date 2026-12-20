@@ -32,32 +32,6 @@ target_metadata = Base.metadata
 
 
 # ---------------------------------------------------------------------------
-# Sequential revision IDs (001, 002, …)
-# ---------------------------------------------------------------------------
-
-
-def _next_rev_id() -> str:
-    """Return the next zero-padded revision number based on existing files."""
-    versions_dir = os.path.join(os.path.dirname(__file__), "versions")
-    max_num = 0
-    if os.path.isdir(versions_dir):
-        for name in os.listdir(versions_dir):
-            if name.endswith(".py") and not name.startswith("__"):
-                try:
-                    num = int(name.split("_", 1)[0])
-                    max_num = max(max_num, num)
-                except ValueError:
-                    pass
-    return f"{max_num + 1:03d}"
-
-
-def process_revision_directives(context, revision, directives):
-    """Replace the random hex revision ID with a sequential number."""
-    if directives:
-        script = directives[0]
-        script.rev_id = _next_rev_id()
-
-
 def run_migrations_offline() -> None:
     url = config.get_main_option("sqlalchemy.url")
     context.configure(
@@ -65,7 +39,6 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
-        process_revision_directives=process_revision_directives,
     )
 
     with context.begin_transaction():
@@ -76,7 +49,6 @@ def do_run_migrations(connection) -> None:
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
-        process_revision_directives=process_revision_directives,
     )
     with context.begin_transaction():
         context.run_migrations()
