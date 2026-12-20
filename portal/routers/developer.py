@@ -101,6 +101,14 @@ def parse_redirect_uris(raw: str) -> tuple[str, ...]:
 
 
 _FLASH_COOKIE_TTL_SECONDS = 60
+_FLASH_COOKIE_PREFIX = "dev_flash_secret_"
+
+
+def _is_valid_flash_cookie_name(name: str) -> bool:
+    if not name.startswith(_FLASH_COOKIE_PREFIX):
+        return False
+    handle = name[len(_FLASH_COOKIE_PREFIX) :]
+    return 0 < len(handle) <= 32 and all(ch.isalnum() or ch in "-_" for ch in handle)
 
 
 def _secret_fingerprint(secret_hash: str | None) -> str:
@@ -164,6 +172,7 @@ async def render_dashboard(
 @router.get("/developer", include_in_schema=False)
 async def developer_dashboard(
     request: Request,
+    rotated: str | None = None,
     user: dict = Depends(require_user),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -176,55 +185,81 @@ async def developer_dashboard(
         csrf_token = secrets.token_hex(32)
         should_set_cookie = True
 
-    flash_cookie = request.cookies.get("dev_flash_secret")
-    flash_data = None
-    if flash_cookie:
-        try:
-            payload_bytes = _get_flash_fernet().decrypt(flash_cookie.encode("utf-8"), ttl=_FLASH_COOKIE_TTL_SECONDS)
-            parsed = json.loads(payload_bytes.decode("utf-8"))
-            if parsed.get("user_id") == int(user["sub"]):
-                flash_data = parsed
-        except (InvalidToken, ValueError, json.JSONDecodeError):
-            logger.debug("Failed to decrypt dev_flash_secret cookie")
+    flash_cookie_names = [name for name in request.cookies if _is_valid_flash_cookie_name(name)]
+    cookies_to_delete: list[str] = []
+    valid_entries: dict[str, dict[str, object]] = {}
+    now = time.time()
+    user_id = int(user["sub"])
+    if flash_cookie_names:
+        fernet = _get_flash_fernet()
+        for cookie_name in flash_cookie_names:
+            raw_cookie = request.cookies.get(cookie_name)
+            if not raw_cookie:
+                continue
+            try:
+                payload_bytes = fernet.decrypt(raw_cookie.encode("utf-8"), ttl=_FLASH_COOKIE_TTL_SECONDS)
+                parsed = json.loads(payload_bytes.decode("utf-8"))
+            except (InvalidToken, ValueError, json.JSONDecodeError):
+                logger.debug("Failed to decrypt %s cookie", cookie_name)
+                cookies_to_delete.append(cookie_name)
+                continue
+            if not isinstance(parsed, dict) or parsed.get("user_id") != user_id:
+                cookies_to_delete.append(cookie_name)
+                continue
+            cid = parsed.get("client_id")
+            secret_val = parsed.get("secret")
+            issued_at = parsed.get("issued_at")
+            if (
+                not isinstance(cid, str)
+                or not isinstance(secret_val, str)
+                or not isinstance(issued_at, (int, float))
+                or now - issued_at > _FLASH_COOKIE_TTL_SECONDS
+            ):
+                cookies_to_delete.append(cookie_name)
+                continue
+            valid_entries[cookie_name] = {
+                "client_id": cid,
+                "secret": secret_val,
+                "issued_at": float(issued_at),
+            }
 
     clients: list[OAuthClient] | None = None
     new_client = None
     new_secret = None
     is_rotation = False
-    remaining_secrets: dict[str, dict[str, object]] = {}
-    if flash_data and account and account.status == "approved":
+    if valid_entries and account and account.status == "approved":
         client_result = await db.execute(select(OAuthClient).where(OAuthClient.developer_account_id == account.id))
         clients = client_result.scalars().all()
         clients_by_id = {c.client_id: c for c in clients}
 
-        now = time.time()
-        raw_secrets = flash_data.get("secrets")
-        if isinstance(raw_secrets, dict):
-            for cid, entry in raw_secrets.items():
-                if not isinstance(cid, str) or not isinstance(entry, dict):
-                    continue
-                secret_val = entry.get("secret")
-                issued_at = entry.get("issued_at")
-                if not isinstance(secret_val, str) or not isinstance(issued_at, (int, float)):
-                    continue
-                if now - issued_at > _FLASH_COOKIE_TTL_SECONDS:
-                    continue
-                client_obj = clients_by_id.get(cid)
-                if client_obj is None:
-                    continue
-                cand_hash = hashlib.sha256(secret_val.encode()).hexdigest()
-                if not secrets.compare_digest(cand_hash, client_obj.client_secret_hash or ""):
-                    continue
-                remaining_secrets[cid] = {"secret": secret_val, "issued_at": float(issued_at)}
+        matching_entries: dict[str, dict[str, object]] = {}
+        for cookie_name, entry in valid_entries.items():
+            client_obj = clients_by_id.get(str(entry["client_id"]))
+            if client_obj is None:
+                cookies_to_delete.append(cookie_name)
+                continue
+            cand_hash = hashlib.sha256(str(entry["secret"]).encode()).hexdigest()
+            if not secrets.compare_digest(cand_hash, client_obj.client_secret_hash or ""):
+                cookies_to_delete.append(cookie_name)
+                continue
+            matching_entries[cookie_name] = entry
 
-        if remaining_secrets:
-            target_client_id = flash_data.get("latest_client_id")
-            if not target_client_id or target_client_id not in remaining_secrets:
-                target_client_id = next(iter(remaining_secrets))
-            selected = remaining_secrets.pop(target_client_id)
-            new_client = clients_by_id[target_client_id]
+        selected_name: str | None = None
+        if rotated is not None:
+            candidate_name = f"{_FLASH_COOKIE_PREFIX}{rotated}"
+            if candidate_name in matching_entries:
+                selected_name = candidate_name
+        elif matching_entries:
+            selected_name = max(matching_entries, key=lambda n: float(matching_entries[n]["issued_at"]))
+
+        if selected_name is not None:
+            selected = matching_entries[selected_name]
+            new_client = clients_by_id[str(selected["client_id"])]
             new_secret = str(selected["secret"])
             is_rotation = True
+            cookies_to_delete.append(selected_name)
+    elif valid_entries:
+        cookies_to_delete.extend(valid_entries.keys())
 
     response = await render_dashboard(
         request,
@@ -241,32 +276,9 @@ async def developer_dashboard(
         response.set_cookie(
             "dashboard_csrf", csrf_token, httponly=True, secure=is_cookie_secure(request), samesite="lax"
         )
-    if flash_cookie or new_secret:
-        remaining_ttl = 0
-        if remaining_secrets:
-            max_issued_at = max(float(e["issued_at"]) for e in remaining_secrets.values())
-            remaining_ttl = int(_FLASH_COOKIE_TTL_SECONDS - (time.time() - max_issued_at))
-        if remaining_secrets and remaining_ttl > 0:
-            next_target = next(iter(remaining_secrets))
-            updated_payload = json.dumps(
-                {
-                    "user_id": int(user["sub"]),
-                    "latest_client_id": next_target,
-                    "secrets": remaining_secrets,
-                }
-            )
-            encrypted_flash = _get_flash_fernet().encrypt(updated_payload.encode("utf-8")).decode("utf-8")
-            response.set_cookie(
-                "dev_flash_secret",
-                encrypted_flash,
-                max_age=remaining_ttl,
-                httponly=True,
-                secure=is_cookie_secure(request),
-                samesite="lax",
-                path="/",
-            )
-        else:
-            response.delete_cookie("dev_flash_secret", path="/")
+    if flash_cookie_names or new_secret:
+        for cookie_name in dict.fromkeys(cookies_to_delete):
+            response.delete_cookie(cookie_name, path="/developer")
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -431,48 +443,29 @@ async def rotate_oauth_client_secret(
     db.add(audit)
     await db.commit()
 
-    now = time.time()
-    existing_secrets: dict[str, dict[str, object]] = {}
-    if existing_cookie := request.cookies.get("dev_flash_secret"):
-        try:
-            decrypted = _get_flash_fernet().decrypt(existing_cookie.encode("utf-8"), ttl=_FLASH_COOKIE_TTL_SECONDS)
-            parsed = json.loads(decrypted.decode("utf-8"))
-            if parsed.get("user_id") == int(user["sub"]) and isinstance(parsed.get("secrets"), dict):
-                for cid, entry in parsed["secrets"].items():
-                    if not isinstance(cid, str) or not isinstance(entry, dict):
-                        continue
-                    secret_val = entry.get("secret")
-                    issued_at = entry.get("issued_at")
-                    if (
-                        isinstance(secret_val, str)
-                        and isinstance(issued_at, (int, float))
-                        and now - issued_at <= _FLASH_COOKIE_TTL_SECONDS
-                    ):
-                        existing_secrets[cid] = {"secret": secret_val, "issued_at": float(issued_at)}
-        except (InvalidToken, ValueError, json.JSONDecodeError):
-            logger.debug("Failed to decrypt existing dev_flash_secret cookie")
-    existing_secrets[client.client_id] = {"secret": raw_secret, "issued_at": now}
-
-    # Post-Redirect-Get: deliver one-time flash secret through an encrypted short-lived cookie
+    # Post-Redirect-Get: isolate each rotation's one-time secret in its own handle-scoped cookie
+    # so concurrent rotations from the same browser never overwrite each other.
+    handle = secrets.token_urlsafe(12)
     flash_payload = json.dumps(
         {
             "user_id": int(user["sub"]),
-            "latest_client_id": client.client_id,
-            "secrets": existing_secrets,
+            "client_id": client.client_id,
+            "secret": raw_secret,
+            "issued_at": time.time(),
         }
     )
     encrypted_flash = _get_flash_fernet().encrypt(flash_payload.encode("utf-8")).decode("utf-8")
 
-    response = RedirectResponse(url="/developer", status_code=status.HTTP_303_SEE_OTHER)
+    response = RedirectResponse(url=f"/developer?rotated={handle}", status_code=status.HTTP_303_SEE_OTHER)
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
-        "dev_flash_secret",
+        f"{_FLASH_COOKIE_PREFIX}{handle}",
         encrypted_flash,
         max_age=_FLASH_COOKIE_TTL_SECONDS,
         httponly=True,
         secure=is_cookie_secure(request),
         samesite="lax",
-        path="/",
+        path="/developer",
     )
     return response
 

@@ -801,7 +801,7 @@ async def test_rotate_client_secret_refresh_does_not_rotate_again(setup_db):
     await _register(cookies, "PRG App", "https://app.example/cb")
     (client,) = await _stored_clients()
 
-    # First: perform rotation (POST) which returns 303 Redirect to /developer with dev_flash_secret cookie
+    # First: perform rotation (POST) which returns 303 Redirect to /developer?rotated=<handle> with its own cookie
     async with _client() as c:
         for k, v in cookies.items():
             c.cookies.set(k, v)
@@ -811,19 +811,21 @@ async def test_rotate_client_secret_refresh_does_not_rotate_again(setup_db):
             follow_redirects=False,
         )
         assert post_resp.status_code == 303
-        assert post_resp.headers["location"] == "/developer"
-        assert "dev_flash_secret" in post_resp.cookies
+        location = post_resp.headers["location"]
+        assert location.startswith("/developer?rotated=")
+        handle = location.split("rotated=", 1)[1]
+        assert f"dev_flash_secret_{handle}" in post_resp.cookies
 
-        # Follow redirect (GET /developer) carrying the flash cookie
-        get_resp1 = await c.get("/developer")
+        # Follow redirect (GET /developer?rotated=<handle>) carrying the flash cookie
+        get_resp1 = await c.get(location)
         assert get_resp1.status_code == 200
         assert "Client Secret Rotated" in get_resp1.text
 
         (updated_client_1,) = await _stored_clients()
         hash_after_first = updated_client_1.client_secret_hash
 
-        # Refresh /developer (second GET request): flash cookie was consumed, secret is not re-shown
-        get_resp2 = await c.get("/developer")
+        # Refresh /developer?rotated=<handle>: flash cookie was consumed, secret is not re-shown
+        get_resp2 = await c.get(location)
         assert get_resp2.status_code == 200
         assert "Client Secret Rotated" not in get_resp2.text
 
@@ -843,36 +845,53 @@ async def test_rotate_client_secret_overlapping_rotations_preserve_both_secrets(
     client1 = next(c for c in clients if c.name == "App 1")
     client2 = next(c for c in clients if c.name == "App 2")
 
-    # Rotate client 1 without following redirect
+    # Send two overlapping rotations using the EXACT same initial cookie state
+    # (neither POST sees the other's Set-Cookie header).
+    r1 = await _rotate(cookies, client1.client_id, follow_redirects=False)
+    r2 = await _rotate(cookies, client2.client_id, follow_redirects=False)
+    assert r1.status_code == 303 and r2.status_code == 303
+
+    loc1 = r1.headers["location"]
+    loc2 = r2.headers["location"]
+    assert loc1 != loc2
+    assert loc1.startswith("/developer?rotated=") and loc2.startswith("/developer?rotated=")
+
+    handle1 = loc1.split("rotated=", 1)[1]
+    handle2 = loc2.split("rotated=", 1)[1]
+    cookie1 = f"dev_flash_secret_{handle1}"
+    cookie2 = f"dev_flash_secret_{handle2}"
+    assert cookie1 in r1.cookies and cookie2 in r2.cookies
+
     async with _client() as c:
         for k, v in cookies.items():
             c.cookies.set(k, v)
-        r1 = await c.post(
-            f"/api/developer/clients/{client1.client_id}/rotate-secret",
-            data={"csrf_token": cookies["dashboard_csrf"]},
-            follow_redirects=False,
-        )
-        assert r1.status_code == 303
+        # Browser receives both Set-Cookie responses from the overlapping rotations
+        c.cookies.set(cookie1, r1.cookies[cookie1])
+        c.cookies.set(cookie2, r2.cookies[cookie2])
 
-        # Rotate client 2 in the same session before visiting /developer
-        r2 = await c.post(
-            f"/api/developer/clients/{client2.client_id}/rotate-secret",
-            data={"csrf_token": cookies["dashboard_csrf"]},
-            follow_redirects=False,
-        )
-        assert r2.status_code == 303
-
-        # First GET /developer: shows client 2 (latest rotated) and consumes it
-        get1 = await c.get("/developer")
+        # First tab follows its own redirect: shows client 1 and consumes only cookie 1
+        get1 = await c.get(loc1)
         assert get1.status_code == 200
-        assert f"The secret for OAuth Client <strong>{client2.name}</strong> has been rotated." in get1.text
+        assert f"The secret for OAuth Client <strong>{client1.name}</strong> has been rotated." in get1.text
+        secret1 = re.search(r'data-copy-text="(secret_[^"]+)"', get1.text).group(1)
 
-        # Second GET /developer: shows client 1 (earlier rotation preserved) and consumes it
-        get2 = await c.get("/developer")
+        # Refreshing tab 1 must NOT steal client 2's pending secret
+        get1_refresh = await c.get(loc1)
+        assert get1_refresh.status_code == 200
+        assert "Client Secret Rotated" not in get1_refresh.text
+
+        # Second tab follows its own redirect: shows client 2 and consumes cookie 2
+        get2 = await c.get(loc2)
         assert get2.status_code == 200
-        assert f"The secret for OAuth Client <strong>{client1.name}</strong> has been rotated." in get2.text
+        assert f"The secret for OAuth Client <strong>{client2.name}</strong> has been rotated." in get2.text
+        secret2 = re.search(r'data-copy-text="(secret_[^"]+)"', get2.text).group(1)
 
-        # Third GET /developer: both have been consumed, neither is shown
+        # Both distinct secrets match the committed hashes in the database
+        updated_clients = {cl.client_id: cl for cl in await _stored_clients()}
+        assert hashlib.sha256(secret1.encode()).hexdigest() == updated_clients[client1.client_id].client_secret_hash
+        assert hashlib.sha256(secret2.encode()).hexdigest() == updated_clients[client2.client_id].client_secret_hash
+
+        # Both handles are now consumed
         get3 = await c.get("/developer")
         assert get3.status_code == 200
         assert "Client Secret Rotated" not in get3.text
