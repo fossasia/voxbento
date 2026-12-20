@@ -86,6 +86,8 @@ class CaptionStream:
         #: apart from the open caption, so later partials can never overwrite them, and each
         #: keeps its own text, segment ID and start time until it is delivered.
         self.pending_finals: deque[FinalCaption] = deque()
+        #: How many captions this stream has finished, delivered or not.
+        self.finished_count = 0
 
     @property
     def current_word_count(self) -> int:
@@ -123,6 +125,7 @@ class CaptionStream:
         if not final_text:
             return None
         event = FinalCaption(final_text, self.segment_id, self.utterance_start_time)
+        self.finished_count += 1
         self.reset()
         return event
 

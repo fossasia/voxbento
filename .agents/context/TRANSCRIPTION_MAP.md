@@ -175,6 +175,8 @@ Caption splitting and side effects are separate layers:
   the stream. Every final is queued, then the queue is delivered oldest first under a per-booth lock,
   so finals leave in order even across concurrent handlers. A failed or cancelled publication goes
   back to the front of the queue and is retried before anything newer at the booth's next event.
+  A retry reuses the sequence number its first attempt was given, so listeners never show it twice,
+  and a partial-only batch that waited for a retry never overwrites newer text.
   Once a final from the batch has been
   published, the rest of the batch shows the stream's current state (pending words or a clear)
   instead of forwarding the older partial or clear it emitted. Change splitting rules in

@@ -78,8 +78,17 @@ class RunningTranscript:
         async with self.lock:
             words = transcript.split()
             new = self._unpublished(words)
-            if new and await self.aggregator.handle_partial(self.booth_id, " ".join(new)):
-                self.published = words
+            if not new:
+                return
+            stream = self.aggregator._get_state(self.booth_id)
+            finished_before = stream.finished_count
+            try:
+                await self.aggregator.handle_partial(self.booth_id, " ".join(new))
+            finally:
+                # A forced cut is recorded as soon as its final is queued, even if delivery then
+                # fails: the queue retries it, so the provider's own final must not queue it again.
+                if stream.finished_count != finished_before:
+                    self.published = words
 
     async def final(self, transcript: str) -> None:
         async with self.lock:
@@ -114,6 +123,11 @@ class CaptionAggregator:
         self._seq_counter = 0
         # One delivery at a time per booth, so queued finals always leave in order.
         self._delivery_locks: dict[str, asyncio.Lock] = {}
+        # Bumped on every batch of events, so a batch that waited can tell a newer one has run.
+        self._batch_counters: dict[str, int] = {}
+        # Sequence allocated to a final whose publication has not completed, by segment ID, so a
+        # retry reuses it: listeners key finals by sequence and would otherwise show it twice.
+        self._allocations: dict[str, tuple[int | None, SegmentTiming | None]] = {}
 
     def _get_state(self, booth_id: str) -> CaptionStream:
         if booth_id not in self.states:
@@ -128,19 +142,24 @@ class CaptionAggregator:
         delivered first, ahead of this batch.
         """
         stream = self._get_state(booth_id)
+        batch = self._batch_counters[booth_id] = self._batch_counters.get(booth_id, 0) + 1
         has_finals = False
         for event in events:
             if isinstance(event, FinalCaption):
                 stream.queue_final(event)
                 has_finals = True
-        await self._deliver_pending(booth_id)
+        delivered = await self._deliver_pending(booth_id)
+        superseded = self._batch_counters[booth_id] != batch
         for event in events:
             if isinstance(event, FinalCaption):
                 continue
-            if has_finals:
+            if has_finals or (delivered and superseded):
                 # A final cleared the partial line on screen, and other handlers for this booth may
                 # have moved the stream on meanwhile: show it as it is now, not this older snapshot.
                 await self._broadcast_current(booth_id)
+            elif superseded:
+                # A newer batch ran while this one waited for queued finals; it shows newer text.
+                continue
             elif isinstance(event, PartialCaption):
                 await self._broadcast_partial(booth_id, event.text, event.segment_id)
             else:
@@ -169,8 +188,8 @@ class CaptionAggregator:
         else:
             await self._broadcast_clear(booth_id)
 
-    async def _deliver_pending(self, booth_id: str) -> None:
-        """Publish the booth's queued finals, oldest first.
+    async def _deliver_pending(self, booth_id: str) -> bool:
+        """Publish the booth's queued finals, oldest first. Returns True if this call published any.
 
         If a publication fails or is cancelled, that final goes back to the front of the queue,
         unchanged, and the error propagates. It and every later final are retried, in order, the
@@ -179,8 +198,9 @@ class CaptionAggregator:
         stream = self._get_state(booth_id)
         if not stream.pending_finals:
             # Nothing to deliver: never wait behind another handler's slow publication.
-            return
+            return False
         lock = self._delivery_locks.setdefault(booth_id, asyncio.Lock())
+        delivered = False
         async with lock:
             while (event := stream.next_final()) is not None:
                 try:
@@ -191,6 +211,8 @@ class CaptionAggregator:
                     if self.states.get(booth_id) is stream:
                         stream.restore(event)
                     raise
+                delivered = True
+        return delivered
 
     async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True) -> bool:
         """Broadcast live partial text, finalizing utterances that exceed the size/time limits.
@@ -252,7 +274,10 @@ class CaptionAggregator:
 
     async def _finalize(self, booth_id: str, event: FinalCaption, *, stream: str | None):
         """Sequence and publish one caption, dropping deleted floors/booths and degrading DB outages to text."""
-        if stream is None:
+        if (allocation := self._allocations.get(event.segment_id)) is not None:
+            # A retry: keep the sequence the first attempt was given.
+            pass
+        elif stream is None:
             # Room-less streams (the home-page demo) have no stored counter.
             self._seq_counter += 1
             allocation = (self._seq_counter, None)
@@ -273,12 +298,14 @@ class CaptionAggregator:
                 # The floor or booth was deleted: drop this caption and anything still pending.
                 self._get_state(booth_id).discard()
                 return
+        self._allocations[event.segment_id] = allocation
         seq, timing = allocation
         context_token = segment_timing.set(timing)
         try:
             await self.publish_final(booth_id, event.text, event.segment_id, seq)
         finally:
             segment_timing.reset(context_token)
+        del self._allocations[event.segment_id]
 
     async def _allocate_floor_sequence(self, event: FinalCaption) -> tuple[int, SegmentTiming | None] | None:
         """Commit a room sequence, returning no allocation if the floor room was deleted."""
