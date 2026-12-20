@@ -9,7 +9,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
 from starlette.types import Message, Receive, Scope, Send
 
-from portal.utils import safe_redirect
+from portal.utils import is_out_of_range_id, safe_redirect
 
 WORKSPACE_PREFIX = "/workspace"
 ADMIN_PREFIX = "/admin"
@@ -92,8 +92,11 @@ async def should_redirect_organizer(request: Request) -> bool:
 
         event_match = _EVENT_PATH_RE.match(request.url.path)
         if event_match is not None:
-            event_id = int(event_match.group("event_id"))
-            return event_id in principal["owned_event_ids"]
+            raw_event_id = event_match.group("event_id")
+            # No event has such an ID, and int() refuses a very long one.
+            if is_out_of_range_id(raw_event_id):
+                return False
+            return int(raw_event_id) in principal["owned_event_ids"]
 
         return principal["can_host"] or bool(principal["owned_event_ids"])
 

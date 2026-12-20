@@ -10,8 +10,10 @@ from portal.auth import create_user_token
 from portal.database import configure, create_event, create_room, create_user, dispose, get_session, init_db
 from portal.models import EventMembership
 
-MAX_ID = 2**63 - 1
-TOO_BIG = MAX_ID + 1
+# The largest ID an INTEGER primary key holds in PostgreSQL.
+MAX_ID = 2**31 - 1
+# More than SQLite can bind, which is what used to raise in these tests.
+TOO_BIG = 2**63
 
 
 @pytest.fixture(autouse=True)
@@ -114,3 +116,103 @@ async def test_a_text_id_made_of_many_digits_still_resolves(seeded):
         )
     assert response.status_code == 303
     assert f"/events/{seeded['event']}/rooms/" in response.headers["location"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("value", "out_of_range"),
+    [
+        ("2147483647", False),
+        ("2147483648", True),
+        ("-2147483648", False),
+        ("-2147483649", True),
+    ],
+)
+async def test_the_range_is_the_one_a_postgresql_integer_column_holds(value, out_of_range):
+    from portal.utils import is_out_of_range_id
+
+    assert is_out_of_range_id(value) is out_of_range
+
+
+@pytest.mark.anyio
+async def test_every_integer_primary_key_is_a_32_bit_integer_column():
+    """The range check assumes INTEGER keys; a BIGINT key would need a wider range."""
+    from sqlalchemy import BigInteger, Integer
+
+    from portal.models import Base
+
+    for table in Base.metadata.tables.values():
+        for column in table.primary_key.columns:
+            if isinstance(column.type, Integer):
+                assert not isinstance(column.type, BigInteger), f"{table.name}.{column.name}"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("event_id", [2**31, -(2**31) - 1])
+async def test_an_id_outside_the_postgresql_integer_range_is_not_found(seeded, event_id):
+    async with _client() as http:
+        response = await http.get(f"/admin/events/{event_id}/", cookies=seeded["admin"])
+    assert response.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_a_number_written_in_other_decimal_digits_is_still_a_validation_error(seeded):
+    arabic_indic = str(TOO_BIG).translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩"))
+    async with _client() as http:
+        response = await http.get(f"/admin/events/{arabic_indic}/", cookies=seeded["admin"])
+    assert response.status_code == 422
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("event_id", [f"{TOO_BIG}_", f"9__{TOO_BIG}", f"{TOO_BIG}.5", f"_{TOO_BIG}"])
+async def test_a_malformed_number_is_still_a_validation_error(seeded, event_id):
+    async with _client() as http:
+        response = await http.get(f"/admin/events/{event_id}/", cookies=seeded["admin"])
+    assert response.status_code == 422
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("event_id", [str(TOO_BIG), "9" * 5000], ids=["too-big", "5000-digits"])
+async def test_an_organizer_asking_for_an_out_of_range_admin_event_is_not_found(seeded, event_id):
+    async with _client() as http:
+        response = await http.get(f"/admin/events/{event_id}/", cookies=seeded["owner"], follow_redirects=False)
+    assert response.status_code == 404
+
+
+@pytest.fixture
+async def api_token(seeded):
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import select
+
+    from portal.models import DeveloperAccount, OAuthClient, OAuthToken, User
+
+    async with get_session() as session:
+        owner = (await session.execute(select(User).where(User.email == "owner@example.com"))).scalar_one()
+        account = DeveloperAccount(user_id=owner.id, status="approved")
+        session.add(account)
+        await session.flush()
+        client = OAuthClient(developer_account_id=account.id, client_id="range-client", name="Range")
+        session.add(client)
+        await session.flush()
+        session.add(
+            OAuthToken(
+                client_id=client.id,
+                user_id=owner.id,
+                event_id=seeded["event"],
+                scopes=["booths:read"],
+                access_token_hash=hashlib.sha256(b"range-token").hexdigest(),
+                expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            )
+        )
+        await session.commit()
+    return {"Authorization": "Bearer range-token"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("room_id", [str(TOO_BIG + 1), str(2**31), "9" * 5000], ids=["64-bit", "32-bit", "5000-digits"])
+async def test_api_room_route_with_an_out_of_range_numeric_id_is_not_found(api_token, room_id):
+    async with _client() as http:
+        response = await http.get(f"/api/v1/events/conf/rooms/{room_id}/booths", headers=api_token)
+    assert response.status_code == 404

@@ -49,6 +49,7 @@ from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
+from portal.utils import is_out_of_range_id
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity
 
 logger = logging.getLogger(__name__)
@@ -166,7 +167,7 @@ async def _verify_token_rbac(
             except ValueError:
                 parsed_id = None
 
-        if not resolved_room and parsed_id is not None:
+        if not resolved_room and parsed_id is not None and not is_out_of_range_id(parsed_id):
             resolved_room = await db.get(Room, parsed_id)
             if resolved_room and resolved_room.event_id != event.id:
                 resolved_room = None
