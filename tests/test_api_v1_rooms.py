@@ -185,6 +185,52 @@ async def test_create_without_name_is_rejected():
 
 
 @pytest.mark.anyio
+async def test_new_rooms_whose_names_leave_no_ascii_letters_get_a_meeting_each():
+    """A room the API adds is saved with a meeting link of its own (#1485)."""
+    from portal.database import get_session
+    from portal.meeting_source import agent_url
+    from portal.models import Room
+    from portal.room_setup import default_jitsi_url
+
+    event = await _seed()
+
+    room_ids = []
+    async with _client() as c:
+        for key, name in (("hall-a", "主会场"), ("hall-b", "会议室")):
+            resp = await c.put(f"/api/v1/events/{event.slug}/rooms/{key}", json={"name": name}, headers=_auth())
+            assert resp.status_code == 200, resp.text
+            room_ids.append(resp.json()["room_id"])
+
+    async with get_session() as s:
+        first, second = [await s.get(Room, room_id) for room_id in room_ids]
+    assert first.jitsi_url == default_jitsi_url(event.slug, first.id, "主会场")
+    assert second.jitsi_url == default_jitsi_url(event.slug, second.id, "会议室")
+    assert agent_url(first, event) != agent_url(second, event)
+
+
+@pytest.mark.anyio
+async def test_updating_a_room_that_has_no_saved_meeting_does_not_give_it_one():
+    """A room added before #1485 keeps the meeting its name resolves to."""
+    from portal.database import create_room, get_session
+    from portal.models import Room
+
+    event = await _seed()
+    async with get_session() as s:
+        room = await create_room(s, event_id=event.id, display_name="Old Hall", eventyay_room_id="old-hall")
+        room_id = room.id
+
+    async with _client() as c:
+        resp = await c.put(
+            f"/api/v1/events/{event.slug}/rooms/old-hall", json={"target_languages": ["fr"]}, headers=_auth()
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["room_id"] == room_id
+    async with get_session() as s:
+        assert (await s.get(Room, room_id)).jitsi_url is None
+
+
+@pytest.mark.anyio
 async def test_update_existing_room():
     """Verify updating an existing room preserves room ID and records room.updated audit log."""
     from sqlalchemy import select
