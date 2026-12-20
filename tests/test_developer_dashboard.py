@@ -865,9 +865,9 @@ async def test_rotate_client_secret_overlapping_rotations_preserve_both_secrets(
     async with _client() as c:
         for k, v in cookies.items():
             c.cookies.set(k, v)
-        # Browser receives both Set-Cookie responses from the overlapping rotations
-        c.cookies.set(cookie1, r1.cookies[cookie1])
-        c.cookies.set(cookie2, r2.cookies[cookie2])
+        # Browser receives both Set-Cookie responses from the overlapping rotations (path="/developer")
+        c.cookies.set(cookie1, r1.cookies[cookie1], path="/developer")
+        c.cookies.set(cookie2, r2.cookies[cookie2], path="/developer")
 
         # First tab follows its own redirect: shows client 1 and consumes only cookie 1
         get1 = await c.get(loc1)
