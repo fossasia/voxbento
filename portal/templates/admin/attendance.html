@@ -20,7 +20,7 @@
     <p class='meta-text'>{{ event.display_name }} · Who joined each booth, for how long, and how much of that time they spent interpreting</p>
   </div>
   <div class='att-actions'>
-    {% if people %}
+    {% if has_any %}
     <a href='{{ management_prefix }}/events/{{ event.id }}/attendance/export{{ filters.query() }}' class='btn btn-primary' download>Download CSV</a>
     {% endif %}
     <a href='{{ management_prefix }}/events/{{ event.id }}/' class='btn btn-outline'>&larr; Back to event</a>
