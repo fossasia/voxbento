@@ -245,20 +245,34 @@ async def test_a_failed_save_does_not_stop_the_rest_of_the_batch(file_db, vetted
 
 
 @pytest.mark.anyio
-async def test_an_unexpected_error_is_not_taken_for_a_failed_delivery(file_db, vetted):
-    """A bug in the worker surfaces in the loop's log instead of being retried as a
-    receiver failure. The delivery keeps its claim and is sent again after the lease."""
+async def test_an_unexpected_error_is_not_taken_for_a_failed_delivery(file_db, vetted, caplog):
+    """A bug in the worker is logged instead of being retried as a receiver failure.
+    The delivery keeps its claim and is sent again after the lease."""
     await _seed()
 
-    with (
-        patch.object(worker, "post_to_vetted_ip", AsyncMock(side_effect=RuntimeError("boom"))),
-        pytest.raises(RuntimeError, match="boom"),
-    ):
+    with patch.object(worker, "post_to_vetted_ip", AsyncMock(side_effect=RuntimeError("boom"))):
         await worker.run_worker_iteration(AsyncMock(spec=httpx.AsyncClient))
 
     (delivery,) = await _deliveries()
     assert delivery.status == "delivering"
     assert delivery.attempt_count == 0
+    assert "boom" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_an_unexpected_error_does_not_stop_the_rest_of_the_batch(file_db, vetted):
+    """The first delivery of the batch hits an unexpected error; the healthy one after
+    it is still sent, and the failed one is neither marked successful nor counted."""
+    await _seed(deliveries=2)
+    post = AsyncMock(side_effect=[RuntimeError("boom"), _ok_response()])
+
+    with patch.object(worker, "post_to_vetted_ip", post):
+        await worker.run_worker_iteration(AsyncMock(spec=httpx.AsyncClient))
+
+    assert post.await_count == 2
+    by_status = {d.status: d for d in await _deliveries()}
+    assert sorted(by_status) == ["delivering", "succeeded"]
+    assert by_status["delivering"].attempt_count == 0
 
 
 @pytest.mark.anyio

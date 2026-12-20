@@ -324,15 +324,20 @@ async def run_worker_iteration(client: httpx.AsyncClient) -> bool:
     """
     claimed = await claim_due_deliveries()
     for delivery_id, lease in claimed:
-        job = await _load_delivery_job(delivery_id, lease)
-        if job is None:
-            continue
-        outcome = await send_delivery(client, job)
+        # One delivery failing must not hold up the rest of the batch. A delivery
+        # that failed here keeps its claim, is not counted as an attempt, and is
+        # sent again once its lease runs out.
         try:
+            job = await _load_delivery_job(delivery_id, lease)
+            if job is None:
+                continue
+            outcome = await send_delivery(client, job)
             await _save_delivery_outcome(delivery_id, lease, outcome)
         except SQLAlchemyError as e:
-            # The rest of the batch is still sent. This delivery is sent again once its lease runs out.
             logger.error("Could not save the result of webhook delivery %s: %s", delivery_id, e)
+        except Exception:
+            # A bug in the worker, not a receiver failure: log it in full.
+            logger.exception("Unexpected error while sending webhook delivery %s", delivery_id)
     return bool(claimed)
 
 
