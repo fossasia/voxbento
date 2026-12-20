@@ -219,12 +219,14 @@ async def test_cancelled_final_publication_keeps_the_caption_pending():
         await task
 
     stream = aggregator.states["b"]
-    assert stream.current_utterance == "This is a full sentence. And more"
+    assert [f.text for f in stream.pending_finals] == ["This is a full sentence."]
+    assert stream.current_utterance == "And more"
 
     release.set()
     await aggregator.handle_clear("b")
     finals = [m for m in received if m["status"] == "final"]
-    assert [m["text"] for m in finals] == ["This is a full sentence. And more"]
+    # The recovered final keeps its own boundary: it is not merged with the words after it.
+    assert [m["text"] for m in finals] == ["This is a full sentence.", "And more"]
 
 
 @pytest.mark.anyio
@@ -239,7 +241,8 @@ async def test_failed_final_publication_keeps_the_caption_pending():
     aggregator = CaptionAggregator(callback)
     with pytest.raises(ConnectionError):
         await aggregator.handle_final("b", "Important sentence")
-    assert aggregator.states["b"].current_utterance == "Important sentence"
+    assert [f.text for f in aggregator.states["b"].pending_finals] == ["Important sentence"]
+    assert aggregator.states["b"].current_utterance == ""
 
 
 @pytest.mark.anyio
@@ -278,4 +281,69 @@ async def test_every_unpublished_final_in_a_batch_is_kept_in_order():
     aggregator = CaptionAggregator(callback)
     with pytest.raises(ConnectionError):
         await aggregator.handle_chunk("b", f"This is a full sentence. {long_remainder}")
-    assert aggregator.states["b"].current_utterance == f"This is a full sentence. {long_remainder}"
+    stream = aggregator.states["b"]
+    assert [f.text for f in stream.pending_finals] == ["This is a full sentence.", long_remainder]
+    assert stream.current_utterance == ""
+
+
+async def _fail_first_finals(count: int):
+    """A broadcast callback whose first ``count`` final publications fail; returns it and its logs."""
+    attempts: list[dict] = []
+    received: list[dict] = []
+
+    async def callback(booth_id, message):
+        if message["status"] == "final" and len(attempts) < count:
+            attempts.append(message)
+            raise ConnectionError("socket closed")
+        received.append(message)
+
+    return callback, attempts, received
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("update", ["handle_partial", "handle_interim"])
+async def test_failed_final_survives_a_new_interim_update(update):
+    """A failed final is delivered unchanged, before the next interim caption, which cannot overwrite it."""
+    callback, attempts, received = await _fail_first_finals(1)
+    aggregator = CaptionAggregator(callback)
+    with pytest.raises(ConnectionError):
+        await aggregator.handle_final("b", "Important sentence")
+
+    await getattr(aggregator, update)("b", "new words")
+
+    assert [(m["status"], m["text"]) for m in received] == [("final", "Important sentence"), ("partial", "new words")]
+    final, partial = received
+    assert final["segment_id"] == attempts[0]["segment_id"]
+    assert partial["segment_id"] != final["segment_id"]
+    assert not aggregator.states["b"].pending_finals
+
+
+@pytest.mark.anyio
+async def test_recovered_finals_keep_their_order_boundaries_and_identities():
+    """Two finals that failed together are retried in order, each with its own text and segment ID."""
+    long_remainder = " ".join(f"w{n}" for n in range(55))
+    callback, attempts, received = await _fail_first_finals(1)
+    aggregator = CaptionAggregator(callback)
+    with pytest.raises(ConnectionError):
+        await aggregator.handle_chunk("b", f"This is a full sentence. {long_remainder}")
+    queued = list(aggregator.states["b"].pending_finals)
+
+    await aggregator.handle_partial("b", "next speaker words")
+
+    finals = [m for m in received if m["status"] == "final"]
+    assert [m["text"] for m in finals] == ["This is a full sentence.", long_remainder]
+    assert [m["segment_id"] for m in finals] == [q.segment_id for q in queued]
+    assert finals[0]["segment_id"] == attempts[0]["segment_id"]
+    assert len({m["segment_id"] for m in finals}) == 2
+    assert received[-1] == {**received[-1], "status": "partial", "text": "next speaker words"}
+
+
+@pytest.mark.anyio
+async def test_a_failed_final_is_published_before_a_newer_final():
+    """A newer final never overtakes one that is waiting to be retried."""
+    callback, _, received = await _fail_first_finals(1)
+    aggregator = CaptionAggregator(callback)
+    with pytest.raises(ConnectionError):
+        await aggregator.handle_final("b", "First sentence")
+    await aggregator.handle_final("b", "Second sentence")
+    assert [m["text"] for m in received if m["status"] == "final"] == ["First sentence", "Second sentence"]

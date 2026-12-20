@@ -188,20 +188,37 @@ def test_reset_drops_pending_text(stream):
     assert stream.segment_id == "seg-2"
 
 
-def test_restore_reopens_caption_in_front_of_newer_words(stream, clock):
-    events = stream.chunk("This is a full sentence. And more")
-    final = events[0]
+def test_restore_keeps_a_final_apart_from_the_open_caption(stream, clock):
+    final, *_ = stream.chunk("This is a full sentence. And more")
     stream.restore(final)
-    assert stream.current_utterance == "This is a full sentence. And more"
-    assert stream.segment_id == "seg-1" and stream.utterance_start_time == clock.now
-    assert stream.clear() == [FinalCaption("This is a full sentence. And more", "seg-1", clock.now)]
+    assert stream.current_utterance == "And more"
+    assert list(stream.pending_finals) == [final]
+    # New partial text replaces only the open caption, never the restored final.
+    stream.partial("completely new words")
+    assert list(stream.pending_finals) == [FinalCaption("This is a full sentence.", "seg-1", clock.now)]
 
 
-def test_restore_without_start_time_uses_clock(stream, clock):
-    final = stream.finish("from nowhere")
-    assert final is not None and final.started_at == 0.0
-    stream.restore(final)
-    assert stream.utterance_start_time == clock.now
+def test_restore_puts_a_final_back_in_front_of_later_ones(stream):
+    first, second = stream.finish("first caption"), stream.finish("second caption")
+    assert first is not None and second is not None
+    stream.queue_final(first)
+    stream.queue_final(second)
+    taken = stream.next_final()
+    assert taken == first
+    stream.restore(taken)
+    assert [stream.next_final(), stream.next_final(), stream.next_final()] == [first, second, None]
+
+
+def test_reset_keeps_pending_finals_and_discard_drops_them(stream):
+    final = stream.finish("waiting for delivery")
+    assert final is not None
+    stream.queue_final(final)
+    stream.chunk("open words")
+    stream.reset()
+    assert stream.current_utterance == "" and list(stream.pending_finals) == [final]
+    stream.chunk("more open words")
+    stream.discard()
+    assert stream.current_utterance == "" and not stream.pending_finals
 
 
 # ── configuration ─────────────────────────────────────────────────────────────

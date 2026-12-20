@@ -91,8 +91,10 @@ class RunningTranscript:
                 return
             if cut and words:
                 # Interim words can be revised: after a cut the final decides what follows it,
-                # so words it dropped are not published from the pending partial.
-                self.aggregator.states.pop(self.booth_id, None)
+                # so words it dropped are not published from the pending partial. Finished
+                # captions still waiting for delivery are kept.
+                if (stream := self.aggregator.states.get(self.booth_id)) is not None:
+                    stream.reset()
             await self.aggregator.handle_clear(self.booth_id)
 
 
@@ -110,6 +112,8 @@ class CaptionAggregator:
         self.room_id = room_id
         self.states: dict[str, CaptionStream] = {}
         self._seq_counter = 0
+        # One delivery at a time per booth, so queued finals always leave in order.
+        self._delivery_locks: dict[str, asyncio.Lock] = {}
 
     def _get_state(self, booth_id: str) -> CaptionStream:
         if booth_id not in self.states:
@@ -117,17 +121,25 @@ class CaptionAggregator:
         return self.states[booth_id]
 
     async def _emit(self, booth_id: str, events: list[CaptionEvent]) -> None:
-        """Carry out caption events in the order the stream produced them."""
-        published_final = False
-        for index, event in enumerate(events):
+        """Carry out caption events in the order the stream produced them.
+
+        Every final in the batch is queued before any is published, so a failure part-way
+        through keeps all of them, in order. Finals left over from an earlier failure are
+        delivered first, ahead of this batch.
+        """
+        stream = self._get_state(booth_id)
+        has_finals = False
+        for event in events:
             if isinstance(event, FinalCaption):
-                later_finals = [e for e in events[index + 1 :] if isinstance(e, FinalCaption)]
-                await self._publish_final(booth_id, event, later_finals)
-                published_final = True
-            elif published_final:
-                # Other handlers for this booth may have moved the stream on while the final was
-                # being published, and the final cleared the partial line on screen: show the
-                # stream as it is now rather than this older snapshot.
+                stream.queue_final(event)
+                has_finals = True
+        await self._deliver_pending(booth_id)
+        for event in events:
+            if isinstance(event, FinalCaption):
+                continue
+            if has_finals:
+                # A final cleared the partial line on screen, and other handlers for this booth may
+                # have moved the stream on meanwhile: show it as it is now, not this older snapshot.
                 await self._broadcast_current(booth_id)
             elif isinstance(event, PartialCaption):
                 await self._broadcast_partial(booth_id, event.text, event.segment_id)
@@ -157,23 +169,28 @@ class CaptionAggregator:
         else:
             await self._broadcast_clear(booth_id)
 
-    async def _publish_final(
-        self, booth_id: str, event: FinalCaption, later_finals: list[FinalCaption] | None = None
-    ) -> None:
-        """Publish a final caption, keeping it and any later unpublished finals if publication fails.
+    async def _deliver_pending(self, booth_id: str) -> None:
+        """Publish the booth's queued finals, oldest first.
 
-        On failure or cancellation the finals go back into the stream in their original order,
-        merged with any newer pending words, so the next ``clear()`` or ``finish()`` publishes them.
+        If a publication fails or is cancelled, that final goes back to the front of the queue,
+        unchanged, and the error propagates. It and every later final are retried, in order, the
+        next time this booth produces caption events.
         """
-        published = False
-        try:
-            await self._publish_final_event(booth_id, event)
-            published = True
-        finally:
-            if not published:
-                stream = self._get_state(booth_id)
-                for unpublished in reversed([event, *(later_finals or [])]):
-                    stream.restore(unpublished)
+        stream = self._get_state(booth_id)
+        if not stream.pending_finals:
+            # Nothing to deliver: never wait behind another handler's slow publication.
+            return
+        lock = self._delivery_locks.setdefault(booth_id, asyncio.Lock())
+        async with lock:
+            while (event := stream.next_final()) is not None:
+                try:
+                    await self._publish_final_event(booth_id, event)
+                except BaseException:
+                    # The floor or booth may have been deleted meanwhile (``discard()``): then the
+                    # caption is meant to be dropped, so only requeue into a stream still in use.
+                    if self.states.get(booth_id) is stream:
+                        stream.restore(event)
+                    raise
 
     async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True) -> bool:
         """Broadcast live partial text, finalizing utterances that exceed the size/time limits.
@@ -220,9 +237,7 @@ class CaptionAggregator:
 
     async def handle_final(self, booth_id: str, text: str):
         """Finish the booth's open caption with ``text`` (or its pending words) and publish it."""
-        event = self._get_state(booth_id).finish(text)
-        if event is not None:
-            await self._publish_final(booth_id, event)
+        await self._emit(booth_id, [event] if (event := self._get_state(booth_id).finish(text)) else [])
 
     async def _publish_final_event(self, booth_id: str, event: FinalCaption):
         """Publish final room captions in allocation order across concurrent aggregators."""
@@ -256,7 +271,7 @@ class CaptionAggregator:
                 allocation = (None, None)
             if allocation is None:
                 # The floor or booth was deleted: drop this caption and anything still pending.
-                self._get_state(booth_id).reset()
+                self._get_state(booth_id).discard()
                 return
         seq, timing = allocation
         context_token = segment_timing.set(timing)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -81,6 +82,10 @@ class CaptionStream:
         self.current_utterance = ""
         self.utterance_start_time = 0.0
         self.segment_id = new_segment_id()
+        #: Finished captions whose publication has not completed, oldest first. They are kept
+        #: apart from the open caption, so later partials can never overwrite them, and each
+        #: keeps its own text, segment ID and start time until it is delivered.
+        self.pending_finals: deque[FinalCaption] = deque()
 
     @property
     def current_word_count(self) -> int:
@@ -99,10 +104,18 @@ class CaptionStream:
         return PartialCaption(self.current_utterance if text is None else text, self.segment_id)
 
     def reset(self) -> None:
-        """Drop pending text and open a new, empty caption."""
+        """Drop the open caption's words and open a new, empty caption.
+
+        Finished captions still waiting in ``pending_finals`` are kept.
+        """
         self.current_utterance = ""
         self.utterance_start_time = 0.0
         self.segment_id = self._new_segment_id()
+
+    def discard(self) -> None:
+        """Drop everything: the open caption and every finished caption not yet delivered."""
+        self.reset()
+        self.pending_finals.clear()
 
     def finish(self, text: str = "") -> FinalCaption | None:
         """Close the open caption with ``text``, or with the pending words if ``text`` is blank."""
@@ -113,18 +126,22 @@ class CaptionStream:
         self.reset()
         return event
 
-    def restore(self, event: FinalCaption) -> None:
-        """Reopen a finished caption whose publication did not complete, so it is not lost.
+    def queue_final(self, event: FinalCaption) -> None:
+        """Add a finished caption to the back of the delivery queue."""
+        self.pending_finals.append(event)
 
-        Its words go back in front of anything that arrived since, under its original segment
-        ID and start time, so the next ``clear()`` or ``finish()`` publishes them again.
+    def next_final(self) -> FinalCaption | None:
+        """Take the oldest finished caption still to be delivered, if any."""
+        return self.pending_finals.popleft() if self.pending_finals else None
+
+    def restore(self, event: FinalCaption) -> None:
+        """Put back a finished caption whose delivery did not complete, so it is not lost.
+
+        It returns to the front of the delivery queue unchanged, ahead of every later final,
+        with its own text, segment ID and start time. The open caption is not touched, so new
+        partials neither overwrite it nor merge with it.
         """
-        self.current_utterance = f"{event.text} {self.current_utterance}".strip()
-        self.segment_id = event.segment_id
-        if event.started_at:
-            self.utterance_start_time = event.started_at
-        elif not self.utterance_start_time:
-            self.utterance_start_time = self._clock()
+        self.pending_finals.appendleft(event)
 
     def partial(self, text: str, *, finalize_on_limit: bool = True) -> list[CaptionEvent]:
         """Replace the open caption with a provider's full running hypothesis.

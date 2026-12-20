@@ -167,12 +167,15 @@ Caption splitting and side effects are separate layers:
   update the booth's pending text and return a list of events. `interim` returns a preview only and
   never changes pending text. `finish(text)` returns one `FinalCaption` built from `text`, or from the
   pending words when `text` is blank; it returns `None` only when both are blank.
-  `restore` reopens a final whose publication failed. Limits (5-word sentence minimum, 50 words,
+  Finals not yet delivered wait in `pending_finals`, a queue kept apart from the open caption, so a
+  later partial can never overwrite or merge with them; `restore` puts a failed final back at its
+  front unchanged (same text, segment ID and start time). Limits (5-word sentence minimum, 50 words,
   15 seconds) are constructor arguments. Test it without a DB.
 - `CaptionAggregator` keeps the public `handle_*` API used by providers and the live demo and feeds
-  the stream. Within one batch of events it publishes finals in the order the stream produced them;
-  concurrent handlers for the same booth can interleave, so a newer final may go out before a batch's
-  remaining final. Once a final has been
+  the stream. Every final is queued, then the queue is delivered oldest first under a per-booth lock,
+  so finals leave in order even across concurrent handlers. A failed or cancelled publication goes
+  back to the front of the queue and is retried before anything newer at the booth's next event.
+  Once a final from the batch has been
   published, the rest of the batch shows the stream's current state (pending words or a clear)
   instead of forwarding the older partial or clear it emitted. Change splitting rules in
   `CaptionStream`; change what happens to a caption in `CaptionAggregator`.
