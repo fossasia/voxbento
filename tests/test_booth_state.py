@@ -1261,3 +1261,56 @@ async def test_in_booth_set_active_also_honours_expected_active_id():
             "hall-1-fr-audio",
             interpreter_b.participant_id,
         )
+
+
+@pytest.mark.anyio
+async def test_stuck_subscriber_is_abandoned_so_later_events_still_flow(monkeypatch):
+    monkeypatch.setattr("portal.booth_state.DELIVERY_TIMEOUT_SECONDS", 0.05)
+    registry = BoothRegistry()
+
+    async def stuck(_event):
+        await asyncio.Event().wait()
+
+    registry.subscribe(stuck)
+    events = await _recorded_events(registry)
+    ana = await join(registry, "Ana")
+    await registry.update_participant_state("hall-1-fr", ana.participant_id, "French", "c", mic_active=True)
+    await asyncio.wait_for(registry.drain(), timeout=5)
+
+    assert [e.state["participants"][0]["mic_active"] for e in events] == [False, True]
+
+
+@pytest.mark.anyio
+async def test_piled_up_state_events_collapse_but_chat_and_join_replies_stay_in_order(monkeypatch):
+    monkeypatch.setattr("portal.booth_state.MAX_PENDING_EVENTS", 3)
+    registry = BoothRegistry()
+    release = asyncio.Event()
+    delivered = []
+
+    async def record(event):
+        await release.wait()
+        delivered.append(event)
+
+    registry.subscribe(record)
+    replies = []
+
+    async def reply(_participant, _state):
+        replies.append("joined")
+
+    ana, _ = await registry.join_participant(
+        "hall-1-fr", "Ana", "interpreter", "French", "c", before_delivery=reply
+    )
+    await registry.add_chat_message("hall-1-fr", ana.participant_id, "first", "French", "c")
+    for on in (True, False) * 10:
+        await registry.update_participant_state("hall-1-fr", ana.participant_id, "French", "c", mic_active=on)
+    await registry.add_chat_message("hall-1-fr", ana.participant_id, "second", "French", "c")
+    await registry.update_participant_state("hall-1-fr", ana.participant_id, "French", "c", mic_active=True)
+
+    assert len(registry._deliveries["hall-1-fr"].queue) <= 5
+    release.set()
+    await registry.drain()
+
+    assert replies == ["joined"]
+    assert [e.chat_message["body"] for e in delivered if e.chat_message] == ["first", "second"]
+    assert len(delivered) < 12
+    assert delivered[-1].state["participants"][0]["mic_active"] is True

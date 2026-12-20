@@ -207,6 +207,13 @@ class BoothEvent:
 
 BoothEventSink = Callable[[BoothEvent], Awaitable[None]]
 
+# A subscriber, or a join reply, that takes longer than this is abandoned (and logged), so one
+# stuck recipient cannot hold up everyone behind it. Subscribers bound their own sends too.
+DELIVERY_TIMEOUT_SECONDS = 10.0
+
+# Once this many events wait for a booth, queued state-only events are collapsed into the newest.
+MAX_PENDING_EVENTS = 50
+
 
 @dataclass
 class _Delivery:
@@ -250,6 +257,10 @@ class BoothRegistry:
         mutator never waits for delivery. The booth's queue is drained by its own
         task, so a slow subscriber or a cancelled mutator cannot hold up or drop
         the change, and one booth's stalled socket does not delay another booth.
+
+        Every event carries the whole booth state, so when events pile up the
+        state-only ones are collapsed into the newest. Chat messages and join
+        replies are never dropped and keep their order.
         """
         event = BoothEvent(booth_id=booth_id, state=state, chat_message=chat_message)
         loop = asyncio.get_running_loop()
@@ -259,7 +270,12 @@ class BoothRegistry:
             self._deliveries[booth_id] = delivery
             delivery.task = loop.create_task(self._deliver(booth_id, delivery), name=f"booth-events-{booth_id}")
             track_task(delivery.task)
-        delivery.queue.append((event, before_delivery))
+        queue = delivery.queue
+        if len(queue) >= MAX_PENDING_EVENTS:
+            kept = [item for item in queue if item[0].chat_message is not None or item[1] is not None]
+            queue.clear()
+            queue.extend(kept)
+        queue.append((event, before_delivery))
 
     async def _deliver(self, booth_id: str, delivery: _Delivery) -> None:
         """Deliver the booth's queued events in order, then stop until the next one."""
@@ -268,12 +284,12 @@ class BoothRegistry:
                 event, before_delivery = delivery.queue.popleft()
                 if before_delivery is not None:
                     try:
-                        await before_delivery()
+                        await asyncio.wait_for(before_delivery(), timeout=DELIVERY_TIMEOUT_SECONDS)
                     except Exception:
                         logger.exception("Booth event preparation failed for %s", booth_id)
                 for sink in list(self._sinks):
                     try:
-                        await sink(event)
+                        await asyncio.wait_for(sink(event), timeout=DELIVERY_TIMEOUT_SECONDS)
                     except Exception:
                         logger.exception("Booth event subscriber failed for %s", booth_id)
         finally:

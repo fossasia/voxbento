@@ -20,6 +20,7 @@ from portal.booth_publish import end_publishers, stop_booth_publish, take_booth_
 from portal.booth_state import BoothEvent
 from portal.globals import booths
 from portal.roles import ALL_ROLES
+from portal.tasks import track_task
 
 
 def utc_now() -> datetime:
@@ -29,6 +30,12 @@ def utc_now() -> datetime:
 _PROCESS_START_TIME: datetime = utc_now()
 
 WS_CLOSE_REVOKED: int = 4003
+# A socket that could not take a message within SEND_TIMEOUT_SECONDS is closed so it cannot hold
+# up the others. 1013 ("try again later") is not final, so the client reconnects and is
+# brought up to date.
+WS_CLOSE_TOO_SLOW: int = 1013
+REASON_TOO_SLOW: str = "Too slow to keep up"
+SEND_TIMEOUT_SECONDS: float = 5.0
 REASON_MEMBERSHIP_REMOVED: str = "Membership removed"
 REASON_ACCOUNT_DEACTIVATED: str = "Account deactivated"
 REASON_AUTH_REVOKED: str = "Authorization revoked"
@@ -38,6 +45,26 @@ REASON_INVITE_REVOKED: str = "Invitation revoked"
 # another tab. Final for the client, so the two tabs do not take turns reclaiming it.
 WS_CLOSE_SUPERSEDED: int = 4009
 REASON_SUPERSEDED: str = "Booth opened elsewhere"
+
+
+async def _send_all(sockets: list[WebSocket], payload: str) -> tuple[list[WebSocket], list[WebSocket]]:
+    """Send *payload* to every socket at once, giving each ``SEND_TIMEOUT_SECONDS``.
+
+    Returns ``(dead, slow)``: sockets whose send failed, and sockets that did not
+    take it in time. One stalled socket therefore delays nobody else.
+    """
+
+    async def send(ws: WebSocket) -> tuple[WebSocket, bool] | None:
+        try:
+            await asyncio.wait_for(ws.send_text(payload), timeout=SEND_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            return ws, True
+        except Exception:
+            return ws, False
+        return None
+
+    outcomes = [outcome for outcome in await asyncio.gather(*(send(ws) for ws in sockets)) if outcome is not None]
+    return [ws for ws, slow in outcomes if not slow], [ws for ws, slow in outcomes if slow]
 
 
 async def _end_retained_publishers(removal: Awaitable[list[tuple[str, dict]]]) -> None:
@@ -457,15 +484,27 @@ class ConnectionManager:
         if not valid_recipients:
             return
 
-        payload = json.dumps(message)
-        dead: list[WebSocket] = []
-        for ws in valid_recipients:
-            try:
-                await ws.send_text(payload)
-            except (WebSocketDisconnect, RuntimeError, OSError):
-                dead.append(ws)
-        for ws in dead:
+        dead, slow = await _send_all(valid_recipients, json.dumps(message))
+        for ws in dead + slow:
             self.remove(ws)
+        for ws in slow:
+            logger.warning("Dropping a booth socket that could not take a message in %ss", SEND_TIMEOUT_SECONDS)
+            track_task(asyncio.create_task(self.close_slow(ws)))
+
+    async def close_slow(self, ws: WebSocket) -> None:
+        """Close a socket that is too slow to keep up, without ending the participant's grace.
+
+        Unlike :meth:`close_session` this does not revoke the session: the client
+        reconnects and the participant keeps their place meanwhile.
+        """
+        try:
+            await asyncio.wait_for(
+                ws.close(code=WS_CLOSE_TOO_SLOW, reason=REASON_TOO_SLOW), timeout=self.close_timeout_seconds
+            )
+        except asyncio.TimeoutError:
+            self._force_abort_transport(ws)
+        except Exception:
+            logger.debug("Slow booth socket was already closing", exc_info=True)
 
 
 # The only booth fields public listeners receive. The full booth state also
@@ -563,15 +602,11 @@ class ListenerConnectionManager:
                 del self._state_locks[booth_id]
 
     async def broadcast(self, booth_id: str, message: dict) -> None:
-        payload = json.dumps(message)
-        dead: list[WebSocket] = []
-        for ws in list(self._rooms.get(booth_id, set())):
-            try:
-                await ws.send_text(payload)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
+        dead, slow = await _send_all(list(self._rooms.get(booth_id, set())), json.dumps(message))
+        for ws in dead + slow:
             self.remove(ws, booth_id)
+        for ws in slow:
+            track_task(asyncio.create_task(manager.close_slow(ws)))
 
     async def broadcast_booth_state(self, booth_id: str, state: dict) -> None:
         """Send listeners the booth's live/locked status if it changed since the last send.
