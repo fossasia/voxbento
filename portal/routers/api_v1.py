@@ -1538,7 +1538,6 @@ async def export_transcript(
         conditions.append(TranscriptSegment.created_at < before_dt)
 
     if target_lang:
-        # A removed booth (#1364) has no saved languages left; its target must be one room setup offers.
         saved_codes = []
         if booth:
             result = await db.execute(
@@ -1548,7 +1547,22 @@ async def export_transcript(
         try:
             target_lang = resolve_translation_language(target_lang, saved_codes)
         except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            # A removed booth (#1364) has no saved languages left, so a target room setup doesn't offer
+            # (such as "pt-BR") is accepted when this room and source's kept transcript was translated into it.
+            requested = target_lang.strip().lower()
+            recorded = await db.execute(
+                select(TranscriptTranslation.id)
+                .join(TranscriptSegment, TranscriptTranslation.segment_id == TranscriptSegment.id)
+                .where(
+                    TranscriptSegment.room_id == target_room_id,
+                    TranscriptSegment.language_code.in_(spellings),
+                    func.lower(TranscriptTranslation.language_code) == requested,
+                )
+                .limit(1)
+            )
+            if not requested or recorded.scalars().first() is None:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            target_lang = requested
         # Rows saved before codes were normalized can be in any case, and a segment can have the same
         # language saved twice ("es" and "ES"): pick one translation per segment, preferring the lowercase one,
         # so duplicates never use up the page limit.
