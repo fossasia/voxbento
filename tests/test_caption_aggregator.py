@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import patch
 
 import pytest
 
@@ -164,3 +165,35 @@ class TestCaptionAggregator:
 
         finals = [msg for bid, msg in received if msg.get("status") == "final"]
         assert len(finals) == 0
+
+    async def test_forced_finalization_at_15_seconds_partial(self):
+        """Utterances lasting >= 15 seconds should force-finalize in handle_partial."""
+        received = []
+
+        async def fake_callback(booth_id, message):
+            await collect_broadcasts(booth_id, message, received)
+
+        aggregator = CaptionAggregator(fake_callback)
+        with patch("portal.transcription.aggregator.time.time", side_effect=[1000.0, 1000.0, 1015.0, 1015.0]):
+            await aggregator.handle_partial("booth-1", "hello")
+            await aggregator.handle_partial("booth-1", "hello world")
+
+        finals = [msg for bid, msg in received if msg.get("status") == "final"]
+        assert len(finals) == 1
+        assert finals[0]["text"] == "hello world"
+
+    async def test_forced_finalization_at_15_seconds_chunk(self):
+        """Utterances lasting >= 15 seconds should force-finalize in handle_chunk."""
+        received = []
+
+        async def fake_callback(booth_id, message):
+            await collect_broadcasts(booth_id, message, received)
+
+        aggregator = CaptionAggregator(fake_callback)
+        with patch("portal.transcription.aggregator.time.time", side_effect=[2000.0, 2000.0, 2015.0, 2015.0]):
+            await aggregator.handle_chunk("booth-1", "hello")
+            await aggregator.handle_chunk("booth-1", "world")
+
+        finals = [msg for bid, msg in received if msg.get("status") == "final"]
+        assert len(finals) == 1
+        assert finals[0]["text"] == "hello world"
