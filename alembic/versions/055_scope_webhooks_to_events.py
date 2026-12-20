@@ -36,11 +36,15 @@ def _sqlite_fk_disabled():
 
 
 def _backfill_existing_subscriptions(bind: sa.engine.Connection) -> None:
-    """Scope pre-existing active subscriptions to authorized events from active OAuth tokens.
+    """Scope pre-existing active subscriptions only when a single unambiguous grant exists.
 
-    Preserves ``secret_key`` so already-connected integrations (such as Eventyay)
-    continue receiving webhooks for their authorized events without reconnecting,
-    while splitting multi-event shared subscriptions into isolated per-event rows.
+    If an approved developer account (with an active owner user) has exactly one
+    active ``(oauth_client_id, event_id)`` grant with ``webhooks:manage`` scope
+    and no existing row for that target URL, bind the legacy subscription in
+    place (preserving ``id`` and ``secret_key``).
+
+    Zero or multiple grants are ambiguous and are left unscoped so the caller's
+    fail-closed ``UPDATE`` disables them and requires scoped re-registration.
     """
     subs_t = sa.table(
         "webhook_subscriptions",
@@ -135,37 +139,21 @@ def _backfill_existing_subscriptions(bind: sa.engine.Connection) -> None:
     ).mappings().all()
 
     for sub in unscoped_subs:
-        candidates = [
-            (cid, eid)
-            for cid, eid in grants_by_dev.get(sub["developer_account_id"], [])
-            if (sub["developer_account_id"], cid, eid, sub["target_url"]) not in existing_keys
-        ]
-        if not candidates:
+        all_grants = grants_by_dev.get(sub["developer_account_id"], [])
+        # Fail closed when event or client binding cannot be established unambiguously.
+        if len(all_grants) != 1:
             continue
 
-        first_client_id, first_event_id = candidates[0]
+        client_id, event_id = all_grants[0]
+        if (sub["developer_account_id"], client_id, event_id, sub["target_url"]) in existing_keys:
+            continue
+
         bind.execute(
             subs_t.update()
             .where(subs_t.c.id == sub["id"])
-            .values(oauth_client_id=first_client_id, event_id=first_event_id)
+            .values(oauth_client_id=client_id, event_id=event_id)
         )
-        existing_keys.add((sub["developer_account_id"], first_client_id, first_event_id, sub["target_url"]))
-
-        for client_id, event_id in candidates[1:]:
-            bind.execute(
-                subs_t.insert().values(
-                    developer_account_id=sub["developer_account_id"],
-                    event_id=event_id,
-                    oauth_client_id=client_id,
-                    target_url=sub["target_url"],
-                    event_types=sub["event_types"],
-                    secret_key=sub["secret_key"],
-                    is_active=True,
-                    consecutive_failures=0,
-                    created_at=sub["created_at"],
-                )
-            )
-            existing_keys.add((sub["developer_account_id"], client_id, event_id, sub["target_url"]))
+        existing_keys.add((sub["developer_account_id"], client_id, event_id, sub["target_url"]))
 
 
 def upgrade() -> None:
@@ -210,6 +198,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Fail closed on rollback: prevent scoped subscriptions from becoming global active hooks on the 054 schema.
+    op.execute(sa.text("UPDATE webhook_subscriptions SET is_active = false WHERE event_id IS NOT NULL"))
+
     with _sqlite_fk_disabled():
         with op.batch_alter_table("webhook_subscriptions") as batch:
             batch.drop_index("ix_webhook_subs_dev_event_url")

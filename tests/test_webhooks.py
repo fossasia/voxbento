@@ -1638,8 +1638,8 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
     mock_client.post.assert_called_once()
 
 
-def test_migration_055_backfills_connected_events_and_deactivates_orphan_hooks(tmp_path):
-    """Upgrading from 054 preserves already-connected events' secret_key while deactivating orphan hooks."""
+def test_migration_055_fail_closed_for_ambiguous_records_and_downgrade(tmp_path):
+    """Upgrade binds only unambiguous single-grant hooks; ambiguous/orphan hooks fail closed, and downgrade disables scoped hooks."""
     db_path = tmp_path / "upgrade_055.db"
     repo_root = Path(__file__).resolve().parent.parent
     env = {k: v for k, v in os.environ.items() if k.upper() != "DATABASE_URL"}
@@ -1654,22 +1654,30 @@ def test_migration_055_backfills_connected_events_and_deactivates_orphan_hooks(t
             conn.execute(
                 sa.text(
                     "INSERT INTO users (id, email, display_name, email_verified, is_admin, is_active, can_host, created_at) "
-                    f"VALUES (1, 'conn@example.com', 'Conn', 1, 0, 1, 0, '{ts}'), "
-                    f"(2, 'orphan@example.com', 'Orphan', 1, 0, 1, 0, '{ts}')"
+                    f"VALUES (1, 'single@example.com', 'Single', 1, 0, 1, 0, '{ts}'), "
+                    f"(2, 'multi-ev@example.com', 'MultiEv', 1, 0, 1, 0, '{ts}'), "
+                    f"(3, 'multi-cl@example.com', 'MultiCl', 1, 0, 1, 0, '{ts}'), "
+                    f"(4, 'orphan@example.com', 'Orphan', 1, 0, 1, 0, '{ts}')"
                 )
             )
             conn.execute(
                 sa.text(
                     "INSERT INTO developer_accounts (id, user_id, status, created_at) "
-                    f"VALUES (1, 1, 'approved', '{ts}'), (2, 2, 'approved', '{ts}')"
+                    f"VALUES (1, 1, 'approved', '{ts}'), "
+                    f"(2, 2, 'approved', '{ts}'), "
+                    f"(3, 3, 'approved', '{ts}'), "
+                    f"(4, 4, 'approved', '{ts}')"
                 )
             )
             conn.execute(
                 sa.text(
                     "INSERT INTO oauth_clients (id, developer_account_id, client_id, name, redirect_uris, "
                     "scopes_requested, is_confidential, status, created_at) "
-                    f"VALUES (1, 1, 'evy-client', 'Eventyay', '[]', '[]', 1, 'active', '{ts}'), "
-                    f"(2, 2, 'orphan-client', 'Orphan', '[]', '[]', 1, 'active', '{ts}')"
+                    f"VALUES (1, 1, 'single-client', 'Single', '[]', '[]', 1, 'active', '{ts}'), "
+                    f"(2, 2, 'multi-ev-client', 'MultiEv', '[]', '[]', 1, 'active', '{ts}'), "
+                    f"(3, 3, 'multi-cl-a', 'MultiClA', '[]', '[]', 1, 'active', '{ts}'), "
+                    f"(4, 3, 'multi-cl-b', 'MultiClB', '[]', '[]', 1, 'active', '{ts}'), "
+                    f"(5, 4, 'orphan-client', 'Orphan', '[]', '[]', 1, 'active', '{ts}')"
                 )
             )
             conn.execute(
@@ -1684,9 +1692,16 @@ def test_migration_055_backfills_connected_events_and_deactivates_orphan_hooks(t
                 sa.text(
                     "INSERT INTO oauth_tokens (client_id, user_id, event_id, scopes, access_token_hash, revoked, expires_at, created_at) "
                     "VALUES "
+                    # dev 1: unambiguous (1 client, 1 event)
                     f"(1, 1, 1, '[\"webhooks:manage\"]', 'h1', 0, '2099-01-01 00:00:00', '{ts}'), "
-                    f"(1, 1, 2, '[\"webhooks:manage\"]', 'h2', 0, '2099-01-01 00:00:00', '{ts}'), "
-                    f"(2, 2, 1, '[\"webhooks:manage\"]', 'h3', 1, '2099-01-01 00:00:00', '{ts}')"
+                    # dev 2: ambiguous multi-event (1 client, 2 events)
+                    f"(2, 2, 1, '[\"webhooks:manage\"]', 'h2', 0, '2099-01-01 00:00:00', '{ts}'), "
+                    f"(2, 2, 2, '[\"webhooks:manage\"]', 'h3', 0, '2099-01-01 00:00:00', '{ts}'), "
+                    # dev 3: ambiguous multi-client (2 clients, 1 event)
+                    f"(3, 3, 1, '[\"webhooks:manage\"]', 'h4', 0, '2099-01-01 00:00:00', '{ts}'), "
+                    f"(4, 3, 1, '[\"webhooks:manage\"]', 'h5', 0, '2099-01-01 00:00:00', '{ts}'), "
+                    # dev 4: orphan (revoked token only)
+                    f"(5, 4, 1, '[\"webhooks:manage\"]', 'h6', 1, '2099-01-01 00:00:00', '{ts}')"
                 )
             )
             conn.execute(
@@ -1694,35 +1709,56 @@ def test_migration_055_backfills_connected_events_and_deactivates_orphan_hooks(t
                     "INSERT INTO webhook_subscriptions "
                     "(id, developer_account_id, target_url, event_types, secret_key, is_active, consecutive_failures, created_at) "
                     "VALUES "
-                    "(1, 1, 'https://eventyay.example.com/interpretation/voxbento/webhook/', "
-                    f"'[\"booth.transcription.started\"]', 'whsec_preexisting', 1, 0, '{ts}'), "
-                    f"(2, 2, 'https://orphan.example.com/hook', '[\"session.status_changed\"]', 'whsec_orphan', 1, 0, '{ts}')"
+                    "(1, 1, 'https://single.example.com/hook', "
+                    f"'[\"booth.transcription.started\"]', 'whsec_single', 1, 0, '{ts}'), "
+                    "(2, 2, 'https://eventyay.example.com/interpretation/voxbento/webhook/', "
+                    f"'[\"booth.transcription.started\"]', 'whsec_multi_ev', 1, 0, '{ts}'), "
+                    "(3, 3, 'https://multi-cl.example.com/hook', "
+                    f"'[\"session.status_changed\"]', 'whsec_multi_cl', 1, 0, '{ts}'), "
+                    f"(4, 4, 'https://orphan.example.com/hook', '[\"session.status_changed\"]', 'whsec_orphan', 1, 0, '{ts}')"
                 )
             )
 
         subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=repo_root, env=env, check=True)
 
         with sync_engine.connect() as conn:
-            conn_rows = conn.execute(
+            all_rows = conn.execute(
                 sa.text(
-                    "SELECT id, event_id, oauth_client_id, secret_key, is_active "
-                    "FROM webhook_subscriptions WHERE developer_account_id = 1 ORDER BY event_id"
+                    "SELECT id, developer_account_id, event_id, oauth_client_id, secret_key, is_active "
+                    "FROM webhook_subscriptions ORDER BY id"
                 )
             ).all()
-            assert len(conn_rows) == 2
-            assert [(r.event_id, r.oauth_client_id, r.secret_key, bool(r.is_active)) for r in conn_rows] == [
-                (1, 1, "whsec_preexisting", True),
-                (2, 1, "whsec_preexisting", True),
-            ]
+            # No rows cloned or duplicated
+            assert len(all_rows) == 4
 
-            orphan_row = conn.execute(
-                sa.text(
-                    "SELECT event_id, oauth_client_id, is_active FROM webhook_subscriptions "
-                    "WHERE developer_account_id = 2"
-                )
-            ).one()
-            assert orphan_row.event_id is None
-            assert orphan_row.oauth_client_id is None
-            assert bool(orphan_row.is_active) is False
+            single_row, multi_ev_row, multi_cl_row, orphan_row = all_rows
+            assert (single_row.id, single_row.event_id, single_row.oauth_client_id, single_row.secret_key, bool(single_row.is_active)) == (
+                1,
+                1,
+                1,
+                "whsec_single",
+                True,
+            )
+            for row in (multi_ev_row, multi_cl_row, orphan_row):
+                assert row.event_id is None
+                assert row.oauth_client_id is None
+                assert bool(row.is_active) is False
+
+        # Downgrade to 054 must deactivate scoped rows before dropping columns
+        subprocess.run([sys.executable, "-m", "alembic", "downgrade", "054"], cwd=repo_root, env=env, check=True)
+
+        with sync_engine.connect() as conn:
+            cols = {c["name"] for c in sa.inspect(conn).get_columns("webhook_subscriptions")}
+            assert "event_id" not in cols
+            assert "oauth_client_id" not in cols
+            downgraded_rows = conn.execute(
+                sa.text("SELECT id, is_active FROM webhook_subscriptions ORDER BY id")
+            ).all()
+            assert [(r.id, bool(r.is_active)) for r in downgraded_rows] == [
+                (1, False),
+                (2, False),
+                (3, False),
+                (4, False),
+            ]
     finally:
         sync_engine.dispose()
