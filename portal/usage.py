@@ -600,10 +600,11 @@ class ListeningSampler:
             self._voice.clear()
             self._webrtc.clear()
             self._missed.clear()
-            if self._retry_pending_listeners in self.meter._drain_callbacks:
-                self.meter._drain_callbacks.remove(self._retry_pending_listeners)
-            if not self._pending_listeners and self in self.meter._pending_samplers:
-                self.meter._pending_samplers.remove(self)
+            if not self._pending_listeners:
+                if self._retry_pending_listeners in self.meter._drain_callbacks:
+                    self.meter._drain_callbacks.remove(self._retry_pending_listeners)
+                if self in self.meter._pending_samplers:
+                    self.meter._pending_samplers.remove(self)
 
 
 # ── Report ────────────────────────────────────────────────────────────────────
