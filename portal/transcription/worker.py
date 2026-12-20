@@ -93,6 +93,24 @@ class TranscriptionWorkerSession:
             return
         logger.info(f"[{self.booth_id}][{self.session_id}] Session started in state STARTING")
         self.task = asyncio.create_task(self._run_loop())
+        self.task.add_done_callback(self._on_finished)
+
+    def _on_finished(self, task: asyncio.Task) -> None:
+        if active_workers.get(self.booth_id) is self:
+            active_workers.pop(self.booth_id)
+        if not task.cancelled():
+            exception = task.exception()
+            if exception is not None:
+                logger.error(
+                    "[%s][%s] Transcription worker ended unexpectedly",
+                    self.booth_id,
+                    self.session_id,
+                    exc_info=(type(exception), exception, exception.__traceback__),
+                )
+        if self.room_id is not None:
+            from portal.meeting_analysis.auto import schedule_auto_report
+
+            schedule_auto_report(self.room_id, self.language_code, lambda: self.booth_id in active_workers)
 
     def stop(self):
         if self.state in (State.STOPPING, State.STOPPED):
@@ -273,9 +291,7 @@ async def start_transcription_worker(
             if not existing_session:
                 limit = settings.max_transcription_workers
                 if len(active_workers) >= limit:
-                    raise WorkerCapacityError(
-                        f"System at maximum capacity ({limit} concurrent transcription booths)."
-                    )
+                    raise WorkerCapacityError(f"System at maximum capacity ({limit} concurrent transcription booths).")
 
                 if provider == "local":
                     from portal.transcription.providers.local import increment_model_ref, start_eviction_loop
@@ -355,10 +371,3 @@ async def stop_transcription_worker(booth_id: str):
         async with active_workers_lock:
             if active_workers.get(booth_id) is session:
                 active_workers.pop(booth_id)
-        if session.room_id is not None:
-            # Imported here: meeting analysis reads room setup, which imports this package.
-            from portal.meeting_analysis.auto import schedule_auto_report
-
-            # The session may have ended: its event can ask for a meeting report on it. Captions that
-            # start again within the wait carry on the same session, so no report is written then.
-            schedule_auto_report(session.room_id, session.language_code, lambda: booth_id in active_workers)
