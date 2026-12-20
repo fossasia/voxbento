@@ -134,10 +134,9 @@ def _filters(request: Request, data: _EventAttendance, day: str | None, booth: s
 async def event_attendance(request: Request, event_id: int, day: str | None = None, booth: str | None = None):
     data = await _load(event_id)
     chosen = _filters(request, data, day, booth)
-    # Day tabs reflect the booth filter, and the booth list reflects the day, so every choice shows something.
     days = days_with_visits(filter_rows(data.rows, chosen.tz, booth=chosen.booth), chosen.tz)
-    if chosen.day not in days:
-        chosen.day = None
+    if chosen.day is not None and chosen.day not in days:
+        days = sorted([*days, chosen.day])
     rows = filter_rows(data.rows, chosen.tz, day=chosen.day, booth=chosen.booth)
     people = summarize(rows, data.now, users=data.users, invite_labels=data.invite_labels)
     booth_options = sorted(

@@ -403,7 +403,8 @@ function bindEventHandlers() {
     state.micDeviceId = elements.micDeviceSelect.value
     localStorage.setItem('mic-device-id', state.micDeviceId)
     if (micTestStream) {
-      stopMicTest().then(startMicTest).catch(() => {})
+      stopMicTest()
+      startMicTest()
     }
   })
 
