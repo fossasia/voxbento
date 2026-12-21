@@ -1247,7 +1247,7 @@ async def admin_room_setup_edit(request: Request, event_id: int, room_id: int):
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
         room = await room_in_event(session, event_id, room_id)
-        catalog = engine_catalog(event)
+        catalog = engine_catalog(event, room=room)
         snapshot = await load_snapshot(session, room, catalog)
     live = _live_booth_codes(event.slug, room_id, snapshot.booth_codes)
     return _room_setup_response(
@@ -1277,7 +1277,7 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
         room = await room_in_event(session, event_id, room_id)
-        catalog = engine_catalog(event)
+        catalog = engine_catalog(event, room=room)
         booth_codes = [b.language_code for b in await list_booths_for_room(session, room_id)]
         plan, errors = parse_plan(form, catalog, existing_booth_codes=booth_codes)
         live = _live_booth_codes(event.slug, room_id, booth_codes)
@@ -2124,7 +2124,7 @@ async def admin_edit_room(request: Request, event_id: int, room_id: int):
     form_section = form.get("form_section", "").strip()
 
     try:
-        async with get_session() as session:
+        async with room_lock(room_id), get_session() as session:
             room = await get_room_by_id(session, room_id)
             if room is None or room.event_id != event_id:
                 raise HTTPException(status_code=404, detail="Room not found.")
