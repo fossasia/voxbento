@@ -6,7 +6,7 @@ import logging
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
@@ -17,7 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.attendance import csv_text, local_day, rows_for_event, summarize
 from portal.auth import coordinates_room, load_membership_scope, require_oauth_scope
-from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_language_code
+from portal.booth_identity import (
+    make_booth_id,
+    make_mediamtx_path,
+    validate_booth_language_code,
+    validate_language_code,
+)
 from portal.config import settings
 from portal.database import delete_room as delete_db_room
 from portal.database import get_db_session
@@ -1120,20 +1125,16 @@ async def create_booth(
 
     room = await _verify_token_rbac(db, token, event, room_id, manage=True, lock_event=True, write_lock=True)
     target_room_id = _extract_room_id(room, room_id)
-    language_code = _validate_lang(language_code)
-    if language_code == "floor":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="'floor' is not a valid booth language for a room.",
-        )
+    try:
+        language_code = validate_booth_language_code(language_code)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     result = await db.execute(
         select(DBBooth).where(DBBooth.room_id == target_room_id, DBBooth.language_code == language_code)
     )
     if result.scalars().first():
         raise HTTPException(status_code=409, detail="Booth already exists")
-
-    from portal.booth_identity import make_mediamtx_path
 
     booth = DBBooth(room_id=target_room_id, language_code=language_code, event_id=event.id, language_name=language_code)
     db.add(booth)
@@ -1340,7 +1341,32 @@ def _sanitize_srt_text(text: str) -> str:
     return re.sub(r"(\r?\n\s*){2,}", "\n", text.strip())
 
 
-def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
+class _TimedText(Protocol):
+    """The two fields a transcript row needs to become a subtitle cue."""
+
+    created_at: datetime
+    text: str
+
+
+def _cue_times(items: list[_TimedText], number: int, origin_utc: datetime, sep: str) -> tuple[str, str]:
+    """Return the formatted start and end of cue ``number`` (1-based).
+
+    A cue ends when the next line starts, or after 5 s. Both ends are rounded to whole
+    milliseconds first, and the end is kept at least 1 ms after the start: a gap under
+    1 ms would otherwise round to ``start == end``, which strict subtitle players drop.
+    """
+    start_sec = max(0.0, (_to_utc(items[number - 1].created_at) - origin_utc).total_seconds())
+    end_sec = start_sec + 5.0
+    if number < len(items):
+        next_start_sec = (_to_utc(items[number].created_at) - origin_utc).total_seconds()
+        if next_start_sec > start_sec:
+            end_sec = min(end_sec, next_start_sec)
+    start_ms = round(start_sec * 1000)
+    end_ms = max(round(end_sec * 1000), start_ms + 1)
+    return _format_playback_time(start_ms / 1000, sep), _format_playback_time(end_ms / 1000, sep)
+
+
+def _to_vtt(items: list[_TimedText], origin: datetime | None = None) -> str:
     """Serialize transcript items to WebVTT format using playback elapsed offsets."""
     if not items:
         return "WEBVTT\n\n"
@@ -1349,22 +1375,13 @@ def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
     origin_utc = _to_utc(origin)
     lines = ["WEBVTT", ""]
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=".")
-        end = _format_playback_time(end_sec, sep=".")
+        start, end = _cue_times(items, i, origin_utc, sep=".")
         cue_text = _sanitize_vtt_text(item.text)
         lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
 
 
-def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
+def _to_srt(items: list[_TimedText], origin: datetime | None = None) -> str:
     """Serialize transcript items to SubRip (SRT) format using playback elapsed offsets."""
     if not items:
         return ""
@@ -1373,16 +1390,7 @@ def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
     origin_utc = _to_utc(origin)
     lines: list[str] = []
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=",")
-        end = _format_playback_time(end_sec, sep=",")
+        start, end = _cue_times(items, i, origin_utc, sep=",")
         cue_text = _sanitize_srt_text(item.text)
         lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
