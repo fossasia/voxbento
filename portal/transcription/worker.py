@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import uuid
 from enum import Enum
@@ -18,6 +19,7 @@ from portal.transcription.providers.elevenlabs import ElevenLabsProvider
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
 from portal.transcription.providers.openai import OpenAIProvider
+from portal.transcription.vocabulary import VOCABULARY_LOOKUP_TIMEOUT, load_vocabulary_terms
 from portal.webhooks.events import BOOTH_TRANSCRIPTION_STARTED, BOOTH_TRANSCRIPTION_STOPPED
 
 logger = logging.getLogger(__name__)
@@ -91,6 +93,24 @@ class TranscriptionWorkerSession:
             return
         logger.info(f"[{self.booth_id}][{self.session_id}] Session started in state STARTING")
         self.task = asyncio.create_task(self._run_loop())
+        self.task.add_done_callback(self._on_finished)
+
+    def _on_finished(self, task: asyncio.Task) -> None:
+        if active_workers.get(self.booth_id) is self:
+            active_workers.pop(self.booth_id)
+        if not task.cancelled():
+            exception = task.exception()
+            if exception is not None:
+                logger.error(
+                    "[%s][%s] Transcription worker ended unexpectedly",
+                    self.booth_id,
+                    self.session_id,
+                    exc_info=(type(exception), exception, exception.__traceback__),
+                )
+        if self.room_id is not None:
+            from portal.meeting_analysis.auto import schedule_auto_report
+
+            schedule_auto_report(self.room_id, self.language_code, lambda: self.booth_id in active_workers)
 
     def stop(self):
         if self.state in (State.STOPPING, State.STOPPED):
@@ -142,6 +162,20 @@ class TranscriptionWorkerSession:
         self.loop_entered = True
         retry_count = 0
         try:
+            # Looked up once for the whole session: ffmpeg retries below reuse the same terms.
+            # Only the local Whisper provider reads them. For the others the lookup would just delay
+            # the start of ffmpeg and the captions (more so when the database is busy). The type is
+            # checked, not the name, because an unknown name falls back to local Whisper.
+            terms = (
+                await load_vocabulary_terms(self.event_slug, self.room_id, self.language_code)
+                if isinstance(self.provider, LocalProvider) and self.state != State.STOPPING
+                else ()
+            )
+            if terms:
+                self.config = dataclasses.replace(self.config, terms=terms)
+                logger.info(
+                    "[%s][%s] Using %d glossary terms for recognition", self.booth_id, self.session_id, len(terms)
+                )
             while self.state != State.STOPPING:
                 # Narrow the race window: check STOPPING immediately before spawning ffmpeg
                 if self.state == State.STOPPING:
@@ -257,9 +291,7 @@ async def start_transcription_worker(
             if not existing_session:
                 limit = settings.max_transcription_workers
                 if len(active_workers) >= limit:
-                    raise WorkerCapacityError(
-                        f"System at maximum capacity ({limit} concurrent transcription booths)."
-                    )
+                    raise WorkerCapacityError(f"System at maximum capacity ({limit} concurrent transcription booths).")
 
                 if provider == "local":
                     from portal.transcription.providers.local import increment_model_ref, start_eviction_loop
@@ -315,6 +347,9 @@ async def wait_for_worker_start(booth_id: str, timeout: float = 3.0) -> bool:
     session = active_workers.get(booth_id)
     if session is None:
         return True
+    if isinstance(session.provider, LocalProvider):
+        # Local Whisper reads the glossary before it launches ffmpeg; ffmpeg still gets the full timeout.
+        timeout += VOCABULARY_LOOKUP_TIMEOUT
     try:
         await asyncio.wait_for(session.ready.wait(), timeout=timeout)
     except TimeoutError:
@@ -336,10 +371,3 @@ async def stop_transcription_worker(booth_id: str):
         async with active_workers_lock:
             if active_workers.get(booth_id) is session:
                 active_workers.pop(booth_id)
-        if session.room_id is not None:
-            # Imported here: meeting analysis reads room setup, which imports this package.
-            from portal.meeting_analysis.auto import schedule_auto_report
-
-            # The session may have ended: its event can ask for a meeting report on it. Captions that
-            # start again within the wait carry on the same session, so no report is written then.
-            schedule_auto_report(session.room_id, session.language_code, lambda: booth_id in active_workers)
