@@ -1247,3 +1247,6 @@ class MeetingReport(Base):
     automatic: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    transcript_row_ids: Mapped[list[int] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True, default=None
+    )

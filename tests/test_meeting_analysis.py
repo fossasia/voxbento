@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 from datetime import timedelta
+from html import unescape
 
 import httpx
 import pytest
@@ -37,7 +40,7 @@ from portal.meeting_analysis.prompts import (
 )
 from portal.meeting_analysis.providers import Completion, get_provider
 from portal.meeting_analysis.schema import AnalysisError, parse_analysis
-from portal.models import Event, MeetingReport, Room, TranscriptSegment, utc_now
+from portal.models import Event, MeetingReport, Room, TranscriptSegment, TranscriptTranslation, utc_now
 from portal.roles import ROOM_COORDINATOR
 from portal.routers import meeting_analysis as analysis_router
 
@@ -67,7 +70,7 @@ SECTIONS_JSON = json.dumps(
 
 @pytest.fixture
 async def world():
-    configure("sqlite+aiosqlite://")
+    configure(os.environ.get("MEETING_REPORT_TEST_DB", "sqlite+aiosqlite://"))
     await init_db()
     async with get_session() as s:
         admin = await create_user(s, email="admin@example.com", display_name="Admin")
@@ -339,6 +342,140 @@ async def test_report_is_written_from_the_room_transcript(world, monkeypatch):
     assert "[01:15] We will ship captions for the keynote." in sent["user"]
     assert "Write every value in English." in sent["system"]
     assert sent["api_key"] is None
+
+
+@pytest.mark.anyio
+async def test_spoken_report_excludes_late_transcript_row(world, monkeypatch):
+    fake = FakeProvider()
+    original_complete = fake.complete
+    late_text = "Late row probe."
+
+    async def complete_with_late_row(**kwargs):
+        # The worker has already built the prompt when it calls the provider.
+        async with get_session() as session:
+            first = await session.scalar(
+                select(TranscriptSegment)
+                .where(TranscriptSegment.room_id == world["room"])
+                .order_by(TranscriptSegment.created_at)
+                .limit(1)
+            )
+
+            session.add(
+                TranscriptSegment(
+                    room_id=world["room"],
+                    language_code="floor",
+                    text=late_text,
+                    created_at=first.created_at + timedelta(seconds=30),
+                )
+            )
+        return await original_complete(**kwargs)
+
+    monkeypatch.setattr(fake, "complete", complete_with_late_row)
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+    report_id = await _report(world)
+    await worker.run_analysis(report_id)
+
+    assert late_text not in fake.calls[0]["user"]
+
+    async with _client() as client:
+        page = await client.get(
+            f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/{report_id}/",
+            cookies=world["admin"],
+        )
+    assert page.status_code == 200
+    transcript = page.text.split('id="report-panel-transcript"', 1)[1]
+    assert late_text not in transcript
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("translated", [False, True], ids=["spoken", "translated"])
+async def test_postgres_report_excludes_uncommitted_row(world, monkeypatch, translated):
+    if not os.environ.get("MEETING_REPORT_TEST_DB", "").startswith("postgresql+asyncpg://"):
+        pytest.skip("Requires a dedicated PostgreSQL test database")
+
+    late_text = "Late row probe."
+    fake = FakeProvider()
+    original_complete = fake.complete
+
+    async with get_session() as session:
+        first, last = (
+            await session.scalars(
+                select(TranscriptSegment)
+                .where(
+                    TranscriptSegment.room_id == world["room"],
+                    TranscriptSegment.language_code == "floor",
+                )
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
+            )
+        ).all()
+
+        middle = TranscriptSegment(
+            room_id=world["room"],
+            language_code="floor",
+            text="Middle source line." if translated else late_text,
+            created_at=first.created_at + timedelta(seconds=30),
+        )
+        if translated:
+            session.add(middle)
+            await session.flush()
+            session.add(TranscriptTranslation(segment_id=first.id, language_code="fr", text="Première phrase."))
+
+    if translated:
+        report_id = await _report(world, transcript_language="fr", language_code="fr")
+        expected = ["Première phrase.", "Dernière phrase."]
+    else:
+        report_id = await _report(world)
+        expected = [first.text, last.text, "Final spoken line."]
+
+    async with get_session() as writer:
+        if translated:
+            late_row = TranscriptTranslation(segment_id=middle.id, language_code="fr", text=late_text)
+        else:
+            late_row = middle
+        writer.add(late_row)
+        await writer.flush()  # INSERT ran. The worker still cannot see this row.
+
+        # Commit a later row first so the pending row also has a lower ID.
+        async with get_session() as session:
+            if translated:
+                session.add(TranscriptTranslation(segment_id=last.id, language_code="fr", text=expected[-1]))
+            else:
+                session.add(
+                    TranscriptSegment(
+                        room_id=world["room"],
+                        language_code="floor",
+                        text=expected[-1],
+                        created_at=last.created_at + timedelta(seconds=30),
+                    )
+                )
+
+        async def complete_after_commit(**kwargs):
+            assert late_text not in kwargs["user"]
+            await writer.commit()
+            return await original_complete(**kwargs)
+
+        monkeypatch.setattr(fake, "complete", complete_after_commit)
+        monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+        await worker.run_analysis(report_id)
+
+    assert (await _load(report_id)).status == "done"
+
+    prompt = fake.calls[0]["user"].split("<transcript>\n", 1)[1].split("\n</transcript>", 1)[0]
+    provider_lines = [line.split("] ", 1)[1] for line in prompt.splitlines()]
+    assert provider_lines == expected
+
+    async with _client() as client:
+        page = await client.get(
+            f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/{report_id}/",
+            cookies=world["admin"],
+        )
+
+    assert page.status_code == 200
+    panel = page.text.split('id="report-panel-transcript"', 1)[1].split("</section>", 1)[0]
+    tab_lines = [
+        unescape(text) for text in re.findall(r'<span class="analysis-time">[^<]*</span><span>(.*?)</span>', panel)
+    ]
+    assert tab_lines == expected
 
 
 @pytest.mark.anyio
