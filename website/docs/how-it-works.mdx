@@ -149,8 +149,8 @@ active user who currently owns it, which lets a client retry an event it created
 Creating a new event checks
 the grant's original event and holds its mutation lock through the request, so a
 removed public-client organizer, a deactivated account, or a deleted authorizing
-event cannot bootstrap new ownership. Active Admins and trusted confidential
-clients retain their existing access rules.
+event cannot bootstrap new ownership. Active Admins and trusted clients
+(`OAUTH_TRUSTED_CLIENT_IDS`) retain their existing access rules.
 
 API v1 room deletion uses the shared database cleanup, which clears relay
 relationships before deleting booths and their room. This also supports a room
