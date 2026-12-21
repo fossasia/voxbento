@@ -21,6 +21,8 @@ from portal.roles import ROOM_COORDINATOR
 from portal.websockets import manager as manager_module
 from portal.websockets.manager import (
     Session,
+    _handle_accept_handoff,
+    _handle_initiate_handoff,
     _handle_join,
     _handle_leave,
     _handle_request_publish_ticket,
@@ -662,3 +664,17 @@ async def test_the_new_live_interpreters_session_is_kept(media):
 
     assert kicks == [older]
     assert paths[PATH]["source"]["id"] == newer
+
+
+@pytest.mark.anyio
+async def test_accepting_handoff_ends_the_outgoing_session(media):
+    """Accepting a handoff ends the outgoing interpreter's MediaMTX session."""
+    client, (active, backup), paths, kicks, _ = media
+    session_id = await go_live(client, active, paths)
+
+    await _handle_initiate_handoff(MockWebSocket(), session_for(active), {})
+    await _handle_accept_handoff(MockWebSocket(), session_for(backup), {"type": "booth:accept-handoff"})
+
+    assert booths.get_booth_sync(BOOTH_ID).active_interpreter_id == backup
+    assert kicks == [session_id]
+    assert PATH not in paths
