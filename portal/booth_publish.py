@@ -177,6 +177,12 @@ def take_replaced_publishers(booth_id: str, active_id: str | None) -> list[Publi
     return replaced
 
 
+def has_pending_publishers(booth_id: str, publishers: list[Publisher]) -> bool:
+    """Return True if any *publishers* remain recorded for *booth_id* after a failed kick."""
+    sessions = _publishers.get(booth_id)
+    return bool(sessions and any(p.session_id in sessions for p in publishers))
+
+
 def take_booth_publishers(booth_id: str) -> list[Publisher]:
     """Claim every recorded session of the booth (Mission Control Stop, booth deletion)."""
     return list(_publishers.pop(booth_id, {}).values())

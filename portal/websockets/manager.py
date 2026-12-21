@@ -20,7 +20,9 @@ from portal.auth import WSAuthError, can_perform_role
 from portal.booth_identity import booth_id_to_mediamtx_path, parse_booth_id
 from portal.booth_publish import (
     TICKET_TTL_SECS,
+    Publisher,
     end_publishers,
+    has_pending_publishers,
     issue_ticket,
     stop_booth_publish,
     take_booth_publishers,
@@ -1113,6 +1115,29 @@ async def _handle_initiate_handoff(ws: WebSocket, session: Session, _data: dict)
     await broadcast_booth_state(session.booth_id, state)
 
 
+_HANDOFF_KICK_RETRY_DELAYS = (0.5, 2.0)
+
+
+def _schedule_handoff_kick_retry(booth_id: str, replaced: list[Publisher]) -> None:
+    """Retry failed MediaMTX kicks after handoff acceptance with a short bounded backoff."""
+    if not replaced or not has_pending_publishers(booth_id, replaced):
+        return
+
+    async def retry() -> None:
+        for delay in _HANDOFF_KICK_RETRY_DELAYS:
+            await asyncio.sleep(delay)
+            booth = booths.get_booth_sync(booth_id)
+            active_id = booth.active_interpreter_id if booth else None
+            to_kick = take_replaced_publishers(booth_id, active_id)
+            if not to_kick:
+                return
+            await end_publishers(to_kick)
+            if not has_pending_publishers(booth_id, to_kick):
+                return
+
+    track_task(asyncio.create_task(retry(), name=f"handoff-kick-retry-{booth_id}"))
+
+
 async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -> None:
     if not session.participant_id:
         await ws.send_text(json.dumps({"type": "booth:error", "message": "Join the booth first."}))
@@ -1127,6 +1152,11 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
     # End the audio of whoever was taken off air, even if their socket is down.
     replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
     await end_publishers(replaced)
+    _schedule_handoff_kick_retry(session.booth_id, replaced)
+    # Suppress a superseded snapshot if another booth transition completed while awaiting MediaMTX.
+    booth = booths.get_booth_sync(session.booth_id)
+    if booth is not None and booth.active_interpreter_id != state.get("active_interpreter_id"):
+        return
     await broadcast_booth_state(session.booth_id, state)
 
 
