@@ -154,6 +154,16 @@ These variables control external encoder ingest and YouTube RTMPS forwarding.
 
 The other `LIVE_DEMO_*` values are defaults: once an Admin saves **Admin → Live demo**, the saved settings are used instead (`LIVE_DEMO_TRANSLATION_MODEL` stays server-only). The demo runs Whisper, NLLB and, with voice on, Supertonic in the portal process: about 1.2 GB of models, downloaded on first use and kept in memory while in use.
 
+## Local Development Variables
+
+Use these to run Voxbento and an app that connects to it, like Eventyay, on one machine.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORTAL_PORT` | `8000` | Docker Compose only: the port of the portal on your machine. Eventyay also uses 8000, so set another one, like `8001`, to run both. |
+| `MEDIAMTX_WHIP_PORT` | `8889` | Docker Compose only: the port browsers send and get audio on. Eventyay's `video` profile also uses 8889. |
+| `ENVIRONMENT` | `production` | Set it to `development` to let webhooks go to an app on the same machine over plain HTTP: `localhost`, `127.0.0.1` or `host.docker.internal`. Never set it on a public server. |
+
 ## Email and Notification Variables
 
 Configured for transactional emails (invitations, password resets, hosting access approvals).

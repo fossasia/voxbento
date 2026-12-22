@@ -23,6 +23,11 @@ from portal.webhooks.events import (
 
 logger = logging.getLogger(__name__)
 
+# 2, 4, 8, ... seconds between attempts, then every 5 minutes: about half an hour in all. A receiver that
+# restarts or is being deployed gets what it missed.
+MAX_ATTEMPTS = 13
+MAX_BACKOFF_SECONDS = 300
+
 
 async def enqueue_webhook(event_type: str, payload: dict) -> None:
     """Helper to insert a new webhook delivery into the queue.
@@ -145,7 +150,7 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
             logger.debug("Failed to refresh subscription %s on delivery success: %s", sub.id, err)
     else:
         delivery.last_error = last_error
-        if delivery.attempt_count >= 4:
+        if delivery.attempt_count >= MAX_ATTEMPTS:
             delivery.status = "dead"
             try:
                 await db.refresh(sub)
@@ -176,7 +181,7 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
 
         else:
             delivery.status = "failed"
-            backoff_seconds = 2**delivery.attempt_count
+            backoff_seconds = min(2**delivery.attempt_count, MAX_BACKOFF_SECONDS)
             delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=backoff_seconds)
 
 
