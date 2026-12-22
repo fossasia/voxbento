@@ -147,6 +147,7 @@ if (guide) {
     const radio = modeRadio(routeModes[start.value]);
     if (radio && !radio.disabled) radio.checked = true;
   }
+  ingestAvailable = !modeRadio('whip')?.disabled;
   showRoutePanels(selectedRoute());
   ingest?.addEventListener('program-ingest:status', followStatus);
 

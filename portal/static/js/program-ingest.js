@@ -18,7 +18,8 @@ const whipRadio = card.querySelector('input[name="program-mode"][value="whip"]')
 const modePicker = card.querySelector('.program-mode-picker');
 const modeNote = document.getElementById('program-mode-note');
 let busy = false;
-let modeChosen = false;
+// The mode the owner picked, kept while the server cannot offer it.
+let chosenMode = '';
 let latest = null;
 let statusRequest = 0;
 // Why the selected mode is not the one the owner wanted: {mode, text}, shown while that mode stays selected.
@@ -246,7 +247,7 @@ async function refresh() {
     // The mode the owner wants: the room's saved one until they pick, then the one they picked. Nothing may be
     // checked (program ingest was off), and then there is nothing to explain.
     const checkedMode = () => card.querySelector('input[name="program-mode"]:checked')?.value || '';
-    const wanted = !modeChosen && data.enabled ? data.mode : checkedMode();
+    const wanted = chosenMode || (data.enabled ? data.mode : checkedMode());
     const target = wanted && offered[wanted] ? wanted : Object.keys(modeRadios).find(mode => offered[mode]) || '';
     Object.entries(modeRadios).forEach(([mode, radio]) => { radio.checked = mode === target; });
     // A wanted mode the server does not offer is replaced by one it does: say so.
@@ -271,7 +272,8 @@ async function refresh() {
       const relayBlocked = action === 'enable' && selectedMode() === 'rtmps_relay' && !data.relay_available;
       const rtmpsBlocked = action === 'enable' && selectedMode() === 'rtmps' && !data.rtmps_available;
       button.disabled = (['enable', 'rotate'].includes(action) && !data.available) || relayBlocked || rtmpsBlocked ||
-        (['rotate', 'revoke', 'disable'].includes(action) && !data.enabled);
+        (['rotate', 'revoke', 'disable'].includes(action) && !data.enabled) ||
+        (action === 'rotate' && !offered[data.mode]);
     });
     destinationForm.querySelectorAll('input, button[type="submit"]').forEach(item => {
       item.disabled = !data.relay_available;
@@ -298,7 +300,7 @@ function showSecret(data) {
 
 card.querySelectorAll('input[name="program-mode"]').forEach(radio => {
   radio.addEventListener('change', () => {
-    modeChosen = true;
+    chosenMode = radio.value;
     fallbackNote = null;
     modeNote.hidden = true;
     applyMode(selectedMode());
@@ -318,6 +320,7 @@ card.querySelectorAll('[data-ingest-action]').forEach(button => {
     if (action !== 'sync' && !firstCredential && !window.confirm(`${confirmations[action]}${relayNotice} Continue?`)) return;
     if (!offset.reportValidity()) return;
     busy = true;
+    statusRequest += 1;
     let shouldRefresh = false;
     card.querySelectorAll('button').forEach(item => { item.disabled = true; });
     secret.value = '';
@@ -338,7 +341,7 @@ card.querySelectorAll('[data-ingest-action]').forEach(button => {
       });
       const data = await readError(response);
       if (data.secret) showSecret(data);
-      if (action === 'enable') modeChosen = false;
+      if (action === 'enable') chosenMode = '';
       shouldRefresh = true;
     } catch (error) {
       console.error('Program ingest update failed', error);

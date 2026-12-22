@@ -79,7 +79,7 @@ function page() {
   const panels = ['whip', 'rtmps rtmps_relay', 'whip rtmps rtmps_relay'].map(
     (modes) => Object.assign(new El(modes), { dataset: { modePanel: modes } }),
   );
-  const buttons = ['disable', 'sync', 'enable'].map(
+  const buttons = ['disable', 'sync', 'enable', 'rotate'].map(
     (action) => Object.assign(new El(action), { dataset: { ingestAction: action } }),
   );
   card.querySelectorAll = (selector) => {
@@ -276,6 +276,52 @@ const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode]
     await flush();
     p.answer(p.posted.length * 2, status({ enabled: true, available: false, relay_available: false, rtmps_available: false }));
     await flush();
+  }
+}
+
+// A status check already on its way when an action starts is dropped.
+{
+  const p = page();
+  p.answer(0, status({ enabled: true }));
+  await flush();
+  p.tick();
+  p.buttons[0].dispatchEvent({ type: 'click' });
+  await flush();
+  p.answer(1, status({ relay_available: false }));
+  await flush();
+  assert.deepEqual(hiddenModes(p), []);
+}
+
+// Rotate would issue a credential for the saved mode, so it is off when the server cannot run that mode.
+{
+  const p = page();
+  p.answer(0, status({ enabled: true, mode: 'rtmps_relay', relay_available: false }));
+  await flush();
+  const rotate = p.buttons.find((button) => button.dataset.ingestAction === 'rotate');
+  assert.equal(rotate.disabled, true);
+  p.tick();
+  p.answer(1, status({ enabled: true, mode: 'rtmps_relay' }));
+  await flush();
+  assert.equal(rotate.disabled, false);
+}
+
+// A picked mode survives a spell with nothing on offer: it is selected again, or the fallback is explained.
+{
+  const none = { available: false, relay_available: false, rtmps_available: false };
+  for (const [back, selected, noted] of [[{}, 'rtmps', false], [{ rtmps_available: false }, 'whip', true]]) {
+    const p = page();
+    p.answer(0, status());
+    await flush();
+    p.radios.rtmps.checked = true;
+    p.radios.rtmps.dispatchEvent({ type: 'change' });
+    p.tick();
+    p.answer(1, status(none));
+    await flush();
+    p.tick();
+    p.answer(2, status(back));
+    await flush();
+    assert.equal(p.radios[selected].checked, true);
+    assert.equal(p.note.hidden, !noted);
   }
 }
 

@@ -983,3 +983,14 @@ async def test_deleted_event_worker_is_stopped_when_its_health_record_is_gone(en
     env["stop"].reset_mock()
     await meeting._stop_deleted_event_workers({env["room_id"]})
     env["stop"].assert_awaited_once_with(env["booth_id"])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("relay", [False, True])
+async def test_room_page_renders_only_the_offered_ingest_modes(env, monkeypatch, relay):
+    monkeypatch.setattr(settings, "program_relay_enabled", relay)
+    page = await env["client"].get(f"/workspace/events/{env['event_id']}/rooms/{env['room_id']}", follow_redirects=True)
+    assert page.status_code == 200
+    radio = page.text.split("value='rtmps_relay'")[1].split(">")[0]
+    assert ("disabled" not in radio) is relay
+    assert "program-ingest.js?v=" in page.text

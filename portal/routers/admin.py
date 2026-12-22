@@ -1749,6 +1749,12 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "translation_unfit": catalog.translation_hidden((room.floor_language_code, *snapshot.plan.ai_languages)),
             "audio_choice": room_audio_choice(room),
             "youtube_route": youtube_route(room),
+            # The modes this server can run, as the program-ingest status reports them.
+            "program_offered": {
+                "whip": settings.program_ingest_enabled,
+                "rtmps": settings.rtmps_ingest_enabled,
+                "rtmps_relay": settings.program_ingest_enabled and settings.program_relay_enabled,
+            },
             # Sign in with YouTube (#1087): only once the operator configures a Google client, and only
             # for those its routes admit (event owners and Admins).
             "youtube_connect_enabled": settings.youtube_connect_enabled and admin_flags["is_event_owner"],
