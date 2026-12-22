@@ -7,8 +7,19 @@ from datetime import date
 
 import pytest
 
-from portal.database import create_auth_token, get_session, update_user
+from portal.auth import decode_token, generate_admin_csrf_token
+from portal.database import (
+    create_auth_token,
+    create_booth,
+    create_event,
+    create_room,
+    get_session,
+    get_user_by_email,
+    list_booth_memberships_for_user,
+    update_user,
+)
 from portal.models import HostingRequest
+from portal.utils import local_path
 from tests.test_user_menu import client, make_user, setup_db  # noqa: F401
 
 HOMES = pytest.mark.parametrize(("is_admin", "home"), [(False, "/workspace/"), (True, "/admin/")])
@@ -139,6 +150,12 @@ async def test_a_requested_page_survives_a_password_reset(monkeypatch):
     assert reset.headers["location"] == "/interpreter"
 
 
+@pytest.mark.parametrize("url", ["///evil.example/", "////evil.example", "//evil.example", "http://[", "//["])
+@pytest.mark.anyio
+async def test_only_paths_on_this_site_are_followed(url):
+    assert local_path(url) == ""
+
+
 @pytest.mark.anyio
 async def test_an_off_site_page_is_not_emailed(monkeypatch):
     paths = _emailed_path(monkeypatch)
@@ -163,3 +180,42 @@ async def test_the_home_follows_the_database_not_an_old_token(is_admin, home):
         register = await http.get("/register", cookies=cookies)
     assert login.headers["location"] == home
     assert register.headers["location"] == home
+
+
+@pytest.mark.anyio
+async def test_booth_invitations_open_my_events_and_tell_rooms_apart(monkeypatch):
+    paths = _emailed_path(monkeypatch)
+    _, admin = await make_user("admin@example.org", "Admin", is_admin=True)
+    async with get_session() as session:
+        event = await create_event(session, slug="summit", display_name="Summit")
+        booths = []
+        for name in ("Hall A", "Hall B"):
+            room = await create_room(session, event_id=event.id, display_name=name)
+            booth = await create_booth(
+                session, event_id=event.id, room_id=room.id, language_code="zh", language_name="Chinese"
+            )
+            booths.append(f"/admin/events/{event.id}/rooms/{room.id}/booths/{booth.id}/members/")
+    csrf = generate_admin_csrf_token(decode_token(admin["user_token"])["jti"])
+    form = {"email": "mei@example.org", "role": "interpreter", "csrf_token": csrf}
+    cookies = {**admin, "admin_csrf": csrf}
+
+    async with client() as http:
+        for members in booths:
+            added = await http.post(members, data=form, cookies=cookies)
+            assert added.status_code == 303, added.text
+    async with get_session() as session:
+        mei = await get_user_by_email(session, "mei@example.org")
+        membership = (await list_booth_memberships_for_user(session, mei.id))[0]
+    async with client() as http:
+        first = next(m for m in booths if f"/booths/{membership.booth_id}/" in m)
+        await http.post(f"{first}{membership.id}/invite", data={"csrf_token": csrf}, cookies=cookies)
+
+    assert len(paths) == 3
+    for path in paths:
+        async with client() as http:
+            opened = await http.get(path)
+        assert opened.headers["location"] == "/workspace/?auth_sync=1"
+    async with client() as http:
+        page = await http.get(opened.headers["location"], cookies={"user_token": opened.cookies["user_token"]})
+    assert "Enter booth · Hall A · Chinese" in page.text
+    assert "Enter booth · Hall B · Chinese" in page.text

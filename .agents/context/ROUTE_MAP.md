@@ -17,7 +17,7 @@
 | GET | `/register` | open | `register.html` | If logged in, redirects to `?next=`, else `/admin/` (Admins) or `/workspace/` (everyone else) |
 | POST | `/register` | open | `register.html` | Creates an unverified user and emails a verification link, which carries `?next=`; if `password` is set, `password_confirm` must match (422 otherwise) |
 | GET | `/login` | open | `login.html` | If logged in, redirects to `?next=`, else `/admin/` (Admins) or `/workspace/` (everyone else) |
-| POST | `/login` | open | `login.html` | Verifies bcrypt, sets `user_token` cookie → `next_url`, else `/admin/` (Admins) or `/workspace/` (everyone else); email verification, sign-in links and password reset land the same way (`signed_in_home`), and their emailed links keep `?next=` |
+| POST | `/login` | open | `login.html` | Verifies bcrypt, sets `user_token` cookie → `next_url`, else `/admin/` (Admins) or `/workspace/` (everyone else); email verification, sign-in links and password reset land the same way (`signed_in_home`), and their emailed links keep `?next=` (a sign-in link whose `next` is `/oauth/authorize…` renders `magic_success.html` instead of redirecting) |
 | GET | `/logout` | open | — | Deletes `user_token` cookie → `/` |
 | POST | `/auth/reset/{token}` | password-reset token | `reset_password.html` on error | Redeems token, changes password and advances the account session cutoff atomically; closes previous booth sockets after commit and sets a fresh `user_token` |
 | GET | `/account` | user | `account.html` | Account (#767): Profile (display name), Hosting events (Request access / Request sent / has access), Developer API (apply / pending / approved / rejected / suspended), Sign-in (change, set or remove password). Roles live on My events (`/workspace/`) |

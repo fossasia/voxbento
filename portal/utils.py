@@ -22,8 +22,12 @@ logger = logging.getLogger(__name__)
 def local_path(url: str) -> str:
     """Return *url* if it is a path on this site, else an empty string."""
     url = url.replace("\\", "").strip()
-    parsed = urlparse(url)
-    if url and not parsed.netloc and not parsed.scheme and url.startswith("/"):
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ""
+    # A browser reads "//host" (and "///host") as another site even when urlparse finds no host in it.
+    if not parsed.netloc and not parsed.scheme and url.startswith("/") and not url.startswith("//"):
         return url
     return ""
 
