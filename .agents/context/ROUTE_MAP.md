@@ -88,7 +88,17 @@ user currently owns that event, so a client can retry an event it created.
 Removed or demoted public-client owners and inactive accounts get 403 before any
 event or membership changes. New-event creation checks and locks
 the grant's original event; a deleted authorizing event returns 404. Active Admins
-and trusted confidential clients retain their management access.
+and trusted clients (`OAUTH_TRUSTED_CLIENT_IDS`) retain their management access.
+
+`GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires `rooms:read`
+or `rooms:write` and returns the room with the settings `PUT` accepts.
+`target_languages` also lists languages that have captions but no booth. `PUT` with
+`room_id` links a room made in the portal that has no eventyay ID yet.
+
+Saving a change to a room, its booths or its caption languages, or deleting an
+event, queues a `room.*` or `event.deleted` webhook in the same transaction
+(`portal/webhooks/room_changes.py`). It goes only to apps that hold a token for
+that event.
 
 `DELETE /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires
 `rooms:write` and current event-management access. It uses the shared
@@ -102,7 +112,7 @@ close each removed booth's sockets, stop its transcription worker and drop its
 in-memory state.
 
 `GET /api/v1/events/{event_slug}/attendance` requires `events:read` and event
-ownership (or Admin / confidential client access). It merges saved
+ownership (or Admin / trusted client access). It merges saved
 `interpreter_attendance` rows with `AttendanceTracker.live_visits`, supports `day`,
 `tz`, `room_id`, `language_code`, `limit`/`offset`, and `format=json|csv` (UTF-8
 BOM with formula-escaped cells), and returns `Cache-Control: no-store`.
@@ -145,6 +155,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `/admin/events/` | — | Creates event (slug + display_name) |
 | GET | `/admin/events/{event_id}/` | `admin/event_detail.html` | Event + rooms + booths |
 | GET | `/admin/events/{event_id}/caption-overlays/` | `admin/caption_overlays.html` | Owner-only caption preview, appearance and OBS/vMix URLs; canonical `/workspace` mapping; no-store; linked from event quick actions |
+| POST | `/admin/events/{event_id}/apps/{client_id}/disconnect` | redirect | Owner-only: ends a connected OAuth app's access to the event and sends it `connection.revoked`; canonical `/workspace` mapping |
 | GET | `/admin/events/{event_id}/attendance/` | `admin/attendance.html` | Owner-only interpreter attendance (#1215): join/leave, time in booth, interpreting time; `day`/`booth` filters, days in the `vb_tz` cookie's time zone; canonical `/workspace` mapping; no-store |
 | GET | `/admin/events/{event_id}/attendance/export` | CSV | Owner-only per-visit CSV (UTC) honouring the same filters; formula cells neutralized |
 | GET | `/admin/events/{event_id}/usage/` | `admin/usage.html` | Owner-only usage (#1166): transcription, translation, AI voice and listening totals per room and provider, saved plus not yet saved; `start`/`end` UTC days; canonical `/workspace` mapping; no-store |

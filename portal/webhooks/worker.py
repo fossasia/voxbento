@@ -11,11 +11,19 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from portal.booth_identity import parse_booth_id
 from portal.database import get_session
-from portal.models import OAuthAuditLog, WebhookDelivery, WebhookSubscription
+from portal.models import (
+    Event,
+    OAuthAuditLog,
+    OAuthClient,
+    OAuthToken,
+    WebhookDelivery,
+    WebhookSubscription,
+)
 from portal.routers.webhooks import validate_ssrf
 from portal.webhooks.events import (
     SUPPORTED_EVENT_TYPES,
@@ -23,18 +31,40 @@ from portal.webhooks.events import (
 
 logger = logging.getLogger(__name__)
 
+# 2, 4, 8, ... seconds between attempts, then every 5 minutes: about half an hour in all. A receiver that
+# restarts or is being deployed gets what it missed.
+MAX_ATTEMPTS = 13
+MAX_BACKOFF_SECONDS = 300
+
 
 async def enqueue_webhook(event_type: str, payload: dict) -> None:
     """Helper to insert a new webhook delivery into the queue.
 
     Validates that the event type is supported before looking up active
     subscriptions and creating pending delivery records in the database.
+    Only apps connected to the booth's event receive it: other apps must not
+    learn about its booths. A payload without a valid booth ID is sent to nobody.
     """
     if event_type not in SUPPORTED_EVENT_TYPES:
         raise ValueError(f"Unknown webhook event type: {event_type!r}")
     try:
+        event_slug, _room_id, _language_code = parse_booth_id(str(payload.get("booth_id", "")))
+    except ValueError:
+        logger.warning("Not sending %s webhook: the payload names no valid booth", event_type)
+        return
+    try:
         async with get_session() as db:
-            result = await db.execute(select(WebhookSubscription).where(WebhookSubscription.is_active.is_(True)))
+            connected = exists().where(
+                OAuthClient.developer_account_id == WebhookSubscription.developer_account_id,
+                OAuthToken.client_id == OAuthClient.id,
+                OAuthToken.event_id == Event.id,
+                OAuthToken.revoked.is_(False),
+                Event.slug == event_slug,
+                Event.deleted_at.is_(None),
+            )
+            result = await db.execute(
+                select(WebhookSubscription).where(WebhookSubscription.is_active.is_(True), connected)
+            )
             subs = result.scalars().all()
 
             deliveries = []
@@ -145,7 +175,7 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
             logger.debug("Failed to refresh subscription %s on delivery success: %s", sub.id, err)
     else:
         delivery.last_error = last_error
-        if delivery.attempt_count >= 4:
+        if delivery.attempt_count >= MAX_ATTEMPTS:
             delivery.status = "dead"
             try:
                 await db.refresh(sub)
@@ -176,7 +206,7 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
 
         else:
             delivery.status = "failed"
-            backoff_seconds = 2**delivery.attempt_count
+            backoff_seconds = min(2**delivery.attempt_count, MAX_BACKOFF_SECONDS)
             delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=backoff_seconds)
 
 

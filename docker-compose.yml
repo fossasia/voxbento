@@ -12,7 +12,10 @@ services:
       - path: .env
         required: false
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${PORTAL_PORT:-8000}:8000"
+    # Lets webhooks reach an app on this machine, like a local eventyay (Docker Desktop has this name built in).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       HOST: "0.0.0.0"
       PORT: "8000"
@@ -34,7 +37,7 @@ services:
       JITSI_INTERNAL_BASE: "https://jitsi-web:8443"
       # Browser-facing URLs — must be reachable from the user's machine
       MEDIAMTX_HLS_BASE: "${MEDIAMTX_HLS_BASE:-/hls}"
-      MEDIAMTX_WHIP_BASE: "${MEDIAMTX_WHIP_BASE:-http://localhost:8889}"
+      MEDIAMTX_WHIP_BASE: "${MEDIAMTX_WHIP_BASE:-http://localhost:${MEDIAMTX_WHIP_PORT:-8889}}"
       FLOOR_BOT_BASE: "http://floor-bot:8080"
       MEDIAMTX_AUTH_HOOK_SECRET: "${MEDIAMTX_AUTH_HOOK_SECRET:-}"
       PROGRAM_INGEST_ENABLED: "${PROGRAM_INGEST_ENABLED:-false}"
@@ -95,7 +98,7 @@ services:
       MTX_WEBRTCADDITIONALHOSTS: "127.0.0.1,${MEDIAMTX_PUBLIC_HOSTS:-${JVB_ADVERTISE_IPS:-127.0.0.1}}"
     ports:
       - "127.0.0.1:8888:8888" # HTTPS proxy only
-      - "127.0.0.1:8889:8889" # HTTPS proxy only
+      - "127.0.0.1:${MEDIAMTX_WHIP_PORT:-8889}:8889" # HTTPS proxy only
       - "8189:8189/udp" # WebRTC ICE/UDP mux
       - "127.0.0.1:9997:9997" # Private control API
       - "127.0.0.1:8554:8554" # Private RTSP

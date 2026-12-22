@@ -75,7 +75,7 @@ jobs:
             cp "$RUNNER_TEMP/measured/durations.json" tests/.test_durations
             echo "apply=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
         if: steps.current.outputs.apply == 'true'
         with:
           token: ${{ secrets.DURATIONS_PR_TOKEN || github.token }}
