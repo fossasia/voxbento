@@ -196,6 +196,7 @@ async def test_validate_ssrf_development_bypass_matches_exact_hostname(dns, monk
     assert await validate_ssrf("http://localhost:8000/hook") is None
     assert await validate_ssrf("https://127.0.0.1/hook") is None
     assert await validate_ssrf("http://[::1]:8000/hook") is None
+    assert await validate_ssrf("http://host.docker.internal:8000/hook") is None
 
     for url in ("https://localhost.attacker.com/hook", "https://10.0.0.1/?next=localhost"):
         with pytest.raises(HTTPException):
@@ -317,7 +318,13 @@ async def test_process_delivery_revalidates_after_dns_failure(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "attempt_count, expected_status, backoff", [(1, "failed", 4), (2, "failed", 8), (3, "dead", None)]
+    "attempt_count, expected_status, backoff",
+    [
+        (1, "failed", 4),
+        (2, "failed", 8),
+        (10, "failed", 300),
+        (wh_worker.MAX_ATTEMPTS - 1, "dead", None),
+    ],
 )
 async def test_process_delivery_dns_failures_use_retry_limit(db, monkeypatch, attempt_count, expected_status, backoff):
     delivery = await _make_delivery(db, "https://outage.example.test/hook")
@@ -436,7 +443,7 @@ async def test_process_delivery_circuit_breaker(db):
         event_type="session.status_changed",
         payload={"is_active": True},
         status="delivering",
-        attempt_count=3,  # Next attempt will be 4th (max)
+        attempt_count=wh_worker.MAX_ATTEMPTS - 1,
     )
     db.add(delivery)
     await db.flush()
@@ -449,7 +456,7 @@ async def test_process_delivery_circuit_breaker(db):
 
     # Assertions (Dead, Circuit Breaker)
     assert delivery.status == "dead"
-    assert delivery.attempt_count == 4
+    assert delivery.attempt_count == wh_worker.MAX_ATTEMPTS
 
     assert sub.consecutive_failures == 5
     assert sub.is_active is False  # Circuit broken
@@ -485,7 +492,7 @@ async def test_process_delivery_circuit_breaker_with_multiple_clients(db):
         event_type="session.status_changed",
         payload={"is_active": True},
         status="delivering",
-        attempt_count=3,
+        attempt_count=wh_worker.MAX_ATTEMPTS - 1,
     )
     db.add(delivery)
     await db.flush()
