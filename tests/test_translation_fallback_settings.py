@@ -399,6 +399,8 @@ async def test_concurrent_settings_writers_validate_after_the_fallback_save(file
             await original(session, event_id)
 
     monkeypatch.setattr(admin_routes, "lock_event_translation_settings", guard)
+    # Room locks only hold within one server process: give each save its own, as two processes would have.
+    monkeypatch.setattr(admin_routes, "room_lock", lambda room_id: asyncio.Lock())
     first = asyncio.create_task(post({"translation_fallback_provider": "local"}, form))
     await asyncio.wait_for(acquired.wait(), 2)
 

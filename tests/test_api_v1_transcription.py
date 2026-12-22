@@ -1127,3 +1127,78 @@ async def test_export_vtt_and_srt_headers_when_truncated(event):
     assert res_srt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
     assert "First cue" in res_srt.body.decode("utf-8")
     assert "Second cue" not in res_srt.body.decode("utf-8")
+
+
+def _cue_spans_ms(body: str) -> list[tuple[int, int]]:
+    """Return (start_ms, end_ms) for every "start --> end" line in a VTT or SRT body."""
+
+    def to_ms(stamp: str) -> int:
+        hms, ms = stamp.replace(",", ".").split(".")
+        h, m, sec = (int(x) for x in hms.split(":"))
+        return ((h * 60 + m) * 60 + sec) * 1000 + int(ms)
+
+    spans = []
+    for line in body.splitlines():
+        if " --> " in line:
+            start, end = line.split(" --> ")
+            spans.append((to_ms(start), to_ms(end)))
+    return spans
+
+
+@pytest.mark.parametrize("serialize", [api_v1._to_vtt, api_v1._to_srt])
+@pytest.mark.parametrize(
+    "offsets",
+    [
+        [0.0, 0.0004],  # next line starts less than 1 ms later: both ends round to 0 ms
+        [0.0004, 0.0009],  # sub-millisecond gap that straddles a rounding boundary
+        [0.0, 0.0],  # two lines with the same timestamp
+        [0.0, 0.0004, 0.0005, 7.0],  # a run of tiny gaps followed by a normal one
+    ],
+)
+def test_export_cues_always_end_after_they_start(serialize, offsets):
+    """Strict subtitle players drop a cue whose end is not after its start."""
+    origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    items = [
+        SimpleNamespace(created_at=origin + timedelta(seconds=offset), text=f"line {i}")
+        for i, offset in enumerate(offsets)
+    ]
+
+    spans = _cue_spans_ms(serialize(items, origin))
+
+    assert len(spans) == len(items)
+    assert all(end > start for start, end in spans), spans
+
+
+@pytest.mark.parametrize(
+    ("offsets", "expected"),
+    [
+        # 100 us apart: the earlier cue gets 1 ms, the next keeps its own start and the usual 5 s
+        ([0.0, 0.0001], ["00:00:00.000 --> 00:00:00.001", "00:00:00.000 --> 00:00:05.000"]),
+        # 600 us and 1400 us both round to 1 ms; only the earlier cue's end moves, and by 1 ms
+        (
+            [0.0, 0.0006, 0.0014],
+            [
+                "00:00:00.000 --> 00:00:00.001",
+                "00:00:00.001 --> 00:00:00.002",
+                "00:00:00.001 --> 00:00:05.001",
+            ],
+        ),
+        # identical timestamps already had a positive duration (5 s), and that stays as it was
+        ([0.0, 0.0], ["00:00:00.000 --> 00:00:05.000", "00:00:00.000 --> 00:00:05.000"]),
+        # segments 1 ms or more apart keep the existing timing
+        ([0.0, 2.0], ["00:00:00.000 --> 00:00:02.000", "00:00:02.000 --> 00:00:07.000"]),
+    ],
+)
+def test_export_cue_times_match_the_issue_examples(offsets, expected):
+    """Exact VTT and SRT cue times, so a change to the timing rules shows up in review."""
+    origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    items = [
+        SimpleNamespace(created_at=origin + timedelta(seconds=offset), text=f"line {i}")
+        for i, offset in enumerate(offsets)
+    ]
+
+    vtt = [line for line in api_v1._to_vtt(items, origin).splitlines() if "-->" in line]
+    srt = [line for line in api_v1._to_srt(items, origin).splitlines() if "-->" in line]
+
+    assert vtt == expected
+    assert srt == [line.replace(".", ",") for line in expected]
