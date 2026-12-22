@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
+from sqlalchemy import event as sa_event
+from sqlalchemy.engine import Engine
 
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
@@ -293,6 +295,34 @@ class _NoQuery:
 async def test_a_nul_room_id_is_never_sent_to_the_database(lookup_type):
     """PostgreSQL text can't hold NUL: binding one would answer 500 for a real event only (SQLite takes it)."""
     assert await find_linked_rooms(_NoQuery(), [1], "\x00", lookup_type) == {}
+
+
+@pytest.fixture
+def refuse_nul():
+    """Raise when a query binds text with NUL in it, as asyncpg does on PostgreSQL (SQLite takes it)."""
+
+    def check(conn, cursor, statement, parameters, context, executemany):
+        if "\\x00" in repr(parameters):
+            raise ValueError(f"NUL sent to the database: {statement}")
+
+    sa_event.listen(Engine, "before_cursor_execute", check)
+    yield
+    sa_event.remove(Engine, "before_cursor_execute", check)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("event_slug", ["%00", "testcon%00"])
+@pytest.mark.parametrize(
+    ("who", "expected"),
+    [("admin", (404, {"detail": "Event not found."})), ("owner", (403, {"detail": NO_ACCESS}))],
+    ids=["admin", "owner"],
+)
+async def test_a_nul_event_slug_is_never_sent_to_the_database(seed, refuse_nul, who, expected, event_slug):
+    """Signed-in people get the answer for an unknown event, not a 500."""
+    async with _client(seed.tokens[who]) as client:
+        for room in (str(seed.room_id), "by-eventyay/42"):
+            response = await _get(client, f"/workspace/events/by-slug/{event_slug}/rooms/{room}")
+            assert (response.status_code, response.json()) == expected, room
 
 
 @pytest.mark.anyio

@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, sta
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
-from sqlalchemy import delete, false, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1683,14 +1683,14 @@ async def admin_redirect_room_by_slug(request: Request, event_slug: str, room_id
         # Deleted events are left out, like everywhere else. Slugs are unique, display names
         # are not: try every event with the name.
         live = Event.deleted_at.is_(None)
-        if "\x00" in event_slug:
-            # PostgreSQL text can't hold NUL: no event has this name.
-            live = false()
-        by_slug = select(Event).where(Event.slug == event_slug, live)
-        events = list((await session.scalars(by_slug)).all())
-        if not events:
-            by_name = select(Event).where(Event.display_name == event_slug, live).order_by(Event.id)
-            events = list((await session.scalars(by_name)).all())
+        events: list[Event] = []
+        # PostgreSQL text can't hold NUL: no event has such a name, and binding it would raise.
+        if "\x00" not in event_slug:
+            by_slug = select(Event).where(Event.slug == event_slug, live)
+            events = list((await session.scalars(by_slug)).all())
+            if not events:
+                by_name = select(Event).where(Event.display_name == event_slug, live).order_by(Event.id)
+                events = list((await session.scalars(by_name)).all())
         rooms = await find_linked_rooms(session, [event.id for event in events], room_id, lookup_type)
 
     allowed_event: Event | None = None
