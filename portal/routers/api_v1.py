@@ -6,12 +6,12 @@ import logging
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
-from typing import Annotated, Any, Protocol
+from typing import Annotated, Any, Literal, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,17 +44,19 @@ from portal.models import (
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
-from portal.room_setup import default_jitsi_url
+from portal.room_setup import SPEECH_MODELS, default_jitsi_url
 from portal.routers.oauth import is_trusted_client
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
-from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
+from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TRANSLATION_MODELS, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1")
+
+RoomIDKind = Literal["auto", "internal", "eventyay"]
 
 # Maps each EventAPIKeysUpdate field name to its corresponding encrypted
 # attribute on the Event model.  Adding a new provider only requires one
@@ -553,11 +555,8 @@ async def delete_event(
     return None
 
 
-class RoomUpsert(BaseModel):
+class RoomSettingsFields(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
-    description: str | None = Field(None, max_length=1000)
-    enabled: bool | None = None
-    target_languages: list[str] | None = None
     enable_transcription: bool | None = None
     transcription_provider: ProviderEnum | None = Field(None)
     transcription_model: str | None = Field(None, max_length=40)
@@ -565,6 +564,12 @@ class RoomUpsert(BaseModel):
     enable_translation: bool | None = None
     translation_provider: str | None = Field(None, max_length=50)
     translation_model: str | None = Field(None, max_length=100)
+
+
+class RoomUpsert(RoomSettingsFields):
+    description: str | None = Field(None, max_length=1000)
+    enabled: bool | None = None
+    target_languages: list[str] | None = None
 
     @field_validator(
         "transcription_provider",
@@ -592,6 +597,56 @@ class RoomUpsert(BaseModel):
                 raise ValueError("'floor' is not a valid booth language for a room.")
             validated.append(normalised)
         return validated
+
+
+class RoomSettingsUpdate(RoomSettingsFields):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    enable_transcription: StrictBool | None = None
+    enable_translation: StrictBool | None = None
+    translation_provider: TranslationProviderEnum | None = None
+
+    @field_validator("source_language")
+    @classmethod
+    def check_source_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        code = validate_language_code(value)
+        if code == "floor":
+            raise ValueError("Use a language code for source_language")
+        return code
+
+    @field_validator(
+        "name",
+        "enable_transcription",
+        "transcription_provider",
+        "transcription_model",
+        "enable_translation",
+        "translation_provider",
+        "translation_model",
+    )
+    @classmethod
+    def require_value(cls, value: str | bool | None) -> str | bool:
+        if value is None or value == "":
+            raise ValueError("Provide a value or omit this setting")
+        return value
+
+
+class RoomSettingsSnapshot(BaseModel):
+    name: str = Field(validation_alias="display_name")
+    enable_transcription: bool = Field(validation_alias="floor_transcription_enabled")
+    transcription_provider: str = Field(validation_alias="floor_transcription_provider")
+    transcription_model: str = Field(validation_alias="floor_transcription_model")
+    source_language: str | None = Field(validation_alias="floor_language_code")
+    enable_translation: bool = Field(validation_alias="floor_translation_enabled")
+    translation_provider: str | None = Field(validation_alias="floor_translation_provider")
+    translation_model: str | None = Field(validation_alias="floor_translation_model")
+
+
+class RoomSettingsResponse(BaseModel):
+    status: Literal["success"] = "success"
+    room_id: int
+    settings: RoomSettingsSnapshot
 
 
 def _sync_floor_transcription_settings(room: Room, payload_dict: dict) -> None:
@@ -656,11 +711,11 @@ def _check_server_translation(payload_dict: dict, room: Room | None) -> None:
     payload_dict["translation_model"] = model_or_default(room.floor_translation_model if room else None)
 
 
-def _check_libretranslate(payload_dict: dict, room: Room | None) -> None:
+def _check_libretranslate(payload_dict: dict, room: Room | None, *, validate_disabled_model: bool = False) -> None:
     """Reject LibreTranslate when it isn't configured, before anything is written.
 
-    An update that turns translation off is never rejected, so it still works after the
-    server setting is removed.
+    Turning translation off skips the server availability check. Room settings PATCH
+    still rejects an invalid explicit model, while room sync normalizes it.
     """
     if not {"translation_provider", "translation_model", "enable_translation"} & payload_dict.keys():
         return
@@ -672,7 +727,7 @@ def _check_libretranslate(payload_dict: dict, room: Room | None) -> None:
         raise HTTPException(status_code=422, detail="LibreTranslate is not configured on this server")
     model = payload_dict.get("translation_model")
     if model is not None and model != LIBRETRANSLATE_MODEL_ID:
-        if disabling:
+        if disabling and not validate_disabled_model:
             # Normalize so a later request that turns translation back on isn't rejected.
             payload_dict["translation_model"] = LIBRETRANSLATE_MODEL_ID
             return
@@ -744,6 +799,28 @@ def _apply_room_settings(room: Room, payload_dict: dict) -> None:
     _sync_floor_translation_settings(room, payload_dict)
 
 
+async def validate_room_translation_settings(
+    db: AsyncSession, payload_dict: dict, room: Room | None, *, validate_disabled_engine_changes: bool = False
+) -> None:
+    engine_selection = payload_dict
+    if validate_disabled_engine_changes and payload_dict.get("enable_translation") is False:
+        current_provider = room.floor_translation_provider if room else None
+        provider_changed = payload_dict.get("translation_provider", current_provider) != current_provider
+        if not provider_changed and "translation_model" not in payload_dict:
+            return
+        # Validate an explicitly requested engine even when this request also disables translation.
+        engine_selection = {
+            field: payload_dict[field]
+            for field in ("translation_provider", "translation_model")
+            if field in payload_dict
+        }
+
+    _check_server_translation(engine_selection, room)
+    payload_dict.update(engine_selection)
+    _check_libretranslate(payload_dict, room, validate_disabled_model=validate_disabled_engine_changes)
+    await _check_translation_languages(db, payload_dict, room)
+
+
 async def _create_or_update_base_room(
     db: AsyncSession,
     event: Event,
@@ -756,9 +833,7 @@ async def _create_or_update_base_room(
     )
     room = room_res.scalars().first()
 
-    _check_server_translation(payload_dict, room)
-    _check_libretranslate(payload_dict, room)
-    await _check_translation_languages(db, payload_dict, room)
+    await validate_room_translation_settings(db, payload_dict, room)
 
     if room:
         _apply_room_settings(room, payload_dict)
@@ -1029,20 +1104,93 @@ async def delete_room(
     return None
 
 
+async def resolve_settings_room(db: AsyncSession, event_id: int, room_id: str, kind: RoomIDKind) -> Room:
+    """Resolve an existing room without silently choosing between conflicting IDs."""
+    matches = []
+    if kind != "internal":
+        matches.append(Room.eventyay_room_id == room_id)
+    if kind != "eventyay" and room_id.isascii() and room_id.isdecimal():
+        internal_id = int(room_id)
+        if 1 <= internal_id <= 2**31 - 1:
+            matches.append(Room.id == internal_id)
+    if matches:
+        query = select(Room).where(Room.event_id == event_id, or_(*matches)).with_for_update()
+        rooms = (await db.scalars(query)).all()
+        if len(rooms) > 1:
+            raise HTTPException(
+                status_code=409, detail="Ambiguous room ID. Specify room_id_kind=internal or room_id_kind=eventyay."
+            )
+        if rooms:
+            return rooms[0]
+    raise HTTPException(status_code=404, detail="Room not found")
+
+
+def validate_room_model_choices(room: Room, fields: set[str]) -> None:
+    """Check the resulting provider/model pairs only when a client edits or enables them."""
+    if fields & {"transcription_provider", "transcription_model"} or (
+        "enable_transcription" in fields and room.floor_transcription_enabled
+    ):
+        provider = room.floor_transcription_provider
+        if provider == ProviderEnum.NONE:
+            if room.floor_transcription_enabled:
+                raise HTTPException(status_code=422, detail="Select a provider before enabling transcription")
+            if "transcription_model" in fields and room.floor_transcription_model != "none":
+                raise HTTPException(status_code=422, detail="The none provider only accepts the none model")
+        elif room.floor_transcription_model not in {model for model, _ in SPEECH_MODELS.get(provider, ())}:
+            raise HTTPException(status_code=422, detail="transcription_model is not valid for transcription_provider")
+
+    if fields & {"translation_provider", "translation_model"} or (
+        "enable_translation" in fields and room.floor_translation_enabled
+    ):
+        provider = room.floor_translation_provider
+        model = room.floor_translation_model
+        if not provider or not model:
+            raise HTTPException(status_code=422, detail="Select a translation provider and model")
+        # Server-configured models and LibreTranslate are checked by the shared room sync validators.
+        if provider not in {"self_hosted", "local", "libretranslate"} and model not in TRANSLATION_MODELS.get(
+            provider, ()
+        ):
+            raise HTTPException(status_code=422, detail="translation_model is not valid for translation_provider")
+
+
 @router.patch("/events/{event_slug}/rooms/{room_id}/settings")
 async def patch_room_settings(
     event_slug: str,
-    room_id: int | str,
+    room_id: Annotated[str, Path(max_length=200)],
+    payload: RoomSettingsUpdate,
+    room_id_kind: RoomIDKind = "auto",
     db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("rooms:write")),
-):
-    """Update room settings for an event."""
+) -> RoomSettingsResponse:
+    """Apply the supplied settings to an existing room and return its saved configuration."""
     event = await _get_event_for_request(db, event_slug, write_lock=True)
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    await _verify_token_rbac(db, token, event, room_id, manage=True, lock_event=True, write_lock=True)
-    return {"status": "success"}
+    await _verify_token_rbac(db, token, event, manage=True, lock_event=True, write_lock=True)
+    room = await resolve_settings_room(db, event.id, room_id, room_id_kind)
+    payload_dict = payload.model_dump(mode="json", exclude_unset=True)
+    if not payload_dict:
+        raise HTTPException(status_code=422, detail="Supply at least one room setting")
+    await validate_room_translation_settings(db, payload_dict, room, validate_disabled_engine_changes=True)
+    _apply_room_settings(room, payload_dict)
+    validate_room_model_choices(room, payload.model_fields_set)
+
+    result = RoomSettingsResponse(
+        room_id=room.id, settings=RoomSettingsSnapshot.model_validate(room, from_attributes=True)
+    )
+    db.add(
+        OAuthAuditLog(
+            token_id=token.id,
+            client_id=token.client_id,
+            event_id=event.id,
+            action="room.updated",
+            request_path=f"/api/v1/events/{event_slug}/rooms/{room_id}/settings",
+            status_code=status.HTTP_200_OK,
+        )
+    )
+    await db.commit()
+    return result
 
 
 @router.get("/events/{event_slug}/rooms/{room_id}/booths")
