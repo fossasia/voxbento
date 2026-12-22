@@ -301,6 +301,20 @@ async def get_room_by_id(session: AsyncSession, room_id: int) -> Room | None:
     return result.scalar_one_or_none()
 
 
+async def get_source_language_spellings(session: AsyncSession, room_id: int, language_code: str) -> list[str]:
+    """Return the spellings a room's booths and transcript rows can use for a lowercase source code.
+
+    Booths save their code lowercase, but a booth created before that can still hold ``ES``, and its
+    segments carry the booth's spelling. Matching these exact spellings keeps such rows reachable while
+    the ``(room_id, language_code, created_at, id)`` index stays usable, which ``lower()`` on the column
+    would prevent.
+    """
+    result = await session.scalars(
+        select(DBBooth.language_code).where(DBBooth.room_id == room_id, func.lower(DBBooth.language_code) == language_code)
+    )
+    return sorted({language_code, *result.all()})
+
+
 async def count_rooms_for_event(session: AsyncSession, event_id: int) -> int:
     result = await session.execute(select(func.count(Room.id)).where(Room.event_id == event_id))
     return result.scalar_one()

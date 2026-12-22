@@ -236,3 +236,37 @@ async def test_export_still_404s_for_floor_without_a_booth(french_booth):
 
     assert resp.status_code == 404
     assert resp.json()["detail"] == "Booth not found"
+
+
+async def _export(target_lang: str):
+    async with _client() as c:
+        return await c.get(
+            "/api/v1/events/keepcon/rooms/main-hall/booths/fr/transcripts/export",
+            params={"target_lang": target_lang},
+            headers={"Authorization": f"Bearer {API_TOKEN}"},
+        )
+
+
+@pytest.mark.anyio
+async def test_a_deleted_booths_regional_target_still_exports(french_booth):
+    """A target room setup doesn't offer, kept in the transcript, exports after the booth is gone."""
+    ids, _ = french_booth
+    async with get_session() as s:
+        s.add(TranscriptTranslation(segment_id=ids["segment"], language_code="pt-BR", text="Olá, dia 1."))
+        assert await delete_booth(s, ids["booth"]) is True
+
+    for target in ("pt-BR", "pt-br"):
+        resp = await _export(target)
+        assert resp.status_code == 200, resp.text
+        assert [row["text"] for row in resp.json()["segments"]] == ["Olá, dia 1."]
+
+
+@pytest.mark.anyio
+async def test_a_deleted_booths_unknown_target_is_still_rejected(french_booth):
+    ids, _ = french_booth
+    async with get_session() as s:
+        assert await delete_booth(s, ids["booth"]) is True
+
+    for target in ("pt-BR", "xx-YY"):
+        resp = await _export(target)
+        assert resp.status_code == 400, resp.text
