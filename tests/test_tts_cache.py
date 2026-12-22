@@ -148,6 +148,27 @@ async def test_a_savepoint_does_not_use_up_the_invalidation(room):
 
 
 @pytest.mark.anyio
+async def test_a_rolled_back_change_leaves_nothing_to_invalidate(room):
+    with pytest.raises(RuntimeError):
+        async with get_session() as session:
+            (await session.get(Room, room.id)).floor_tts_enabled = False
+            await session.flush()
+            raise RuntimeError
+    assert not session.sync_session.info.get(worker._STALE)
+
+
+@pytest.mark.anyio
+async def test_a_rolled_back_savepoint_keeps_the_outer_change(room):
+    async with get_session() as session:
+        (await session.get(Room, room.id)).floor_tts_enabled = False
+        await session.flush()
+        savepoint = await session.begin_nested()
+        await savepoint.rollback()
+        worker._config_cache[room.id] = (float("inf"), {"voice": "old"})
+    assert room.id not in worker._config_cache
+
+
+@pytest.mark.anyio
 async def test_a_load_overtaken_by_a_change_is_not_used(monkeypatch):
     answers = ["old", "new"]
 

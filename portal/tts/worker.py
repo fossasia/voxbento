@@ -68,6 +68,13 @@ def _forget_changed_rooms(session: ChangeTrackingSession) -> None:
         invalidate_config(room_id)
 
 
+@sa_event.listens_for(ChangeTrackingSession, "after_rollback")
+def _drop_rolled_back_rooms(session: ChangeTrackingSession) -> None:
+    # A rolled-back savepoint keeps the list: the outer transaction may still commit its own changes.
+    if not session.in_nested_transaction():
+        session.info.pop(_STALE, None)
+
+
 async def _load_config_cached(room_id: int) -> dict | None:
     now = time.monotonic()
     entry = _config_cache.get(room_id)
