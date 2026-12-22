@@ -7,7 +7,7 @@ from datetime import date
 
 import pytest
 
-from portal.database import create_auth_token, get_session
+from portal.database import create_auth_token, get_session, update_user
 from portal.models import HostingRequest
 from tests.test_user_menu import client, make_user, setup_db  # noqa: F401
 
@@ -95,3 +95,71 @@ async def test_empty_my_events_offers_hosting_access():
     assert link not in for_host.text
     assert link not in pending.text
     assert "waiting for review" in pending.text
+
+
+def _emailed_path(monkeypatch) -> list[str]:
+    """Collect the path of every link queued for email."""
+    paths: list[str] = []
+
+    async def queue(session, kind, email, context, **kwargs):
+        for value in context.values():
+            if isinstance(value, str) and "/auth/" in value:
+                paths.append("/auth/" + value.split("/auth/", 1)[1])
+
+    monkeypatch.setattr("portal.routers.auth.queue_notification", queue)
+    monkeypatch.setattr("portal.routers.admin.queue_notification", queue)
+    return paths
+
+
+@pytest.mark.anyio
+async def test_a_requested_page_survives_registration(monkeypatch):
+    paths = _emailed_path(monkeypatch)
+    async with client() as http:
+        login_page = await http.get("/login?next=/interpreter")
+        form = await http.get("/register?next=/interpreter")
+        await http.post("/register?next=/interpreter", data={"email": "new@example.org", "display_name": "New"})
+        verified = await http.get(paths[0])
+    assert 'href="/register?next=/interpreter"' in login_page.text
+    assert 'action="/register?next=/interpreter"' in form.text
+    assert verified.headers["location"] == "/interpreter"
+
+
+@pytest.mark.anyio
+async def test_a_requested_page_survives_a_password_reset(monkeypatch):
+    paths = _emailed_path(monkeypatch)
+    await make_user("priya@example.org", "Priya")
+    async with client() as http:
+        await http.post("/api/auth/forgot-password", json={"email": "priya@example.org", "next_url": "/interpreter"})
+        form = await http.get(paths[0])
+        short = await http.post(paths[0], data={"password": "short"})
+        reset = await http.post(paths[0], data={"password": "brandnewpassword123"})
+    action = f'action="{paths[0].replace("%2F", "/")}"'
+    assert action in form.text
+    assert action in short.text
+    assert reset.headers["location"] == "/interpreter"
+
+
+@pytest.mark.anyio
+async def test_an_off_site_page_is_not_emailed(monkeypatch):
+    paths = _emailed_path(monkeypatch)
+    await make_user("priya@example.org", "Priya")
+    async with client() as http:
+        await http.post(
+            "/api/auth/forgot-password", json={"email": "priya@example.org", "next_url": "https://evil.example/"}
+        )
+        reset = await http.post(f"{paths[0]}?next=//evil.example", data={"password": "brandnewpassword123"})
+    assert "next=" not in paths[0]
+    assert reset.headers["location"] == "/workspace/"
+
+
+@pytest.mark.anyio
+@HOMES
+async def test_the_home_follows_the_database_not_an_old_token(is_admin, home):
+    user_id, cookies = await make_user("priya@example.org", "Priya", is_admin=not is_admin)
+    async with get_session() as session:
+        await update_user(session, user_id, is_admin=is_admin)
+    async with client() as http:
+        login = await http.get("/login", cookies=cookies)
+        register = await http.get("/register", cookies=cookies)
+    assert login.headers["location"] == home
+    assert register.headers["location"] == home

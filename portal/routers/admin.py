@@ -2891,7 +2891,7 @@ async def admin_add_booth_member(request: Request, event_id: int, room_id: int, 
                     # Send invite
                     event = await get_event_by_id(session, event_id)
                     if event and booth:
-                        target_url = "/interpreter"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(
                             session, user, role, f"booth ({booth.language_code}) for {event.display_name}", target_url
                         )
@@ -2932,7 +2932,7 @@ async def admin_invite_booth_member(request: Request, event_id: int, room_id: in
         user = await get_user_by_id(session, membership.user_id)
         event = await get_event_by_id(session, event_id)
         if user and event and booth:
-            target_url = "/interpreter"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(
                 session, user, membership.role, f"booth ({booth.language_code}) for {event.display_name}", target_url
             )
