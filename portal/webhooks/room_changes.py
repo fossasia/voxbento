@@ -138,17 +138,28 @@ def _queue_deliveries(session: Session) -> None:
             _queue(session, _subscribers(session, row.event_id, event_type), event_type, {"event_slug": slug, **notice})
 
 
+def queue_for_event(session: Session, event_id: int, event_type: str, client_id: int) -> None:
+    """Tell one connected app something about the whole event, as part of the current transaction."""
+    slug = _live_event_slug(session, event_id)
+    if slug:
+        _queue(session, _subscribers(session, event_id, event_type, client_id), event_type, {"event_slug": slug})
+
+
 def _live_event_slug(session: Session, event_id: int) -> str | None:
     return session.scalar(select(Event.slug).where(Event.id == event_id, Event.deleted_at.is_(None)))
 
 
-def _subscribers(session: Session, event_id: int, event_type: str) -> list[int]:
-    """Subscriptions of the apps that are connected to this event. Other apps must not learn about its rooms."""
+def _subscribers(session: Session, event_id: int, event_type: str, client_id: int | None = None) -> list[int]:
+    """Subscriptions of the apps that are connected to this event, or of just one of them.
+
+    Other apps must not learn about its rooms.
+    """
     connected = exists().where(
         OAuthClient.developer_account_id == WebhookSubscription.developer_account_id,
         OAuthToken.client_id == OAuthClient.id,
         OAuthToken.event_id == event_id,
         OAuthToken.revoked.is_(False),
+        *([] if client_id is None else [OAuthClient.id == client_id]),
     )
     rows = session.execute(
         select(WebhookSubscription.id, WebhookSubscription.event_types).where(

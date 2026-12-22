@@ -27,11 +27,13 @@ The response holds the `secret_key` that signs every request to you. Sending the
 | `room.updated` | A room's name, languages or caption settings change |
 | `room.deleted` | A room is deleted |
 | `event.deleted` | The event is deleted |
+| `connection.revoked` | An Event owner disconnects your app from the event. Your tokens for it no longer work |
 | `session.status_changed` | A coordinator starts or stops a booth's broadcast |
 | `booth.transcription.started`, `booth.transcription.stopped` | Captions of a booth start or stop |
-| `booth.interpreter.joined` | An interpreter joins a booth |
+| `booth.live.started`, `booth.live.stopped` | Listeners start or stop hearing an interpreter in a booth |
+| `booth.interpreter.joined`, `booth.interpreter.left` | An interpreter joins or leaves a booth |
 
-The `room.*` and `event.deleted` types go only to apps that are connected to the event. They are saved together with the change, so a change that fails is never announced.
+The `room.*`, `event.deleted` and `connection.revoked` types go only to apps that are connected to the event. They are saved together with the change, so a change that fails is never announced.
 
 ## Payload
 

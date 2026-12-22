@@ -33,6 +33,7 @@ const sidebars: SidebarsConfig = {
             'admin/ai-interpretation',
             'admin/program-ingest',
             'admin/youtube',
+            'admin/eventyay',
             'admin/live-demo',
           ],
         },
