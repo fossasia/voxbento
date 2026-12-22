@@ -38,7 +38,7 @@ The tables below list every REST and WebSocket endpoint exposed by the Voxbento 
 | `/api/interpreter/status/{channel_id}` | `GET` | Open | Check MediaMTX stream reachability |
 | `/api/v1/events/{event_slug}` | `GET` | Bearer (OAuth access token with `events:read` scope) | Retrieve event details via REST API v1 |
 | `/api/v1/events/{event_slug}/attendance` | `GET` | Bearer (OAuth access token with `events:read` scope) | Retrieve interpreter attendance and working duration metrics (JSON or CSV) |
-| `/api/v1/events/{event_slug}/rooms` | `GET` | Bearer | List event rooms and configurations |
+| `/api/v1/events/{event_slug}/rooms` | `GET` | Bearer (OAuth access token with `events:read` or `rooms:read` scope) | List event rooms and configurations; a Room coordinator's token lists only the rooms they coordinate |
 | `/api/v1/events/{event_slug}/rooms/{room_id}/booths` | `GET` | Bearer | List booths configured for a specific room |
 | `/api/v1/events/{event_slug}/rooms/{room_id}/status` | `GET` | Bearer | Operational status of room media and transcription |
 | `/api/v1/events/{event_slug}/rooms/{room_id}/booths/{language_code}/transcripts/export` | `GET` | Bearer (OAuth access token with `transcripts:read` scope) | Export a booth's transcript segments in chronological order; add `?target_lang=xx` for its translations. A removed booth's kept transcript can still be exported by its language code |
