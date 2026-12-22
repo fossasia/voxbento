@@ -3663,6 +3663,7 @@ class TestAPIKeyCRUD:
             assert len(keys) == 1
             assert keys[0]["id"] == key_id
             assert keys[0]["name"] == "Integration Key"
+            assert keys[0]["created_at"].endswith("+00:00")
             assert "raw_key" not in keys[0]
 
             # Revoke key

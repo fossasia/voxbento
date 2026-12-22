@@ -2357,7 +2357,7 @@ async def admin_list_api_keys(request: Request, event_id: int):
                 "id": k.id,
                 "name": k.name,
                 "preview": k.preview,
-                "created_at": k.created_at.isoformat(),
+                "created_at": as_utc(k.created_at).isoformat(),
                 "active": k.active,
             }
             for k in keys
