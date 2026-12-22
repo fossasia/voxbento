@@ -1616,8 +1616,6 @@ async def export_transcript(
         next_cursor = SnapshotCursor(snapshot.id, snapshot_rows[-1].position).encode() if has_more else None
     elif new_snapshot_requested:
         user_id = getattr(token, "user_id", None)
-        if isinstance(user_id, int) and await export_snapshot_limiter.is_rate_limited(str(user_id)):
-            raise HTTPException(status_code=429, detail="Too many new transcript exports; continue an existing export")
         event = await _lock_event_for_request(db, event, write_lock=True)
         if event is None or event.deleted_at is not None:
             raise HTTPException(status_code=404, detail="Event not found")
@@ -1641,6 +1639,8 @@ async def export_transcript(
             db, SnapshotCursor(snapshot_id, 0), parsed_limit, include_lookahead=True
         )
         if has_more:
+            if isinstance(user_id, int) and await export_snapshot_limiter.is_rate_limited(str(user_id)):
+                raise HTTPException(status_code=429, detail="Too many new transcript exports; continue an existing export")
             next_created_at = snapshot_rows.pop().created_at
         items = [
             SimpleNamespace(id=row.segment_id, text=row.text, created_at=row.created_at, position=row.position)

@@ -1379,19 +1379,37 @@ async def test_export_continuation_returns_410_if_cleanup_removes_snapshot_after
 
 
 @pytest.mark.anyio
-async def test_new_snapshot_rate_limit_is_checked_before_write_lock(event):
-    db = _db(_result(first=SimpleNamespace(id=10)))
+async def test_new_snapshot_rate_limit_applies_to_multi_page_exports(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Rate limited export")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    real_db.add_all(
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}") for n in (1, 2)
+    )
+    await real_db.flush()
     token = SimpleNamespace(user_id=42)
-    with (
-        patch.object(api_v1, "_get_event_for_request", AsyncMock(return_value=event)),
-        patch.object(api_v1.export_snapshot_limiter, "is_rate_limited", AsyncMock(return_value=True)) as limited,
-        patch.object(api_v1, "_lock_event_for_request", AsyncMock()) as lock_event,
-    ):
+    with patch.object(api_v1.export_snapshot_limiter, "is_rate_limited", AsyncMock(return_value=True)) as limited:
         with pytest.raises(api_v1.HTTPException) as exc_info:
-            await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", limit=1, db=db, token=token)
+            await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=token)
     assert exc_info.value.status_code == 429
     limited.assert_awaited_once_with("42")
-    lock_event.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_repeated_single_page_exports_do_not_consume_snapshot_rate_limit(real_db):
+    event = await create_event(real_db, slug=EVENT_SLUG, display_name="Single page export")
+    room = await create_room(real_db, event_id=event.id, display_name="Hall")
+    await create_booth(real_db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    real_db.add(TranscriptSegment(room_id=room.id, language_code="en", text="Only cue"))
+    await real_db.flush()
+    token = SimpleNamespace(user_id=42)
+
+    with patch.object(api_v1.export_snapshot_limiter, "is_rate_limited", AsyncMock()) as limited:
+        for _ in range(9):
+            response = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=token)
+            assert response["segments"][0]["text"] == "Only cue"
+
+    limited.assert_not_awaited()
 
 
 @pytest.mark.anyio
