@@ -466,8 +466,8 @@ class ConnectionManager:
         dead: list[WebSocket] = []
         for ws in valid_recipients:
             try:
-                await ws.send_text(payload)
-            except (WebSocketDisconnect, RuntimeError, OSError):
+                await asyncio.wait_for(ws.send_text(payload), timeout=2.0)
+            except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
                 dead.append(ws)
         for ws in dead:
             self.remove(ws)

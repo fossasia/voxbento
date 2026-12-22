@@ -59,6 +59,9 @@ _tickets: OrderedDict[str, PublishTicket] = OrderedDict()
 # Authorized sessions per booth, newest last, keyed by session id. More than one is kept
 # because a retry can be authorized and then fail while the earlier session stays live.
 _publishers: dict[str, OrderedDict[str, Publisher]] = {}
+# Displaced sessions whose kick failed or was cancelled, kept separately so
+# retries never evict newer ownership records or get dropped at capacity.
+_pending_kicks: dict[str, OrderedDict[str, Publisher]] = {}
 MAX_SESSIONS_PER_BOOTH = 8
 
 
@@ -141,14 +144,31 @@ def _remember(publisher: Publisher) -> None:
 
 
 def _restore(publisher: Publisher) -> None:
-    """Put a claimed record back as an older retry entry without evicting newer sessions."""
-    sessions = _publishers.setdefault(publisher.booth_id, OrderedDict())
-    if publisher.session_id in sessions:
+    """Record a failed or cancelled kick for retry without displacing current ownership."""
+    if publisher.session_id in _publishers.get(publisher.booth_id, ()):
         return
-    if len(sessions) >= MAX_SESSIONS_PER_BOOTH:
-        return
-    sessions[publisher.session_id] = publisher
-    sessions.move_to_end(publisher.session_id, last=False)
+    pending = _pending_kicks.setdefault(publisher.booth_id, OrderedDict())
+    pending[publisher.session_id] = publisher
+
+
+def _claim_from_store(
+    store: dict[str, OrderedDict[str, Publisher]],
+    booth_id: str,
+    predicate=None,
+) -> list[Publisher]:
+    sessions = store.get(booth_id)
+    if not sessions:
+        return []
+    claimed = [
+        publisher
+        for publisher in sessions.values()
+        if predicate is None or predicate(publisher)
+    ]
+    for publisher in claimed:
+        del sessions[publisher.session_id]
+    if not sessions:
+        del store[booth_id]
+    return claimed
 
 
 def take_departed_publishers(booth_id: str, state: dict) -> list[Publisher]:
@@ -158,15 +178,11 @@ def take_departed_publishers(booth_id: str, state: dict) -> list[Publisher]:
     participant who opened each session rather than whoever is active now:
     removing the live interpreter can promote a backup who has not gone live yet.
     """
-    sessions = _publishers.get(booth_id)
-    if not sessions:
-        return []
     present = {p.get("participant_id") for p in state.get("participants", ())}
-    departed = [publisher for publisher in sessions.values() if publisher.participant_id not in present]
-    for publisher in departed:
-        del sessions[publisher.session_id]
-    if not sessions:
-        del _publishers[booth_id]
+    departed = _claim_from_store(
+        _publishers, booth_id, lambda p: p.participant_id not in present
+    )
+    departed.extend(_claim_from_store(_pending_kicks, booth_id))
     return departed
 
 
@@ -178,20 +194,18 @@ def take_replaced_publishers(booth_id: str, active_id: str | None) -> list[Publi
     can be inside the reconnect grace), so their audio is ended here instead
     of overlapping the new interpreter's until the grace runs out.
     """
-    sessions = _publishers.get(booth_id)
-    if not sessions:
-        return []
-    replaced = [publisher for publisher in sessions.values() if publisher.participant_id != active_id]
-    for publisher in replaced:
-        del sessions[publisher.session_id]
-    if not sessions:
-        del _publishers[booth_id]
+    replaced = _claim_from_store(
+        _publishers, booth_id, lambda p: p.participant_id != active_id
+    )
+    replaced.extend(_claim_from_store(_pending_kicks, booth_id))
     return replaced
 
 
 def take_booth_publishers(booth_id: str) -> list[Publisher]:
     """Claim every recorded session of the booth (Mission Control Stop, booth deletion)."""
-    return list(_publishers.pop(booth_id, {}).values())
+    claimed = _claim_from_store(_publishers, booth_id)
+    claimed.extend(_claim_from_store(_pending_kicks, booth_id))
+    return claimed
 
 
 async def _kick_session(path: str, source_type: str, session_id: str) -> None:
@@ -216,7 +230,7 @@ async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool
         try:
             await _kick_session(publisher.path, "webRTCSession", publisher.session_id)
         except asyncio.CancelledError:
-            for remaining in reversed(publishers[idx:]):
+            for remaining in publishers[idx:]:
                 _restore(remaining)
             raise
         except (httpx.HTTPError, HTTPException, ValueError) as exc:
@@ -268,3 +282,4 @@ def clear_tickets() -> None:
     """Forget every outstanding ticket and recorded publisher (tests)."""
     _tickets.clear()
     _publishers.clear()
+    _pending_kicks.clear()

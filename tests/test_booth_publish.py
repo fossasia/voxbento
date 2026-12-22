@@ -732,9 +732,66 @@ async def test_restore_does_not_evict_newer_publisher_record(media, monkeypatch)
 
     remaining_ids = [p.session_id for p in booth_publish.take_booth_publishers(BOOTH_ID)]
     assert newer_id in remaining_ids
-    assert len(remaining_ids) == booth_publish.MAX_SESSIONS_PER_BOOTH
-    assert old_ids[-1] not in remaining_ids or newer_id in remaining_ids
+    for old_id in old_ids:
+        assert old_id in remaining_ids
+    assert len(remaining_ids) == booth_publish.MAX_SESSIONS_PER_BOOTH + 1
     assert kicks == []
+
+
+@pytest.mark.anyio
+async def test_stalled_ws_recipient_is_dropped_by_broadcast_timeout(monkeypatch):
+    """A stalled booth WebSocket times out in broadcast and is dropped without blocking."""
+    import asyncio
+
+    class StalledWS:
+        async def send_text(self, _text: str) -> None:
+            await asyncio.sleep(10)
+
+    class HealthyWS:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send_text(self, text: str) -> None:
+            self.sent.append(text)
+
+    stalled = StalledWS()
+    healthy = HealthyWS()
+    booth_id = "timeout-test-1-en"
+    manager_module.manager.add(
+        stalled,
+        manager_module.Session(
+            booth_id=booth_id,
+            participant_id=None,
+            language="English",
+            channel_id=f"{booth_id}-audio",
+            granted_role="interpreter",
+        ),
+    )
+    manager_module.manager.add(
+        healthy,
+        manager_module.Session(
+            booth_id=booth_id,
+            participant_id=None,
+            language="English",
+            channel_id=f"{booth_id}-audio",
+            granted_role="interpreter",
+        ),
+    )
+
+    orig_wait_for = asyncio.wait_for
+
+    async def fast_wait_for(coro, timeout=None):
+        return await orig_wait_for(coro, timeout=0.01)
+
+    monkeypatch.setattr(manager_module.asyncio, "wait_for", fast_wait_for)
+    try:
+        await manager_module.manager.broadcast(booth_id, {"type": "booth:state", "state": {}})
+        assert len(healthy.sent) == 1
+        assert stalled not in manager_module.manager._rooms.get(booth_id, set())
+        assert healthy in manager_module.manager._rooms.get(booth_id, set())
+    finally:
+        manager_module.manager.remove(stalled)
+        manager_module.manager.remove(healthy)
 
 
 @pytest.mark.anyio
