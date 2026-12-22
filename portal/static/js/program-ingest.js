@@ -333,7 +333,8 @@ card.querySelectorAll('[data-ingest-action]').forEach(button => {
           'Content-Type': 'application/json',
           'X-CSRF-Token': csrfToken()
         },
-        body: JSON.stringify({action, sync_offset_ms: Number(offset.value), mode}),
+        // No mode on offer leaves it '', which the server rejects; only enable reads it.
+        body: JSON.stringify({action, sync_offset_ms: Number(offset.value), mode: mode || undefined}),
       });
       const data = await readError(response);
       if (data.secret) showSecret(data);

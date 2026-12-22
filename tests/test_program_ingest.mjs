@@ -79,7 +79,11 @@ function page() {
   const panels = ['whip', 'rtmps rtmps_relay', 'whip rtmps rtmps_relay'].map(
     (modes) => Object.assign(new El(modes), { dataset: { modePanel: modes } }),
   );
+  const buttons = ['disable', 'sync', 'enable'].map(
+    (action) => Object.assign(new El(action), { dataset: { ingestAction: action } }),
+  );
   card.querySelectorAll = (selector) => {
+    if (selector === '[data-ingest-action]') return buttons;
     if (selector === modeInputs) return group;
     return selector === '[data-mode-panel]' ? panels : [];
   };
@@ -92,6 +96,7 @@ function page() {
 
   // Each status request waits until the test answers it, so answers can come in any order.
   const requests = [];
+  const posted = [];
   let tick = null;
   const context = vm.createContext({
     document: {
@@ -104,13 +109,16 @@ function page() {
     navigator: {},
     console: { error() {}, debug() {} },
     CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
-    fetch: () => new Promise((resolve) => requests.push(resolve)),
+    fetch: (url, options = {}) => new Promise((resolve) => {
+      if (options.method === 'POST') posted.push(JSON.parse(options.body));
+      requests.push(resolve);
+    }),
     setInterval: (fn) => { tick = fn; return 1; },
     clearInterval() {},
   });
   vm.runInContext(source, context);
   const answer = (index, data) => requests[index]({ ok: true, json: async () => data });
-  return { radios, picker, panels, note: get('program-mode-note'), answer, tick: () => tick() };
+  return { radios, picker, panels, buttons, posted, note: get('program-mode-note'), answer, tick: () => tick() };
 }
 
 const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode].option.hidden);
@@ -252,6 +260,23 @@ const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode]
   await flush();
   assert.deepEqual(p.panels.filter((panel) => !panel.hidden).map((panel) => panel.dataset.modePanel),
     ['whip', 'whip rtmps rtmps_relay']);
+}
+
+// With no mode on offer, actions that do not need one still reach the server: an empty mode is a 422.
+{
+  const p = page();
+  p.answer(0, status({ enabled: true, available: false, relay_available: false, rtmps_available: false }));
+  await flush();
+  for (const button of p.buttons.filter((item) => item.dataset.ingestAction !== 'enable')) {
+    button.dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(p.posted.at(-1).action, button.dataset.ingestAction);
+    assert.equal('mode' in p.posted.at(-1), false);
+    p.answer(p.posted.length * 2 - 1, {});
+    await flush();
+    p.answer(p.posted.length * 2, status({ enabled: true, available: false, relay_available: false, rtmps_available: false }));
+    await flush();
+  }
 }
 
 // The whole connect step is a mode panel, so it goes with the rest of the instructions.
