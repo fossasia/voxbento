@@ -281,6 +281,35 @@ def test_a_glossary_word_keeps_the_case_both_texts_heard():
     plain = "You basically then open it for us and then we will."
     assert stt.with_glossary_terms(plain, plain, ["US"]) == plain
     assert stt.with_glossary_terms("Made in the US.", "Made in the us.", ["US"]) == "Made in the US."
+    assert stt.with_glossary_terms("Update to iOS now.", "Update to ios now.", ["iOS"]) == "Update to iOS now."
+
+
+@pytest.mark.parametrize(
+    ("prompted", "plain", "terms"),
+    [(" The pipes Rust.", " The pipes rust.", ["Rust"]), (" Let's Go there.", " Let's go there.", ["Go"])],
+    ids=["rust", "go"],
+)
+def test_a_term_written_like_a_word_does_not_capitalize_the_word(prompted, plain, terms):
+    assert stt.with_glossary_terms(prompted, plain, terms) == plain.strip()
+
+
+@pytest.mark.parametrize(
+    ("prompted", "plain", "terms"),
+    [
+        (" Room 101.", " Room 102.", ["101"]),
+        (" Since 2026.", " Since 2025.", ["2026"]),
+        (" Buy an H200.", " Buy an H100.", ["H200"]),
+        (" WELCOME TO EVENTYAY.", " WELCOME TO EVENT.", ["Eventyay"]),
+        (" The Red Hat sat.", " The red cat sat.", ["Red Hat"]),
+        (" On the Red Hat.", " On the red mat.", ["Red Hat"]),
+        (" A New York.", " A new fork.", ["New York"]),
+        (" Some Big Blue.", " Some big glue.", ["Big Blue"]),
+        (" ASK RED HAT.", " ASK RED CAT.", ["Red Hat"]),
+    ],
+    ids=["number", "year", "model number", "capitals", "red cat", "red mat", "new fork", "big glue", "capital words"],
+)
+def test_a_number_or_ordinary_word_is_not_taken_for_a_term_it_looks_like(prompted, plain, terms):
+    assert stt.with_glossary_terms(prompted, plain, terms) == plain.strip()
 
 
 def test_two_terms_for_the_same_words_swap_once():

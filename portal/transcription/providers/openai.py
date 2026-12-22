@@ -141,24 +141,30 @@ def _span(text: str, words: list[re.Match[str]], a: int, b: int, terms: Sequence
     return start, end, None
 
 
-def _ordinary(word: str) -> bool:
-    """Written like a dictionary word: letters only, and no capital after the first one."""
-    return word.isalpha() and word[1:] == word[1:].lower()
+def _capital_inside(word: str) -> bool:
+    """Written like a name, not a word: a capital after the first letter, as in MediaMTS but not EVENT."""
+    return not word.isupper() and word[1:] != word[1:].lower()
 
 
-def _heard_as_term(words: list[str], keys: list[str], term_keys: list[str]) -> bool:
-    """Whether the plain text's ``words`` look like a mishearing of the term rather than other words.
+def _heard_as_term(span: str, term_keys: list[str]) -> bool:
+    """Whether the plain text's ``span`` looks like a mishearing of the term rather than other words.
 
     The prompt pulls Whisper toward the terms, so the prompted text alone can't overrule what the
     plain text heard: "event" stays when the prompted text says "Eventyay". The plain words count as
     the term when they are its letters written another way, when Whisper split or joined a name it
-    didn't know ("event yeah"), when part of the term is among them ("Hong Phuc Dong"), or when one
-    is written like a name rather than a word ("MediaMTS"). Each word must also be mostly the term's
-    letters, so a split doesn't take a real word next to it: "event today" is not "Eventyay".
+    didn't know ("event yeah"), or when each word that isn't the term's is written like a name: with
+    a capital inside ("MediaMTS"), or, next to a word of the term, capitalized ("Hong Phuc Dong") or
+    joined to it ("suci.ai"). Each word must also be mostly the term's letters, so a split doesn't
+    take a real word next to it: "event today" is not "Eventyay". A number is never misheard as
+    another one, so "Room 102" stays with 101 in the glossary.
     """
+    words = [m.group() for m in _words(span)]
+    keys = [_letters(word) for word in words]
     joined, term_key = "".join(keys), "".join(term_keys)
     if joined == term_key:
         return True
+    if re.sub(r"\D", "", joined) != re.sub(r"\D", "", term_key):
+        return False
     taken = [False] * len(joined)
     for block in difflib.SequenceMatcher(None, joined, term_key, autojunk=False).get_matching_blocks():
         taken[block.a : block.a + block.size] = [True] * block.size
@@ -170,7 +176,14 @@ def _heard_as_term(words: list[str], keys: list[str], term_keys: list[str]) -> b
     if len(keys) != len(term_keys):
         # Split or joined, the plain text still holds about as many letters as the term.
         return min(len(joined), len(term_key)) >= MIN_SPLIT_LENGTH * max(len(joined), len(term_key))
-    return any(key in term_keys for key in keys) or not all(_ordinary(word) for word in words)
+    # One shared ordinary word isn't enough: "red cat" is not "Red Hat".
+    next_to_term = any(key == term for key, term in zip(keys, term_keys))
+    one_name = len(words) > 1 and not re.search(r"\s", span)
+    return all(
+        _capital_inside(word) or (next_to_term and (one_name or (word[0].isupper() and not word.isupper())))
+        for word, key, term in zip(words, keys, term_keys)
+        if key != term
+    )
 
 
 def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
@@ -209,7 +222,7 @@ def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
                 (a, b)
                 for a in range(lo, hi)
                 for b in range(a + 1, hi + 1)
-                if b - a <= most_words and _heard_as_term([m.group() for m in q[a:b]], qk[a:b], pk[j : j + size])
+                if b - a <= most_words and _heard_as_term(plain[q[a].start() : q[b - 1].end()], pk[j : j + size])
             ]
         # The run of plain words that looks most like the term.
         best = max(
@@ -221,8 +234,12 @@ def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
         written_start, written_end, spelling = _span(prompted, p, j, j + size, same_key)
         if spelling and best and best[2] - best[1] == size and "".join(qk[best[1] : best[2]]) == term_key:
             # The plain text has the term's words, so only a case the prompted text wrote itself is
-            # evidence: with US in the glossary, "for us" in both texts stays "for us".
-            if _cased_letters(prompted[written_start:written_end]) != _cased_letters(spelling):
+            # evidence: with US in the glossary, "for us" in both texts stays "for us". A term written
+            # like a word, such as Rust or Go, never only changes case: "the pipes rust" stays.
+            heard = _cased_letters(plain[q[best[1]].start() : q[best[2] - 1].end()])
+            if _cased_letters(prompted[written_start:written_end]) != _cased_letters(spelling) or (
+                heard != _cased_letters(spelling) and not (spelling.isupper() or _capital_inside(spelling))
+            ):
                 j += size
                 continue
         if spelling and best and best[0] >= MIN_TERM_LIKENESS:
