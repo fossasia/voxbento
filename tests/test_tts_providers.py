@@ -8,6 +8,11 @@ from portal.tts.providers.deepgram import DeepgramTTSProvider
 from portal.tts.providers.supertonic import SupertonicTTSProvider
 
 
+@pytest.fixture(autouse=True)
+def _no_remembered_refusals():
+    elevenlabs._refused_by_key.clear()
+
+
 async def _achunks(*chunks: str):
     for c in chunks:
         yield c

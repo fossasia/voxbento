@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import datetime, timezone
 
@@ -11,10 +10,15 @@ import pytest
 
 from portal.crypto import encrypt_val
 from portal.database import configure, create_event, create_room, dispose, get_session, init_db
-from portal.models import Event, Room
+from portal.models import Event, Room, RoomTranslationLanguage
 from portal.tts import worker
 from portal.tts.providers import elevenlabs
 from portal.tts.providers.elevenlabs import ElevenLabsTTSProvider
+
+
+@pytest.fixture(autouse=True)
+def _no_remembered_refusals():
+    elevenlabs._refused_by_key.clear()
 
 
 @pytest.fixture
@@ -54,6 +58,26 @@ async def test_a_voice_change_is_used_at_once(room):
 
 
 @pytest.mark.anyio
+async def test_an_unrelated_edit_keeps_the_cached_settings(room):
+    cached = await worker._load_config_cached(room.id)
+    await _change(Room, room.id, display_name="Side Hall")
+    await _change(Event, room.event_id, display_name="VoiceCon 2")
+    assert await worker._load_config_cached(room.id) is cached
+
+
+@pytest.mark.anyio
+async def test_a_language_change_is_used_at_once(room):
+    async with get_session() as session:
+        language = RoomTranslationLanguage(
+            room_id=room.id, language_code="fr", language_name="French", enabled=True, tts_enabled=True
+        )
+        session.add(language)
+    assert (await worker._load_config_cached(room.id))["voice_languages"] == {"fr"}
+    await _change(RoomTranslationLanguage, language.id, tts_enabled=False)
+    assert (await worker._load_config_cached(room.id))["voice_languages"] == set()
+
+
+@pytest.mark.anyio
 async def test_a_deleted_event_is_not_spoken(room):
     await worker._load_config_cached(room.id)
     await _change(Event, room.event_id, deleted_at=datetime.now(timezone.utc))
@@ -64,24 +88,6 @@ async def test_a_deleted_event_is_not_spoken(room):
 async def test_an_unreadable_key_gives_no_voice(room):
     await _change(Event, room.event_id, encrypted_deepgram_api_key="not-a-token")
     assert await worker.synthesize(room.id, "Bonjour", "fr") is None
-
-
-@pytest.mark.anyio
-async def test_a_load_overtaken_by_a_change_is_not_cached(monkeypatch):
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def slow_load(room_id):
-        started.set()
-        await release.wait()
-        return {"voice": "old"}
-
-    monkeypatch.setattr(worker, "_load_config", slow_load)
-    loading = asyncio.create_task(worker._load_config_cached(1))
-    await started.wait()
-    worker.invalidate_config(1)
-    release.set()
-    await loading
-    assert 1 not in worker._config_cache
 
 
 def _fake_api(monkeypatch, refuses) -> list[str]:
@@ -129,3 +135,53 @@ async def test_a_phrase_every_model_refuses_does_not_drop_the_fast_model(monkeyp
     asked.clear()
     await _speak(provider)
     assert asked == ["eleven_v4_turbo"]
+
+
+@pytest.mark.anyio
+async def test_a_savepoint_does_not_use_up_the_invalidation(room):
+    async with get_session() as session:
+        async with session.begin_nested():
+            (await session.get(Room, room.id)).floor_tts_enabled = False
+        # Another request reloads before the outer commit, and still sees the old settings.
+        worker._config_cache[room.id] = (float("inf"), {"voice": "old"})
+    assert room.id not in worker._config_cache
+
+
+@pytest.mark.anyio
+async def test_a_load_overtaken_by_a_change_is_not_used(monkeypatch):
+    answers = ["old", "new"]
+
+    async def load(room_id):
+        answer = answers.pop(0)
+        if answer == "old":
+            worker.invalidate_config(room_id)
+        return {"voice": answer}
+
+    monkeypatch.setattr(worker, "_load_config", load)
+    assert await worker._load_config_cached(1) == {"voice": "new"}
+
+
+@pytest.mark.anyio
+async def test_a_failed_fallback_does_not_drop_the_fast_model(monkeypatch):
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(json.loads(request.content)["model_id"])
+        return httpx.Response(422 if asked[-1] == "eleven_v4_turbo" else 503, json={})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(elevenlabs, "get_http_client", lambda: client)
+    provider = ElevenLabsTTSProvider(api_key="a")
+    await _speak(provider)
+    asked.clear()
+    await _speak(provider)
+    assert asked[0] == "eleven_v4_turbo"
+
+
+@pytest.mark.anyio
+async def test_a_refusal_is_remembered_when_the_settings_reload(monkeypatch):
+    asked = _fake_api(monkeypatch, lambda key, model: model == "eleven_v4_turbo")
+    await _speak(ElevenLabsTTSProvider(api_key="a"))
+    asked.clear()
+    await _speak(ElevenLabsTTSProvider(api_key="a"))
+    assert asked == ["eleven_v4"]

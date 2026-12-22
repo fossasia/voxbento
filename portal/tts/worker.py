@@ -5,6 +5,7 @@ import time
 from collections.abc import AsyncIterator
 
 from sqlalchemy import event as sa_event
+from sqlalchemy import inspect as sa_inspect
 
 from portal import usage
 from portal.crypto import decrypt_val
@@ -21,9 +22,15 @@ PCM_BYTES_PER_SECOND = 24000 * 2
 _CONFIG_TTL_SECONDS = 300.0
 
 
-# Counts invalidations, so a load that one overtakes does not cache what it read before the change.
+# Counts invalidations, so a load that one overtakes reads again instead of using what it read before.
 _generation = 0
 _STALE = "tts_stale_rooms"
+# What _load_config reads: an edit to anything else keeps the cached settings.
+_VOICE_FIELDS = {
+    Event: ("encrypted_deepgram_api_key", "encrypted_elevenlabs_api_key", "deleted_at"),
+    Room: ("event_id", "floor_tts_enabled", "floor_translation_enabled", "floor_tts_provider", "floor_tts_voice"),
+    RoomTranslationLanguage: ("room_id", "language_code", "enabled", "tts_enabled"),
+}
 
 
 def invalidate_config(room_id: int | None = None) -> None:
@@ -39,20 +46,24 @@ def invalidate_config(room_id: int | None = None) -> None:
 @sa_event.listens_for(ChangeTrackingSession, "after_flush")
 def _note_voice_changes(session: ChangeTrackingSession, _flush_context) -> None:
     for obj in (*session.new, *session.dirty, *session.deleted):
+        fields = _VOICE_FIELDS.get(type(obj))
+        if fields is None:
+            continue
+        if obj in session.dirty and not any(sa_inspect(obj).attrs[f].history.has_changes() for f in fields):
+            continue
         if isinstance(obj, Event):
             room_id = None  # its keys and deletion affect all of its rooms
-        elif isinstance(obj, Room):
-            room_id = obj.id
-        elif isinstance(obj, RoomTranslationLanguage):
-            room_id = obj.room_id
         else:
-            continue
+            room_id = obj.id if isinstance(obj, Room) else obj.room_id
         session.info.setdefault(_STALE, set()).add(room_id)
 
 
 @sa_event.listens_for(ChangeTrackingSession, "after_commit")
 def _forget_changed_rooms(session: ChangeTrackingSession) -> None:
     # After the commit, not before: an earlier reload would cache the old values again.
+    # Releasing a savepoint also lands here, but other sessions cannot see the change yet.
+    if session.in_nested_transaction():
+        return
     for room_id in session.info.pop(_STALE, ()):
         invalidate_config(room_id)
 
@@ -62,10 +73,11 @@ async def _load_config_cached(room_id: int) -> dict | None:
     entry = _config_cache.get(room_id)
     if entry is not None and entry[0] > now:
         return entry[1]
-    generation = _generation
-    cfg = await _load_config(room_id)
-    if generation == _generation:
-        _config_cache[room_id] = (now + _CONFIG_TTL_SECONDS, cfg)
+    generation = None
+    while generation != _generation:
+        generation = _generation
+        cfg = await _load_config(room_id)
+    _config_cache[room_id] = (now + _CONFIG_TTL_SECONDS, cfg)
     return cfg
 
 
