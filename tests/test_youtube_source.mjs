@@ -299,6 +299,9 @@ const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'c
   assert.equal(p.routes[2].checked, false);
   p.status({ enabled: false, mode: 'whip', available: true });
   assert.equal(p.routes[2].option.hidden, false);
+  // The room's saved route is selected again, with its setup steps.
+  assert.equal(p.routes[2].checked, true);
+  assert.equal(p.panels.tab.hidden, false);
 }
 
 // Program ingest off: no route is on offer. The empty picker goes, the "choose how" prompt goes with it, and a
@@ -311,13 +314,16 @@ const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'c
   assert.equal(p.noRoutesNote.hidden, false);
   assert.equal(p.panels[''].hidden, true);
   assert.equal(p.panels['multi forward'].hidden, true);
-  // When the server offers routes again, the picker and the prompt come back and the message goes.
+  // When the server offers routes again, the picker comes back and the message goes.
   p.modes.rtmps.disabled = false;
   p.modes.rtmps_relay.disabled = false;
   p.status({ enabled: false, mode: 'whip', available: true });
   assert.equal(p.routesPicker.classes.has('is-empty'), false);
   assert.equal(p.noRoutesNote.hidden, true);
-  assert.equal(p.panels[''].hidden, false);
+  // The saved tab route is selected again, so its steps show instead of the prompt.
+  assert.equal(p.routes[2].checked, true);
+  assert.equal(p.panels.tab.hidden, false);
+  assert.equal(p.panels[''].hidden, true);
 }
 // With any route on offer the message never shows.
 {

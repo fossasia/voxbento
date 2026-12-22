@@ -52,8 +52,8 @@ Codec conversion and SRT are follow-up work.
 ## Organizer setup (step by step)
 
 Before you start, the server operator must have turned relay mode on once
-([Server setup](#server-setup-operator)). If the room page says *Not switched on for
-this server yet* under **VoxBento forwards to YouTube**, ask them to do that first.
+([Server setup](#server-setup-operator)). If the room page does not show
+**VoxBento forwards to YouTube**, ask them to do that first.
 
 You need: YouTube Studio access for the channel (live streaming enabled; new channels
 wait up to 24 h after enabling), OBS (or vMix, Wirecast, a hardware encoder with RTMPS)

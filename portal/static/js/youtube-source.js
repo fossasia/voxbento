@@ -130,6 +130,9 @@ function syncAvailability() {
     if (option) option.hidden = unavailable;
     if (unavailable && route.checked) route.checked = false;
   });
+  // The tab route stands for no mode, so a saved one is selected again here once it comes back.
+  const saved = routes.find(route => route.value === 'tab' && guide.dataset.initialRoute === 'tab');
+  if (saved && !routeChosen && !saved.disabled && !selectedRoute()) saved.checked = true;
   // With no route on offer the picker would be an empty block, so it goes and a message says why.
   noRoutes = routes.length > 0 && routes.every(route => route.disabled);
   routePicker?.classList.toggle('is-empty', noRoutes);

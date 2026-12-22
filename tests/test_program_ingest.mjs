@@ -26,7 +26,10 @@ class El {
   }
 
   addEventListener(type, handler) { (this.handlers[type] ||= []).push(handler); }
-  dispatchEvent(event) { (this.handlers[event.type] || []).forEach((handler) => handler(event)); }
+  dispatchEvent(event) {
+    if (event.type === 'click' && this.disabled) return;
+    (this.handlers[event.type] || []).forEach((handler) => handler(event));
+  }
   querySelector() { return new El('child'); }
   querySelectorAll() { return []; }
   replaceChildren() {}
@@ -267,7 +270,9 @@ const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode]
   const p = page();
   p.answer(0, status({ enabled: true, available: false, relay_available: false, rtmps_available: false }));
   await flush();
-  for (const button of p.buttons.filter((item) => item.dataset.ingestAction !== 'enable')) {
+  const usable = p.buttons.filter((item) => !item.disabled && item.dataset.ingestAction !== 'enable');
+  assert.deepEqual(usable.map((item) => item.dataset.ingestAction), ['disable', 'sync']);
+  for (const button of usable) {
     button.dispatchEvent({ type: 'click' });
     await flush();
     assert.equal(p.posted.at(-1).action, button.dataset.ingestAction);
@@ -327,6 +332,6 @@ const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode]
 
 // The whole connect step is a mode panel, so it goes with the rest of the instructions.
 const template = readFileSync(new URL('../portal/templates/admin/_program_ingest.html', import.meta.url), 'utf8');
-assert.match(template, /data-mode-panel='whip rtmps rtmps_relay'>[\s\S]*?id='program-connect-title'/);
+assert.match(template, /<div class='program-setup-step' [^>]*data-mode-panel='whip rtmps rtmps_relay'>(?:(?!program-setup-step')[\s\S])*?id='program-connect-title'/);
 
 console.log('program-ingest.js: ok');
