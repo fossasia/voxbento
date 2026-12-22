@@ -10,10 +10,6 @@ two dashboards too.
 
 from __future__ import annotations
 
-import os
-
-os.environ["BOOTH_ACCESS_TOKEN"] = ""
-
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -27,6 +23,7 @@ from portal.database import (
     get_session,
     init_db,
 )
+from portal.routers import admin as admin_router
 
 
 @pytest.fixture(autouse=True)
@@ -84,3 +81,37 @@ async def test_dashboards_clamp_page_to_one(admin_with_events, path, page):
     assert "Page 0 of" not in body
     assert "?page=-1" not in body
     assert "?page=0" not in body
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "path",
+    ["/admin/", "/mission-control/"],
+    ids=["admin-dashboard", "mission-control-list"],
+)
+@pytest.mark.parametrize("page", [-1, 0], ids=["negative", "zero"])
+async def test_dashboards_pass_clamped_offset_to_list_events(admin_with_events, monkeypatch, path, page):
+    """``list_events`` must see the clamped offset, not the raw ``page``.
+
+    SQLite accepts a negative OFFSET, so the rendered-label assertions above
+    would also pass on a handler that clamped only the label. Postgres rejects
+    the same query with a 500, so pin the offset that reaches the SQL layer.
+    """
+    real_list_events = admin_router.list_events
+    seen_offsets = []
+
+    async def spy_list_events(session, **kwargs):
+        seen_offsets.append(kwargs.get("offset"))
+        return await real_list_events(session, **kwargs)
+
+    monkeypatch.setattr(admin_router, "list_events", spy_list_events)
+
+    async with _client() as client:
+        resp = await client.get(path, params={"page": page}, cookies=admin_with_events)
+
+    assert resp.status_code == 200, resp.text
+    assert seen_offsets, f"{path} never called list_events for page={page}"
+    assert all(offset == 0 for offset in seen_offsets), (
+        f"{path} passed offset(s) {seen_offsets} for page={page}; "
+        "Postgres rejects a negative OFFSET with a 500"
+    )
