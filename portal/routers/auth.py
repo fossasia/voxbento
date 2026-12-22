@@ -66,7 +66,7 @@ from portal.notifications import queue_notification
 from portal.rate_limit import check_rate_limit, login_email_rule, login_ip_rule, login_limiter
 from portal.registration_protection import limit_registration, verify_registration_challenge
 from portal.schemas.auth import TokenRequest, TokenResponse
-from portal.user_menu import resolve_user_menu, user_menu_context
+from portal.user_menu import resolve_user_menu, signed_in_home, user_menu_context
 from portal.utils import safe_redirect, verify_same_origin
 from portal.websockets.manager import REASON_SESSION_EXPIRED, manager
 
@@ -269,7 +269,9 @@ def render_registration(
 async def register_page(request: Request):
     current_user = await get_current_user(request)
     if current_user:
-        return safe_redirect(url="/account", status_code=status.HTTP_303_SEE_OTHER)
+        return safe_redirect(
+            url=signed_in_home(is_admin=bool(current_user.get("is_admin"))), status_code=status.HTTP_303_SEE_OTHER
+        )
     return render_registration(request)
 
 
@@ -391,7 +393,7 @@ async def verify_email_route(request: Request, token: str):
             jwt_token = create_user_token(
                 user_id=user.id, email=user.email, display_name=user.display_name, is_admin=user.is_admin
             )
-            response = safe_redirect(url="/account", status_code=status.HTTP_303_SEE_OTHER)
+            response = safe_redirect(url=signed_in_home(is_admin=user.is_admin), status_code=status.HTTP_303_SEE_OTHER)
             response.set_cookie(
                 key="user_token",
                 value=jwt_token,
@@ -411,7 +413,11 @@ async def user_login_page(request: Request, next: str = "", email: str = "", swi
     if not switch:
         current_user = await get_current_user(request)
         if current_user:
-            redirect_to = next if next and next.startswith("/") and not next.startswith("//") else "/account"
+            redirect_to = (
+                next
+                if next and next.startswith("/") and not next.startswith("//")
+                else signed_in_home(is_admin=bool(current_user.get("is_admin")))
+            )
             return safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
     return templates.TemplateResponse(
         request=request, name="login.html", context={"next_url": next, "email": email, "prefill_email": email}
@@ -483,7 +489,7 @@ async def user_login_submit(request: Request):
                 logger.warning("Failed to record last_sign_in_at for user %s", user.id, exc_info=True)
                 break
             await asyncio.sleep(0)
-    redirect_to = next_url if next_url else "/account"
+    redirect_to = next_url if next_url else signed_in_home(is_admin=user.is_admin)
     response = safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(
         key="user_token",
@@ -617,7 +623,7 @@ async def redeem_magic_link(request: Request, token: str, next: str | None = Non
                 redirect_to = (
                     next
                     if next and next.startswith("/") and not next.startswith("//") and not urlparse(next).netloc
-                    else "/account"
+                    else signed_in_home(is_admin=user.is_admin)
                 )
                 parsed = urlparse(redirect_to)
                 q_pairs = parse_qsl(parsed.query, keep_blank_values=True)
@@ -766,7 +772,7 @@ async def reset_password_submit(request: Request, token: str):
 
     await asyncio.shield(manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED))
 
-    response = safe_redirect(url="/account", status_code=status.HTTP_303_SEE_OTHER)
+    response = safe_redirect(url=signed_in_home(is_admin=user.is_admin), status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(
         key="user_token",
         value=jwt_token,
@@ -804,7 +810,7 @@ async def account_page(request: Request):
     """The person's profile, access (hosting, developer API) and sign-in settings (#767)."""
     current_user = await get_current_user(request)
     if current_user is None:
-        return safe_redirect(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+        return safe_redirect(url="/login?next=/account", status_code=status.HTTP_303_SEE_OTHER)
 
     async with get_session() as session:
         user = await get_user_by_id(session, int(current_user["sub"]))
@@ -841,7 +847,7 @@ async def update_profile(request: Request):
         raise HTTPException(status_code=400, detail="Invalid request origin.")
     current_user = await get_current_user(request)
     if current_user is None:
-        return safe_redirect(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+        return safe_redirect(url="/login?next=/account", status_code=status.HTTP_303_SEE_OTHER)
 
     form = await request.form()
     display_name = clean_display_name(form.get("display_name"))
