@@ -2286,7 +2286,7 @@ async def admin_export_ai_vocabulary(event_id: int, room_id: int):
             )
         )
     return Response(
-        serialize_vocabulary_csv(entries),
+        "\ufeff" + serialize_vocabulary_csv(entries),  # BOM so spreadsheet apps read UTF-8 terms correctly
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="room-{room_id}-ai-vocabulary.csv"'},
     )
