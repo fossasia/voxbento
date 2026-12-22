@@ -46,6 +46,7 @@ from portal.models import (
 from portal.rate_limit import InMemoryRateLimiter, auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
 from portal.room_setup import default_jitsi_url
+from portal.routers.oauth import is_trusted_client
 from portal.transcript_export_snapshot import (
     SnapshotCursor,
     SnapshotTooLargeError,
@@ -55,7 +56,6 @@ from portal.transcript_export_snapshot import (
     parse_snapshot_cursor,
     read_snapshot_page,
 )
-from portal.routers.oauth import is_trusted_client
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
