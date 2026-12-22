@@ -1272,6 +1272,7 @@ def test_event_registry_single_source_of_truth():
                                 "BOOTH_TRANSCRIPTION_STARTED",
                                 "BOOTH_TRANSCRIPTION_STOPPED",
                                 "BOOTH_INTERPRETER_JOINED",
+                                "BOOTH_INTERPRETER_LEFT",
                                 "event_type",  # Inside worker.py itself
                             }, f"{py_file}: Unknown identifier {event_arg.id} passed to enqueue_webhook"
 

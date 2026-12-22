@@ -17,6 +17,9 @@ SESSION_STATUS_CHANGED = "session.status_changed"
 BOOTH_TRANSCRIPTION_STARTED = "booth.transcription.started"
 BOOTH_TRANSCRIPTION_STOPPED = "booth.transcription.stopped"
 BOOTH_INTERPRETER_JOINED = "booth.interpreter.joined"
+BOOTH_INTERPRETER_LEFT = "booth.interpreter.left"
+BOOTH_LIVE_STARTED = "booth.live.started"
+BOOTH_LIVE_STOPPED = "booth.live.stopped"
 
 ALL_WEBHOOK_EVENTS: tuple[str, ...] = (
     ROOM_CREATED,
@@ -27,6 +30,9 @@ ALL_WEBHOOK_EVENTS: tuple[str, ...] = (
     BOOTH_TRANSCRIPTION_STARTED,
     BOOTH_TRANSCRIPTION_STOPPED,
     BOOTH_INTERPRETER_JOINED,
+    BOOTH_INTERPRETER_LEFT,
+    BOOTH_LIVE_STARTED,
+    BOOTH_LIVE_STOPPED,
 )
 
 SUPPORTED_EVENT_TYPES: frozenset[str] = frozenset(ALL_WEBHOOK_EVENTS)
