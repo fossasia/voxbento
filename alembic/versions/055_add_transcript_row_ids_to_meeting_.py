@@ -6,6 +6,8 @@ Create Date: 2026-12-21 23:29:10.617630
 
 """
 
+from __future__ import annotations
+
 from typing import Sequence, Union
 
 import sqlalchemy as sa

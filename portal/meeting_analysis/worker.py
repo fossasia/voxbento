@@ -93,29 +93,30 @@ class ReportLine:
     """One transcript line a report reads: the spoken text, or its translation for a report from one."""
 
     id: int
-    row_id: int
+    row_key: str
     text: str
     created_at: datetime
     spoken: str
 
 
-# fetches the meeting transcript from the database in the correct language and returns it as a list of ReportLine objects.
 async def report_lines(
     session: AsyncSession,
     report: MeetingReport,
     *,
     covered_only: bool = False,
 ) -> list[ReportLine]:
-    saved_ids = report.transcript_row_ids if covered_only else None
-    if saved_ids == []:
+    saved_keys = report.transcript_row_ids if covered_only else None
+    if saved_keys == []:
         return []
+    if saved_keys and any(not isinstance(key, str) for key in saved_keys):
+        saved_keys = None
 
     if report.transcript_language:
-        row_id = TranscriptTranslation.id
+        row_key = TranscriptTranslation.row_key
         query = (
             select(
                 TranscriptSegment.id,
-                row_id,
+                row_key,
                 TranscriptTranslation.text,
                 TranscriptSegment.created_at,
                 TranscriptSegment.text,
@@ -127,16 +128,16 @@ async def report_lines(
             .where(TranscriptTranslation.language_code == report.transcript_language)
         )
     else:
-        row_id = TranscriptSegment.id
+        row_key = TranscriptSegment.row_key
         query = select(
             TranscriptSegment.id,
-            row_id,
+            row_key,
             TranscriptSegment.text,
             TranscriptSegment.created_at,
             TranscriptSegment.text,
         )
 
-    if saved_ids is None:
+    if saved_keys is None:
         rows = await session.execute(
             query.where(*session_filter(report, covered_only=covered_only)).order_by(
                 TranscriptSegment.created_at, TranscriptSegment.id
@@ -148,12 +149,11 @@ async def report_lines(
         query.where(
             TranscriptSegment.room_id == report.room_id,
             TranscriptSegment.language_code == report.channel_id,
-            row_id.in_(saved_ids),
+            row_key.in_(saved_keys),
         )
     )
-    lines = [ReportLine(*row) for row in rows]
-    by_id = {line.row_id: line for line in lines}
-    return [by_id[saved_id] for saved_id in saved_ids if saved_id in by_id]
+    by_key = {line.row_key: line for line in (ReportLine(*row) for row in rows)}
+    return [by_key[key] for key in saved_keys if key in by_key]
 
 
 async def _glossary(session: AsyncSession, report: MeetingReport, room: Room, spoken: str) -> tuple[str, ...]:
@@ -171,11 +171,18 @@ async def _glossary(session: AsyncSession, report: MeetingReport, room: Room, sp
     return fit_glossary(terms)
 
 
-# basically we generate an input for the ai and gives the ai a clear context
 async def _prepare(report_id: int) -> _Job | None:
     async with get_session() as session:
-        report = await session.get(MeetingReport, report_id)
-        if report is None or report.status != STATUS_PENDING:
+        report = await session.scalar(
+            update(MeetingReport)
+            .where(
+                MeetingReport.id == report_id,
+                MeetingReport.status == STATUS_PENDING,
+            )
+            .values(status=STATUS_RUNNING)
+            .returning(MeetingReport)
+        )
+        if report is None:
             return None
         event = await session.get(Event, report.event_id)
         room = await session.get(Room, report.room_id)
@@ -205,7 +212,11 @@ async def _prepare(report_id: int) -> _Job | None:
                 return None
         transcript, truncated = build_transcript(lines)
         covered = lines[: len(transcript.splitlines())]
-        transcript_row_ids = [line.row_id for line in covered]
+        transcript_row_keys: list[str] = []
+        for line in covered:
+            if line.row_key is None:
+                raise AnalysisError("A transcript line is missing its row key.")
+            transcript_row_keys.append(line.row_key)
         context = {
             "event_name": event.display_name,
             "room_name": room.display_name,
@@ -222,12 +233,12 @@ async def _prepare(report_id: int) -> _Job | None:
                 build_analysis_messages(**context, transcript=chunk, part=(number, len(chunks)))
                 for number, chunk in enumerate(chunks, start=1)
             ]
-        report.status = STATUS_RUNNING
+
         report.segment_count = len(lines)
         report.last_segment_id = segments[-1].id
         report.covered_until = covered[-1].created_at if covered else None
         report.truncated = truncated
-        report.transcript_row_ids = transcript_row_ids
+        report.transcript_row_ids = transcript_row_keys
         return _Job(report.provider, report.model, api_key, context, parts, truncated)
 
 
@@ -248,7 +259,6 @@ async def run_analysis(report_id: int) -> None:
         raise
 
 
-# basically we save final report in this function
 async def _run(report_id: int) -> None:
     job = await _prepare(report_id)
     if job is None:
