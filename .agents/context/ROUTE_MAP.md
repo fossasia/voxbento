@@ -90,6 +90,16 @@ event or membership changes. New-event creation checks and locks
 the grant's original event; a deleted authorizing event returns 404. Active Admins
 and trusted clients (`OAUTH_TRUSTED_CLIENT_IDS`) retain their management access.
 
+`GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires `rooms:read`
+or `rooms:write` and returns the room with the settings `PUT` accepts.
+`target_languages` also lists languages that have captions but no booth. `PUT` with
+`room_id` links a room made in the portal that has no eventyay ID yet.
+
+Saving a change to a room, its booths or its caption languages, or deleting an
+event, queues a `room.*` or `event.deleted` webhook in the same transaction
+(`portal/webhooks/room_changes.py`). It goes only to apps that hold a token for
+that event.
+
 `DELETE /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires
 `rooms:write` and current event-management access. It uses the shared
 room-deletion helper to clear self-relay and incoming relay references and delete

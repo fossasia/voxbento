@@ -6,13 +6,23 @@ Webhooks allow third-party systems to subscribe to events in real time.
 Subscriptions accept only registered event types defined here.
 """
 
-# Emitted webhook event types
+# Room and event changes, sent by portal.webhooks.room_changes to the apps connected to the event
+ROOM_CREATED = "room.created"
+ROOM_UPDATED = "room.updated"
+ROOM_DELETED = "room.deleted"
+EVENT_DELETED = "event.deleted"
+
+# What happens in a booth while it is in use
 SESSION_STATUS_CHANGED = "session.status_changed"
 BOOTH_TRANSCRIPTION_STARTED = "booth.transcription.started"
 BOOTH_TRANSCRIPTION_STOPPED = "booth.transcription.stopped"
 BOOTH_INTERPRETER_JOINED = "booth.interpreter.joined"
 
 ALL_WEBHOOK_EVENTS: tuple[str, ...] = (
+    ROOM_CREATED,
+    ROOM_UPDATED,
+    ROOM_DELETED,
+    EVENT_DELETED,
     SESSION_STATUS_CHANGED,
     BOOTH_TRANSCRIPTION_STARTED,
     BOOTH_TRANSCRIPTION_STOPPED,

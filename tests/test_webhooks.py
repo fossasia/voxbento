@@ -1198,7 +1198,7 @@ def test_event_registry_single_source_of_truth():
 
     # Set and tuple consistency
     assert set(ALL_WEBHOOK_EVENTS) == SUPPORTED_EVENT_TYPES
-    assert len(ALL_WEBHOOK_EVENTS) == 4
+    assert len(set(ALL_WEBHOOK_EVENTS)) == len(ALL_WEBHOOK_EVENTS)
 
     # validate_event_types helper sorts and deduplicates
     res = validate_event_types([SESSION_STATUS_CHANGED, SESSION_STATUS_CHANGED])
