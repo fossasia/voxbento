@@ -122,12 +122,16 @@ class Event(Base):
 
 class Room(Base):
     __tablename__ = "rooms"
-    __table_args__ = (Index("uq_room_event_eventyay_id", "event_id", "eventyay_room_id", unique=True),)
+    __table_args__ = (
+        Index("uq_room_event_eventyay_id", "event_id", "eventyay_room_id", unique=True),
+        Index("uq_room_event_submission_id", "event_id", "submission_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
     display_name: Mapped[str] = mapped_column(String(200))
     eventyay_room_id: Mapped[str | None] = mapped_column(String(200), nullable=True, default=None)
+    submission_id: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     jitsi_url: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
     monitor_floor_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
     monitor_meeting_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
