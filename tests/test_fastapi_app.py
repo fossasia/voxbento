@@ -601,7 +601,7 @@ def test_ws_join_rejects_room_id_not_matching_booth(booth_id, room_id):
         )
         msg = json.loads(ws.receive_text())
 
-    assert msg == {"type": "booth:error", "message": "room_id does not match this booth."}
+    assert msg == {"type": "booth:error", "request_type": "booth:join", "message": "room_id does not match this booth."}
     assert booths.get_booth_sync(booth_id) is None
 
 
@@ -621,7 +621,7 @@ def test_ws_join_rejects_malformed_booth_id(booth_id, extra):
         ws.send_text(json.dumps({"type": "booth:join", "display_name": "Ana", "language": "French", **extra}))
         msg = json.loads(ws.receive_text())
 
-    assert msg == {"type": "booth:error", "message": "Invalid booth_id format."}
+    assert msg == {"type": "booth:error", "request_type": "booth:join", "message": "Invalid booth_id format."}
     assert booths.get_booth_sync(booth_id) is None
 
 
@@ -686,7 +686,7 @@ def test_ws_join_rejects_invalid_fields(field, value, error):
         with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=_ws_auth()) as ws:
             ws.send_text(json.dumps({**join, field: value}))
             msg = json.loads(ws.receive_text())
-            assert msg == {"type": "booth:error", "message": error}
+            assert msg == {"type": "booth:error", "request_type": "booth:join", "message": error}
 
             ws.send_text(json.dumps(join))
             types = {json.loads(ws.receive_text())["type"], json.loads(ws.receive_text())["type"]}
@@ -2135,11 +2135,13 @@ def test_interpreter_booth_by_identity_whip_whep_urls():
 
 def test_interpreter_booth_players_are_marked_as_staff_monitoring():
     """Listening usage leaves out interpreters hearing their booth or the floor (#1166)."""
+    from portal.config import settings
+
     res = client.get("/interpreter/fossasia/1/fr", cookies=_interpreter_cookie("fossasia", "fr"))
     assert res.status_code == 200, res.text
     content = res.content.decode()
-    assert "data-whep-url='http://localhost:8889/fossasia/1/fr/whep?monitor=1'" in content
-    assert "data-url='http://localhost:8889/fossasia/1/floor/whep?monitor=1'" in content
+    assert f"data-whep-url='{settings.mediamtx_whip_base}/fossasia/1/fr/whep?monitor=1'" in content
+    assert f"data-url='{settings.mediamtx_whip_base}/fossasia/1/floor/whep?monitor=1'" in content
     assert "/whep'" not in content, "an unmarked player URL"
 
 
