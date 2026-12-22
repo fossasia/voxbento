@@ -20,8 +20,8 @@ const noRoutesNote = guide?.querySelector('[data-routes-none]') || null;
 // The program-ingest mode each route stands for.
 const routeModes = {multi: 'rtmps', forward: 'rtmps_relay'};
 const modeRoutes = {rtmps: 'multi', rtmps_relay: 'forward'};
-// Set once the owner picks a route on this page; until then the route follows the room's saved source.
-let routeChosen = false;
+// The route the owner picked on this page; until then the route follows the room's saved source.
+let chosenRoute = '';
 // The room takes an RTMPS stream (either mode), as of the card's last status check.
 let rtmpsActive = false;
 // Program ingest is on for this server, as of the card's last status check (the browser-tab route needs it).
@@ -100,7 +100,7 @@ function place() {
 // Picking a route selects the matching mode in the streaming-software card, the same as clicking it
 // there: nothing changes on the server until the owner creates a stream key in that card.
 function applyRoute(route) {
-  routeChosen = true;
+  chosenRoute = route;
   showRoutePanels(route);
   selectMode(route);
 }
@@ -111,7 +111,7 @@ function followStatus(event) {
   const {enabled, mode, available} = event.detail || {};
   ingestAvailable = available !== false;
   rtmpsActive = Boolean(enabled && modeRoutes[mode]);
-  if (!routeChosen && enabled && modeRoutes[mode]) {
+  if (!chosenRoute && enabled && modeRoutes[mode]) {
     const match = routes.find(route => route.value === modeRoutes[mode]);
     if (match) match.checked = true;
   }
@@ -130,9 +130,10 @@ function syncAvailability() {
     if (option) option.hidden = unavailable;
     if (unavailable && route.checked) route.checked = false;
   });
-  // The tab route stands for no mode, so a saved one is selected again here once it comes back.
-  const saved = routes.find(route => route.value === 'tab' && guide.dataset.initialRoute === 'tab');
-  if (saved && !routeChosen && !saved.disabled && !selectedRoute()) saved.checked = true;
+  // A picked route is selected again once it comes back. So is a saved tab route, which no status mode names.
+  const wanted = chosenRoute || (guide.dataset.initialRoute === 'tab' ? 'tab' : '');
+  const back = routes.find(route => route.value === wanted);
+  if (back && !back.disabled && !selectedRoute()) back.checked = true;
   // With no route on offer the picker would be an empty block, so it goes and a message says why.
   noRoutes = routes.length > 0 && routes.every(route => route.disabled);
   routePicker?.classList.toggle('is-empty', noRoutes);

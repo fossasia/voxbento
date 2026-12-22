@@ -333,4 +333,17 @@ const choose = (input) => { input.checked = true; input.dispatchEvent({ type: 'c
   assert.equal(p.routesPicker.classes.has('is-empty'), false);
 }
 
+// A picked route that the server stops offering is selected again, with its steps, when it returns.
+{
+  const p = page();
+  choose(p.routes[1]);
+  p.modes.rtmps_relay.disabled = true;
+  p.status({ enabled: false, mode: 'whip', available: true });
+  assert.equal(p.routes[1].checked, false);
+  p.modes.rtmps_relay.disabled = false;
+  p.status({ enabled: false, mode: 'whip', available: true });
+  assert.equal(p.routes[1].checked, true);
+  assert.equal(p.panels['multi forward'].hidden, false);
+}
+
 console.log('youtube-source.js: ok');
