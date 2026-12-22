@@ -29,6 +29,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    meeting_reports = sa.table(
+        "meeting_reports",
+        sa.column("transcript_row_ids", sa.JSON),
+    )
+    op.execute(
+        meeting_reports.update()
+        .where(meeting_reports.c.transcript_row_ids.is_not(None))
+        .values(transcript_row_ids=sa.null())
+    )
+
     for table_name in reversed(TABLES):
         op.drop_index(f"ix_{table_name}_row_key", table_name=table_name)
         with op.batch_alter_table(table_name) as batch:
