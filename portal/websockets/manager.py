@@ -1124,6 +1124,9 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
+    # End the audio of whoever was taken off air, even if their socket is down.
+    replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
+    await end_publishers(replaced)
     await broadcast_booth_state(session.booth_id, state)
 
 
