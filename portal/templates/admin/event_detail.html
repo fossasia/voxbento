@@ -260,6 +260,36 @@
   </div>
 </div>
 
+{% if is_event_owner and connected_apps %}
+<div class="section-card" id="connected-apps">
+  <div class="section-header">
+    <h2>Connected apps ({{ connected_apps|length }})</h2>
+  </div>
+  <p class="muted">These apps can manage the rooms and languages of this event. Changes here reach them, and changes there reach this event.</p>
+  <table class="data-table compact">
+    <thead>
+      <tr><th>App</th><th>Connected by</th><th>Since</th><th><span class="sr-only">Action</span></th></tr>
+    </thead>
+    <tbody>
+      {% for app in connected_apps %}
+      <tr>
+        <td>{{ app.name }}</td>
+        <td>{{ app.connected_by }}</td>
+        <td>{{ app.connected_at.strftime('%b %d, %Y') }}</td>
+        <td>
+          <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/apps/{{ app.client_id }}/disconnect" class="inline-delete"
+                data-confirm="Disconnect {{ app.name }}? Rooms stay on both sides, but changes are no longer shared until someone connects it again.">
+            <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
+            <button type="submit" class="btn btn-sm btn-danger">Disconnect</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
 {% if is_event_owner %}
 <div class="danger-zone">
   <h3>Danger Zone</h3>

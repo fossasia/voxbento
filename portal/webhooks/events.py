@@ -11,6 +11,8 @@ ROOM_CREATED = "room.created"
 ROOM_UPDATED = "room.updated"
 ROOM_DELETED = "room.deleted"
 EVENT_DELETED = "event.deleted"
+# An Event owner disconnected the app from the event
+CONNECTION_REVOKED = "connection.revoked"
 
 # What happens in a booth while it is in use
 SESSION_STATUS_CHANGED = "session.status_changed"
@@ -26,6 +28,7 @@ ALL_WEBHOOK_EVENTS: tuple[str, ...] = (
     ROOM_UPDATED,
     ROOM_DELETED,
     EVENT_DELETED,
+    CONNECTION_REVOKED,
     SESSION_STATUS_CHANGED,
     BOOTH_TRANSCRIPTION_STARTED,
     BOOTH_TRANSCRIPTION_STOPPED,

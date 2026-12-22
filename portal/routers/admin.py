@@ -52,6 +52,7 @@ from portal.booth_identity import (
     validate_event_slug,
 )
 from portal.config import settings
+from portal.connected_apps import disconnect_app, list_connected_apps
 from portal.crypto import encrypt_val
 from portal.database import (
     USER_FILTERS,
@@ -1400,6 +1401,7 @@ async def admin_event_detail(request: Request, event_id: int):
         rooms = await list_rooms_for_event(session, event_id, limit=None)
         db_booths = await list_booths_for_event(session, event_id, limit=None)
         summaries = await _room_summaries(session, event, rooms)
+        connected_apps = await list_connected_apps(session, event_id) if admin_flags.get("is_event_owner") else []
     # Keep each room's booths together, in the same order as the Rooms list.
     room_order = {room.id: index for index, room in enumerate(rooms)}
     db_booths.sort(key=lambda b: (room_order.get(b.room_id, len(room_order)), b.language_code))
@@ -1418,8 +1420,22 @@ async def admin_event_detail(request: Request, event_id: int):
             "summaries": summaries,
             "booths": booth_statuses,
             "live_count": sum((1 for bs in booth_statuses if bs["is_live"])),
+            "connected_apps": connected_apps,
             **admin_flags,
         },
+    )
+
+
+@router.post(
+    "/admin/events/{event_id}/apps/{client_id}/disconnect",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_disconnect_app(request: Request, event_id: int, client_id: int):
+    """End an app's access to the event. Going back to the page is right even if it was already disconnected."""
+    async with get_session() as session:
+        await disconnect_app(session, event_id, client_id)
+    return safe_redirect(
+        url=management_url(request, f"events/{event_id}/#connected-apps"), status_code=status.HTTP_303_SEE_OTHER
     )
 
 
