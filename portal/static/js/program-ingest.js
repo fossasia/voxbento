@@ -86,7 +86,7 @@ function setStep(name, status) {
 }
 
 function selectedMode() {
-  return card.querySelector('input[name="program-mode"]:checked')?.value || 'whip';
+  return card.querySelector('input[name="program-mode"]:checked')?.value || '';
 }
 
 function applyMode(mode) {
@@ -96,6 +96,8 @@ function applyMode(mode) {
   const relay = mode === 'rtmps_relay';
   const streamKey = RTMPS_MODES.includes(mode);
   relayRisk.hidden = !relay;
+  // With no mode on offer every panel is hidden above, and there is nothing to label.
+  if (!mode) return;
   document.getElementById('program-connect-step').textContent = relay ? '2' : '1';
   document.getElementById('program-monitor-step').textContent = relay ? '3' : '2';
   document.getElementById('program-monitor-title').textContent = relay ? 'Go live and check' : 'Monitor the feed';

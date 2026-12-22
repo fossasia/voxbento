@@ -76,7 +76,13 @@ function page() {
   const card = get('program-ingest');
   card.dataset.url = '/status';
   const modeInputs = 'input[name="program-mode"]';
-  card.querySelectorAll = (selector) => (selector === modeInputs ? group : []);
+  const panels = ['whip', 'rtmps rtmps_relay', 'whip rtmps rtmps_relay'].map(
+    (modes) => Object.assign(new El(modes), { dataset: { modePanel: modes } }),
+  );
+  card.querySelectorAll = (selector) => {
+    if (selector === modeInputs) return group;
+    return selector === '[data-mode-panel]' ? panels : [];
+  };
   card.querySelector = (selector) => {
     if (selector === `${modeInputs}:checked`) return group.find((radio) => radio.checked) || null;
     if (selector === '.program-mode-picker') return picker;
@@ -104,7 +110,7 @@ function page() {
   });
   vm.runInContext(source, context);
   const answer = (index, data) => requests[index]({ ok: true, json: async () => data });
-  return { radios, picker, note: get('program-mode-note'), answer, tick: () => tick() };
+  return { radios, picker, panels, note: get('program-mode-note'), answer, tick: () => tick() };
 }
 
 const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode].option.hidden);
@@ -234,5 +240,22 @@ const hiddenModes = (p) => Object.keys(p.radios).filter((mode) => p.radios[mode]
   assert.equal(p.radios.whip.checked, false);
   assert.equal(p.note.hidden, true);
 }
+
+// With no mode on offer, no connection instructions are shown, WHIP included (#1448 review).
+{
+  const p = page();
+  p.answer(0, status({ available: false, relay_available: false, rtmps_available: false }));
+  await flush();
+  assert.deepEqual(p.panels.filter((panel) => !panel.hidden).map((panel) => panel.dataset.modePanel), []);
+  p.tick();
+  p.answer(1, status());
+  await flush();
+  assert.deepEqual(p.panels.filter((panel) => !panel.hidden).map((panel) => panel.dataset.modePanel),
+    ['whip', 'whip rtmps rtmps_relay']);
+}
+
+// The whole connect step is a mode panel, so it goes with the rest of the instructions.
+const template = readFileSync(new URL('../portal/templates/admin/_program_ingest.html', import.meta.url), 'utf8');
+assert.match(template, /data-mode-panel='whip rtmps rtmps_relay'>[\s\S]*?id='program-connect-title'/);
 
 console.log('program-ingest.js: ok');
