@@ -4,11 +4,14 @@ import logging
 import time
 from collections.abc import AsyncIterator
 
+from sqlalchemy import event as sa_event
+
 from portal import usage
 from portal.crypto import decrypt_val
 from portal.database import get_session
-from portal.models import Event, Room
+from portal.models import Event, Room, RoomTranslationLanguage
 from portal.tts.providers.base import TTSProviderEnum, get_tts_provider
+from portal.webhooks.room_changes import ChangeTrackingSession
 
 logger = logging.getLogger(__name__)
 
@@ -18,9 +21,40 @@ PCM_BYTES_PER_SECOND = 24000 * 2
 _CONFIG_TTL_SECONDS = 300.0
 
 
-def invalidate_config(room_id: int) -> None:
-    """Forget a room's cached voice settings so the next synthesis reads the saved ones."""
-    _config_cache.pop(room_id, None)
+# Counts invalidations, so a load that one overtakes does not cache what it read before the change.
+_generation = 0
+_STALE = "tts_stale_rooms"
+
+
+def invalidate_config(room_id: int | None = None) -> None:
+    """Forget a room's cached voice settings, or every room's, so the next synthesis reads the saved ones."""
+    global _generation
+    _generation += 1
+    if room_id is None:
+        _config_cache.clear()
+    else:
+        _config_cache.pop(room_id, None)
+
+
+@sa_event.listens_for(ChangeTrackingSession, "after_flush")
+def _note_voice_changes(session: ChangeTrackingSession, _flush_context) -> None:
+    for obj in (*session.new, *session.dirty, *session.deleted):
+        if isinstance(obj, Event):
+            room_id = None  # its keys and deletion affect all of its rooms
+        elif isinstance(obj, Room):
+            room_id = obj.id
+        elif isinstance(obj, RoomTranslationLanguage):
+            room_id = obj.room_id
+        else:
+            continue
+        session.info.setdefault(_STALE, set()).add(room_id)
+
+
+@sa_event.listens_for(ChangeTrackingSession, "after_commit")
+def _forget_changed_rooms(session: ChangeTrackingSession) -> None:
+    # After the commit, not before: an earlier reload would cache the old values again.
+    for room_id in session.info.pop(_STALE, ()):
+        invalidate_config(room_id)
 
 
 async def _load_config_cached(room_id: int) -> dict | None:
@@ -28,8 +62,10 @@ async def _load_config_cached(room_id: int) -> dict | None:
     entry = _config_cache.get(room_id)
     if entry is not None and entry[0] > now:
         return entry[1]
+    generation = _generation
     cfg = await _load_config(room_id)
-    _config_cache[room_id] = (now + _CONFIG_TTL_SECONDS, cfg)
+    if generation == _generation:
+        _config_cache[room_id] = (now + _CONFIG_TTL_SECONDS, cfg)
     return cfg
 
 
@@ -44,26 +80,32 @@ async def _load_config(room_id: int) -> dict | None:
         if not room or not room.floor_tts_enabled or not room.floor_translation_enabled:
             return None
 
-        event = await session.scalar(select(Event).where(Event.id == room.event_id))
+        event = await session.scalar(select(Event).where(Event.id == room.event_id, Event.deleted_at.is_(None)))
         if not event:
             return None
 
         tts_provider_name = room.floor_tts_provider or TTSProviderEnum.DEEPGRAM.value
         tts_voice = room.floor_tts_voice or ""
 
-        dg_api_key = None
-        if tts_provider_name == TTSProviderEnum.DEEPGRAM.value:
-            dg_api_key = decrypt_val(event.encrypted_deepgram_api_key) if event.encrypted_deepgram_api_key else None
-            if not dg_api_key:
-                logger.error("[TTS] Deepgram API key not found for Event %s", event.id)
-                return None
+        try:
+            dg_api_key = None
+            if tts_provider_name == TTSProviderEnum.DEEPGRAM.value:
+                dg_api_key = decrypt_val(event.encrypted_deepgram_api_key) if event.encrypted_deepgram_api_key else None
+                if not dg_api_key:
+                    logger.error("[TTS] Deepgram API key not found for Event %s", event.id)
+                    return None
 
-        el_api_key = None
-        if tts_provider_name == TTSProviderEnum.ELEVENLABS.value:
-            el_api_key = decrypt_val(event.encrypted_elevenlabs_api_key) if event.encrypted_elevenlabs_api_key else None
-            if not el_api_key:
-                logger.error("[TTS] ElevenLabs API key not found for Event %s", event.id)
-                return None
+            el_api_key = None
+            if tts_provider_name == TTSProviderEnum.ELEVENLABS.value:
+                el_api_key = (
+                    decrypt_val(event.encrypted_elevenlabs_api_key) if event.encrypted_elevenlabs_api_key else None
+                )
+                if not el_api_key:
+                    logger.error("[TTS] ElevenLabs API key not found for Event %s", event.id)
+                    return None
+        except ValueError:
+            logger.error("[TTS] API key for Event %s cannot be decrypted", event.id)
+            return None
 
         try:
             tts_provider = get_tts_provider(

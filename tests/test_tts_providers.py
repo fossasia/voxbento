@@ -165,7 +165,6 @@ async def _byte_chunks(*chunks: bytes):
 @pytest.fixture
 def elevenlabs_api(monkeypatch):
     """A fake ElevenLabs API: answers each model with the status and audio chunks given for it."""
-    monkeypatch.setattr(elevenlabs, "_refused_models", set())
     requests: list[httpx.Request] = []
     answers: dict[str, tuple[int, tuple[bytes, ...]]] = {}
 
@@ -181,13 +180,13 @@ def elevenlabs_api(monkeypatch):
     return requests, answers
 
 
-async def _speak(text: str, language_code: str = "th") -> list[bytes]:
+async def _speak(text: str, language_code: str = "th", provider: ElevenLabsTTSProvider | None = None) -> list[bytes]:
     emitted: list[bytes] = []
 
     async def on_audio(chunk: bytes):
         emitted.append(chunk)
 
-    await ElevenLabsTTSProvider(api_key="xi-secret").synthesize_stream(
+    await (provider or ElevenLabsTTSProvider(api_key="xi-secret")).synthesize_stream(
         text_chunks=_achunks(*text.split("|")), language_code=language_code, voice="M1", on_audio=on_audio
     )
     return emitted
@@ -223,8 +222,9 @@ async def test_elevenlabs_falls_back_to_v4_and_remembers(elevenlabs_api):
     answers["eleven_v4_turbo"] = (422, ())
     answers["eleven_v4"] = (200, (b"\x00\x01",))
 
-    assert await _speak("สวัสดี") == [b"\x00\x01"]
-    assert await _speak("ครับ") == [b"\x00\x01"]
+    provider = ElevenLabsTTSProvider(api_key="xi-secret")
+    assert await _speak("สวัสดี", provider=provider) == [b"\x00\x01"]
+    assert await _speak("ครับ", provider=provider) == [b"\x00\x01"]
     # The refused model is tried once, then later phrases go straight to v4.
     assert [json.loads(r.content)["model_id"] for r in requests] == ["eleven_v4_turbo", "eleven_v4", "eleven_v4"]
 
@@ -234,15 +234,15 @@ async def test_elevenlabs_auth_failure_gives_no_audio(elevenlabs_api):
     requests, answers = elevenlabs_api
     answers["eleven_v4_turbo"] = (401, ())
 
-    assert await _speak("สวัสดี") == []
+    provider = ElevenLabsTTSProvider(api_key="xi-secret")
+    assert await _speak("สวัสดี", provider=provider) == []
     # A bad key is not a refused model: no second request, and turbo stays in use.
-    assert len(requests) == 1 and not elevenlabs._refused_models
+    assert len(requests) == 1 and not provider._refused_models
 
 
 @pytest.mark.anyio
 async def test_elevenlabs_stream_broken_mid_phrase_is_raised(monkeypatch):
     """Half a phrase must not be played as if it were complete: the caller drops it on the error."""
-    monkeypatch.setattr(elevenlabs, "_refused_models", set())
 
     async def broken_stream():
         yield b"\x00\x01"

@@ -23,9 +23,6 @@ _REJECTED_STATUSES = {400, 422}
 # Synthesis of one translated phrase; the translation worker sets its own, shorter deadline.
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 
-# Models this server's key was refused for, so later phrases go straight to one that speaks.
-_refused_models: set[str] = set()
-
 
 class ElevenLabsTTSProvider(TTSProvider):
     """ElevenLabs Eleven v4 over HTTP streaming: one request per translated phrase.
@@ -37,6 +34,8 @@ class ElevenLabsTTSProvider(TTSProvider):
     def __init__(self, api_key: str, voice_id: str = ELEVENLABS_DEFAULT_VOICE_ID):
         self.api_key = api_key
         self.voice_id = voice_id
+        # Models this key was refused for, so later phrases go straight to one that speaks.
+        self._refused_models: set[str] = set()
 
     def voice_for(self, voice: str, language_code: str) -> str:
         # ElevenLabs speaks with its own voice id; the room's voice field does not apply.
@@ -54,13 +53,15 @@ class ElevenLabsTTSProvider(TTSProvider):
         if not text:
             return
         language = language_code.split("-")[0].lower()
+        refused: list[str] = []
         for model in MODELS:
-            if model in _refused_models and model != MODELS[-1]:
+            if model in self._refused_models:
                 continue
-            refused = await self._stream(model, text, language, on_audio)
-            if not refused:
+            if not await self._stream(model, text, language, on_audio):
+                # Remembered only once another model works: if all refuse, the phrase was the problem.
+                self._refused_models.update(refused)
                 return
-            _refused_models.add(model)
+            refused.append(model)
 
     async def _stream(self, model: str, text: str, language: str, on_audio: AudioCallback) -> bool:
         """Stream one phrase's audio. True when the API refused this model, so the next can try.
