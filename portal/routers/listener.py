@@ -18,7 +18,7 @@ from portal.auth import (
     is_cookie_secure,
     is_listener_token,
 )
-from portal.booth_identity import make_booth_id
+from portal.booth_identity import make_booth_id, validate_booth_language_code
 from portal.config import settings
 from portal.database import (
     get_event_by_slug,
@@ -376,7 +376,7 @@ def _build_embed_context(
     """Assemble the Jinja2 context for the embed template."""
     return {
         "event_slug": event_slug,
-        "language_code": language_code,
+        "language_code": language_code.strip().lower(),
         "whep_url": whep_url,
         "caption_url": caption_url,
         "token": token,
@@ -385,7 +385,9 @@ def _build_embed_context(
         "font_family": safe_font.capitalize(),
         "captions_enabled": captions,
         "custom_css_url": safe_custom_css,
-        "target_lang_code": target_lang.lower() if target_lang else language_code.lower(),
+        "target_lang_code": (
+            target_lang.strip().lower() if target_lang and target_lang.strip() else language_code.strip().lower()
+        ),
         "js_version": _JS_CACHE_BUST,
         "headless": headless,
         "postmessage_target_origin": postmessage_target_origin,
@@ -420,12 +422,13 @@ async def _embed_listener_impl(
         resolved_room_id, audio_delay_ms = await _resolve_embed_room(session, ev, room_id)
         booth_id, channel_id = await _resolve_embed_channel(session, ev, event_slug, resolved_room_id, language_code)
 
+    clean_source_lang = language_code.strip().lower()
+    clean_target_lang = target_lang.strip().lower() if target_lang and target_lang.strip() else None
     caption_booth_id = booth_id
-    if target_lang and target_lang.lower() != language_code.lower():
-        from portal.booth_identity import make_booth_id
-
+    if clean_target_lang and clean_target_lang != clean_source_lang:
         try:
-            caption_booth_id = make_booth_id(ev.slug, resolved_room_id, target_lang.lower())
+            validated_target = validate_booth_language_code(clean_target_lang)
+            caption_booth_id = make_booth_id(ev.slug, resolved_room_id, validated_target)
         except ValueError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid target language code.")
 

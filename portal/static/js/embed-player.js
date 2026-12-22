@@ -102,21 +102,33 @@
       
       var captionHistoryHeadless = [];
       var maxHistoryHeadless = 2;
+      var seenFinalSegmentKeys = [];
+      var maxSeenFinalKeys = 50;
+
+      function rememberFinalSegment(msg) {
+        var key = msg.segment_id != null ? String(msg.segment_id) : (msg.seq != null ? 'seq:' + msg.seq : null);
+        if (!key) return false;
+        if (seenFinalSegmentKeys.indexOf(key) !== -1) return true;
+        seenFinalSegmentKeys.push(key);
+        if (seenFinalSegmentKeys.length > maxSeenFinalKeys) {
+          seenFinalSegmentKeys.shift();
+        }
+        return false;
+      }
 
       function handleCaptionMessage(ev) {
         try {
           var msg = JSON.parse(ev.data);
-          var isTranslating = Boolean(TARGET_LANG && TARGET_LANG !== SOURCE_LANG);
+          var normSource = (SOURCE_LANG || '').trim().toLowerCase();
+          var normTarget = (TARGET_LANG || '').trim().toLowerCase();
+          var msgLang = typeof msg.language_code === 'string' ? msg.language_code.trim().toLowerCase() : '';
+          var isTranslating = Boolean(normTarget && normTarget !== normSource);
           var isTranslatedMsg =
             msg.type === 'translated_caption' ||
-            (msg.type === 'translation' && (!msg.language_code || msg.language_code === TARGET_LANG));
+            (msg.type === 'translation' && (!msgLang || msgLang === normTarget));
           var isValid = false;
           if (config.headless) {
-            if (isTranslating) {
-              isValid = isTranslatedMsg;
-            } else {
-              isValid = msg.type === 'caption' || isTranslatedMsg;
-            }
+            isValid = isTranslating ? isTranslatedMsg : (msg.type === 'caption' || isTranslatedMsg);
           } else {
             // Visible UI: Only show one language track to prevent overlapping text
             isValid = isTranslating ? isTranslatedMsg : msg.type === 'caption';
@@ -132,6 +144,9 @@
                 captionHistoryHeadless = [];
                 text = '';
               } else if (status === 'final') {
+                if (rememberFinalSegment(msg)) {
+                  return;
+                }
                 if (text) {
                   captionHistoryHeadless.push(text);
                   if (captionHistoryHeadless.length > maxHistoryHeadless) {
@@ -148,7 +163,7 @@
                 type: 'subtitle',
                 payload: { 
                   text: displayText, 
-                  language: msg.language_code || (isTranslatedMsg ? TARGET_LANG : SOURCE_LANG),
+                  language: msgLang || (isTranslatedMsg ? normTarget : normSource),
                   msg_type: msg.type,
                   raw_status: status,
                   raw_text: msg.text
