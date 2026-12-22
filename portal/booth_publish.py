@@ -14,6 +14,7 @@ kicks that session itself instead of relying on the interpreter's browser (#1285
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import secrets
@@ -200,9 +201,13 @@ async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool
     The path's current source is ended too when no remaining record owns it: the
     per-booth cap can evict a live session after repeated failed retries.
     """
-    for publisher in publishers:
+    for idx, publisher in enumerate(publishers):
         try:
             await _kick_session(publisher.path, "webRTCSession", publisher.session_id)
+        except asyncio.CancelledError:
+            for remaining in publishers[idx:]:
+                _remember(remaining)
+            raise
         except (httpx.HTTPError, HTTPException, ValueError) as exc:
             logger.warning("Could not end the publisher of booth %s (%s)", publisher.booth_id, type(exc).__name__)
             _remember(publisher)

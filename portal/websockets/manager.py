@@ -941,6 +941,20 @@ async def _handle_chat(ws: WebSocket, session: Session, data: dict) -> None:
     await broadcast_booth_state(session.booth_id, state)
 
 
+async def _end_replaced_and_refresh_state(booth_id: str, fallback_state: dict) -> dict:
+    """Kick any publisher displaced by the current active interpreter, then return fresh state."""
+    current_booth = booths.get_booth_sync(booth_id)
+    active_id = (
+        current_booth.active_interpreter_id
+        if current_booth is not None
+        else fallback_state.get("active_interpreter_id")
+    )
+    replaced = take_replaced_publishers(booth_id, active_id)
+    await end_publishers(replaced)
+    latest_state = await booths.get_booth(booth_id)
+    return latest_state if latest_state is not None else fallback_state
+
+
 async def _handle_set_active(ws: WebSocket, session: Session, data: dict) -> None:
     """Choose who is live, from inside the booth or from Mission Control.
 
@@ -981,8 +995,7 @@ async def _handle_set_active(ws: WebSocket, session: Session, data: dict) -> Non
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
     # End the audio of whoever was taken off air, even if their socket is down.
-    replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
-    await end_publishers(replaced)
+    state = await _end_replaced_and_refresh_state(session.booth_id, state)
     # Broadcast first, so a requester that drops now cannot keep the booth from
     # hearing about the change. Then answer it directly: the broadcast skips
     # sockets whose membership check fails, and it would wait with no reply.
@@ -1125,8 +1138,7 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
     # End the audio of whoever was taken off air, even if their socket is down.
-    replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
-    await end_publishers(replaced)
+    state = await _end_replaced_and_refresh_state(session.booth_id, state)
     await broadcast_booth_state(session.booth_id, state)
 
 

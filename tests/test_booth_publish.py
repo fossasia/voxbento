@@ -677,3 +677,55 @@ async def test_accepting_handoff_kicks_outgoing_publisher(media):
     assert booths.get_booth_sync(BOOTH_ID).active_interpreter_id == backup
     assert kicks == [session_id]
     assert PATH not in paths
+
+
+@pytest.mark.anyio
+async def test_cancelled_end_publishers_retains_sessions_for_retry(media, monkeypatch):
+    """If end_publishers is cancelled mid-kick, remaining sessions stay tracked for a later retry."""
+    import asyncio
+
+    from portal import program_ingest
+
+    client, (active, backup), paths, kicks, _ = media
+    session_id = await go_live(client, active, paths)
+
+    async def cancel_kick(path, source):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as mp:
+        mp.setattr(program_ingest, "kick", cancel_kick)
+        replaced = booth_publish.take_replaced_publishers(BOOTH_ID, backup)
+        with pytest.raises(asyncio.CancelledError):
+            await booth_publish.end_publishers(replaced)
+
+    await _handle_set_broadcast_unlocked(
+        MockWebSocket(), session_for(None, granted_role=ROOM_COORDINATOR), {"unlocked": False}
+    )
+    assert session_id in kicks
+
+
+@pytest.mark.anyio
+async def test_accepting_handoff_reconciles_state_after_kick(media, monkeypatch):
+    """If another change lands during end_publishers, the broadcast uses the latest booth state."""
+    client, (active, backup), paths, kicks, _ = media
+    session_id = await go_live(client, active, paths)
+
+    real_end = booth_publish.end_publishers
+    broadcasted = []
+
+    async def hijack_during_kick(publishers, *, only_while_locked=False):
+        await real_end(publishers, only_while_locked=only_while_locked)
+        # Simulate another coordinator/handoff unlocking/locking during the kick await.
+        await booths.set_broadcast_unlocked(BOOTH_ID, False, "English", PATH)
+
+    async def capture_broadcast(booth_id, state):
+        broadcasted.append(state)
+
+    monkeypatch.setattr(manager_module, "end_publishers", hijack_during_kick)
+    monkeypatch.setattr(manager_module, "broadcast_booth_state", capture_broadcast)
+
+    await booths.initiate_handoff(BOOTH_ID, active, "English", PATH)
+    await _handle_accept_handoff(MockWebSocket(), socket_session(backup), {})
+
+    assert kicks == [session_id]
+    assert broadcasted[-1]["broadcast_unlocked"] is False
