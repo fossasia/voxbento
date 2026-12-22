@@ -13,6 +13,7 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from unilimit.integrations.fastapi import RateLimitExceeded, setup
@@ -27,6 +28,7 @@ from portal.auth import (
     require_owner_or_coordinator,
 )
 from portal.config import settings
+from portal.database import get_session
 from portal.exceptions import RedirectRequired
 from portal.globals import asset_version_context
 from portal.rate_limit import auth_rate_limiter, login_limiter, token_rate_limiter
@@ -49,6 +51,8 @@ from portal.routers.usage import router as usage_router
 from portal.routers.webhooks import router as webhooks_router
 from portal.routers.youtube import router as youtube_router
 from portal.security_headers import SecurityHeadersMiddleware, apply_security_headers, forwarded_https
+from portal.tasks import track_task
+from portal.transcript_export_snapshot import cleanup_expired_snapshots
 from portal.websockets.handlers import router as ws_router
 from portal.workspace_routing import WorkspaceRoutingMiddleware
 
@@ -70,6 +74,16 @@ async def _rate_limit_cleanup_loop(interval_seconds: float = 300.0) -> None:
                 await limiter.cleanup()
             except Exception:
                 logging.exception("Rate limit cleanup error (%s)", name)
+
+
+async def _snapshot_cleanup_loop(interval_seconds: float = 60.0) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            async with get_session() as db:
+                await cleanup_expired_snapshots(db)
+        except (SQLAlchemyError, OSError):
+            logging.exception("Transcript export snapshot cleanup failed")
 
 
 @asynccontextmanager
@@ -111,6 +125,8 @@ async def lifespan(app: FastAPI):
     webhook_task = asyncio.create_task(_webhook_worker_mod.webhook_worker_loop())
     notification_task = asyncio.create_task(_notifications_mod.notification_worker_loop())
     rate_limit_cleanup_task = asyncio.create_task(_rate_limit_cleanup_loop())
+    snapshot_cleanup_task = asyncio.create_task(_snapshot_cleanup_loop(), name="transcript-snapshot-cleanup")
+    track_task(snapshot_cleanup_task)
     ingest_task = asyncio.create_task(program_ingest.reconcile_loop()) if settings.program_ingest_enabled else None
     meeting_task = asyncio.create_task(meeting_source.reconcile_loop())
     attendance_task = asyncio.create_task(booths.attendance.run())
@@ -143,6 +159,7 @@ async def lifespan(app: FastAPI):
         webhook_task,
         notification_task,
         rate_limit_cleanup_task,
+        snapshot_cleanup_task,
         meeting_task,
         attendance_task,
         usage_task,

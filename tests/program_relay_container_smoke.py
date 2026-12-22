@@ -157,8 +157,13 @@ def main() -> None:
             "fingerprint": "b" * 32,
         }
         assert request("PUT", f"{CONTROL}/relays/2", untrusted)[0] == 200
-        wait(lambda: relay("2").get("restarts", 0) >= 1, 45, "the untrusted relay to fail")
-        view = relay("2")
+        def untrusted_failure() -> dict | None:
+            view = relay("2")
+            if view.get("restarts", 0) >= 1 and view.get("reason") == "TLS handshake with the destination failed.":
+                return view
+            return None
+
+        view = wait(untrusted_failure, 45, "the untrusted relay to report a TLS failure")
         assert view["state"] in {"retrying", "starting"} and view["state"] != "live", view
         assert view["reason"] == "TLS handshake with the destination failed.", view
         assert path_ready("mtx-untrusted", f"sink/{UNTRUSTED_KEY}") is None
