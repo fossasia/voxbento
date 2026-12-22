@@ -567,10 +567,13 @@ async def test_a_transcription_worker_counts_the_audio_its_provider_reads(meter,
         # the exit code before its first read would find the process gone and read nothing.
         size = 64000 if spawned == 1 else 0
         self.process = await asyncio.create_subprocess_exec(
-            "sh",
+            getattr(sys, "_base_executable", sys.executable),
             "-c",
-            'head -c "$1" /dev/zero; exec sleep 30 >&-',
-            "sh",
+            "import os, sys, time; "
+            "sys.stdout.buffer.write(bytes(int(sys.argv[1]))); "
+            "sys.stdout.buffer.flush(); "
+            "os.close(1); "
+            "time.sleep(30)",
             str(size),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,6 +14,11 @@ import yaml
 ROOT = Path(__file__).parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "deploy.yml"
 
+
+def msys_path(path: Path) -> str:
+    """Convert a Windows path to Git Bash/MSYS format."""
+    value = path.resolve().as_posix()
+    return f"/{value[0].lower()}{value[2:]}" if len(value) > 2 and value[1] == ":" else value
 
 def git(directory: Path, *args: str) -> str:
     return subprocess.run(
@@ -61,6 +67,8 @@ case "$name:$*" in
   curl:*)
     if [ "$FAIL_STAGE" = health ]; then printf 503; else printf 200; fi
     exit 0 ;;
+  sleep:*)
+    exit 0 ;;
   *) stage=other ;;
 esac
 if [ "$FAIL_STAGE" = "$stage" ]; then exit 42; fi
@@ -73,27 +81,33 @@ if [ "$FAIL_STAGE" = "$stage" ]; then exit 42; fi
     script = workflow["jobs"]["deploy"]["steps"][1]["with"]["script"]
     old_cd = 'cd "${VOXBENTO_DIR:-$HOME/voxbento}"'
     assert old_cd in script
-    script = script.replace(old_cd, f"cd {shlex.quote(str(live))}")
+    script = script.replace(old_cd, f"cd {shlex.quote(msys_path(live))}")
     env = {
-        "HOME": str(tmp_path),
-        "PATH": f"{binaries}:{os.environ['PATH']}",
-        "LIVE": str(live),
-        "CALLS": str(tmp_path / "calls"),
-        "TMPDIR": str(tmp_path),
+        "HOME": msys_path(tmp_path),
+        "PATH": f"{msys_path(binaries)}:/mingw64/bin:/usr/bin:/bin",
+        "LIVE": msys_path(live),
+        "CALLS": msys_path(tmp_path / "calls"),
+        "TMPDIR": msys_path(tmp_path),
         "FAIL_STAGE": "",
     }
     return live, tmp_path, candidate, {**env, "DEPLOY_SCRIPT": script}
 
 
-def run_deployment(env: dict[str, str], stage: str) -> subprocess.CompletedProcess[str]:
+def run_deployment(
+    env: dict[str, str], stage: str
+) -> subprocess.CompletedProcess[str]:
+    bash = shutil.which("bash") or r"C:\Program Files\Git\bin\bash.exe"
     return subprocess.run(
-        ["bash", "-c", env["DEPLOY_SCRIPT"]],
-        env={**env, "FAIL_STAGE": stage},
+        [
+            bash,
+            "-c",
+            'export PATH="$TEST_PATH"; eval "$DEPLOY_SCRIPT"',
+        ],
+        env={**env, "FAIL_STAGE": stage, "TEST_PATH": env["PATH"]},
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=60,
     )
-
 
 @pytest.mark.parametrize("stage", ["pull", "preflight", "caddy"])
 def test_failed_preflight_leaves_live_release_untouched(
@@ -130,7 +144,7 @@ def test_successful_deploy_uses_candidate_then_preserves_project_identity(
     assert preflight[3] == "old"
     replace = next(call for call in compose_calls if " up " in call[1])
     assert "up -d --no-build --remove-orphans" in replace[1]
-    assert replace[2:] == [str(live), "new"]
+    assert replace[2:] == [msys_path(live), "new"]
     health = next(i for i, call in enumerate(calls) if call.startswith("curl|"))
     prune = next(i for i, call in enumerate(calls) if "image prune" in call)
     assert health < prune

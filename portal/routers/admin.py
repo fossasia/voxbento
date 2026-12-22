@@ -664,13 +664,26 @@ async def _management_event_ids(request: Request, user_id: int | None) -> set[in
 
 @router.get("/mission-control/")
 async def mission_control_list(request: Request, user=Depends(require_user), page: int = 1):
-    is_admin, allowed_event_ids = await get_accessible_event_ids(request, user_id=int(user["sub"]))
+    is_admin, allowed_event_ids = await get_accessible_event_ids(
+        request,
+        user_id=int(user["sub"])
+    )
     async with get_session() as session:
         limit = 20
+        total_events = await count_events(
+            session,
+            allowed_event_ids=allowed_event_ids
+        )
+        total_pages = max(1, math.ceil(total_events / limit))
+        page = min(max(page, 1), total_pages)
         offset = (page - 1) * limit
-        total_events = await count_events(session, allowed_event_ids=allowed_event_ids)
-        accessible_events = await list_events(session, limit=limit, offset=offset, allowed_event_ids=allowed_event_ids)
-    total_pages = max(1, math.ceil(total_events / limit))
+        accessible_events = await list_events(
+            session,
+            limit=limit,
+            offset=offset,
+            allowed_event_ids=allowed_event_ids
+        )
+
     return templates.TemplateResponse(
         request=request,
         name="mission_control/event_list.html",
@@ -817,7 +830,6 @@ async def my_events_page(request: Request):
         },
     )
 
-
 @router.get("/admin/", dependencies=[Depends(require_owner_or_coordinator)])
 async def admin_dashboard(request: Request, page: int = 1):
     admin_flags = await get_access_flags(request)
@@ -825,10 +837,22 @@ async def admin_dashboard(request: Request, page: int = 1):
     user_id = int(user["sub"]) if user and user.get("sub") else None
     allowed_event_ids = await _management_event_ids(request, user_id)
     limit = 20
-    offset = (page - 1) * limit
+
     async with get_session() as session:
-        total_events = await count_events(session, allowed_event_ids=allowed_event_ids)
-        events = await list_events(session, limit=limit, offset=offset, allowed_event_ids=allowed_event_ids)
+        total_events = await count_events(
+            session,
+            allowed_event_ids=allowed_event_ids
+        )
+        total_pages = max(1, math.ceil(total_events / limit))
+        page = min(max(page, 1), total_pages)
+        offset = (page - 1) * limit
+        events = await list_events(
+            session,
+            limit=limit,
+            offset=offset,
+            allowed_event_ids=allowed_event_ids
+        )
+
         if not admin_flags.get("is_admin") and user:
             if len(events) == 1 and total_events == 1:
                 return safe_redirect(
@@ -844,18 +868,24 @@ async def admin_dashboard(request: Request, page: int = 1):
             for b in db_booths:
                 booth_id = make_booth_id(ev.slug, b.room_id, b.language_code)
                 mem_booth = booths.get_booth_sync(booth_id)
-                is_live = mem_booth is not None and mem_booth.ingest_status == "connected"
-                booth_statuses.append({"db": b, "booth_id": booth_id, "is_live": is_live})
-            event_data.append(
-                {
-                    "event": ev,
-                    "booths": booth_statuses,
-                    "live_count": sum((1 for bs in booth_statuses if bs["is_live"])),
-                    "total_booths": len(booth_statuses),
-                }
-            )
+                is_live = (
+                    mem_booth is not None
+                    and mem_booth.ingest_status == "connected"
+                )
+                booth_statuses.append({
+                    "db": b,
+                    "booth_id": booth_id,
+                    "is_live": is_live
+                })
+            event_data.append({
+                "event": ev,
+                "booths": booth_statuses,
+                "live_count": sum(
+                    1 for bs in booth_statuses if bs["is_live"]
+                ),
+                "total_booths": len(booth_statuses),
+            })
     mediamtx_ok = await _check_mediamtx()
-    total_pages = max(1, math.ceil(total_events / limit))
     return templates.TemplateResponse(
         request=request,
         name="admin/dashboard.html",

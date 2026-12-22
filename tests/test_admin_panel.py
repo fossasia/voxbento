@@ -425,7 +425,7 @@ async def test_management_post_forms_carry_the_csrf_field():
     forms = 0
     missing = []
     for page in pages:
-        text = page.read_text()
+        text = page.read_text(encoding="utf-8")
         for match in re.finditer(r"<form\b[^>]*>", text, re.S | re.I):
             if not re.search(r"method\s*=\s*[\"']?post", match.group(0), re.I):
                 continue
