@@ -106,23 +106,24 @@
       function handleCaptionMessage(ev) {
         try {
           var msg = JSON.parse(ev.data);
+          var isTranslating = Boolean(TARGET_LANG && TARGET_LANG !== SOURCE_LANG);
+          var isTranslatedMsg =
+            msg.type === 'translated_caption' ||
+            (msg.type === 'translation' && (!msg.language_code || msg.language_code === TARGET_LANG));
           var isValid = false;
           if (config.headless) {
-            // Headless: Forward both the original captions and the requested translations
-            if (msg.type === 'caption') isValid = true;
-            if (msg.type === 'translation' && msg.language_code === TARGET_LANG) isValid = true;
+            if (isTranslating) {
+              isValid = isTranslatedMsg;
+            } else {
+              isValid = msg.type === 'caption' || isTranslatedMsg;
+            }
           } else {
             // Visible UI: Only show one language track to prevent overlapping text
-            const isTranslating = TARGET_LANG && TARGET_LANG !== SOURCE_LANG;
-            if (isTranslating) {
-              if (msg.type === 'translation' && msg.language_code === TARGET_LANG) isValid = true;
-            } else {
-              if (msg.type === 'caption') isValid = true;
-            }
+            isValid = isTranslating ? isTranslatedMsg : msg.type === 'caption';
           }
-          
+
           if (isValid) {
-            var status = msg.type === 'translation' ? 'final' : (msg.status || 'final');
+            var status = msg.status || 'final';
             var text = (msg.text || '').trim();
 
             if (config.headless) {
@@ -147,7 +148,7 @@
                 type: 'subtitle',
                 payload: { 
                   text: displayText, 
-                  language: msg.language_code || SOURCE_LANG,
+                  language: msg.language_code || (isTranslatedMsg ? TARGET_LANG : SOURCE_LANG),
                   msg_type: msg.type,
                   raw_status: status,
                   raw_text: msg.text

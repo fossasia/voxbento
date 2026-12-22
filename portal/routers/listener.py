@@ -420,9 +420,18 @@ async def _embed_listener_impl(
         resolved_room_id, audio_delay_ms = await _resolve_embed_room(session, ev, room_id)
         booth_id, channel_id = await _resolve_embed_channel(session, ev, event_slug, resolved_room_id, language_code)
 
+    caption_booth_id = booth_id
+    if target_lang and target_lang.lower() != language_code.lower():
+        from portal.booth_identity import make_booth_id
+
+        try:
+            caption_booth_id = make_booth_id(ev.slug, resolved_room_id, target_lang.lower())
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid target language code.")
+
     whep_url = f"{settings.mediamtx_whip_base}/{channel_id}/whep"
     host = settings.public_base_url.replace("https://", "").replace("http://", "")
-    caption_url = f"wss://{host}/ws/captions/{booth_id}"
+    caption_url = f"wss://{host}/ws/captions/{caption_booth_id}"
 
     # Sanitize theming params
     safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(

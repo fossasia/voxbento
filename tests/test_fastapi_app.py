@@ -2925,6 +2925,34 @@ def test_embed_postmessage_target_origin_multi(monkeypatch):
     assert '"allowed_origins": ["https://a.com", "https://b.com"]' in res.text
 
 
+def test_embed_target_lang_routes_captions_to_target_booth():
+    """When targetLang differs from the audio language, caption_url must target the translation booth."""
+    _seed_embed_event("test-event", "en")
+    token = _embed_listener_token(event_slug="test-event")
+
+    res = client.get(
+        f"/embed/test-event/floor?token={token}&captions=true&targetLang=es",
+        headers={"accept": "text/html"},
+    )
+    assert res.status_code == 200, res.text
+    assert "/ws/captions/test-event-1-es" in res.text
+    assert "/ws/captions/test-event-1-floor" not in res.text
+    assert "test-event/1/floor/whep" in res.text
+    assert '"target_lang_code": "es"' in res.text
+
+
+def test_embed_invalid_target_lang_returns_404():
+    """An invalid targetLang query param must return 404 rather than a 500."""
+    _seed_embed_event("test-event", "en")
+    token = _embed_listener_token(event_slug="test-event")
+
+    res = client.get(
+        f"/embed/test-event/floor?token={token}&captions=true&targetLang=invalid!",
+        headers={"accept": "text/html"},
+    )
+    assert res.status_code == 404
+
+
 def test_embed_postmessage_target_origin_empty(monkeypatch):
     """When no origins are configured, target_origin falls back to '*' and allowed_origins is empty."""
     from portal.config import settings
