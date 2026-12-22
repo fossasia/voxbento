@@ -159,6 +159,16 @@ console.log('\n── Visible UI: translated_caption and normalized same-languag
       h.elements['embed-caption-history'].children[0].textContent === 'Hola desde VoxBento',
     'visible translating mode renders translated_caption frames without language_code'
   );
+
+  h.sendFrame({ type: 'translation', language_code: 'es', text: 'Con idioma', segment_id: 's2' });
+  h.sendFrame({ type: 'translation', text: 'Sin idioma', segment_id: 's3' });
+  h.sendFrame({ type: 'translation', language_code: 'fr', text: 'Debe ignorarse', segment_id: 's4' });
+  assert(
+    h.elements['embed-caption-history'].children.length === 3 &&
+      h.elements['embed-caption-history'].children[1].textContent === 'Con idioma' &&
+      h.elements['embed-caption-history'].children[2].textContent === 'Sin idioma',
+    'visible translating mode accepts matching/missing language_code translation frames and ignores mismatched'
+  );
 }
 
 {
@@ -176,7 +186,7 @@ console.log('\n── Visible UI: translated_caption and normalized same-languag
   );
 }
 
-console.log('\n── Headless mode: translated_caption, deduplication, and missing IDs ──');
+console.log('\n── Headless mode: translated_caption, translation, clear, and deduplication ──');
 {
   const h = createEmbedHarness({ source_lang_code: 'floor', target_lang_code: 'es', headless: true });
   h.sendFrame({ type: 'translated_caption', status: 'final', text: 'Hola mundo', segment_id: 'seg-1', seq: 1 });
@@ -186,6 +196,21 @@ console.log('\n── Headless mode: translated_caption, deduplication, and miss
       h.postedMessages[0].msg.payload.language === 'es' &&
       h.postedMessages[0].msg.payload.msg_type === 'translated_caption',
     'headless translating postMessage uses target language fallback and text'
+  );
+
+  h.sendFrame({ type: 'translation', language_code: 'ES', text: 'Segundo', segment_id: 'seg-2' });
+  h.sendFrame({ type: 'translation', language_code: 'de', text: 'Ignored', segment_id: 'seg-3' });
+  assert(
+    h.postedMessages.length === 2 &&
+      h.postedMessages[1].msg.payload.language === 'es' &&
+      h.postedMessages[1].msg.payload.text === 'Hola mundo Segundo',
+    'headless translating mode prefers normalized frame language_code and ignores mismatched translation frames'
+  );
+
+  h.sendFrame({ type: 'translated_caption', status: 'clear', text: '' });
+  assert(
+    h.postedMessages.length === 3 && h.postedMessages[2].msg.payload.text === '',
+    'clear status resets headless displayText to empty string'
   );
 }
 
@@ -211,14 +236,32 @@ console.log('\n── Headless mode: translated_caption, deduplication, and miss
     'distinct segments append and duplicate does not evict earlier history'
   );
 
-  // Messages without segment_id or seq are not deduplicated
-  h.sendFrame({ type: 'caption', status: 'final', text: 'Third' });
-  h.sendFrame({ type: 'caption', status: 'final', text: 'Fourth' });
-  assert(h.postedMessages.length === 4, 'final frames without segment_id or seq are not deduplicated');
+  // seq-only deduplication and seq: prefix isolation from segment_id
+  h.sendFrame({ type: 'caption', status: 'final', text: 'SeqOnly', seq: 42 });
+  h.sendFrame({ type: 'translated_caption', status: 'final', text: 'SeqOnly', seq: 42 });
+  h.sendFrame({ type: 'caption', status: 'final', text: 'Seg42', segment_id: '42' });
   assert(
-    h.postedMessages[3].msg.payload.text === 'Third Fourth',
-    'distinct frames without IDs update the 2-entry headless history'
+    h.postedMessages.length === 4 && h.postedMessages[3].msg.payload.text === 'SeqOnly Seg42',
+    'seq-only duplicates are suppressed while segment_id "42" remains distinct from seq:42'
   );
+
+  // Messages without segment_id or seq are not deduplicated even when repeated
+  h.sendFrame({ type: 'caption', status: 'final', text: 'NoId' });
+  h.sendFrame({ type: 'caption', status: 'final', text: 'NoId' });
+  assert(
+    h.postedMessages.length === 6 && h.postedMessages[5].msg.payload.text === 'NoId NoId',
+    'repeated final frames without segment_id or seq are not deduplicated'
+  );
+
+  // 50-key cap: pushing 51 keys keeps key #2 ('cap-2') but evicts key #1 ('cap-1')
+  for (let i = 1; i <= 51; i++) {
+    h.sendFrame({ type: 'caption', status: 'final', text: `K${i}`, segment_id: `cap-${i}` });
+  }
+  const countBefore = h.postedMessages.length;
+  h.sendFrame({ type: 'caption', status: 'final', text: 'K2', segment_id: 'cap-2' });
+  assert(h.postedMessages.length === countBefore, 'key within 50-key cap is still deduplicated');
+  h.sendFrame({ type: 'caption', status: 'final', text: 'K1-again', segment_id: 'cap-1' });
+  assert(h.postedMessages.length === countBefore + 1, 'key evicted past 50-key cap is accepted again');
 }
 
 console.log(`\n${passed} passed, ${failed} failed\n`);
