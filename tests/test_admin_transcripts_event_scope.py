@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -58,6 +59,28 @@ async def test_api_transcripts_rejects_room_from_other_event(client):
     r = await client.get(f"/api/workspace/events/{ev_a}/rooms/{room_a}/transcripts/en")
     assert r.status_code == 200
     assert r.json() == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("query", ["", "?target_lang=hi"])
+async def test_api_transcript_times_carry_a_utc_offset(client, query):
+    """Without an offset, the browser shows the stored UTC time as if it were local (#1641)."""
+    from portal.database import get_session
+    from portal.models import TranscriptSegment, TranscriptTranslation
+
+    token, ev_a, room_a, _room_b = await _setup()
+    client.cookies.set("user_token", token)
+    spoken_at = datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc)
+    async with get_session() as s:
+        segment = TranscriptSegment(room_id=room_a, language_code="en", text="Hello", created_at=spoken_at)
+        s.add(segment)
+        await s.flush()
+        s.add(TranscriptTranslation(segment_id=segment.id, language_code="hi", text="नमस्ते", created_at=spoken_at))
+
+    r = await client.get(f"/api/workspace/events/{ev_a}/rooms/{room_a}/transcripts/en{query}")
+
+    assert r.status_code == 200
+    assert [row["created_at"] for row in r.json()] == ["2026-01-01T09:00:00+00:00"]
 
 
 @pytest.mark.anyio

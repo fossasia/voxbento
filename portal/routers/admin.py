@@ -137,7 +137,7 @@ from portal.models import (
     User,
     utc_now,
 )
-from portal.my_events import list_my_events
+from portal.my_events import as_utc, list_my_events
 from portal.notifications import (
     NOTIFICATIONS,
     default_logo_url,
@@ -4454,7 +4454,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             translations = result.scalars().all()
-            return [{"id": t.id, "text": t.text, "created_at": t.created_at.isoformat()} for t in translations]
+            return [{"id": t.id, "text": t.text, "created_at": as_utc(t.created_at).isoformat()} for t in translations]
         else:
             stmt = (
                 select(TranscriptSegment)
@@ -4463,7 +4463,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             segments = result.scalars().all()
-            return [{"id": s.id, "text": s.text, "created_at": s.created_at.isoformat()} for s in segments]
+            return [{"id": s.id, "text": s.text, "created_at": as_utc(s.created_at).isoformat()} for s in segments]
 
 
 @router.post(
