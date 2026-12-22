@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 
 # Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer, CJK punctuation, kana and CJK.
 _UNSPACED = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
+# Sentence ends: ".?!", the danda "।" and double danda "॥" of Hindi, Bengali and other Indic scripts,
+# and the Arabic question mark "؟" and Urdu full stop "۔".
+_SENTENCE_END = ".?!\u0964\u0965\u061f\u06d4"
+_SENTENCE = re.compile(rf"([^{_SENTENCE_END}]*[{_SENTENCE_END}]+)(?:\s+|$)")
 _floor_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _booth_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -204,12 +208,10 @@ class CaptionAggregator:
         else:
             state.current_utterance = text.strip()
 
-        import re
-
         has_finalized = False
 
         # Find ALL sentence boundaries in the current utterance
-        matches = list(re.finditer(r"([^.?!]*[.?!]+)(?:\s+|$)", state.current_utterance))
+        matches = list(_SENTENCE.finditer(state.current_utterance))
         if matches:
             split_point = None
             for match in matches:

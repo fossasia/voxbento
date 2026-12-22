@@ -128,3 +128,28 @@ async def test_handle_chunk_remainder_does_not_inherit_prior_sentence_age(mock_t
     assert state.current_utterance == ""
     assert state.utterance_start_time == 0.0
     assert state.current_word_count == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("sentence", "remainder"),
+    [
+        ("बैठक पाँच मिनट में शुरू होगी और सब लोग तैयार हैं।", "कृपया अपनी सीट पर बैठ जाइए"),
+        ("সভা পাঁচ মিনিটের মধ্যে শুরু হবে এবং সবাই প্রস্তুত।", "দয়া করে আপনার আসনে বসুন"),
+        ("यह पहला श्लोक यहाँ पर समाप्त होता है॥", "अगला श्लोक"),
+        ("اجلاس پانچ منٹ میں شروع ہوگا اور سب تیار ہیں۔", "براہ کرم اپنی نشست پر بیٹھ جائیں"),
+        ("هل يمكنكم سماعي بوضوح في القاعة الآن؟", "سنبدأ بعد قليل"),
+    ],
+    ids=["hindi-danda", "bengali-danda", "double-danda", "urdu-full-stop", "arabic-question-mark"],
+)
+async def test_handle_chunk_splits_on_non_latin_sentence_ends(sentence, remainder):
+    """A sentence ending in a danda or an Arabic-script mark is finalized like one ending in a period."""
+    received = []
+
+    async def fake_callback(booth_id, message):
+        received.append(message)
+
+    aggregator = CaptionAggregator(fake_callback)
+    await aggregator.handle_chunk("booth-1", f"{sentence} {remainder}")
+
+    assert [(m["status"], m["text"]) for m in received] == [("final", sentence), ("partial", remainder)]
