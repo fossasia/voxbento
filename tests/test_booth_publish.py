@@ -687,7 +687,8 @@ async def test_cancelled_end_publishers_retains_sessions_for_retry(media, monkey
     from portal import program_ingest
 
     client, (active, backup), paths, kicks, _ = media
-    session_id = await go_live(client, active, paths)
+    first_id = await go_live(client, active, paths)
+    second_id = await go_live(client, active, paths)
 
     async def cancel_kick(path, source):
         raise asyncio.CancelledError
@@ -695,13 +696,45 @@ async def test_cancelled_end_publishers_retains_sessions_for_retry(media, monkey
     with monkeypatch.context() as mp:
         mp.setattr(program_ingest, "kick", cancel_kick)
         replaced = booth_publish.take_replaced_publishers(BOOTH_ID, backup)
+        assert [p.session_id for p in replaced] == [first_id, second_id]
         with pytest.raises(asyncio.CancelledError):
             await booth_publish.end_publishers(replaced)
 
-    await _handle_set_broadcast_unlocked(
-        MockWebSocket(), session_for(None, granted_role=ROOM_COORDINATOR), {"unlocked": False}
-    )
-    assert session_id in kicks
+    restored = booth_publish.take_booth_publishers(BOOTH_ID)
+    assert [p.session_id for p in restored] == [first_id, second_id]
+    await booth_publish.end_publishers(restored)
+    assert kicks == [first_id, second_id]
+
+
+@pytest.mark.anyio
+async def test_restore_does_not_evict_newer_publisher_record(media, monkeypatch):
+    """Restoring a full batch of cancelled records does not evict a newer live session."""
+    import asyncio
+
+    from portal import program_ingest
+
+    client, (active, backup), paths, kicks, _ = media
+    old_ids = [await go_live(client, active, paths) for _ in range(booth_publish.MAX_SESSIONS_PER_BOOTH)]
+    replaced = booth_publish.take_replaced_publishers(BOOTH_ID, backup)
+    assert len(replaced) == booth_publish.MAX_SESSIONS_PER_BOOTH
+
+    # Simulate a newer session recorded while the old batch is waiting to be kicked.
+    await booths.set_active_interpreter(BOOTH_ID, active, backup, "English", PATH)
+    newer_id = await go_live(client, backup, paths)
+
+    async def cancel_kick(path, source):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as mp:
+        mp.setattr(program_ingest, "kick", cancel_kick)
+        with pytest.raises(asyncio.CancelledError):
+            await booth_publish.end_publishers(replaced)
+
+    remaining_ids = [p.session_id for p in booth_publish.take_booth_publishers(BOOTH_ID)]
+    assert newer_id in remaining_ids
+    assert len(remaining_ids) == booth_publish.MAX_SESSIONS_PER_BOOTH
+    assert old_ids[-1] not in remaining_ids or newer_id in remaining_ids
+    assert kicks == []
 
 
 @pytest.mark.anyio

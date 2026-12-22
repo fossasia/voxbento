@@ -140,6 +140,17 @@ def _remember(publisher: Publisher) -> None:
         sessions.popitem(last=False)
 
 
+def _restore(publisher: Publisher) -> None:
+    """Put a claimed record back as an older retry entry without evicting newer sessions."""
+    sessions = _publishers.setdefault(publisher.booth_id, OrderedDict())
+    if publisher.session_id in sessions:
+        return
+    if len(sessions) >= MAX_SESSIONS_PER_BOOTH:
+        return
+    sessions[publisher.session_id] = publisher
+    sessions.move_to_end(publisher.session_id, last=False)
+
+
 def take_departed_publishers(booth_id: str, state: dict) -> list[Publisher]:
     """Claim the booth's recorded sessions whose participant is no longer in *state*.
 
@@ -205,12 +216,12 @@ async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool
         try:
             await _kick_session(publisher.path, "webRTCSession", publisher.session_id)
         except asyncio.CancelledError:
-            for remaining in publishers[idx:]:
-                _remember(remaining)
+            for remaining in reversed(publishers[idx:]):
+                _restore(remaining)
             raise
         except (httpx.HTTPError, HTTPException, ValueError) as exc:
             logger.warning("Could not end the publisher of booth %s (%s)", publisher.booth_id, type(exc).__name__)
-            _remember(publisher)
+            _restore(publisher)
     if publishers:
         await _end_unowned_source(publishers[0].booth_id, publishers[0].path, only_while_locked=only_while_locked)
 
