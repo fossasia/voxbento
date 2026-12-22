@@ -941,16 +941,23 @@ async def _handle_chat(ws: WebSocket, session: Session, data: dict) -> None:
     await broadcast_booth_state(session.booth_id, state)
 
 
-_booth_active_locks: dict[str, asyncio.Lock] = {}
+_booth_active_locks: dict[str, _StateLock] = {}
 
 
-def _booth_active_lock(booth_id: str) -> asyncio.Lock:
-    """Return the per-booth lock serializing active-interpreter changes, kicks, and broadcasts."""
-    lock = _booth_active_locks.get(booth_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _booth_active_locks[booth_id] = lock
-    return lock
+@asynccontextmanager
+async def _booth_active_lock(booth_id: str) -> AsyncIterator[None]:
+    """Serialize active-interpreter changes, kicks, and broadcasts per booth without leaking entries."""
+    # No await between lookup and increment, so every operation that overlaps
+    # an existing holder or waiter for this booth shares the same lock.
+    entry = _booth_active_locks.setdefault(booth_id, _StateLock())
+    entry.users += 1
+    try:
+        async with entry.lock:
+            yield
+    finally:
+        entry.users -= 1
+        if entry.users == 0:
+            del _booth_active_locks[booth_id]
 
 
 async def _end_replaced_and_refresh_state(booth_id: str, fallback_state: dict) -> dict:

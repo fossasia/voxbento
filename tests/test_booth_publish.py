@@ -762,3 +762,4 @@ async def test_accepting_handoff_reconciles_state_after_kick(media, monkeypatch)
 
     assert kicks == [session_id]
     assert broadcasted[-1]["broadcast_unlocked"] is False
+    assert BOOTH_ID not in manager_module._booth_active_locks
