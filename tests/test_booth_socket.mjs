@@ -10,10 +10,12 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } = {}) {
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), boothToken = '', fetchImpl } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
+  const fetchCalls = []
+  const fetchRequest = fetchImpl || (async () => ({ ok: false, status: 401, json: async () => ({}) }))
   let timerId = 0
   class Socket {
     static OPEN = 1
@@ -27,7 +29,8 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
   const context = vm.createContext({
     console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
     document: { getElementById: (id) => id === 'interpreter-portal'
-      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } } : null },
+      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1', boothToken } } : null },
+    fetch: (...args) => { fetchCalls.push(args); return fetchRequest(...args) },
     localStorage: { getItem: () => null },
     window: { location: { protocol: 'https:', host: 'example.test' } },
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
@@ -39,7 +42,6 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     render = () => {};
     setBadge = (_, label) => events.push(label);
     showError = (message) => events.push(message);
-    acquireJwt = async () => {};
     applyBoothState = (payload) => {
       state.activeInterpreterId = payload.active_interpreter_id;
       state.broadcastUnlocked = payload.broadcast_unlocked;
@@ -48,9 +50,39 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
     renderMicControls = () => {};
     startMicMeter = () => {};
-    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
+    globalThis.api = { state, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
   `, context)
-  return { ...context.api, timers, sockets, events }
+  return { ...context.api, timers, sockets, events, fetchCalls }
+}
+
+// A scoped session cookie authorizes the booth; without a supplied legacy access token,
+// the browser must not make the unrelated /api/auth/token exchange that returns 401.
+{
+  const sessionAuth = harness()
+  await sessionAuth.acquireJwt()
+  assert.equal(sessionAuth.fetchCalls.length, 0, 'no master token means no legacy token exchange')
+
+  const legacyAuth = harness({
+    boothToken: 'configured-master-token',
+    fetchImpl: async () => ({ ok: true, json: async () => ({ access_token: 'issued-jwt' }) }),
+  })
+  await legacyAuth.acquireJwt()
+  assert.equal(legacyAuth.fetchCalls.length, 1, 'a supplied legacy token keeps the existing exchange')
+  assert.equal(legacyAuth.state.jwt, 'issued-jwt')
+
+  const rejectedLegacyToken = harness({ boothToken: 'invalid-secret' })
+  const warnings = []
+  const warn = console.warn
+  console.warn = (...args) => warnings.push(args)
+  try {
+    await rejectedLegacyToken.acquireJwt()
+  } finally {
+    console.warn = warn
+  }
+  assert.equal(rejectedLegacyToken.fetchCalls.length, 1)
+  assert.equal(rejectedLegacyToken.state.jwt, null)
+  assert.match(warnings[0][0], /HTTP 401/)
+  assert.equal(JSON.stringify(warnings).includes('invalid-secret'), false, 'warnings never include the supplied token')
 }
 
 const h = harness()
@@ -59,10 +91,12 @@ const connected = h.connectWebSocket()
 h.sockets[0].open()
 await connected
 assert.equal(h.sockets[0].sent.length, 1, 'opening a socket joins once')
+assert.ok(h.events.includes('Joining booth'), 'socket open does not claim the booth is joined')
 h.sockets[0].message({ type: 'booth:joined', participant_id: 'original', state: {
   active_interpreter_id: 'original', broadcast_unlocked: true,
 } })
 assert.equal(h.state.participantId, 'original')
+assert.ok(h.events.includes('Connected'), 'Connected is shown after booth:joined')
 h.state.ingestConnected = true
 h.sockets[0].close()
 assert.equal(h.state.joined, false)
@@ -87,6 +121,15 @@ h.sockets[1].message({ type: 'booth:joined', participant_id: 'new-id', state: {
   active_interpreter_id: 'backup', broadcast_unlocked: true,
 } })
 assert.ok(h.events.includes('publish-stopped'), 'rejoin cannot keep publishing over the backup')
+
+const deniedJoin = harness()
+deniedJoin.state.joinRequested = true
+const deniedOpening = deniedJoin.connectWebSocket()
+deniedJoin.sockets[0].open()
+await deniedOpening
+deniedJoin.sockets[0].message({ type: 'booth:error', message: 'No role assigned for this session.' })
+assert.equal(deniedJoin.events.at(-1), 'No role assigned for this session.')
+assert.equal(deniedJoin.events.at(-2), 'Booth join failed')
 
 for (const code of [4001, 4003]) {
   const revoked = harness()

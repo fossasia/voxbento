@@ -245,6 +245,58 @@ def test_a_cookie_for_its_own_booth_is_accepted(monkeypatch, access_token):
         assert _join(ws)["type"] == "booth:joined"
 
 
+def test_session_cookie_join_and_publish_ticket_do_not_need_the_legacy_token_exchange(monkeypatch):
+    """The API token 401 is separate from scoped booth session auth and live gating."""
+    import anyio
+
+    from portal.database import create_booth, create_event, create_room, create_user, get_session, set_event_membership
+    from portal.globals import booths
+    from portal.roles import INTERPRETER
+
+    event_slug = "session-flow"
+    booth_id = f"{event_slug}-1-en"
+    monkeypatch.setattr(settings, "booth_access_token", "configured-legacy-secret")
+
+    async def make_account_cookie() -> dict[str, str]:
+        async with get_session() as session:
+            user = await create_user(
+                session, email="session-flow@example.com", display_name="Interpreter", email_verified=True
+            )
+            event = await create_event(session, slug=event_slug, display_name="Session Flow")
+            room = await create_room(session, event_id=event.id, display_name="Main Room")
+            await create_booth(session, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+            await set_event_membership(session, user_id=user.id, event_id=event.id, role=INTERPRETER)
+            return {"user_token": create_user_token(user_id=user.id, email=user.email)}
+
+    try:
+        account_cookie = anyio.run(make_account_cookie)
+        response = client.post("/api/auth/token", json={"token": ""})
+        assert response.status_code == 401
+        page = client.get(f"/interpreter/{event_slug}/1/en", cookies=account_cookie)
+        assert page.status_code == 200
+        assert "data-granted-role='interpreter'" in page.text
+
+        with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=account_cookie) as ws:
+            joined = _join(ws)
+            assert joined["type"] == "booth:joined"
+            assert json.loads(ws.receive_text())["type"] == "booth:state"
+
+            ws.send_text(json.dumps({"type": "booth:request-publish-ticket"}))
+            locked = json.loads(ws.receive_text())
+            assert locked["type"] == "booth:publish-ticket"
+            assert locked["error"] == "Broadcast is stopped by Mission Control."
+
+            booth = booths.get_booth_sync(booth_id)
+            assert booth is not None
+            booth.broadcast_unlocked = True
+            ws.send_text(json.dumps({"type": "booth:request-publish-ticket"}))
+            issued = json.loads(ws.receive_text())
+            assert issued["type"] == "booth:publish-ticket"
+            assert issued.get("ticket")
+    finally:
+        anyio.run(booths.remove_booth, event_slug, 1, "en")
+
+
 def test_an_anonymous_socket_is_unchanged_when_no_access_token_is_configured():
     """Role-less sockets stay accepted and are told so; #936 builds on exactly this."""
     assert _holds_no_role(f"/ws/booth/{BOOTH}")
