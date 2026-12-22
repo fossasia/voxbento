@@ -64,6 +64,7 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     };
     joinMonitoringFeed = () => events.push('monitor-started');
     stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
+    startTranscription = async () => events.push('captions-started');
     renderMicControls = () => {};
     startMicMeter = () => {};
     globalThis.api = {
@@ -103,6 +104,7 @@ h.sockets[1].message({ type: 'booth:joined', participant_id: 'original', state: 
   active_interpreter_id: 'original', broadcast_unlocked: true,
 } })
 assert.equal(h.sockets[1].sent.at(-1).ingest_connected, true, 'surviving ingest is reported again')
+assert.equal(h.events.filter((event) => event === 'captions-started').length, 1, 'captions start again')
 assert.equal(h.events.filter((e) => e === 'monitor-started').length, 1, 'monitor is not reloaded')
 const retries = () => h.events.filter((e) => e === 'publish-retry').length
 assert.equal(retries(), 0, 'a publish that survived the reconnect is not retried')
