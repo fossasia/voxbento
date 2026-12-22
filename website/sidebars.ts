@@ -74,7 +74,7 @@ const sidebars: SidebarsConfig = {
         {
           type: 'category',
           label: 'Overview',
-          items: ['api/overview', 'api/authentication'],
+          items: ['api/overview', 'api/authentication', 'api/webhooks'],
         },
         {
           type: 'category',
