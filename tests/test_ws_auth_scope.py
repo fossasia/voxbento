@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import TypedDict
 from unittest.mock import AsyncMock
 
 import anyio
@@ -28,8 +29,24 @@ from portal.auth import (
     resolve_ws_auth,
 )
 from portal.config import settings
-from portal.database import configure, create_user, dispose, get_session, init_db
+from portal.database import (
+    configure,
+    create_booth,
+    create_event,
+    create_room,
+    create_user,
+    dispose,
+    get_session,
+    init_db,
+    set_event_membership,
+)
+from portal.globals import booths
 from portal.roles import EVENT_OWNER, INTERPRETER
+
+
+class AccountCookie(TypedDict):
+    user_token: str
+
 
 client = TestClient(app)
 
@@ -247,17 +264,11 @@ def test_a_cookie_for_its_own_booth_is_accepted(monkeypatch, access_token):
 
 def test_session_cookie_join_and_publish_ticket_do_not_need_the_legacy_token_exchange(monkeypatch):
     """The API token 401 is separate from scoped booth session auth and live gating."""
-    import anyio
-
-    from portal.database import create_booth, create_event, create_room, create_user, get_session, set_event_membership
-    from portal.globals import booths
-    from portal.roles import INTERPRETER
-
     event_slug = "session-flow"
     booth_id = f"{event_slug}-1-en"
     monkeypatch.setattr(settings, "booth_access_token", "configured-legacy-secret")
 
-    async def make_account_cookie() -> dict[str, str]:
+    async def make_account_cookie() -> AccountCookie:
         async with get_session() as session:
             user = await create_user(
                 session, email="session-flow@example.com", display_name="Interpreter", email_verified=True
@@ -295,6 +306,18 @@ def test_session_cookie_join_and_publish_ticket_do_not_need_the_legacy_token_exc
             assert issued.get("ticket")
     finally:
         anyio.run(booths.remove_booth, event_slug, 1, "en")
+
+
+def test_join_errors_identify_the_request_without_marking_operational_errors():
+    with client.websocket_connect(f"/ws/booth/{BOOTH}", cookies={"user_token": _account_cookie()["user_token"]}) as ws:
+        ws.send_text("{")
+        unrelated = json.loads(ws.receive_text())
+        assert unrelated["type"] == "booth:error"
+        assert "request_type" not in unrelated
+
+        rejected = _join(ws)
+        assert rejected["type"] == "booth:error"
+        assert rejected["request_type"] == "booth:join"
 
 
 def test_an_anonymous_socket_is_unchanged_when_no_access_token_is_configured():

@@ -155,13 +155,16 @@ async function acquireJwt() {
       body: JSON.stringify({ token: state.token }),
     })
     if (!response.ok) {
+      state.jwt = null
       console.warn(`Legacy API JWT exchange failed with HTTP ${response.status}; continuing with session-cookie authorization.`)
       return
     }
     const data = await response.json()
     state.jwt = data.access_token || null
-  } catch (error) {
-    console.warn('Legacy API JWT exchange failed; continuing with session-cookie authorization.', error)
+  } catch {
+    // An old JWT would be rejected before the server can check the session cookie.
+    state.jwt = null
+    console.warn('Legacy API JWT exchange failed; continuing with session-cookie authorization.')
   }
 }
 
@@ -291,7 +294,7 @@ function handleServerMessage(data) {
     state.chatMessages.push(data.message)
     renderChat()
   } else if (type === 'booth:error') {
-    if (!state.joined) setBadge(elements.connectionStatus, 'Booth join failed', 'danger')
+    if (!state.joined && data.request_type === 'booth:join') setBadge(elements.connectionStatus, 'Booth join failed', 'danger')
     showError(data.message || 'An unknown booth error occurred.')
   }
 }

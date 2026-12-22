@@ -14,12 +14,13 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), bo
   const timers = new Map()
   const sockets = []
   const events = []
+  const badge = { label: '' }
   const fetchCalls = []
-  const fetchRequest = fetchImpl || (async () => ({ ok: false, status: 401, json: async () => ({}) }))
+  const fetchRequest = fetchImpl || (async () => { throw new Error('Unexpected fetch') })
   let timerId = 0
   class Socket {
     static OPEN = 1
-    constructor() { this.handlers = {}; this.sent = []; sockets.push(this) }
+    constructor(url) { this.url = url; this.handlers = {}; this.sent = []; sockets.push(this) }
     addEventListener(type, fn) { this.handlers[type] = fn }
     send(data) { this.sent.push(JSON.parse(data)) }
     open() { this.readyState = 1; this.handlers.open() }
@@ -36,11 +37,11 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), bo
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
     clearTimeout: (id) => timers.delete(id),
     navigator: { mediaDevices: { getUserMedia } },
-    events,
+    events, badge,
   })
   vm.runInContext(source + `
     render = () => {};
-    setBadge = (_, label) => events.push(label);
+    setBadge = (_, label) => { badge.label = label; events.push(label); };
     showError = (message) => events.push(message);
     applyBoothState = (payload) => {
       state.activeInterpreterId = payload.active_interpreter_id;
@@ -52,25 +53,50 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), bo
     startMicMeter = () => {};
     globalThis.api = { state, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
   `, context)
-  return { ...context.api, timers, sockets, events, fetchCalls }
+  return { ...context.api, timers, sockets, events, fetchCalls, badge }
 }
 
-// A scoped session cookie authorizes the booth; without a supplied legacy access token,
-// the browser must not make the unrelated /api/auth/token exchange that returns 401.
+// Validate requests at the mock boundary and again in the test because the
+// production exchange deliberately catches network errors.
+function legacyExchange(expectedToken, respond) {
+  return async (url, options) => {
+    assert.equal(url, '/api/auth/token')
+    assert.equal(options?.method, 'POST')
+    assert.equal(options?.headers?.['Content-Type'], 'application/json')
+    assert.deepEqual(JSON.parse(options.body), { token: expectedToken })
+    assert.ok(expectedToken, 'a legacy token is required')
+    return respond()
+  }
+}
+
+function assertLegacyRequests(h, token, count) {
+  assert.equal(h.fetchCalls.length, count)
+  for (const [url, options] of h.fetchCalls) {
+    assert.equal(url, '/api/auth/token')
+    assert.equal(options.method, 'POST')
+    assert.deepEqual(JSON.parse(options.body), { token })
+  }
+}
+
+const issued = () => ({ ok: true, json: async () => ({ access_token: 'issued-jwt' }) })
+const refused = () => ({ ok: false, status: 401 })
 {
   const sessionAuth = harness()
   await sessionAuth.acquireJwt()
-  assert.equal(sessionAuth.fetchCalls.length, 0, 'no master token means no legacy token exchange')
+  assert.equal(sessionAuth.fetchCalls.length, 0, 'no token means no legacy exchange')
 
   const legacyAuth = harness({
     boothToken: 'configured-master-token',
-    fetchImpl: async () => ({ ok: true, json: async () => ({ access_token: 'issued-jwt' }) }),
+    fetchImpl: legacyExchange('configured-master-token', issued),
   })
   await legacyAuth.acquireJwt()
-  assert.equal(legacyAuth.fetchCalls.length, 1, 'a supplied legacy token keeps the existing exchange')
+  assertLegacyRequests(legacyAuth, 'configured-master-token', 1)
   assert.equal(legacyAuth.state.jwt, 'issued-jwt')
 
-  const rejectedLegacyToken = harness({ boothToken: 'invalid-secret' })
+  const rejectedLegacyToken = harness({
+    boothToken: 'invalid-secret',
+    fetchImpl: legacyExchange('invalid-secret', refused),
+  })
   const warnings = []
   const warn = console.warn
   console.warn = (...args) => warnings.push(args)
@@ -79,10 +105,14 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), bo
   } finally {
     console.warn = warn
   }
-  assert.equal(rejectedLegacyToken.fetchCalls.length, 1)
+  assertLegacyRequests(rejectedLegacyToken, 'invalid-secret', 1)
   assert.equal(rejectedLegacyToken.state.jwt, null)
   assert.match(warnings[0][0], /HTTP 401/)
-  assert.equal(JSON.stringify(warnings).includes('invalid-secret'), false, 'warnings never include the supplied token')
+  assert.equal(JSON.stringify(warnings).includes('invalid-secret'), false)
+  const opening = rejectedLegacyToken.connectWebSocket()
+  assert.equal(new URL(rejectedLegacyToken.sockets[0].url).searchParams.has('token'), false)
+  rejectedLegacyToken.sockets[0].open()
+  await opening
 }
 
 const h = harness()
@@ -91,12 +121,13 @@ const connected = h.connectWebSocket()
 h.sockets[0].open()
 await connected
 assert.equal(h.sockets[0].sent.length, 1, 'opening a socket joins once')
-assert.ok(h.events.includes('Joining booth'), 'socket open does not claim the booth is joined')
+assert.equal(h.badge.label, 'Joining booth', 'socket open is still joining')
+assert.equal(h.events.includes('Connected'), false, 'no premature connected badge')
 h.sockets[0].message({ type: 'booth:joined', participant_id: 'original', state: {
   active_interpreter_id: 'original', broadcast_unlocked: true,
 } })
 assert.equal(h.state.participantId, 'original')
-assert.ok(h.events.includes('Connected'), 'Connected is shown after booth:joined')
+assert.equal(h.badge.label, 'Connected', 'Connected is shown after booth:joined')
 h.state.ingestConnected = true
 h.sockets[0].close()
 assert.equal(h.state.joined, false)
@@ -127,9 +158,50 @@ deniedJoin.state.joinRequested = true
 const deniedOpening = deniedJoin.connectWebSocket()
 deniedJoin.sockets[0].open()
 await deniedOpening
-deniedJoin.sockets[0].message({ type: 'booth:error', message: 'No role assigned for this session.' })
+deniedJoin.sockets[0].message({ type: 'booth:error', message: 'Caption provider failed.' })
+assert.equal(deniedJoin.badge.label, 'Joining booth', 'operational errors do not imply join failure')
+assert.equal(deniedJoin.events.at(-1), 'Caption provider failed.')
+deniedJoin.sockets[0].message({
+  type: 'booth:error', request_type: 'booth:join', message: 'No role assigned for this session.',
+})
 assert.equal(deniedJoin.events.at(-1), 'No role assigned for this session.')
-assert.equal(deniedJoin.events.at(-2), 'Booth join failed')
+assert.equal(deniedJoin.badge.label, 'Booth join failed')
+h.sockets[1].message({ type: 'booth:error', message: 'Transcription provider failed.' })
+assert.equal(h.badge.label, 'Connected', 'operational errors after joining keep the connection badge')
+assert.equal(h.events.at(-1), 'Transcription provider failed.')
+
+// A failed renewal must drop the old query JWT so cookie auth can settle the reconnect.
+for (const failure of [refused, () => { throw new Error('network unavailable') }]) {
+  let renewal = false
+  const retrying = harness({
+    boothToken: 'configured-master-token',
+    fetchImpl: legacyExchange('configured-master-token', () => renewal ? failure() : issued()),
+  })
+  await retrying.acquireJwt()
+  const opening = retrying.connectWebSocket()
+  assert.equal(new URL(retrying.sockets[0].url).searchParams.get('token'), 'issued-jwt')
+  retrying.sockets[0].open()
+  await opening
+  retrying.sockets[0].message({ type: 'booth:joined', participant_id: 'me', state: {} })
+  retrying.sockets[0].close()
+  renewal = true
+  const retry = [...retrying.timers.values()][0]
+  retrying.timers.clear()
+  const warn = console.warn
+  console.warn = () => {}
+  try {
+    await retry.fn()
+  } finally {
+    console.warn = warn
+  }
+  assertLegacyRequests(retrying, 'configured-master-token', 2)
+  assert.equal(retrying.state.jwt, null)
+  assert.equal(new URL(retrying.sockets[1].url).searchParams.has('token'), false)
+  retrying.sockets[1].open()
+  retrying.sockets[1].message({ type: 'booth:joined', participant_id: 'me', state: {} })
+  assert.equal(retrying.badge.label, 'Connected')
+}
+
 
 for (const code of [4001, 4003]) {
   const revoked = harness()
