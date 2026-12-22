@@ -153,3 +153,18 @@ async def test_handle_chunk_splits_on_non_latin_sentence_ends(sentence, remainde
     await aggregator.handle_chunk("booth-1", f"{sentence} {remainder}")
 
     assert [(m["status"], m["text"]) for m in received] == [("final", sentence), ("partial", remainder)]
+
+
+@pytest.mark.anyio
+async def test_handle_chunk_keeps_short_danda_sentence_with_the_next():
+    """A danda sentence under five words is not finalized alone; it joins the next sentence."""
+    received = []
+
+    async def fake_callback(booth_id, message):
+        received.append(message)
+
+    aggregator = CaptionAggregator(fake_callback)
+    text = "ठीक है। कृपया अपनी सीट पर बैठ जाइए।"
+    await aggregator.handle_chunk("booth-1", text)
+
+    assert [(m["status"], m["text"]) for m in received] == [("final", text), ("clear", "")]
