@@ -135,6 +135,13 @@ document.addEventListener("DOMContentLoaded", () => {
     link.addEventListener("click", closeMobileMenu);
   });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && menuBtn?.getAttribute("aria-expanded") === "true") {
+      closeMobileMenu();
+      menuBtn.focus();
+    }
+  });
+
   document.getElementById("mobile-request-demo-btn")?.addEventListener("click", () => {
     closeMobileMenu();
   });
