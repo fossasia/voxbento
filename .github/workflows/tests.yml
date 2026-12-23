@@ -310,6 +310,7 @@ jobs:
           node tests/test_audio_scheduler.js
           node tests/test_tts_parser.js
           node --test tests/test_demo_modal.js
+          node --test tests/test_demo_player.js
           node tests/test_listener_event.js
           node tests/test_whep_listener.js
           node tests/test_mission_control_monitor.js
