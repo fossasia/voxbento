@@ -44,7 +44,7 @@ from portal.models import (
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
-from portal.room_setup import default_jitsi_url
+from portal.room_setup import default_jitsi_url, language_name
 from portal.routers.oauth import is_trusted_client
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
@@ -555,6 +555,9 @@ async def delete_event(
 
 class RoomUpsert(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
+    room_id: int | None = Field(
+        None, description="Link this room, made in VoxBento and not linked yet, instead of creating a new one."
+    )
     description: str | None = Field(None, max_length=1000)
     enabled: bool | None = None
     target_languages: list[str] | None = None
@@ -755,6 +758,15 @@ async def _create_or_update_base_room(
         select(Room).where(Room.event_id == event.id, Room.eventyay_room_id == eventyay_room_id)
     )
     room = room_res.scalars().first()
+    if room is None and payload_dict.get("room_id") is not None:
+        room = await db.scalar(
+            select(Room).where(
+                Room.id == payload_dict["room_id"], Room.event_id == event.id, Room.eventyay_room_id.is_(None)
+            )
+        )
+        if room is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No unlinked room with this ID")
+        room.eventyay_room_id = eventyay_room_id
 
     _check_server_translation(payload_dict, room)
     _check_libretranslate(payload_dict, room)
@@ -857,7 +869,9 @@ async def _create_missing_languages_and_booths(
         if code not in existing_langs:
             try:
                 async with db.begin_nested():
-                    db.add(RoomTranslationLanguage(room_id=room.id, language_code=code, language_name=code))
+                    db.add(
+                        RoomTranslationLanguage(room_id=room.id, language_code=code, language_name=language_name(code))
+                    )
                     await db.flush()
             except IntegrityError:
                 pass
@@ -865,7 +879,9 @@ async def _create_missing_languages_and_booths(
         if code not in existing_booths:
             try:
                 async with db.begin_nested():
-                    new_booth = DBBooth(room_id=room.id, language_code=code, event_id=event.id, language_name=code)
+                    new_booth = DBBooth(
+                        room_id=room.id, language_code=code, event_id=event.id, language_name=language_name(code)
+                    )
                     db.add(new_booth)
                     db.add(
                         OAuthAuditLog(
@@ -908,7 +924,7 @@ async def _sync_target_languages_and_booths(
     return removed_codes
 
 
-async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int) -> list[dict[str, str]]:
+async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int) -> list[dict[str, str | bool]]:
     """Build the canonical booth response list with WHEP and WHIP URLs."""
     from portal.booth_identity import make_mediamtx_path
     from portal.config import settings
@@ -921,12 +937,60 @@ async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int
         for b in final_booths:
             whip_path = make_mediamtx_path(event_slug, room_id, b.language_code)
             whep_url = f"{settings.mediamtx_whip_base}/{whip_path}/whep"
-            returned_booths.append({"language": b.language_code, "whip_path": whip_path, "whep_url": whep_url})
+            state = booths.get_booth_sync(make_booth_id(event_slug, room_id, b.language_code))
+            is_live = state is not None and state.ingest_status == "connected"
+            returned_booths.append(
+                {"language": b.language_code, "whip_path": whip_path, "whep_url": whep_url, "is_live": is_live}
+            )
     except Exception:
         logger.exception("Error generating canonical WHEP URLs")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error")
 
     return returned_booths
+
+
+@router.get("/events/{event_slug}/rooms/{eventyay_room_id}")
+async def get_room(
+    event_slug: str,
+    eventyay_room_id: str,
+    db: AsyncSession = Depends(get_db_session),
+    token: OAuthToken = Depends(require_oauth_scope("rooms:read", "rooms:write")),
+):
+    """Return a room with the settings ``PUT`` accepts, so an app can see what was changed here.
+
+    ``is_live`` says whether listeners get an interpreter or captions right now.
+    """
+    event = await db.scalar(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
+    if not event:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    room = await _verify_token_rbac(db, token, event, eventyay_room_id, lock_event=True)
+    # The check above also accepts the internal ID, which can be another room's eventyay ID.
+    if room.eventyay_room_id != eventyay_room_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+
+    booth_codes = (await db.scalars(select(DBBooth.language_code).where(DBBooth.room_id == room.id))).all()
+    translation_codes = await db.scalars(
+        select(RoomTranslationLanguage.language_code).where(
+            RoomTranslationLanguage.room_id == room.id, RoomTranslationLanguage.enabled.is_(True)
+        )
+    )
+    returned_booths = await _build_booths_response(db, event.slug, room.id)
+    captioned = (make_booth_id(event.slug, room.id, code) for code in (*booth_codes, "floor"))
+    return {
+        "room_id": room.id,
+        "eventyay_room_id": room.eventyay_room_id,
+        "name": room.display_name,
+        "target_languages": sorted({*booth_codes, *translation_codes}),
+        "enable_transcription": room.floor_transcription_enabled,
+        "transcription_provider": room.floor_transcription_provider,
+        "transcription_model": room.floor_transcription_model,
+        "source_language": room.floor_language_code,
+        "enable_translation": room.floor_translation_enabled,
+        "translation_provider": room.floor_translation_provider,
+        "translation_model": room.floor_translation_model,
+        "is_live": any(b["is_live"] for b in returned_booths) or any(bid in active_workers for bid in captioned),
+        "booths": returned_booths,
+    }
 
 
 @router.put("/events/{event_slug}/rooms/{eventyay_room_id}")
@@ -1136,7 +1200,12 @@ async def create_booth(
     if result.scalars().first():
         raise HTTPException(status_code=409, detail="Booth already exists")
 
-    booth = DBBooth(room_id=target_room_id, language_code=language_code, event_id=event.id, language_name=language_code)
+    booth = DBBooth(
+        room_id=target_room_id,
+        language_code=language_code,
+        event_id=event.id,
+        language_name=language_name(language_code),
+    )
     db.add(booth)
     await db.flush()
 
