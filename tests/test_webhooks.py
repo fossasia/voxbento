@@ -196,6 +196,7 @@ async def test_validate_ssrf_development_bypass_matches_exact_hostname(dns, monk
     assert await validate_ssrf("http://localhost:8000/hook") is None
     assert await validate_ssrf("https://127.0.0.1/hook") is None
     assert await validate_ssrf("http://[::1]:8000/hook") is None
+    assert await validate_ssrf("http://host.docker.internal:8000/hook") is None
 
     for url in ("https://localhost.attacker.com/hook", "https://10.0.0.1/?next=localhost"):
         with pytest.raises(HTTPException):
@@ -317,7 +318,13 @@ async def test_process_delivery_revalidates_after_dns_failure(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "attempt_count, expected_status, backoff", [(1, "failed", 4), (2, "failed", 8), (3, "dead", None)]
+    "attempt_count, expected_status, backoff",
+    [
+        (1, "failed", 4),
+        (2, "failed", 8),
+        (10, "failed", 300),
+        (wh_worker.MAX_ATTEMPTS - 1, "dead", None),
+    ],
 )
 async def test_process_delivery_dns_failures_use_retry_limit(db, monkeypatch, attempt_count, expected_status, backoff):
     delivery = await _make_delivery(db, "https://outage.example.test/hook")
@@ -436,7 +443,7 @@ async def test_process_delivery_circuit_breaker(db):
         event_type="session.status_changed",
         payload={"is_active": True},
         status="delivering",
-        attempt_count=3,  # Next attempt will be 4th (max)
+        attempt_count=wh_worker.MAX_ATTEMPTS - 1,
     )
     db.add(delivery)
     await db.flush()
@@ -449,7 +456,7 @@ async def test_process_delivery_circuit_breaker(db):
 
     # Assertions (Dead, Circuit Breaker)
     assert delivery.status == "dead"
-    assert delivery.attempt_count == 4
+    assert delivery.attempt_count == wh_worker.MAX_ATTEMPTS
 
     assert sub.consecutive_failures == 5
     assert sub.is_active is False  # Circuit broken
@@ -485,7 +492,7 @@ async def test_process_delivery_circuit_breaker_with_multiple_clients(db):
         event_type="session.status_changed",
         payload={"is_active": True},
         status="delivering",
-        attempt_count=3,
+        attempt_count=wh_worker.MAX_ATTEMPTS - 1,
     )
     db.add(delivery)
     await db.flush()
@@ -1006,12 +1013,42 @@ def test_list_available_events():
         app.dependency_overrides.pop(require_webhooks_manage, None)
 
 
+async def _connected_app(db, slug: str, revoked: bool = False) -> int:
+    """An approved developer account whose app is connected to a new event; returns the account ID."""
+    user = User(email=f"{slug}@example.com", display_name=slug, is_active=True)
+    event = Event(slug=slug, display_name=slug)
+    db.add_all([user, event])
+    await db.flush()
+    account = DeveloperAccount(user_id=user.id, status="approved")
+    db.add(account)
+    await db.flush()
+    client = OAuthClient(developer_account_id=account.id, client_id=f"client-{slug}", name=slug)
+    db.add(client)
+    await db.flush()
+    db.add(
+        OAuthToken(
+            client_id=client.id,
+            user_id=user.id,
+            event_id=event.id,
+            scopes=["webhooks:manage"],
+            access_token_hash=f"hash-{slug}",
+            revoked=revoked,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+    )
+    await db.flush()
+    return account.id
+
+
 @pytest.mark.anyio
 async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db, monkeypatch):
-    """Verify that deliveries are only queued for active subscriptions matching the emitted event."""
+    """Deliveries go only to active subscriptions, for the emitted event, of apps connected to the booth's event."""
+    ours = await _connected_app(db, "ours")
+    other = await _connected_app(db, "other")
+    revoked = await _connected_app(db, "gone", revoked=True)
     # Sub 1: Active, subscribed to SESSION_STATUS_CHANGED
     sub1 = WebhookSubscription(
-        developer_account_id=1,
+        developer_account_id=ours,
         target_url="https://example.com/webhook1",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="whsec_1",
@@ -1019,7 +1056,7 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
     )
     # Sub 2: Active, subscribed to BOOTH_INTERPRETER_JOINED
     sub2 = WebhookSubscription(
-        developer_account_id=1,
+        developer_account_id=ours,
         target_url="https://example.com/webhook2",
         event_types=[BOOTH_INTERPRETER_JOINED],
         secret_key="whsec_2",
@@ -1027,13 +1064,24 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
     )
     # Sub 3: Inactive, subscribed to SESSION_STATUS_CHANGED
     sub3 = WebhookSubscription(
-        developer_account_id=1,
+        developer_account_id=ours,
         target_url="https://example.com/webhook3",
         event_types=[SESSION_STATUS_CHANGED],
         secret_key="whsec_3",
         is_active=False,
     )
-    db.add_all([sub1, sub2, sub3])
+    # Subs 4 and 5: an app connected only to another event, and one whose connection was revoked
+    sub4, sub5 = (
+        WebhookSubscription(
+            developer_account_id=account,
+            target_url=f"https://example.com/webhook{n}",
+            event_types=[SESSION_STATUS_CHANGED],
+            secret_key=f"whsec_{n}",
+            is_active=True,
+        )
+        for n, account in ((4, other), (5, revoked))
+    )
+    db.add_all([sub1, sub2, sub3, sub4, sub5])
     await db.flush()
 
     # Mock get_session in worker to return the test's db session
@@ -1044,7 +1092,7 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
     monkeypatch.setattr("portal.webhooks.worker.get_session", _mock_get_session)
     monkeypatch.setattr(wh_worker, "enqueue_webhook", wh_worker._real_enqueue_webhook)
 
-    payload = {"booth_id": "test-booth", "is_active": True}
+    payload = {"booth_id": "ours-1-en", "is_active": True}
     await wh_worker.enqueue_webhook(SESSION_STATUS_CHANGED, payload)
 
     delivs = (await db.execute(select(WebhookDelivery))).scalars().all()
@@ -1054,6 +1102,36 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
     assert d.event_type == SESSION_STATUS_CHANGED
     assert d.payload == payload
     assert d.status == "pending"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("booth_id", ["not a booth", "deleted-1-en"])
+async def test_enqueue_webhook_sends_nothing_without_a_live_event(db, monkeypatch, booth_id):
+    """A malformed booth ID or a deleted event must not fall back to every subscriber."""
+    account = await _connected_app(db, "deleted")
+    event = (await db.execute(select(Event).where(Event.slug == "deleted"))).scalar_one()
+    event.deleted_at = datetime.now(timezone.utc)
+    db.add(
+        WebhookSubscription(
+            developer_account_id=account,
+            target_url="https://example.com/webhook",
+            event_types=[SESSION_STATUS_CHANGED],
+            secret_key="whsec_x",
+            is_active=True,
+        )
+    )
+    await db.flush()
+
+    @asynccontextmanager
+    async def _mock_get_session():
+        yield db
+
+    monkeypatch.setattr("portal.webhooks.worker.get_session", _mock_get_session)
+    monkeypatch.setattr(wh_worker, "enqueue_webhook", wh_worker._real_enqueue_webhook)
+
+    await wh_worker.enqueue_webhook(SESSION_STATUS_CHANGED, {"booth_id": booth_id, "is_active": True})
+
+    assert (await db.execute(select(WebhookDelivery))).scalars().all() == []
 
 
 @pytest.mark.anyio
@@ -1198,7 +1276,7 @@ def test_event_registry_single_source_of_truth():
 
     # Set and tuple consistency
     assert set(ALL_WEBHOOK_EVENTS) == SUPPORTED_EVENT_TYPES
-    assert len(ALL_WEBHOOK_EVENTS) == 4
+    assert len(set(ALL_WEBHOOK_EVENTS)) == len(ALL_WEBHOOK_EVENTS)
 
     # validate_event_types helper sorts and deduplicates
     res = validate_event_types([SESSION_STATUS_CHANGED, SESSION_STATUS_CHANGED])
@@ -1272,6 +1350,7 @@ def test_event_registry_single_source_of_truth():
                                 "BOOTH_TRANSCRIPTION_STARTED",
                                 "BOOTH_TRANSCRIPTION_STOPPED",
                                 "BOOTH_INTERPRETER_JOINED",
+                                "BOOTH_INTERPRETER_LEFT",
                                 "event_type",  # Inside worker.py itself
                             }, f"{py_file}: Unknown identifier {event_arg.id} passed to enqueue_webhook"
 

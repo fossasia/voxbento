@@ -32,6 +32,7 @@ from portal.globals import booths
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
+from portal.webhooks.payloads import booth_payload
 from portal.websockets.manager import REASON_SUPERSEDED, WS_CLOSE_SUPERSEDED, Session, manager
 
 logger = logging.getLogger(__name__)
@@ -136,12 +137,12 @@ async def handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     if role == INTERPRETER:
         await _wh_worker.enqueue_webhook(
             BOOTH_INTERPRETER_JOINED,
-            {
-                "booth_id": session.booth_id,
-                "participant_id": participant.participant_id,
-                "display_name": display_name,
-                "language": language,
-            },
+            booth_payload(
+                session.booth_id,
+                participant_id=participant.participant_id,
+                display_name=display_name,
+                language=language,
+            ),
         )
 
 

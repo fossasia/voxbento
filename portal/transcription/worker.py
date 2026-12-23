@@ -21,6 +21,7 @@ from portal.transcription.providers.nvidia import NVIDIAProvider
 from portal.transcription.providers.openai import OpenAIProvider
 from portal.transcription.vocabulary import VOCABULARY_LOOKUP_TIMEOUT, load_vocabulary_terms
 from portal.webhooks.events import BOOTH_TRANSCRIPTION_STARTED, BOOTH_TRANSCRIPTION_STOPPED
+from portal.webhooks.payloads import booth_payload
 
 logger = logging.getLogger(__name__)
 
@@ -182,10 +183,11 @@ class TranscriptionWorkerSession:
                     break
 
                 self.state = State.RUNNING
-                await _wh_worker.enqueue_webhook(
-                    BOOTH_TRANSCRIPTION_STARTED,
-                    {"booth_id": self.booth_id, "session_id": self.session_id, "event_slug": self.event_slug},
-                )
+                # Once per session: while the booth has no audio, ffmpeg is started again every second.
+                if retry_count == 0:
+                    await _wh_worker.enqueue_webhook(
+                        BOOTH_TRANSCRIPTION_STARTED, booth_payload(self.booth_id, session_id=self.session_id)
+                    )
 
                 # The context manager entirely encapsulates ffmpeg process lifecycle and cleanup.
                 async with FfmpegProcess(self.rtsp_url, self.sample_rate, self.booth_id) as process:
@@ -257,8 +259,7 @@ class TranscriptionWorkerSession:
             self.ready.set()
             self.state = State.STOPPED
             await _wh_worker.enqueue_webhook(
-                BOOTH_TRANSCRIPTION_STOPPED,
-                {"booth_id": self.booth_id, "session_id": self.session_id, "event_slug": self.event_slug},
+                BOOTH_TRANSCRIPTION_STOPPED, booth_payload(self.booth_id, session_id=self.session_id)
             )
             if self.provider_name == "local":
                 from portal.transcription.providers.local import decrement_model_ref

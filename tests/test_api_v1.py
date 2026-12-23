@@ -445,3 +445,43 @@ async def test_verify_token_rbac_rejects_active_user_without_access(rbac_test_se
     assert resp.status_code == 403
     assert resp.json()["detail"] == "User lost RBAC access to this resource"
 
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("per_event", [False, True])
+async def test_room_coordinator_app_lists_only_their_rooms(rbac_test_setup, per_event):
+    """A Room coordinator's app gets the rooms they coordinate, never the event's other rooms (#925)."""
+    event, room, client = rbac_test_setup
+    async with get_session() as session:
+        other = await create_room(session, event_id=event.id, display_name="Board Room")
+        coord = await create_user(session, email="list-coord@example.com", display_name="Coordinator")
+        if per_event:
+            await set_event_membership(session, user_id=coord.id, event_id=event.id, role=ROOM_COORDINATOR)
+        else:
+            await set_room_membership(session, user_id=coord.id, room_id=room.id, role=ROOM_COORDINATOR)
+        coord_id, other_id = coord.id, other.id
+
+    token = await _issue_token(client, coord_id, event.id, ["rooms:read"])
+    async with _client() as http:
+        resp = await http.get(f"/api/v1/events/{event.slug}/rooms", headers={"Authorization": f"Bearer {token}"})
+
+    assert resp.status_code == 200
+    expected = {room.id, other_id} if per_event else {room.id}
+    assert {r["id"] for r in resp.json()} == expected
+
+
+@pytest.mark.anyio
+async def test_room_list_needs_events_or_rooms_read(rbac_test_setup):
+    """A token with neither events:read nor rooms:read cannot list rooms."""
+    event, room, client = rbac_test_setup
+    async with get_session() as session:
+        coord = await create_user(session, email="noscope-coord@example.com", display_name="Coordinator")
+        await set_room_membership(session, user_id=coord.id, room_id=room.id, role=ROOM_COORDINATOR)
+        coord_id = coord.id
+
+    token = await _issue_token(client, coord_id, event.id, ["booths:read"])
+    async with _client() as http:
+        resp = await http.get(f"/api/v1/events/{event.slug}/rooms", headers={"Authorization": f"Bearer {token}"})
+
+    assert resp.status_code == 403
+    assert resp.json()["detail"] == "Token missing required scope: events:read or rooms:read"
+
