@@ -295,7 +295,7 @@ async def test_setting_a_first_password_and_removing_it():
     async with get_session() as session:
         assert (await get_user_by_id(session, user_id)).password_hash is None
     assert page.status_code == 303
-    assert page.headers["location"] == "/login"
+    assert page.headers["location"] == "/login?next=/account"
 
 
 @pytest.mark.anyio
