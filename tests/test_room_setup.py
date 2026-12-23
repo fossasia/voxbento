@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 from html.parser import HTMLParser
 
@@ -11,7 +13,7 @@ from sqlalchemy import select
 from starlette.datastructures import FormData
 
 from fastapi_app import app
-from portal import room_setup
+from portal import program_ingest, room_setup
 from portal.auth import create_user_token
 from portal.config import settings
 from portal.crypto import encrypt_val
@@ -748,6 +750,176 @@ async def test_editing_keeps_a_fine_tuned_model_for_the_same_provider(admin_cook
     assert db_room.floor_translation_enabled and not db_room.floor_tts_enabled
     assert await _booth_codes(room.id) == []
     assert await _ai_codes(room.id) == {"es"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("saved_provider", "saved_model", "chosen_provider", "target", "status", "expected_model"),
+    [
+        ("local", "madlad400-3b-mt", "local", "br", 303, "madlad400-3b-mt"),
+        ("local", "m2m100_418M", "local", "ak", 400, "m2m100_418M"),
+        ("local", "madlad400-3b-mt", "local", "es", 303, "madlad400-3b-mt"),
+        ("local", "removed-model", "local", "ak", 303, "nllb-200-distilled-600M"),
+        ("openai", "gpt-4o-mini", "local", "ak", 303, "nllb-200-distilled-600M"),
+        ("local", "m2m100_418M", "openai", "ak", 303, "gpt-4o-mini"),
+    ],
+)
+async def test_guided_edit_checks_the_model_it_saves(
+    admin_cookie, event_room, monkeypatch, saved_provider, saved_model, chosen_provider, target, status, expected_model
+):
+    event, room = event_room
+    monkeypatch.setattr(settings, "local_translation_models", "nllb-200-distilled-600M,madlad400-3b-mt,m2m100_418M")
+    async with get_session() as s:
+        (await s.get(Event, event.id)).encrypted_translation_openai_api_key = encrypt_val("test-key")
+        current = await s.get(Room, room.id)
+        current.floor_language_code = "en"
+        current.floor_translation_enabled = True
+        current.floor_translation_provider = saved_provider
+        current.floor_translation_model = saved_model
+        s.add(RoomTranslationLanguage(room_id=room.id, language_code="es", language_name="Spanish", tts_enabled=False))
+
+    form = {
+        "display_name": "Renamed Hall",
+        "spoken_language": "en",
+        "languages": ["fr", target],
+        "delivery_fr": INTERPRETER,
+        f"delivery_{target}": AI_TEXT,
+        "speech_engine": "local",
+        "translation_engine": chosen_provider,
+    }
+    async with _client() as c:
+        c.cookies.update(admin_cookie)
+        response = await c.post(f"/admin/events/{event.id}/rooms/{room.id}/setup", data=form, headers=ORIGIN)
+    assert response.status_code == status
+    current = await _room(room.id)
+    assert current.floor_translation_model == expected_model
+    if status == 400:
+        assert "support Akan" in response.text
+        assert current.display_name == "Main Hall"
+        assert current.floor_translation_provider == saved_provider
+        assert await _ai_codes(room.id) == {"es"}
+    else:
+        assert current.display_name == "Renamed Hall"
+        assert current.floor_translation_provider == chosen_provider
+        assert await _ai_codes(room.id) == {target}
+
+
+@pytest.mark.anyio
+async def test_guided_edit_language_support_is_room_specific(admin_cookie, event_room, monkeypatch):
+    event, room = event_room
+    monkeypatch.setattr(settings, "local_translation_models", "nllb-200-distilled-600M,madlad400-3b-mt")
+    async with get_session() as s:
+        current = await s.get(Room, room.id)
+        current.floor_translation_provider = "local"
+        current.floor_translation_model = "madlad400-3b-mt"
+        other = await create_room(s, event_id=event.id, display_name="Side Hall")
+        other.floor_translation_provider = "local"
+        other.floor_translation_model = "nllb-200-distilled-600M"
+
+    async with _client() as c:
+        c.cookies.update(admin_cookie)
+        for room_id, supports_breton in [(room.id, True), (other.id, False)]:
+            page = await c.get(f"/admin/events/{event.id}/rooms/{room_id}/setup")
+            assert page.status_code == 200
+            support = json.loads(page.text.split("data-translation-support='")[1].split("'")[0])
+            assert ("br" in support["local"]) == supports_breton
+
+
+async def _overlapping_translation_saves(admin_cookie, event_room, monkeypatch, *, guided_first):
+    event, room = event_room
+    monkeypatch.setattr(settings, "local_translation_models", "nllb-200-distilled-600M,madlad400-3b-mt")
+    async with get_session() as session:
+        current = await session.get(Room, room.id)
+        current.floor_language_code = "en"
+        current.floor_translation_enabled = True
+        current.floor_translation_provider = "local"
+        current.floor_translation_model = "madlad400-3b-mt"
+        session.add(
+            RoomTranslationLanguage(room_id=room.id, language_code="es", language_name="Spanish", tts_enabled=False)
+        )
+
+    path = f"/admin/events/{event.id}/rooms/{room.id}"
+    guided = {
+        "display_name": room.display_name,
+        "spoken_language": "en",
+        "languages": ["fr", "br"],
+        "delivery_fr": INTERPRETER,
+        "delivery_br": AI_TEXT,
+        "speech_engine": "local",
+        "translation_engine": "local",
+    }
+    ai = {
+        "form_section": "ai",
+        "floor_translation_provider": "local",
+        "floor_translation_model": "nllb-200-distilled-600M",
+    }
+    first_loaded = asyncio.Event()
+    release = asyncio.Event()
+    second_waiting = asyncio.Event()
+    load_room = admin.get_room_by_id
+
+    async def pause_first_read(session, room_id):
+        loaded = await load_room(session, room_id)
+        if room_id == room.id and not first_loaded.is_set():
+            first_loaded.set()
+            await release.wait()
+        return loaded
+
+    # A contended asyncio.Lock binds to this test's event loop.
+    lock = asyncio.Lock()
+    monkeypatch.setitem(program_ingest.room_locks, room.id, lock)
+    acquire = lock.acquire
+
+    async def observe_acquire():
+        if lock.locked():
+            second_waiting.set()
+        return await acquire()
+
+    monkeypatch.setattr(lock, "acquire", observe_acquire)
+    monkeypatch.setattr(admin, "get_room_by_id", pause_first_read)
+    async with _client() as client, asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        client.cookies.update(admin_cookie)
+        requests = [("setup", guided), ("edit", ai)]
+        if not guided_first:
+            requests.reverse()
+
+        def submit(request):
+            endpoint, data = request
+            return tasks.create_task(client.post(f"{path}/{endpoint}", data=data, headers=ORIGIN))
+
+        first = submit(requests[0])
+        try:
+            await first_loaded.wait()
+            second = submit(requests[1])
+            # If the second save bypasses the lock, let it commit before resuming the first.
+            second.add_done_callback(lambda _: second_waiting.set())
+            await second_waiting.wait()
+        finally:
+            release.set()
+
+    return first.result(), second.result()
+
+
+@pytest.mark.anyio
+async def test_ai_settings_wait_for_guided_translation_save(admin_cookie, event_room, monkeypatch):
+    first, second = await _overlapping_translation_saves(admin_cookie, event_room, monkeypatch, guided_first=True)
+    room_id = event_room[1].id
+    assert first.status_code == 303
+    assert second.status_code == 400
+    assert "support Breton" in second.text
+    assert (await _room(room_id)).floor_translation_model == "madlad400-3b-mt"
+    assert await _ai_codes(room_id) == {"br"}
+
+
+@pytest.mark.anyio
+async def test_guided_save_waits_for_ai_translation_model_change(admin_cookie, event_room, monkeypatch):
+    first, second = await _overlapping_translation_saves(admin_cookie, event_room, monkeypatch, guided_first=False)
+    room_id = event_room[1].id
+    assert first.status_code == 303
+    assert second.status_code == 400
+    assert "support Breton" in second.text
+    assert (await _room(room_id)).floor_translation_model == "nllb-200-distilled-600M"
+    assert await _ai_codes(room_id) == {"es"}
 
 
 @pytest.mark.anyio

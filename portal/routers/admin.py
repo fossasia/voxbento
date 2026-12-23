@@ -52,6 +52,7 @@ from portal.booth_identity import (
     validate_event_slug,
 )
 from portal.config import settings
+from portal.connected_apps import disconnect_app, list_connected_apps
 from portal.crypto import encrypt_val
 from portal.database import (
     USER_FILTERS,
@@ -136,7 +137,7 @@ from portal.models import (
     User,
     utc_now,
 )
-from portal.my_events import list_my_events
+from portal.my_events import as_utc, list_my_events
 from portal.notifications import (
     NOTIFICATIONS,
     default_logo_url,
@@ -218,7 +219,7 @@ from portal.tts.worker import invalidate_config as invalidate_tts_config
 from portal.user_admin import ERROR_MESSAGES as USER_ADMIN_ERRORS
 from portal.user_admin import FIELDS as USER_ACCESS_FIELDS
 from portal.user_admin import AccessChange, UserAdminError, delete_user_account, is_last_active_admin, set_user_access
-from portal.user_menu import resolve_user_menu, user_menu_context
+from portal.user_menu import MY_EVENTS_URL, resolve_user_menu, user_menu_context
 from portal.utils import _check_mediamtx, _make_jitsi_url, get_client_ip, safe_redirect, verify_same_origin
 from portal.websockets.manager import broadcast_transcription, manager
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
@@ -808,12 +809,14 @@ async def my_events_page(request: Request):
     request.state.is_workspace = True
     async with get_session() as session:
         my_events = await list_my_events(session, user.id)
+        open_hosting_request = await get_open_hosting_request(session, user.id)
     return templates.TemplateResponse(
         request=request,
         name="admin/my_events.html",
         context={
             "my_events": my_events,
             "can_create_events": principal["can_host"] or principal["is_admin"],
+            "open_hosting_request": open_hosting_request,
         },
     )
 
@@ -1247,7 +1250,7 @@ async def admin_room_setup_edit(request: Request, event_id: int, room_id: int):
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
         room = await room_in_event(session, event_id, room_id)
-        catalog = engine_catalog(event)
+        catalog = engine_catalog(event, room=room)
         snapshot = await load_snapshot(session, room, catalog)
     live = _live_booth_codes(event.slug, room_id, snapshot.booth_codes)
     return _room_setup_response(
@@ -1277,7 +1280,7 @@ async def admin_room_setup_save(request: Request, event_id: int, room_id: int):
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
         room = await room_in_event(session, event_id, room_id)
-        catalog = engine_catalog(event)
+        catalog = engine_catalog(event, room=room)
         booth_codes = [b.language_code for b in await list_booths_for_room(session, room_id)]
         plan, errors = parse_plan(form, catalog, existing_booth_codes=booth_codes)
         live = _live_booth_codes(event.slug, room_id, booth_codes)
@@ -1367,7 +1370,7 @@ async def admin_setup_add_invite(request: Request, event_id: int):
             event = await get_event_by_id(session, event_id)
             if event:
                 try:
-                    await _send_admin_invite(session, user, role, f"event {event.display_name}", "/account")
+                    await _send_admin_invite(session, user, role, f"event {event.display_name}", MY_EVENTS_URL)
                 except Exception as e:
                     logger.warning(f"Failed to send setup invite email to {email}: {e}")
     return safe_redirect(
@@ -1400,6 +1403,7 @@ async def admin_event_detail(request: Request, event_id: int):
         rooms = await list_rooms_for_event(session, event_id, limit=None)
         db_booths = await list_booths_for_event(session, event_id, limit=None)
         summaries = await _room_summaries(session, event, rooms)
+        connected_apps = await list_connected_apps(session, event_id) if admin_flags.get("is_event_owner") else []
     # Keep each room's booths together, in the same order as the Rooms list.
     room_order = {room.id: index for index, room in enumerate(rooms)}
     db_booths.sort(key=lambda b: (room_order.get(b.room_id, len(room_order)), b.language_code))
@@ -1418,8 +1422,22 @@ async def admin_event_detail(request: Request, event_id: int):
             "summaries": summaries,
             "booths": booth_statuses,
             "live_count": sum((1 for bs in booth_statuses if bs["is_live"])),
+            "connected_apps": connected_apps,
             **admin_flags,
         },
+    )
+
+
+@router.post(
+    "/admin/events/{event_id}/apps/{client_id}/disconnect",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_disconnect_app(request: Request, event_id: int, client_id: int):
+    """End an app's access to the event. Going back to the page is right even if it was already disconnected."""
+    async with get_session() as session:
+        await disconnect_app(session, event_id, client_id)
+    return safe_redirect(
+        url=management_url(request, f"events/{event_id}/#connected-apps"), status_code=status.HTTP_303_SEE_OTHER
     )
 
 
@@ -2124,7 +2142,7 @@ async def admin_edit_room(request: Request, event_id: int, room_id: int):
     form_section = form.get("form_section", "").strip()
 
     try:
-        async with get_session() as session:
+        async with room_lock(room_id), get_session() as session:
             room = await get_room_by_id(session, room_id)
             if room is None or room.event_id != event_id:
                 raise HTTPException(status_code=404, detail="Room not found.")
@@ -2270,7 +2288,7 @@ async def admin_export_ai_vocabulary(event_id: int, room_id: int):
             )
         )
     return Response(
-        serialize_vocabulary_csv(entries),
+        "\ufeff" + serialize_vocabulary_csv(entries),  # BOM so spreadsheet apps read UTF-8 terms correctly
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="room-{room_id}-ai-vocabulary.csv"'},
     )
@@ -2341,7 +2359,7 @@ async def admin_list_api_keys(request: Request, event_id: int):
                 "id": k.id,
                 "name": k.name,
                 "preview": k.preview,
-                "created_at": k.created_at.isoformat(),
+                "created_at": as_utc(k.created_at).isoformat(),
                 "active": k.active,
             }
             for k in keys
@@ -2768,7 +2786,7 @@ async def admin_add_room_member(request: Request, event_id: int, room_id: int):
                     # Send invite
                     event = await get_event_by_id(session, event_id)
                     if event and room:
-                        target_url = "/account"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(
                             session, user, role, f"room ({room.display_name}) for {event.display_name}", target_url
                         )
@@ -2809,7 +2827,7 @@ async def admin_invite_room_member(request: Request, event_id: int, room_id: int
         user = await get_user_by_id(session, membership.user_id)
         event = await get_event_by_id(session, event_id)
         if user and event:
-            target_url = "/account"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(
                 session, user, membership.role, f"room ({room.display_name}) for {event.display_name}", target_url
             )
@@ -2873,7 +2891,7 @@ async def admin_add_booth_member(request: Request, event_id: int, room_id: int, 
                     # Send invite
                     event = await get_event_by_id(session, event_id)
                     if event and booth:
-                        target_url = "/interpreter"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(
                             session, user, role, f"booth ({booth.language_code}) for {event.display_name}", target_url
                         )
@@ -2914,7 +2932,7 @@ async def admin_invite_booth_member(request: Request, event_id: int, room_id: in
         user = await get_user_by_id(session, membership.user_id)
         event = await get_event_by_id(session, event_id)
         if user and event and booth:
-            target_url = "/interpreter"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(
                 session, user, membership.role, f"booth ({booth.language_code}) for {event.display_name}", target_url
             )
@@ -4287,7 +4305,7 @@ async def admin_add_event_member(request: Request, event_id: int):
                     await revoke_membership_push(session, user_id=uid, level="event", target_id=event_id)
                     # Send invite
                     if event:
-                        target_url = "/account"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(session, user, role, f"event {event.display_name}", target_url)
                 except ValueError:
                     return safe_redirect(
@@ -4325,7 +4343,7 @@ async def admin_invite_event_member(request: Request, event_id: int, membership_
             raise HTTPException(status_code=404, detail="Membership not found.")
         user = await get_user_by_id(session, membership.user_id)
         if user and event:
-            target_url = "/account"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(session, user, membership.role, f"event {event.display_name}", target_url)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/members/?success=invite_sent"),
@@ -4438,7 +4456,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             translations = result.scalars().all()
-            return [{"id": t.id, "text": t.text, "created_at": t.created_at.isoformat()} for t in translations]
+            return [{"id": t.id, "text": t.text, "created_at": as_utc(t.created_at).isoformat()} for t in translations]
         else:
             stmt = (
                 select(TranscriptSegment)
@@ -4447,7 +4465,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             segments = result.scalars().all()
-            return [{"id": s.id, "text": s.text, "created_at": s.created_at.isoformat()} for s in segments]
+            return [{"id": s.id, "text": s.text, "created_at": as_utc(s.created_at).isoformat()} for s in segments]
 
 
 @router.post(
