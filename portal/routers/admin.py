@@ -137,7 +137,7 @@ from portal.models import (
     User,
     utc_now,
 )
-from portal.my_events import list_my_events
+from portal.my_events import as_utc, list_my_events
 from portal.notifications import (
     NOTIFICATIONS,
     default_logo_url,
@@ -2288,7 +2288,7 @@ async def admin_export_ai_vocabulary(event_id: int, room_id: int):
             )
         )
     return Response(
-        serialize_vocabulary_csv(entries),
+        "\ufeff" + serialize_vocabulary_csv(entries),  # BOM so spreadsheet apps read UTF-8 terms correctly
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="room-{room_id}-ai-vocabulary.csv"'},
     )
@@ -2359,7 +2359,7 @@ async def admin_list_api_keys(request: Request, event_id: int):
                 "id": k.id,
                 "name": k.name,
                 "preview": k.preview,
-                "created_at": k.created_at.isoformat(),
+                "created_at": as_utc(k.created_at).isoformat(),
                 "active": k.active,
             }
             for k in keys
@@ -4456,7 +4456,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             translations = result.scalars().all()
-            return [{"id": t.id, "text": t.text, "created_at": t.created_at.isoformat()} for t in translations]
+            return [{"id": t.id, "text": t.text, "created_at": as_utc(t.created_at).isoformat()} for t in translations]
         else:
             stmt = (
                 select(TranscriptSegment)
@@ -4465,7 +4465,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             segments = result.scalars().all()
-            return [{"id": s.id, "text": s.text, "created_at": s.created_at.isoformat()} for s in segments]
+            return [{"id": s.id, "text": s.text, "created_at": as_utc(s.created_at).isoformat()} for s in segments]
 
 
 @router.post(
