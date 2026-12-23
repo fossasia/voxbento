@@ -325,6 +325,20 @@ async def test_api_v1_booth_delete_ends_the_booth(site):
     _assert_running(ids["fr"], changes)
 
 
+async def test_api_v1_booth_delete_is_refused_while_the_booth_is_live(site):
+    booth_id = site["booth_ids"]["es"]
+    es = booths.get_booth_sync(booth_id)
+    channel = make_mediamtx_path("main", site["hall"], "es")
+    await booths.update_participant_state(booth_id, es.active_interpreter_id, "es", channel, ingest_connected=True)
+    await booths.take_changes()
+    async with _client() as c:
+        resp = await c.delete("/api/v1/events/main/rooms/hall/booths/es", headers=API_HEADERS)
+    assert resp.status_code == 409
+    _assert_running(booth_id, await booths.take_changes())
+    async with get_session() as s:
+        assert await s.get(DBBooth, site["es"]) is not None
+
+
 async def test_api_v1_room_delete_stops_its_captions(site):
     ids = site["booth_ids"]
     async with _client() as c:
