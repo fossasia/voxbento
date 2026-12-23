@@ -219,7 +219,7 @@ from portal.tts.worker import invalidate_config as invalidate_tts_config
 from portal.user_admin import ERROR_MESSAGES as USER_ADMIN_ERRORS
 from portal.user_admin import FIELDS as USER_ACCESS_FIELDS
 from portal.user_admin import AccessChange, UserAdminError, delete_user_account, is_last_active_admin, set_user_access
-from portal.user_menu import resolve_user_menu, user_menu_context
+from portal.user_menu import MY_EVENTS_URL, resolve_user_menu, user_menu_context
 from portal.utils import _check_mediamtx, _make_jitsi_url, get_client_ip, safe_redirect, verify_same_origin
 from portal.websockets.manager import broadcast_transcription, manager
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
@@ -809,12 +809,14 @@ async def my_events_page(request: Request):
     request.state.is_workspace = True
     async with get_session() as session:
         my_events = await list_my_events(session, user.id)
+        open_hosting_request = await get_open_hosting_request(session, user.id)
     return templates.TemplateResponse(
         request=request,
         name="admin/my_events.html",
         context={
             "my_events": my_events,
             "can_create_events": principal["can_host"] or principal["is_admin"],
+            "open_hosting_request": open_hosting_request,
         },
     )
 
@@ -1368,7 +1370,7 @@ async def admin_setup_add_invite(request: Request, event_id: int):
             event = await get_event_by_id(session, event_id)
             if event:
                 try:
-                    await _send_admin_invite(session, user, role, f"event {event.display_name}", "/account")
+                    await _send_admin_invite(session, user, role, f"event {event.display_name}", MY_EVENTS_URL)
                 except Exception as e:
                     logger.warning(f"Failed to send setup invite email to {email}: {e}")
     return safe_redirect(
@@ -2784,7 +2786,7 @@ async def admin_add_room_member(request: Request, event_id: int, room_id: int):
                     # Send invite
                     event = await get_event_by_id(session, event_id)
                     if event and room:
-                        target_url = "/account"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(
                             session, user, role, f"room ({room.display_name}) for {event.display_name}", target_url
                         )
@@ -2825,7 +2827,7 @@ async def admin_invite_room_member(request: Request, event_id: int, room_id: int
         user = await get_user_by_id(session, membership.user_id)
         event = await get_event_by_id(session, event_id)
         if user and event:
-            target_url = "/account"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(
                 session, user, membership.role, f"room ({room.display_name}) for {event.display_name}", target_url
             )
@@ -2889,7 +2891,7 @@ async def admin_add_booth_member(request: Request, event_id: int, room_id: int, 
                     # Send invite
                     event = await get_event_by_id(session, event_id)
                     if event and booth:
-                        target_url = "/interpreter"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(
                             session, user, role, f"booth ({booth.language_code}) for {event.display_name}", target_url
                         )
@@ -2930,7 +2932,7 @@ async def admin_invite_booth_member(request: Request, event_id: int, room_id: in
         user = await get_user_by_id(session, membership.user_id)
         event = await get_event_by_id(session, event_id)
         if user and event and booth:
-            target_url = "/interpreter"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(
                 session, user, membership.role, f"booth ({booth.language_code}) for {event.display_name}", target_url
             )
@@ -4303,7 +4305,7 @@ async def admin_add_event_member(request: Request, event_id: int):
                     await revoke_membership_push(session, user_id=uid, level="event", target_id=event_id)
                     # Send invite
                     if event:
-                        target_url = "/account"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(session, user, role, f"event {event.display_name}", target_url)
                 except ValueError:
                     return safe_redirect(
@@ -4341,7 +4343,7 @@ async def admin_invite_event_member(request: Request, event_id: int, membership_
             raise HTTPException(status_code=404, detail="Membership not found.")
         user = await get_user_by_id(session, membership.user_id)
         if user and event:
-            target_url = "/account"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(session, user, membership.role, f"event {event.display_name}", target_url)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/members/?success=invite_sent"),
