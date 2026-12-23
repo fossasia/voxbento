@@ -19,12 +19,21 @@ from portal.outage_log import OutageLog
 logger = logging.getLogger(__name__)
 
 
-def safe_redirect(url: str, status_code: int = status.HTTP_303_SEE_OTHER) -> RedirectResponse:
+def local_path(url: str) -> str:
+    """Return *url* if it is a path on this site, else an empty string."""
     url = url.replace("\\", "").strip()
-    parsed = urlparse(url)
-    if url and not parsed.netloc and not parsed.scheme and url.startswith("/"):
-        return RedirectResponse(url=url, status_code=status_code)
-    return RedirectResponse(url="/", status_code=status_code)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ""
+    # A browser reads "//host" (and "///host") as another site even when urlparse finds no host in it.
+    if not parsed.netloc and not parsed.scheme and url.startswith("/") and not url.startswith("//"):
+        return url
+    return ""
+
+
+def safe_redirect(url: str, status_code: int = status.HTTP_303_SEE_OTHER) -> RedirectResponse:
+    return RedirectResponse(url=local_path(url) or "/", status_code=status_code)
 
 
 def _make_jitsi_url(base_url: str, room: str) -> str:

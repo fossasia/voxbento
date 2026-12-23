@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -26,6 +27,7 @@ class EventAction:
     label: str
     href: str
     detail: str = ""
+    room: str = ""
 
 
 @dataclass
@@ -42,14 +44,23 @@ class MyEvent:
 
     @property
     def actions(self) -> list[EventAction]:
-        """One button per destination; booth buttons name the booth when there are several."""
+        """One button per destination; booth buttons name the booth when there are several.
+
+        The room is named too when booths in different rooms share a language.
+        """
         unique: dict[str, EventAction] = {}
         for action in self._actions:
             unique.setdefault(action.href, action)
         actions = list(unique.values())
         booths = [a for a in actions if a.label == ENTER_BOOTH and a.detail]
         if len(booths) > 1:
-            actions = [EventAction(f"{a.label} · {a.detail}", a.href) if a in booths else a for a in actions]
+            languages = Counter(a.detail for a in booths)
+            actions = [
+                EventAction(" · ".join(filter(None, (a.label, languages[a.detail] > 1 and a.room, a.detail))), a.href)
+                if a in booths
+                else a
+                for a in actions
+            ]
         order = {MANAGE_EVENT: 0, OPEN_MISSION_CONTROL: 1}
         return sorted(actions, key=lambda a: order.get(a.label, 2))
 
@@ -62,7 +73,7 @@ class MyEvent:
 
 
 def role_action(
-    role: str, event: Event, *, room_id: int | None = None, language_code: str = "", detail: str = ""
+    role: str, event: Event, *, room_id: int | None = None, language_code: str = "", detail: str = "", room: str = ""
 ) -> EventAction:
     """Where a person with this role works in the event."""
     if role == EVENT_OWNER:
@@ -70,7 +81,7 @@ def role_action(
     if role == ROOM_COORDINATOR:
         return EventAction(OPEN_MISSION_CONTROL, f"/mission-control/{event.slug}/")
     if room_id is not None and language_code:
-        return EventAction(ENTER_BOOTH, f"/interpreter/{event.slug}/{room_id}/{language_code}", detail)
+        return EventAction(ENTER_BOOTH, f"/interpreter/{event.slug}/{room_id}/{language_code}", detail, room)
     # An event-wide interpreter picks a booth in the interpreter lobby.
     return EventAction(ENTER_BOOTH, "/interpreter")
 
@@ -110,6 +121,7 @@ async def list_my_events(session: AsyncSession, user_id: int) -> list[MyEvent]:
                     room_id=booth.room_id,
                     language_code=booth.language_code,
                     detail=booth.language_name,
+                    room=room_name,
                 )
             )
 
