@@ -120,4 +120,4 @@ async def test_list_rooms_returns_the_events_rooms(seeded_event_with_room):
     # ``Room.is_active`` (the model has no such column).
     assert "is_active" not in rooms[0]
     assert rooms[0]["id"] is not None
-    assert rooms[0]["created_at"]
+    assert rooms[0]["created_at"].endswith("+00:00")

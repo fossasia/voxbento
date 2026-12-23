@@ -14,6 +14,7 @@ import pytest
 from portal.crypto import decrypt_val, encrypt_val
 from portal.database import (
     configure,
+    create_booth,
     create_event,
     create_room,
     create_user,
@@ -485,3 +486,46 @@ async def test_room_list_needs_events_or_rooms_read(rbac_test_setup):
     assert resp.status_code == 403
     assert resp.json()["detail"] == "Token missing required scope: events:read or rooms:read"
 
+
+@pytest.mark.anyio
+async def test_list_booths_returns_utc_offset_created_at(rbac_test_setup):
+    """GET /booths must return created_at with a +00:00 UTC offset on SQLite (#1651)."""
+    event, room, client = rbac_test_setup
+    async with get_session() as session:
+        owner = await create_user(session, email="booth-list-owner@example.com", display_name="Owner")
+        await set_event_membership(session, user_id=owner.id, event_id=event.id, role=EVENT_OWNER)
+        await create_booth(session, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+        owner_id = owner.id
+
+    token = await _issue_token(client, owner_id, event.id, ["booths:read"])
+    async with _client() as http:
+        resp = await http.get(
+            f"/api/v1/events/{event.slug}/rooms/{room.id}/booths",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    booths = resp.json()
+    assert len(booths) == 1
+    assert booths[0]["created_at"].endswith("+00:00")
+
+
+@pytest.mark.anyio
+async def test_get_booth_returns_utc_offset_created_at(rbac_test_setup):
+    """GET /booths/{language_code} must return created_at with a +00:00 UTC offset on SQLite (#1651)."""
+    event, room, client = rbac_test_setup
+    async with get_session() as session:
+        owner = await create_user(session, email="booth-get-owner@example.com", display_name="Owner")
+        await set_event_membership(session, user_id=owner.id, event_id=event.id, role=EVENT_OWNER)
+        await create_booth(session, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+        owner_id = owner.id
+
+    token = await _issue_token(client, owner_id, event.id, ["booths:read"])
+    async with _client() as http:
+        resp = await http.get(
+            f"/api/v1/events/{event.slug}/rooms/{room.id}/booths/en",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["created_at"].endswith("+00:00")

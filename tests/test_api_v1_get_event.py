@@ -198,7 +198,7 @@ class TestGetEventOwnerResolution:
         assert data["slug"] == event.slug
         assert data["display_name"] == event.display_name
         assert data["owner_id"] == user.id
-        assert "created_at" in data
+        assert data["created_at"].endswith("+00:00")
 
     @pytest.mark.anyio
     async def test_owner_id_is_none_when_no_owner_membership(self, setup_db):
