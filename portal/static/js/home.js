@@ -155,8 +155,9 @@ document.addEventListener("DOMContentLoaded", () => {
     link.addEventListener("click", closeMobileMenu);
   });
 
-  document.getElementById("mobile-request-demo-btn")
-    ?.addEventListener("click", closeMobileMenu);
+  document.querySelectorAll("[data-demo-modal-open]").forEach((trigger) => {
+    trigger.addEventListener("click", closeMobileMenu);
+  });
 
   const desktopViewport = window.matchMedia("(min-width: 768px)");
 
