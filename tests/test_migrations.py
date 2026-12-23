@@ -288,3 +288,50 @@ def test_051_keeps_transcripts_when_a_booth_is_deleted() -> None:
 
         _run(db_path, migration.downgrade)
         assert _booth_fk_ondelete(db_path) == "CASCADE"
+
+
+def test_056_round_trip_clears_report_transcript_membership(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "migration_056.db")
+    migration = _load_migration("056_add_transcript_row_keys.py")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE transcript_segments (
+                id INTEGER PRIMARY KEY,
+                text TEXT NOT NULL
+            );
+            CREATE TABLE transcript_translations (
+                id INTEGER PRIMARY KEY,
+                segment_id INTEGER NOT NULL REFERENCES transcript_segments(id),
+                text TEXT NOT NULL
+            );
+            CREATE TABLE meeting_reports (
+                id INTEGER PRIMARY KEY,
+                transcript_row_ids JSON
+            );
+            """
+        )
+        _run(db_path, migration.upgrade)
+
+        row_key = "1234567890abcdef1234567890abcdef"
+        conn.execute(
+            "INSERT INTO transcript_segments (id, text, row_key) VALUES (1, ?, ?)",
+            ("Analyzed line.", row_key),
+        )
+        conn.executemany(
+            "INSERT INTO meeting_reports (id, transcript_row_ids) VALUES (?, ?)",
+            [(1, f'["{row_key}"]'), (2, None)],
+        )
+        conn.commit()
+
+        null_status = "SELECT id, transcript_row_ids IS NULL FROM meeting_reports ORDER BY id"
+        assert conn.execute(null_status).fetchall() == [(1, 0), (2, 1)]
+
+        _run(db_path, migration.downgrade)
+        assert conn.execute(null_status).fetchall() == [(1, 1), (2, 1)]
+
+        _run(db_path, migration.upgrade)
+        assert conn.execute(null_status).fetchall() == [(1, 1), (2, 1)]
+    finally:
+        conn.close()
