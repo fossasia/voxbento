@@ -9,6 +9,13 @@
 
 const MANIFEST_URL = "/api/demo/manifest";
 const POLL_MS = 3000;
+const HERO_GREETINGS = {
+    en: "Hello",
+    fr: "Bonjour",
+    es: "Hola",
+    de: "Hallo",
+};
+const DEFAULT_HERO_GREETING = "Hello";
 
 /** @type {Map<string, HTMLAudioElement>} */
 const audioEls = new Map();
@@ -196,6 +203,20 @@ function activateLangButton(code) {
             }
         }
     });
+
+    updateHeroTranslationBadge(code);
+}
+
+function heroGreetingFor(code) {
+    const normalized = typeof code === "string" ? code.trim().toLowerCase() : "";
+    return HERO_GREETINGS[normalized] ?? HERO_GREETINGS[normalized.split("-")[0]] ?? DEFAULT_HERO_GREETING;
+}
+
+function updateHeroTranslationBadge(code) {
+    const greetingEl = document.getElementById("hero-translation-greeting");
+    if (greetingEl) {
+        greetingEl.textContent = heroGreetingFor(code);
+    }
 }
 
 // ---------------------------------------------------------------------------

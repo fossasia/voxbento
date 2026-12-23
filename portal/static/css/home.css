@@ -427,3 +427,23 @@
 /* Phone mockup screen aspect ratio */
 .demo-phone-screen { aspect-ratio: 9 / 19; }
 
+@keyframes heroBadgeFloat {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+.animate-float {
+  animation: heroBadgeFloat 3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-float {
+    animation: none !important;
+  }
+}
+
