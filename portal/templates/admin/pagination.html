@@ -49,8 +49,10 @@
       value="{{ page }}"
       aria-label="Page number"
       class="pagination-input"
+      required
     />
     <span class="pagination-total">of {{ total_pages }}</span>
+    <button type="submit" class="btn btn-sm pagination-btn" aria-label="Go to page">Go</button>
   </form>
 
   {% if page < total_pages %}

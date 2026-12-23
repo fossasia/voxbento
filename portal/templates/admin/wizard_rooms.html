@@ -56,12 +56,7 @@
 
     <div class="wizard-actions">
       <a href="{{ management_prefix }}/events/{{ event.id }}/" class="btn">Finish later</a>
-      {% if total_rooms and requested_page != page %}
-    <div class="form-card-hint" role="status">
-      Page {{ requested_page }} is out of range. Showing page {{ page }}.
-      <a href="?page={{ page }}">View page {{ page }}</a>
-    </div>
-    {% endif %}
+
 
     {% if rooms %}
       <a href="{{ management_prefix }}/events/{{ event.id }}/setup/invite" class="btn btn-primary btn-lg">Continue &rarr;</a>

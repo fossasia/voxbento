@@ -501,7 +501,7 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .pagination-input:focus {
   outline: none;
   border-color: var(--color-primary);
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+  box-shadow: 0 0 0 2px var(--color-primary-subtle);
 }
 .btn-disabled {
   opacity: 0.5;

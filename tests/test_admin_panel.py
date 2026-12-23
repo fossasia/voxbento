@@ -1693,21 +1693,29 @@ class TestRoomCRUD:
                 room.created_at = base + timedelta(seconds=index)
             extra = await create_room(session, event_id=event.id, display_name="Workshop")
             extra.created_at = base + timedelta(seconds=102)
+            for index in range(1, 21):
+                room = await create_room(
+                    session, event_id=event.id, display_name=f"Auditorium {index:03d}"
+                )
+                room.created_at = base + timedelta(seconds=102 + index)
 
         async with _client() as c:
-            # 103 total rooms (Main Hall + Hall 001..101 + Workshop) -> 6 pages at limit=20
+            # 123 total rooms (including 20 auditoriums) -> 7 pages at limit=20
             page1 = await c.get(f"/admin/events/{event.id}/rooms/", cookies=admin_cookie)
             assert page1.status_code == 200
-            assert 'aria-label="Page 1 of 6"' in page1.text
-            assert 'of 6</span>' in page1.text
+            assert 'aria-label="Page 1 of 7"' in page1.text
+            assert 'of 7</span>' in page1.text
+            assert "Hall 001" in page1.text
+            assert "Hall 101" not in page1.text
             assert 'href="?page=2"' in page1.text
-            assert 'href="?page=6" class="btn btn-sm pagination-btn" aria-label="Last page"' in page1.text
-            assert 'name="page"' in page1.text and 'max="6"' in page1.text and 'value="1"' in page1.text
+            assert 'href="?page=7" class="btn btn-sm pagination-btn" aria-label="Last page"' in page1.text
+            assert 'name="page"' in page1.text and 'max="7"' in page1.text and 'value="1"' in page1.text
 
             page6 = await c.get(f"/admin/events/{event.id}/rooms/", params={"page": 6}, cookies=admin_cookie)
             assert page6.status_code == 200
             assert "Hall 101" in page6.text
-            assert 'aria-label="Page 6 of 6"' in page6.text
+            assert "Hall 001" not in page6.text
+            assert 'aria-label="Page 6 of 7"' in page6.text
             assert 'href="?page=1" class="btn btn-sm pagination-btn" aria-label="First page"' in page6.text
 
             # Search matching >100 rooms ("Hall") paginates and preserves query in links and jump form
@@ -1716,6 +1724,7 @@ class TestRoomCRUD:
             )
             assert search_p1.status_code == 200
             assert 'aria-label="Page 1 of 6"' in search_p1.text
+            assert 'max="6"' in search_p1.text
             assert 'href="?page=2&amp;search=Hall"' in search_p1.text
             assert (
                 'href="?page=6&amp;search=Hall" class="btn btn-sm pagination-btn" aria-label="Last page"'
@@ -1757,6 +1766,8 @@ class TestRoomCRUD:
             page1 = await c.get(f"/admin/events/{event.id}/setup/rooms", cookies=admin_cookie)
             assert page1.status_code == 200
             assert 'aria-label="Page 1 of 6"' in page1.text
+            assert "Hall 001" in page1.text
+            assert "Hall 101" not in page1.text
             assert 'href="?page=2"' in page1.text
 
             page6 = await c.get(
@@ -1764,6 +1775,7 @@ class TestRoomCRUD:
             )
             assert page6.status_code == 200
             assert "Hall 101" in page6.text
+            assert "Hall 001" not in page6.text
             assert 'aria-label="Page 6 of 6"' in page6.text
 
             clamped = await c.get(

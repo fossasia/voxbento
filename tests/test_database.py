@@ -1300,16 +1300,24 @@ async def test_list_rooms_pagination_orders_deterministically_on_matching_timest
 
     ev = await create_event(db, slug="ev-rm-det", display_name="Ev")
     same_time = utc_now()
-    for i in range(6):
-        room = await create_room(db, event_id=ev.id, display_name=f"Hall {i:03d}")
+    names = ["Zulu", "Alpha", "Yankee", "Bravo", "Xray", "Charlie"]
+    created_rooms = []
+
+    for name in names:
+        room = await create_room(db, event_id=ev.id, display_name=name)
         room.created_at = same_time
+        created_rooms.append(room)
+
     await db.flush()
+    expected_ids = [room.id for room in created_rooms]
 
-    page1 = [r.display_name for r in await list_rooms_for_event(db, ev.id, limit=3, offset=0)]
-    page2 = [r.display_name for r in await list_rooms_for_event(db, ev.id, limit=3, offset=3)]
-    assert page1 == ["Hall 000", "Hall 001", "Hall 002"]
-    assert page2 == ["Hall 003", "Hall 004", "Hall 005"]
+    page1 = await list_rooms_for_event(db, ev.id, limit=3, offset=0)
+    page2 = await list_rooms_for_event(db, ev.id, limit=3, offset=3)
 
+    assert [room.id for room in page1] == expected_ids[:3]
+    assert [room.id for room in page2] == expected_ids[3:]
+    assert [room.display_name for room in page1] == names[:3]
+    assert [room.display_name for room in page2] == names[3:]
 
 @pytest.mark.anyio
 async def test_list_booths_pagination(db: AsyncSession):

@@ -1052,6 +1052,10 @@ async def admin_setup_rooms(request: Request, event_id: int, page: int = Query(1
         total_rooms = await count_rooms_for_event(session, event_id)
         page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
         rooms = await list_rooms_for_event(session, event_id, limit=limit, offset=offset)
+        if not rooms and offset > 0:
+            total_rooms = await count_rooms_for_event(session, event_id)
+            page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+            rooms = await list_rooms_for_event(session, event_id, limit=limit, offset=offset)
         summaries = await _room_summaries(session, event, rooms)
     return templates.TemplateResponse(
         request=request,
@@ -1254,7 +1258,16 @@ async def admin_room_setup_create(request: Request, event_id: int):
         room.jitsi_url = default_jitsi_url(event.slug, room.id, plan.display_name)
         await apply_plan(session, event, room, plan, catalog)
         room_id = room.id
-    target = f"events/{event_id}/setup/rooms" if from_setup else f"events/{event_id}/rooms/{room_id}/?created=1"
+        if from_setup:
+            limit = 20
+            total_rooms = await count_rooms_for_event(session, event_id)
+            _, total_pages, _ = _paginate_bounds(total_rooms, 1, limit)
+
+    target = (
+        f"events/{event_id}/setup/rooms?page={total_pages}"
+        if from_setup
+        else f"events/{event_id}/rooms/{room_id}/?created=1"
+    )
     return safe_redirect(url=management_url(request, target), status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -1606,6 +1619,10 @@ async def admin_room_list(
         total_rooms = await count_rooms_for_event(session, event_id, search=search_val)
         page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
         rooms = await list_rooms_for_event(session, event_id, search=search_val, limit=limit, offset=offset)
+        if not rooms and offset > 0:
+            total_rooms = await count_rooms_for_event(session, event_id, search=search_val)
+            page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+            rooms = await list_rooms_for_event(session, event_id, search=search_val, limit=limit, offset=offset)
         room_data = [{"room": room} for room in rooms]
         summaries = await _room_summaries(session, event, rooms)
     return templates.TemplateResponse(
