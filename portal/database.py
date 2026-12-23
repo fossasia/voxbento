@@ -296,8 +296,19 @@ async def get_room_by_id(session: AsyncSession, room_id: int) -> Room | None:
     return result.scalar_one_or_none()
 
 
-async def count_rooms_for_event(session: AsyncSession, event_id: int) -> int:
-    result = await session.execute(select(func.count(Room.id)).where(Room.event_id == event_id))
+def _room_search_clause(search: str | None):
+    if not search or not search.strip():
+        return None
+    escaped_search = search.strip().replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+    return Room.display_name.ilike(f"%{escaped_search}%", escape="\\")
+
+
+async def count_rooms_for_event(session: AsyncSession, event_id: int, *, search: str | None = None) -> int:
+    stmt = select(func.count(Room.id)).where(Room.event_id == event_id)
+    search_clause = _room_search_clause(search)
+    if search_clause is not None:
+        stmt = stmt.where(search_clause)
+    result = await session.execute(stmt)
     return result.scalar_one()
 
 
@@ -312,10 +323,10 @@ async def list_rooms_for_event(
     from sqlalchemy.orm import selectinload
 
     query = select(Room).options(selectinload(Room.translation_languages)).where(Room.event_id == event_id)
-    if search and search.strip():
-        escaped_search = search.strip().replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        query = query.where(Room.display_name.ilike(f"%{escaped_search}%", escape="\\"))
-    query = query.order_by(Room.created_at)
+    search_clause = _room_search_clause(search)
+    if search_clause is not None:
+        query = query.where(search_clause)
+    query = query.order_by(Room.created_at, Room.id)
     if limit is not None:
         query = query.limit(limit)
     if offset:

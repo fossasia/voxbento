@@ -1281,6 +1281,37 @@ async def test_list_rooms_pagination(db: AsyncSession):
 
 
 @pytest.mark.anyio
+async def test_count_rooms_for_event_supports_search(db: AsyncSession):
+    from portal.database import count_rooms_for_event
+
+    ev = await create_event(db, slug="ev-rm-cnt", display_name="Ev")
+    await create_room(db, event_id=ev.id, display_name="Hall 001")
+    await create_room(db, event_id=ev.id, display_name="Hall 100%")
+    await create_room(db, event_id=ev.id, display_name="Stage A")
+
+    assert await count_rooms_for_event(db, ev.id) == 3
+    assert await count_rooms_for_event(db, ev.id, search="hall") == 2
+    assert await count_rooms_for_event(db, ev.id, search="%") == 1
+
+
+@pytest.mark.anyio
+async def test_list_rooms_pagination_orders_deterministically_on_matching_timestamps(db: AsyncSession):
+    from portal.models import utc_now
+
+    ev = await create_event(db, slug="ev-rm-det", display_name="Ev")
+    same_time = utc_now()
+    for i in range(6):
+        room = await create_room(db, event_id=ev.id, display_name=f"Hall {i:03d}")
+        room.created_at = same_time
+    await db.flush()
+
+    page1 = [r.display_name for r in await list_rooms_for_event(db, ev.id, limit=3, offset=0)]
+    page2 = [r.display_name for r in await list_rooms_for_event(db, ev.id, limit=3, offset=3)]
+    assert page1 == ["Hall 000", "Hall 001", "Hall 002"]
+    assert page2 == ["Hall 003", "Hall 004", "Hall 005"]
+
+
+@pytest.mark.anyio
 async def test_list_booths_pagination(db: AsyncSession):
     ev = await create_event(db, slug="ev-bth-pag", display_name="Ev")
     room = await create_room(db, event_id=ev.id, display_name="Room")

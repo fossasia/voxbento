@@ -10,19 +10,71 @@
 {% set limit_qs = '&limit=' ~ limit if limit else '' %}
 {% set show_qs = '&show=' ~ (show|urlencode) if show and show != 'all' else '' %}
 {% set qs = search_qs ~ show_qs ~ sort_qs ~ limit_qs %}
-<div class="pagination">
+<nav class="pagination" aria-label="Pagination">
   {% if page > 1 %}
-    <a href="?page={{ page - 1 }}{{ qs }}" class="btn btn-sm">Previous</a>
+    <a href="?page=1{{ qs }}" class="btn btn-sm pagination-btn" aria-label="First page" title="First page">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 3v10M12 3l-5 5 5 5"/>
+      </svg>
+    </a>
+    <a href="?page={{ page - 1 }}{{ qs }}" class="btn btn-sm pagination-btn" aria-label="Previous page" title="Previous page">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M10 3l-5 5 5 5"/>
+      </svg>
+    </a>
   {% else %}
-    <span class="btn btn-sm btn-disabled">Previous</span>
+    <span class="btn btn-sm pagination-btn btn-disabled" aria-disabled="true" aria-label="First page">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 3v10M12 3l-5 5 5 5"/>
+      </svg>
+    </span>
+    <span class="btn btn-sm pagination-btn btn-disabled" aria-disabled="true" aria-label="Previous page">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M10 3l-5 5 5 5"/>
+      </svg>
+    </span>
   {% endif %}
 
-  <span>Page {{ page }} of {{ total_pages }}</span>
+  <form method="get" class="pagination-jump" aria-label="Page {{ page }} of {{ total_pages }}">
+    {% if search %}<input type="hidden" name="search" value="{{ search }}" />{% endif %}
+    {% if show and show != 'all' %}<input type="hidden" name="show" value="{{ show }}" />{% endif %}
+    {% if sort_by %}<input type="hidden" name="sort_by" value="{{ sort_by }}" />{% endif %}
+    {% if sort_order %}<input type="hidden" name="sort_order" value="{{ sort_order }}" />{% endif %}
+    {% if limit %}<input type="hidden" name="limit" value="{{ limit }}" />{% endif %}
+    <input
+      type="number"
+      name="page"
+      min="1"
+      max="{{ total_pages }}"
+      value="{{ page }}"
+      aria-label="Page number"
+      class="pagination-input"
+    />
+    <span class="pagination-total">of {{ total_pages }}</span>
+  </form>
 
   {% if page < total_pages %}
-    <a href="?page={{ page + 1 }}{{ qs }}" class="btn btn-sm">Next</a>
+    <a href="?page={{ page + 1 }}{{ qs }}" class="btn btn-sm pagination-btn" aria-label="Next page" title="Next page">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 3l5 5-5 5"/>
+      </svg>
+    </a>
+    <a href="?page={{ total_pages }}{{ qs }}" class="btn btn-sm pagination-btn" aria-label="Last page" title="Last page">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3v10M4 3l5 5-5 5"/>
+      </svg>
+    </a>
   {% else %}
-    <span class="btn btn-sm btn-disabled">Next</span>
+    <span class="btn btn-sm pagination-btn btn-disabled" aria-disabled="true" aria-label="Next page">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 3l5 5-5 5"/>
+      </svg>
+    </span>
+    <span class="btn btn-sm pagination-btn btn-disabled" aria-disabled="true" aria-label="Last page">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3v10M4 3l5 5-5 5"/>
+      </svg>
+    </span>
   {% endif %}
-</div>
+</nav>
 {% endif %}

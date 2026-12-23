@@ -25,6 +25,13 @@
     {% endif %}
     <p class="wizard-sub">Add each space at <strong>{{ event.display_name }}</strong> where people speak, like “Main Hall” or “Track A”. For each room you choose its language, the languages listeners can pick, and whether interpreters, AI or both provide them.</p>
 
+    {% if total_rooms and requested_page != page %}
+    <div class="form-card-hint" role="status">
+      Page {{ requested_page }} is out of range. Showing page {{ page }}.
+      <a href="?page={{ page }}">View page {{ page }}</a>
+    </div>
+    {% endif %}
+
     {% if rooms %}
     <ul class="setup-room-list">
       {% for room in rooms %}
@@ -38,6 +45,7 @@
       </li>
       {% endfor %}
     </ul>
+    {% include 'admin/pagination.html' %}
     <a href="{{ management_prefix }}/events/{{ event.id }}/rooms/new?from=setup" class="btn btn-outline setup-add-room">+ Add another room</a>
     {% else %}
     <div class="setup-empty">
@@ -48,7 +56,14 @@
 
     <div class="wizard-actions">
       <a href="{{ management_prefix }}/events/{{ event.id }}/" class="btn">Finish later</a>
-      {% if rooms %}
+      {% if total_rooms and requested_page != page %}
+    <div class="form-card-hint" role="status">
+      Page {{ requested_page }} is out of range. Showing page {{ page }}.
+      <a href="?page={{ page }}">View page {{ page }}</a>
+    </div>
+    {% endif %}
+
+    {% if rooms %}
       <a href="{{ management_prefix }}/events/{{ event.id }}/setup/invite" class="btn btn-primary btn-lg">Continue &rarr;</a>
       {% else %}
       <span class="btn btn-primary btn-lg is-disabled" aria-disabled="true">Continue &rarr;</span>
