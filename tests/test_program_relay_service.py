@@ -361,13 +361,13 @@ def test_spawn_retry_backoff_uses_equal_jitter(relay_service, monkeypatch):
 
     def uniform(lower, upper):
         bounds.append((lower, upper))
-        return lower
+        return lower + 0.75 * (upper - lower)
 
     monkeypatch.setattr(service.random, "uniform", uniform)
     manager.backoff_base = 2.0
 
-    assert manager._retry_delay(1) == 1.0
-    assert manager._retry_delay(5) == 15.0
+    assert manager._retry_delay(1) == 1.75
+    assert manager._retry_delay(5) == 26.25
     assert bounds == [(1.0, 2.0), (15.0, 30.0)]
 
 
