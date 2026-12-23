@@ -14,10 +14,10 @@
 | GET | `/sitemap.xml` | open | — | XML sitemap; canonical URLs use `PUBLIC_BASE_URL` (default `https://voxbento.com`), not request `Host`; trailing slashes stripped, path prefix preserved, URLs XML-escaped |
 | GET | `/healthz` | open | — | JSON: `{ok, server, mediamtx_ok}` |
 | GET | `/api/demo/live/config` | open | — | Home-page live demo settings from `live_demo_settings` (cached ~10 s): `{enabled, languages:[{code,name,voice}], max_targets, max_seconds, sample_rate, max_glossary, glossary:[{term,lang,translation}]}`, or only `{enabled:false}` when it is off; `no-store` (`portal/live_demo.py`) |
-| GET | `/register` | open | `register.html` | Redirects to `/account` if already logged in |
-| POST | `/register` | open | `register.html` | Creates user, sets `user_token` cookie → `/account`; if `password` is set, `password_confirm` must match (422 otherwise) |
-| GET | `/login` | open | `login.html` | Redirects to `/account` or `?next=` if logged in |
-| POST | `/login` | open | `login.html` | Verifies bcrypt, sets `user_token` cookie |
+| GET | `/register` | open | `register.html` | If logged in, redirects to `?next=`, else `/admin/` (Admins) or `/workspace/` (everyone else) |
+| POST | `/register` | open | `register.html` | Creates an unverified user and emails a verification link, which carries `?next=`; if `password` is set, `password_confirm` must match (422 otherwise) |
+| GET | `/login` | open | `login.html` | If logged in, redirects to `?next=`, else `/admin/` (Admins) or `/workspace/` (everyone else) |
+| POST | `/login` | open | `login.html` | Verifies bcrypt, sets `user_token` cookie → `next_url`, else `/admin/` (Admins) or `/workspace/` (everyone else); email verification, sign-in links and password reset land the same way (`signed_in_home`), and their emailed links keep `?next=` (a sign-in link whose `next` is `/oauth/authorize…` renders `magic_success.html` instead of redirecting) |
 | GET | `/logout` | open | — | Deletes `user_token` cookie → `/` |
 | POST | `/auth/reset/{token}` | password-reset token | `reset_password.html` on error | Redeems token, changes password and advances the account session cutoff atomically; closes previous booth sockets after commit and sets a fresh `user_token` |
 | GET | `/account` | user | `account.html` | Account (#767): Profile (display name), Hosting events (Request access / Request sent / has access), Developer API (apply / pending / approved / rejected / suspended), Sign-in (change, set or remove password). Roles live on My events (`/workspace/`) |
