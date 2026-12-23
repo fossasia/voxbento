@@ -1,0 +1,67 @@
+---
+title: "Connect eventyay — Voxbento Admin"
+sidebarTitle: "Eventyay"
+description: "Connect an eventyay event to VoxBento once, keep rooms and languages the same on both sides, and disconnect either side cleanly."
+---
+
+Connect an eventyay event and its video rooms get VoxBento's interpreters and live captions. Rooms and languages then stay the same on both sides: change them where you like.
+
+## Set it up once per server
+
+You need an administrator on both sides.
+
+1. In VoxBento, open `/developer`, apply for developer access, and have an administrator approve it.
+2. Choose **Create New App**. As the redirect URI enter your eventyay address followed by `/interpretation/voxbento/oauth/callback/`, for example `https://eventyay.example.com/interpretation/voxbento/oauth/callback/`. Copy the client ID and the client secret.
+3. Add the client ID to [`OAUTH_TRUSTED_CLIENT_IDS`](../configuration/environment-variables.mdx) and restart VoxBento. Without it, only people who already own the event in VoxBento can connect it.
+4. In eventyay, open the admin **Global settings** and enter the VoxBento base URL, the client ID and the client secret.
+
+## Connect an event
+
+1. In eventyay, switch on the **Interpretation** plugin for the event.
+2. Open the event's **Interpretation** page, choose **Connect** next to VoxBento, sign in and approve.
+
+That is all. VoxBento gets the event with its rooms, and the languages appear in the video rooms.
+
+## Go on air
+
+1. The interpreter opens the booth in VoxBento and unmutes.
+2. In **Mission Control**, open the event and choose **Go live** on the booth.
+
+Attendees who chose that language in the eventyay video room now hear the interpreter. For captions, turn them on in the booth's **Captions** tab first.
+
+## What stays the same on both sides
+
+| Change | Made in eventyay | Made in VoxBento |
+|---|---|---|
+| Room name | ✓ | ✓ |
+| Languages added or removed | ✓ | ✓ |
+| Spoken language and captions of the room | ✓ | ✓ |
+| New room | Added to VoxBento | Added to eventyay, outside the schedule until you add it |
+| Deleted room | Deleted in VoxBento | The eventyay room stays, its interpretation is switched off |
+| Interpreter on or off air | | Shown in eventyay |
+
+If both sides change different things at the same time, both changes stay. If they change the same thing, eventyay's value wins. A language can't be removed while its interpreter is live.
+
+If one side is down, the change arrives when it is back.
+
+## Disconnect
+
+- In eventyay, choose **Disconnect** on the event's **Interpretation** page.
+- In VoxBento, open the event and choose **Disconnect** under **Connected apps**.
+
+Rooms, languages and transcripts stay on both sides. Connect again at any time to continue where you left off.
+
+## Run both on one machine
+
+Both use port 8000, so give VoxBento another one. In VoxBento's `.env`:
+
+```bash
+PORTAL_PORT=8001
+PUBLIC_BASE_URL=http://localhost:8001
+ENVIRONMENT=development
+JITSI_WEB_HTTP_PORT=8081
+```
+
+If you start eventyay with its `video` profile, add `MEDIAMTX_WHIP_PORT=8899` and `JITSI_WEB_PORT=8444` too.
+
+Then enter `http://localhost:8001` as the base URL in eventyay's global settings, and `http://localhost:8000/interpretation/voxbento/oauth/callback/` as the redirect URI in VoxBento.
