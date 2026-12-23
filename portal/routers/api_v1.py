@@ -1333,9 +1333,11 @@ async def get_transcription_status(
 
 
 def _format_timestamp(dt: datetime) -> str:
-    """Normalize naive datetimes to UTC before formatting as ISO 8601 string."""
+    """Normalize datetimes to UTC before formatting as ISO 8601 string."""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
     return dt.isoformat()
 
 

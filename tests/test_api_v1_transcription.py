@@ -366,8 +366,8 @@ async def test_export_segments_ordered_by_created_at(real_db):
 
 
 @pytest.mark.anyio
-async def test_export_normalizes_naive_timestamps_to_utc(event):
-    """Naive created_at timestamps are normalized to UTC while aware timestamps preserve offsets."""
+async def test_export_normalizes_timestamps_to_utc(event):
+    """Naive and non-UTC aware created_at timestamps are normalized to UTC."""
     booth = SimpleNamespace(id=10, room_id=ROOM_ID, language_code="en")
     naive_dt = datetime(2026, 8, 1, 12, 0, 0)
     aware_dt = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
@@ -381,7 +381,7 @@ async def test_export_normalizes_naive_timestamps_to_utc(event):
     response = await api_v1.export_transcript(EVENT_SLUG, ROOM_ID, "en", db=db, token=object())
 
     assert response["segments"][0]["created_at"] == "2026-08-01T12:00:00+00:00"
-    assert response["segments"][1]["created_at"] == "2026-08-01T12:00:00+05:30"
+    assert response["segments"][1]["created_at"] == "2026-08-01T06:30:00+00:00"
 
 
 @pytest.mark.anyio

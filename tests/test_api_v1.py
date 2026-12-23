@@ -507,7 +507,8 @@ async def test_list_booths_returns_utc_offset_created_at(rbac_test_setup):
     assert resp.status_code == 200, resp.text
     booths = resp.json()
     assert len(booths) == 1
-    assert booths[0]["created_at"].endswith("+00:00")
+    parsed = datetime.fromisoformat(booths[0]["created_at"])
+    assert parsed.utcoffset() == timedelta(0)
 
 
 @pytest.mark.anyio
@@ -528,4 +529,5 @@ async def test_get_booth_returns_utc_offset_created_at(rbac_test_setup):
         )
 
     assert resp.status_code == 200, resp.text
-    assert resp.json()["created_at"].endswith("+00:00")
+    parsed = datetime.fromisoformat(resp.json()["created_at"])
+    assert parsed.utcoffset() == timedelta(0)
