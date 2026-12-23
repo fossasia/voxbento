@@ -371,10 +371,17 @@ def test_spawn_retry_backoff_uses_equal_jitter(relay_service, monkeypatch):
     assert bounds == [(1.0, 2.0), (15.0, 30.0)]
 
 
-def test_transient_spawn_eagain_retries_and_recovers(relay_service):
+def test_transient_spawn_eagain_retries_and_recovers(relay_service, monkeypatch):
     _, manager = relay_service
     original_spawn = manager.spawn
+    original_retry_delay = manager._retry_delay
+    retry_delays = []
     attempts = 0
+
+    def record_retry_delay(attempt):
+        delay = original_retry_delay(attempt)
+        retry_delays.append((attempt, delay))
+        return delay
 
     def transient_spawn(*args, **kwargs):
         nonlocal attempts
@@ -383,10 +390,14 @@ def test_transient_spawn_eagain_retries_and_recovers(relay_service):
             raise BlockingIOError(errno.EAGAIN, "temporarily unavailable")
         return original_spawn(*args, **kwargs)
 
+    monkeypatch.setattr(manager, "_retry_delay", record_retry_delay)
     manager.spawn = transient_spawn
     assert manager.ensure("7", "relay-test/7/floor", DESTINATION, "a" * 32)[0] == 200
     assert wait_for(lambda: manager.relays["7"].state == "live")
     assert attempts >= 2
+    assert retry_delays
+    assert retry_delays[0][0] == 1
+    assert manager.backoff_base / 2 <= retry_delays[0][1] <= manager.backoff_base
     assert manager.relays["7"].restarts >= 1
     manager.stop("7")
 
@@ -426,7 +437,12 @@ def test_permanent_spawn_errors_remain_terminal(relay_service, error_number):
 
     manager.spawn = permanently_unavailable
     assert manager.ensure("7", "relay-test/7/floor", DESTINATION, "a" * 32)[0] == 200
-    assert wait_for(lambda: manager.relays["7"].state == "failed")
+    relay = manager.relays["7"]
+    assert wait_for(
+        lambda: relay.state == "failed"
+        and relay.thread is not None
+        and not relay.thread.is_alive()
+    )
     assert attempts == 1
-    assert manager.relays["7"].reason == "FFmpeg is not available in the relay service."
+    assert relay.reason == "FFmpeg is not available in the relay service."
 
