@@ -187,7 +187,32 @@ def _heard_as_term(span: str, term_keys: list[str]) -> bool:
 
 
 def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
-    """The plain text, with each glossary term of the prompted text in place of the plain words that stand for it."""
+    """The plain text, with each glossary term of the prompted text in place of the plain words that stand for it.
+
+    What the plain text heard where the prompted text wrote the term, and what the caption gets
+    (``test_the_rules_for_a_swap`` checks each row; the words around the term never change):
+
+    ==============  ==============  ==============  =============================================
+    Plain text      Term            Caption         Why
+    ==============  ==============  ==============  =============================================
+    voxbento        VoxBento        VoxBento        the term's letters
+    Vox Bento       VoxBento        VoxBento        the term split
+    event yeah      Eventyay        Eventyay        the term split
+    Parnavangarkar  Arnav Angarkar  Arnav Angarkar  the term run together
+    MediaMTS        MediaMTX        MediaMTX        a capital inside, like a name
+    Hong Phuc Dong  Hong Phuc Dang  Hong Phuc Dang  capitalized, next to words of the term
+    suci.ai         SUSI.AI         SUSI.AI         joined to a word of the term
+    us              US              US              the prompted text wrote the capitals
+    open a          OpenAI          OpenAI          known limit: it reads like the term split
+    event           Eventyay        event           an ordinary word, heard whole
+    EVENT           Eventyay        EVENT           capitals alone are no sign of a name
+    event today     Eventyay        event today     "today" isn't the term's letters
+    summit          Summit Hall     summit          too few of the term's letters
+    red cat         Red Hat         red cat         one shared ordinary word isn't enough
+    102             101             102             a number is never changed
+    rust            Rust            rust            a term written like a word only changes case
+    ==============  ==============  ==============  =============================================
+    """
     wanted = {_letters(term) for term in terms} - {""}
     # Words only: punctuation would line up by itself and pull the words out of place.
     p, q = _words(prompted), _words(plain)

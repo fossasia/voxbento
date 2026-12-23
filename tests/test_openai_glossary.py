@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 
 import httpx
@@ -310,6 +311,64 @@ def test_a_term_written_like_a_word_does_not_capitalize_the_word(prompted, plain
 )
 def test_a_number_or_ordinary_word_is_not_taken_for_a_term_it_looks_like(prompted, plain, terms):
     assert stt.with_glossary_terms(prompted, plain, terms) == plain.strip()
+
+
+@pytest.mark.parametrize(
+    ("heard", "term", "caption"),
+    [
+        ("voxbento", "VoxBento", "VoxBento"),
+        ("Vox Bento", "VoxBento", "VoxBento"),
+        ("event yeah", "Eventyay", "Eventyay"),
+        ("Parnavangarkar", "Arnav Angarkar", "Arnav Angarkar"),
+        ("MediaMTS", "MediaMTX", "MediaMTX"),
+        ("Hong Phuc Dong", "Hong Phuc Dang", "Hong Phuc Dang"),
+        ("suci.ai", "SUSI.AI", "SUSI.AI"),
+        ("us", "US", "US"),
+        ("open a", "OpenAI", "OpenAI"),
+        ("event", "Eventyay", "event"),
+        ("EVENT", "Eventyay", "EVENT"),
+        ("event today", "Eventyay", "event today"),
+        ("summit", "Summit Hall", "summit"),
+        ("red cat", "Red Hat", "red cat"),
+        ("102", "101", "102"),
+        ("rust", "Rust", "rust"),
+    ],
+)
+def test_the_rules_for_a_swap(heard, term, caption):
+    """The table in with_glossary_terms' docstring."""
+    assert stt.with_glossary_terms(f"So {term} is here.", f"So {heard} is here.", [term]) == f"So {caption} is here."
+
+
+HEARD_FOR = {
+    "Eventyay": ["event yeah", "event yay", "event", "eventually", "eventyay", "EVENT", "event IA"],
+    "VoxBento": ["Vox Bento", "vox bento", "bento", "box"],
+    "MediaMTX": ["Media RMTX", "MediaMTS", "media", "Media MTX"],
+    "Red Hat": ["red cat", "red hat", "redhead", "Red Cat", "red"],
+    "New York": ["new fork", "New York", "new", "newyork"],
+    "Hong Phuc Dang": ["Hong Phuc Dong", "Hong Kong", "hong phuc dang"],
+    "TeamViewer": ["team viewers", "team", "TeamViewer"],
+    "SUSI.AI": ["suci.ai", "susi ai", "AI"],
+    "101": ["102", "101", "one"],
+    "US": ["us", "US"],
+    "C++": ["C#", "C", "C++"],
+    "Rust": ["rust", "Rust", "trust"],
+}
+# Words that both texts heard next to the term, picked to look like the terms or parts of them.
+NEIGHBOURS = (
+    "the a to today yeah event Event EVENT red hat Red new york open media Hong Kong Phuc US us 2025 101 102 "
+    "Rust rust team viewers Vox bento ai C"
+).split()
+
+
+def test_a_word_both_texts_heard_next_to_a_term_is_never_rewritten():
+    """Only the words the term stands for can change, whatever the words around them are."""
+    for term, heard in HEARD_FOR.items():
+        for said, left, right in itertools.product(heard, NEIGHBOURS, NEIGHBOURS):
+            prompted, plain = f"So {left} {term} {right} here.", f"So {left} {said} {right} here."
+            # A neighbour can finish the term ("red" then "hat"), and then those words are the term.
+            finished = f"{said} {right}".casefold() == term.casefold()
+            allowed = {plain, prompted, plain.replace(f"{said} {right}", term) if finished else plain}
+            assert stt.with_glossary_terms(prompted, plain, [term]) in allowed, (term, plain)
 
 
 def test_two_terms_for_the_same_words_swap_once():
