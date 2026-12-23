@@ -106,14 +106,29 @@ function setup() {
         ids.map(id => [id, elementFromTemplate(id)]),
     );
 
+    const demoTriggers = Array.from(
+        template.matchAll(/<button\b[^<>]*\bdata-demo-modal-open(?=\s|>)[^<>]*>/g),
+        ([tag]) => tag.includes('id="mobile-request-demo-btn"')
+            ? elements['mobile-request-demo-btn']
+            : new FakeElement(),
+    );
+    const headerDemoButton = demoTriggers.find(
+        trigger => trigger !== elements['mobile-request-demo-btn'],
+    );
+    assert.ok(demoTriggers.includes(elements['mobile-request-demo-btn']));
+    assert.ok(headerDemoButton, 'Missing header demo trigger');
+
     const link = new FakeElement();
     const document = new FakeElement();
     const desktopViewport = new FakeElement();
 
     document.getElementById = id => elements[id] || null;
 
-    document.querySelectorAll = selector =>
-        selector === '.mobile-nav-link' ? [link] : [];
+    document.querySelectorAll = selector => {
+        if (selector === '.mobile-nav-link') return [link];
+        if (selector === '[data-demo-modal-open]') return demoTriggers;
+        return [];
+    };
 
     const context = vm.createContext({
         document,
@@ -134,6 +149,7 @@ function setup() {
         openIcon: elements['menu-icon-open'],
         closeIcon: elements['menu-icon-close'],
         demoButton: elements['mobile-request-demo-btn'],
+        headerDemoButton,
         document,
         desktopViewport,
         link,
@@ -219,14 +235,23 @@ test('navigation links close the menu', () => {
     assertMenuState(ui, false);
 });
 
-test('Request a demo closes the mobile menu', () => {
-    const ui = setup();
+for (const [name, button] of [
+    ['mobile', 'demoButton'],
+    ['header', 'headerDemoButton'],
+]) {
+    test(`${name} Request a demo closes the menu without stealing focus on Escape`, () => {
+        const ui = setup();
 
-    ui.button.dispatch('click');
-    ui.demoButton.dispatch('click');
+        ui.button.dispatch('click');
+        assertMenuState(ui, true);
+        ui[button].dispatch('click');
+        assertMenuState(ui, false);
 
-    assertMenuState(ui, false);
-});
+        ui.document.dispatch('keydown', { key: 'Escape' });
+        assertMenuState(ui, false);
+        assert.equal(ui.button.focused, false);
+    });
+}
 
 test('switching to desktop resets the mobile menu', () => {
     const ui = setup();
