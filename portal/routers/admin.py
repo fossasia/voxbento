@@ -1834,13 +1834,29 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
             raise HTTPException(status_code=404, detail="Room not found.")
         booths = await list_booths_for_room(session, room_id)
         # A removed booth's transcript is kept (#1364); list its language so it can still be read.
-        stored_codes = await session.scalars(
-            select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+        stored_codes = set(
+            await session.scalars(
+                select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+            )
         )
         booth_codes = {b.language_code for b in booths}
         removed_booth_languages = sorted(
             ((code, room_language_name(code)) for code in stored_codes if code not in booth_codes and code != "floor"),
             key=lambda item: item[1],
+        )
+        # The floor's translations are kept too when translation is turned off or a language is removed.
+        translation_codes = set(
+            await session.scalars(
+                select(TranscriptTranslation.language_code)
+                .join(TranscriptSegment)
+                .where(TranscriptSegment.room_id == room_id, TranscriptSegment.language_code == "floor")
+                .distinct()
+            )
+        )
+        if room.floor_transcription_enabled and room.floor_translation_enabled:
+            translation_codes.update(_enabled_codes(room.translation_languages))
+        floor_translations = sorted(
+            ((code, room_language_name(code)) for code in translation_codes), key=lambda item: item[1]
         )
     admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
     return templates.TemplateResponse(
@@ -1851,6 +1867,8 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
             "room": room,
             "booths": booths,
             "removed_booth_languages": removed_booth_languages,
+            "has_floor_transcript": "floor" in stored_codes,
+            "floor_translations": floor_translations,
             **admin_flags,
         },
     )
