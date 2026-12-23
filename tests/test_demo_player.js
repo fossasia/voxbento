@@ -28,14 +28,22 @@ test('hero greeting follows the selected audio language', () => {
 
     const aiBadge = { hidden: true };
 
+    const audioInstances = [];
+
     class FakeAudio {
         constructor(url) {
             this.src = url;
             this.paused = true;
             this.currentTime = 0;
+            audioInstances.push(this);
         }
 
         addEventListener() {}
+
+        play() {
+            this.paused = false;
+            return Promise.resolve();
+        }
 
         pause() {
             this.paused = true;
@@ -68,6 +76,9 @@ test('hero greeting follows the selected audio language', () => {
         });
     `, context);
 
+    // Start playback so language changes must switch the actual playing audio.
+    vm.runInContext('togglePlay()', context);
+
     for (const [code, expected] of [
         ['en', 'Hello'],
         ['fr', 'Bonjour'],
@@ -83,5 +94,10 @@ test('hero greeting follows the selected audio language', () => {
         assert.equal(greeting.textContent, expected);
         assert.equal(greeting.lang, code);
         assert.equal(aiBadge.hidden, code === 'en');
+        assert.equal(vm.runInContext('activeCode', context), code);
+        assert.deepEqual(
+            audioInstances.filter(audio => !audio.paused).map(audio => audio.src),
+            ['/audio/' + code + '.wav'],
+        );
     }
 });
