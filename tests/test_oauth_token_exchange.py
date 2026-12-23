@@ -53,6 +53,48 @@ def _client():
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
+async def _seed_authorization_code(client_id: str) -> tuple[str, str, str]:
+    """Create a public client and one live authorization code for it."""
+    from portal.database import create_event, create_user, get_session
+    from portal.models import DeveloperAccount, OAuthAuthorizationCode, OAuthClient
+
+    async with get_session() as s:
+        user = await create_user(s, email=f"{client_id}@example.com", display_name=client_id)
+        event = await create_event(s, slug=f"{client_id}-event", display_name=client_id)
+        dev = DeveloperAccount(user_id=user.id, status="approved")
+        s.add(dev)
+        await s.flush()
+        client = OAuthClient(
+            developer_account_id=dev.id,
+            client_id=client_id,
+            name=client_id,
+            is_confidential=False,
+            scopes_requested=["events:read"],
+        )
+        s.add(client)
+        await s.flush()
+
+        raw_code = secrets.token_urlsafe(32)
+        verifier, challenge = _pkce_pair()
+        s.add(
+            OAuthAuthorizationCode(
+                client_id=client.id,
+                user_id=user.id,
+                event_id=event.id,
+                scopes=["events:read"],
+                code_hash=_hash(raw_code),
+                redirect_uri="https://example.com/cb",
+                code_challenge=challenge,
+                code_challenge_method="S256",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                used=False,
+            )
+        )
+        await s.commit()
+
+    return client_id, raw_code, verifier
+
+
 # ---------------------------------------------------------------------------
 # A. Invalid client
 # ---------------------------------------------------------------------------
@@ -271,6 +313,113 @@ async def test_token_exchange_expired_auth_code_tz_aware():
         )
     assert response.status_code == 400
     assert response.json().get("error") == "invalid_grant"
+
+
+@pytest.mark.anyio
+async def test_token_exchange_wrong_pkce_verifier_issues_no_tokens_or_consumes_code():
+    """A PKCE failure rejects the request without consuming either authorization code."""
+    from sqlalchemy import select
+
+    from portal.database import get_session
+    from portal.models import OAuthAuthorizationCode, OAuthToken
+
+    client_a, code_a, verifier_a = await _seed_authorization_code("pkce-failure-client")
+    client_b, code_b, verifier_b = await _seed_authorization_code("pkce-other-client")
+
+    async with _client() as http:
+        wrong_verifier = await http.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_a,
+                "code": code_a,
+                "redirect_uri": "https://example.com/cb",
+                "code_verifier": f"{verifier_a}-wrong",
+            },
+        )
+        foreign_code = await http.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_a,
+                "code": code_b,
+                "redirect_uri": "https://example.com/cb",
+                "code_verifier": verifier_b,
+            },
+        )
+
+        valid_other_client = await http.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_b,
+                "code": code_b,
+                "redirect_uri": "https://example.com/cb",
+                "code_verifier": verifier_b,
+            },
+        )
+
+    for response in (wrong_verifier, foreign_code):
+        assert response.status_code == 400
+        assert response.json()["error"] == "invalid_grant"
+        assert "access_token" not in response.json()
+        assert "refresh_token" not in response.json()
+    assert valid_other_client.status_code == 200, valid_other_client.text
+
+    async with get_session() as s:
+        codes = (
+            await s.execute(
+                select(OAuthAuthorizationCode).where(
+                    OAuthAuthorizationCode.code_hash.in_((_hash(code_a), _hash(code_b)))
+                )
+            )
+        ).scalars().all()
+        tokens = (await s.execute(select(OAuthToken))).scalars().all()
+
+    assert {code.code_hash: code.used for code in codes} == {_hash(code_a): False, _hash(code_b): True}
+    assert len(tokens) == 1
+    other_client_code = next(code for code in codes if code.code_hash == _hash(code_b))
+    assert tokens[0].client_id == other_client_code.client_id
+
+
+@pytest.mark.anyio
+async def test_token_exchange_replayed_authorization_code_issues_no_second_token():
+    """A successfully exchanged authorization code cannot be replayed."""
+    from sqlalchemy import select
+
+    from portal.database import get_session
+    from portal.models import OAuthAuthorizationCode, OAuthToken
+
+    client_id, raw_code, verifier = await _seed_authorization_code("replay-code-client")
+    exchange = {
+        "grant_type": "authorization_code",
+        "client_id": client_id,
+        "code": raw_code,
+        "redirect_uri": "https://example.com/cb",
+        "code_verifier": verifier,
+    }
+
+    async with _client() as http:
+        first = await http.post("/oauth/token", data=exchange)
+        replay = await http.post("/oauth/token", data=exchange)
+
+    assert first.status_code == 200, first.text
+    assert replay.status_code == 400
+    assert replay.json()["error"] == "invalid_grant"
+    assert "access_token" not in replay.json()
+    assert "refresh_token" not in replay.json()
+
+    async with get_session() as s:
+        auth_code = (
+            await s.execute(
+                select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code_hash == _hash(raw_code))
+            )
+        ).scalar_one()
+        tokens = (await s.execute(select(OAuthToken))).scalars().all()
+
+    assert auth_code.used is True
+    assert len(tokens) == 1
+    assert tokens[0].revoked is False
 
 
 @pytest.mark.anyio
