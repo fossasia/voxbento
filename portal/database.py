@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 import sqlalchemy as sa
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm import joinedload, load_only, selectinload
 
 from portal.config import settings
 from portal.models import (
@@ -638,6 +638,16 @@ async def get_user_by_email(session: AsyncSession, email: str) -> User | None:
 async def get_user_by_id(session: AsyncSession, user_id: int) -> User | None:
     result = await session.execute(select(User).where(User.id == user_id))
     return result.scalar_one_or_none()
+
+
+async def get_session_users(session: AsyncSession, user_ids: set[int]) -> dict[int, User]:
+    """Fetch current account status and credential cutoffs for one broadcast."""
+    if not user_ids:
+        return {}
+    result = await session.execute(
+        select(User).options(load_only(User.id, User.is_active, User.sessions_valid_after)).where(User.id.in_(user_ids))
+    )
+    return {user.id: user for user in result.scalars()}
 
 
 # "Show" filter on the Admin Users page (#765).

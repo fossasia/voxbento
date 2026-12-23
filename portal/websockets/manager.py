@@ -30,7 +30,7 @@ from portal.booth_publish import (
 )
 from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
-from portal.database import get_session, get_user_by_id
+from portal.database import get_session, get_session_users, get_user_by_id
 from portal.globals import booths
 from portal.models import User
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
@@ -423,7 +423,7 @@ class ConnectionManager:
                     logger.exception("Token check failed for booth %s; withholding message", booth_id)
                     token_check_failed = True
 
-        users: dict[int, User | None] = {}
+        users: dict[int, User] = {}
         authenticated_user_ids = {
             session.user_id
             for _, session in candidates
@@ -436,8 +436,7 @@ class ConnectionManager:
                 # through returning its connection to the pool.
                 with anyio.CancelScope(shield=True):
                     async with get_session() as db_session:
-                        for user_id in authenticated_user_ids:
-                            users[user_id] = await get_user_by_id(db_session, user_id)
+                        users = await get_session_users(db_session, authenticated_user_ids)
             except SQLAlchemyError:
                 logger.exception("Session validity check failed; withholding booth message")
                 session_check_failed = True
@@ -454,7 +453,7 @@ class ConnectionManager:
             if session.user_id is not None and session.auth_payload is not None:
                 if session_check_failed:
                     continue
-                if not user_session_is_valid(users[session.user_id], session.auth_payload):
+                if not user_session_is_valid(users.get(session.user_id), session.auth_payload):
                     self.revoke_session(ws)
                     stale_user_sockets.append(ws)
                     continue

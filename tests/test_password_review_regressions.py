@@ -9,6 +9,7 @@ import anyio
 import pytest
 from fastapi import WebSocketDisconnect
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
 import portal.database as database_module
@@ -34,6 +35,42 @@ from portal.models import utc_now
 from portal.roles import INTERPRETER
 from portal.routers.auth import revoke_password_tokens
 from portal.websockets.manager import ConnectionManager, Session, persisted_session_is_valid
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("listener_count", [0, 1, 10, 100, 1000])
+async def test_broadcast_cutoff_query_count_is_constant(listener_count):
+    worker = ConnectionManager()
+    recipients = []
+    async with get_session() as db:
+        for index in range(listener_count):
+            user = await create_user(db, email=f"batch{index}@example.org", display_name="Batch")
+            token = create_user_token(user_id=user.id, email=user.email)
+            for _ in range(2):
+                socket = Socket()
+                worker.add(socket, socket_session(user.id, token))
+                recipients.append(socket)
+    anonymous = Socket()
+    worker.add(anonymous, Session("test-1-en", None, "en", "test/1/en"))
+    invite = Socket()
+    worker.add(invite, Session("test-1-en", None, "en", "test/1/en", granted_role=INTERPRETER))
+    statements = []
+
+    def count_queries(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = database_module._get_engine().sync_engine
+    event.listen(engine, "before_cursor_execute", count_queries)
+    try:
+        await worker.broadcast("test-1-en", {"type": "booth:state"})
+    finally:
+        event.remove(engine, "before_cursor_execute", count_queries)
+    assert len(statements) == (1 if listener_count else 0)
+    if listener_count:
+        assert " IN (" in statements[0]
+    assert all(len(socket.sent) == 1 for socket in recipients)
+    assert anonymous.sent == []
+    assert len(invite.sent) == 1
 
 
 @pytest.fixture(autouse=True)
@@ -323,8 +360,8 @@ async def test_broadcast_fetches_user_once_but_validates_each_payload(account, m
     fresh_token = create_user_token(user_id=uid, email="review@example.org")
     worker.add(old_socket, old_session)
     worker.add(new_socket, socket_session(uid, fresh_token))
-    lookup = AsyncMock(wraps=sockets.get_user_by_id)
-    monkeypatch.setattr(sockets, "get_user_by_id", lookup)
+    lookup = AsyncMock(wraps=sockets.get_session_users)
+    monkeypatch.setattr(sockets, "get_session_users", lookup)
     await worker.broadcast(old_session.booth_id, {"type": "booth:state"})
     assert lookup.await_count == 1
     assert old_socket.sent == []
@@ -342,12 +379,23 @@ async def test_broadcast_withholds_authenticated_delivery_when_lookup_fails(acco
     socket = Socket()
     session = socket_session(uid, token)
     worker.add(socket, session)
+    other_socket = Socket()
+    other_session = socket_session(uid + 1, token)
+    worker.add(other_socket, other_session)
+    invite_socket = Socket()
+    worker.add(invite_socket, Session("test-1-en", None, "en", "test/1/en", granted_role=INTERPRETER))
+    anonymous = Socket()
+    worker.add(anonymous, Session("test-1-en", None, "en", "test/1/en"))
     monkeypatch.setattr(
-        sockets, "get_user_by_id", AsyncMock(side_effect=OperationalError("SELECT", {}, OSError("offline")))
+        sockets, "get_session_users", AsyncMock(side_effect=OperationalError("SELECT", {}, OSError("offline")))
     )
     await worker.broadcast(session.booth_id, {"type": "booth:state"})
     assert socket.sent == []
     assert not session.revoked
+    assert other_socket.sent == []
+    assert not other_session.revoked
+    assert len(invite_socket.sent) == 1
+    assert anonymous.sent == []
 
 
 @pytest.mark.anyio
@@ -358,7 +406,7 @@ async def test_broadcast_skips_sessions_changed_during_lookup(account, monkeypat
     socket = Socket()
     session = socket_session(uid, token)
     worker.add(socket, session)
-    real_lookup = sockets.get_user_by_id
+    real_lookup = sockets.get_session_users
 
     async def lookup(db, user_id):
         user = await real_lookup(db, user_id)
@@ -370,7 +418,7 @@ async def test_broadcast_skips_sessions_changed_during_lookup(account, monkeypat
             worker.add(socket, socket_session(uid, token))
         return user
 
-    monkeypatch.setattr(sockets, "get_user_by_id", lookup)
+    monkeypatch.setattr(sockets, "get_session_users", lookup)
     await worker.broadcast(session.booth_id, {"type": "booth:chat"})
     assert socket.sent == []
 
@@ -417,14 +465,16 @@ async def test_socket_cancellation_finishes_authorization_transaction(account, m
         completed.append("closed")
 
     async def lookup(db, user_id):
-        user = await get_user_by_id(db, user_id)
+        user = await (
+            get_user_by_id(db, user_id) if operation == "message" else database_module.get_session_users(db, user_id)
+        )
         scope.cancel()
         await anyio.sleep(0)
         completed.append("read")
         return user
 
     monkeypatch.setattr(sockets, "get_session", transaction)
-    monkeypatch.setattr(sockets, "get_user_by_id", lookup)
+    monkeypatch.setattr(sockets, "get_user_by_id" if operation == "message" else "get_session_users", lookup)
     with anyio.CancelScope() as scope:
         if operation == "message":
             assert await persisted_session_is_valid(session)
@@ -457,3 +507,36 @@ async def test_cancelled_booth_socket_finishes_disconnect_cleanup(monkeypatch):
         await handlers.ws_booth(socket, "test-1-en")
 
     assert completed == ["released"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("aware", [False, True])
+async def test_broadcast_batch_preserves_cutoff_boundaries_and_missing_users(account, aware):
+    uid, token = account
+    cutoff = utc_now()
+    async with get_session() as db:
+        (await get_user_by_id(db, uid)).sessions_valid_after = cutoff if aware else cutoff.replace(tzinfo=None)
+        null_user = await create_user(db, email="null@example.org", display_name="Null cutoff")
+        inactive = await create_user(db, email="inactive@example.org", display_name="Inactive")
+        inactive.is_active = False
+    worker = ConnectionManager()
+    recipients = []
+    sessions = []
+    for offset in (-1, 0, 1):
+        session = socket_session(uid, token)
+        session.auth_payload.pop("session_version", None)
+        session.auth_payload["iat"] = (cutoff + timedelta(seconds=offset)).timestamp()
+        recipients.append(Socket())
+        sessions.append(session)
+    for user_id in (null_user.id, inactive.id, inactive.id + 1000):
+        session = socket_session(user_id, token)
+        session.auth_payload.pop("session_version", None)
+        recipients.append(Socket())
+        sessions.append(session)
+    for socket, session in zip(recipients, sessions):
+        worker.add(socket, session)
+    await worker.broadcast("test-1-en", {"type": "booth:state"})
+    assert [bool(socket.sent) for socket in recipients] == [False, False, True, True, False, False]
+    assert [session.revoked for session in sessions] == [True, True, False, False, True, True]
+    await asyncio.sleep(0.01)
+    assert [socket.closed for socket in recipients] == [True, True, False, False, True, True]
