@@ -222,6 +222,17 @@ async def _floor_channels(ids: dict[str, int], cookie: dict[str, str]) -> list[s
     return re.findall(r'<option value="(floor[^"]*)">', page.text)
 
 
+async def _enabled_translations(room_id: int) -> set[str]:
+    """The AI languages the room still uses."""
+    async with get_session() as s:
+        rows = await s.scalars(
+            select(RoomTranslationLanguage.language_code).where(
+                RoomTranslationLanguage.room_id == room_id, RoomTranslationLanguage.enabled.is_(True)
+            )
+        )
+        return set(rows)
+
+
 @pytest.fixture
 async def floor_transcript(french_booth):
     """The same room with floor captions on, and one floor line translated into Spanish and German."""
@@ -275,6 +286,7 @@ async def test_room_setup_keeps_the_floor_transcript_in_the_menu(floor_transcrip
     assert resp.status_code == 303
     async with get_session() as s:
         assert (await s.get(Room, ids["room"])).floor_transcription_enabled is ("es" in languages["languages"])
+    assert await _enabled_translations(ids["room"]) == {"es"} & set(languages["languages"])
     assert await _floor_channels(ids, cookie) == ["floor", "floor?target_lang=de", "floor?target_lang=es"]
 
 
@@ -288,6 +300,7 @@ async def test_api_v1_removing_a_language_keeps_its_floor_translation_in_the_men
             headers={"Authorization": f"Bearer {API_TOKEN}"},
         )
     assert resp.status_code == 200, resp.text
+    assert await _enabled_translations(ids["room"]) == {"es"}
     assert await _floor_channels(ids, cookie) == ["floor", "floor?target_lang=de", "floor?target_lang=es"]
 
 
