@@ -1599,6 +1599,7 @@ function renderMicControls() {
   elements.toggleMic.classList.toggle('unmuted', !state.micMuted)
   if (elements.muteLabel) elements.muteLabel.textContent = state.micMuted ? 'UNMUTE' : 'MUTE'
   elements.toggleMic.setAttribute('aria-label', state.micMuted ? 'Unmute microphone' : 'Mute microphone')
+  elements.toggleMic.setAttribute('aria-pressed', String(!state.micMuted))
   elements.toggleMic.setAttribute('title', state.micMuted ? 'Unmute (Space)' : 'Mute (Space)')
 
   elements.toggleMic.disabled = !isActive
