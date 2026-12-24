@@ -41,8 +41,7 @@ jobs:
         id: compare
         shell: bash
         run: |
-          uv run pytest tests/ --collect-only -q -p no:warnings > "$RUNNER_TEMP/collection"
-          uv run python .github/scripts/duration-gain.py tests/.test_durations "$RUNNER_TEMP/durations.json" "$RUNNER_TEMP/collection" 18 | tee "$RUNNER_TEMP/comparison"
+          uv run python .github/scripts/duration-gain.py tests/.test_durations "$RUNNER_TEMP/durations.json" 18 | tee "$RUNNER_TEMP/comparison"
           cat "$RUNNER_TEMP/comparison" >> "$GITHUB_STEP_SUMMARY"
           echo "baseline=$(git rev-parse HEAD:tests/.test_durations)" >> "$GITHUB_OUTPUT"
           grep '^refresh=' "$RUNNER_TEMP/comparison" >> "$GITHUB_OUTPUT"

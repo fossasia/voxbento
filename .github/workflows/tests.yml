@@ -263,26 +263,22 @@ jobs:
             mkdir -p "$dir/tmp"
             git checkout-index --all --prefix="$dir/"
             cd "$dir"
-            TMPDIR="$dir/tmp" "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest tests/ -v \
+            TMPDIR="$dir/tmp" "$GITHUB_WORKSPACE/.venv/bin/python" -u -m pytest tests/ -v \
               --splits 18 --group "$group" --splitting-algorithm least_duration \
-              --durations-path tests/.test_durations --durations=10
+              --durations-path tests/.test_durations --durations=10 2>&1 |
+              awk -v group="$group" '{ print "[group " group "] " $0; fflush() }'
           }
 
           groups=("$SHARD" "$((SHARD + 6))" "$((SHARD + 12))")
           pids=()
           for group in "${groups[@]}"; do
-            run_group "$group" > "$RUNNER_TEMP/group-$group.log" 2>&1 &
+            run_group "$group" &
             pids+=("$!")
           done
 
           result=0
           for pid in "${pids[@]}"; do
             wait "$pid" || result=1
-          done
-          for group in "${groups[@]}"; do
-            echo "::group::pytest group $group/18"
-            cat "$RUNNER_TEMP/group-$group.log"
-            echo "::endgroup::"
           done
           exit "$result"
 
