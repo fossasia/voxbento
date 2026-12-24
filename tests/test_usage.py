@@ -1632,3 +1632,78 @@ async def test_shutdown_drains_queued_listener_counts_after_failed_first_flush(m
     assert not meter._pending
     assert not sampler._pending_listeners
     assert any(key.service == usage.LISTENERS for batch in saved_batches for key in batch)
+
+
+@pytest.mark.anyio
+async def test_retried_listener_count_survives_failed_save_while_live_map_refills(monkeypatch):
+    t0 = datetime(2026, 6, 9, 10, 30, 0, tzinfo=timezone.utc)
+    now = [t0]
+    meter = usage.UsageMeter(clock=lambda: now[0])
+    sampler = usage.ListeningSampler(meter, clock=lambda: now[0])
+
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage.settings, "mediamtx_api_base", "http://mediamtx.test:9997")
+    assert meter.record("transcription", 5.0, event_slug="other-event") is True
+
+    sessions = [
+        [
+            {
+                "id": "whep-1",
+                "path": "conf/14/en",
+                "state": "read",
+                "peerConnectionEstablished": True,
+                "created": t0.isoformat(),
+            }
+        ],
+        [],
+    ]
+
+    async def fake_whep_sessions():
+        return sessions.pop(0)
+
+    monkeypatch.setattr(usage, "whep_sessions", fake_whep_sessions)
+    await sampler.sample()
+    assert len(sampler._pending_listeners) == 1
+
+    # Clear the live map and retry the listener into the next batch in a later hour.
+    meter._pending.clear()
+    now[0] = datetime(2026, 6, 9, 11, 5, 0, tzinfo=timezone.utc)
+    await sampler.sample()
+    assert not sampler._pending_listeners
+    assert len(meter._pending) == 1
+
+    save_started = asyncio.Event()
+    allow_fail = asyncio.Event()
+    saved_batches: list[dict] = []
+    attempts = 0
+
+    async def fake_save(batch, _now):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            save_started.set()
+            await allow_fail.wait()
+            raise OSError("db unavailable")
+        saved_batches.append(dict(batch))
+        return len(batch)
+
+    monkeypatch.setattr(usage, "save_usage", fake_save)
+
+    flush_task = asyncio.create_task(meter.flush())
+    await save_started.wait()
+    # While the save is in flight, a different key fills the capacity-one live map.
+    assert meter.record("transcription", 3.0, event_slug="busy-event") is True
+    allow_fail.set()
+    assert await flush_task == 0
+
+    # Recovery flush persists both the live key and the original-hour listener count once.
+    await meter.flush()
+    listener_entries = [
+        (key, amount)
+        for batch in saved_batches
+        for key, amount in batch.items()
+        if key.service == usage.LISTENERS
+    ]
+    assert len(listener_entries) == 1
+    assert listener_entries[0][0].period_start == datetime(2026, 6, 9, 10, 0, 0, tzinfo=timezone.utc)
+    assert listener_entries[0][1] == 1

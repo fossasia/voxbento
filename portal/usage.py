@@ -123,6 +123,7 @@ class UsageMeter:
     _saving: asyncio.Lock = field(default_factory=asyncio.Lock)
     _outage: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_flush_failed"))
     _full: OutageLog = field(default_factory=lambda: OutageLog(logger, "usage_counters_full"))
+    _retry_batch: dict[UsageKey, float] = field(default_factory=dict)
     _drain_callbacks: list[Callable[[], None]] = field(default_factory=list)
     _pending_samplers: list[ListeningSampler] = field(default_factory=list)
 
@@ -172,6 +173,8 @@ class UsageMeter:
         Read it with the saved rows inside ``settled()``, or a batch being saved is in neither.
         """
         merged = dict(self._pending)
+        for key, amount in self._retry_batch.items():
+            merged[key] = merged.get(key, 0.0) + amount
         for sampler in self._pending_samplers:
             for (event_slug, room_id, provider, language_code, period), count in sampler._pending_listeners.items():
                 key = UsageKey(
@@ -201,10 +204,14 @@ class UsageMeter:
     async def flush(self) -> int:
         """Add the counters to the database. Returns how many rows were written."""
         async with self._saving:
-            if not self._pending:
+            if not self._pending and not self._retry_batch:
                 return 0
             # Swapped before the save awaits: counts recorded while it runs go to the next one.
             batch, self._pending = self._pending, {}
+            if self._retry_batch:
+                for key, amount in self._retry_batch.items():
+                    batch[key] = batch.get(key, 0.0) + amount
+                self._retry_batch = {}
             save = asyncio.ensure_future(save_usage(batch, self.clock()))
             try:
                 written = await asyncio.shield(save)
@@ -228,6 +235,8 @@ class UsageMeter:
         for key, amount in batch.items():
             if key in self._pending or len(self._pending) < MAX_PENDING_KEYS:
                 self._pending[key] = self._pending.get(key, 0.0) + amount
+            elif key in self._retry_batch or len(self._retry_batch) < MAX_PENDING_KEYS:
+                self._retry_batch[key] = self._retry_batch.get(key, 0.0) + amount
             else:
                 self._full.failed()
 
@@ -249,15 +258,17 @@ class UsageMeter:
                 await self.flush()
                 for cb in self._drain_callbacks:
                     cb()
-                if self._pending:
+                if self._pending or self._retry_batch:
                     await self.flush()
-                if not self._pending and not any(s._pending_listeners for s in self._pending_samplers):
+                if not self._pending and not self._retry_batch and not any(
+                    s._pending_listeners for s in self._pending_samplers
+                ):
                     break
             else:
                 unsaved_listeners = sum(len(s._pending_listeners) for s in self._pending_samplers)
                 logger.warning(
                     "usage_shutdown_flush_failed unsaved=%d unsaved_listeners=%d",
-                    len(self._pending),
+                    len(self._pending) + len(self._retry_batch),
                     unsaved_listeners,
                 )
 
