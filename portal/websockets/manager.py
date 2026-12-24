@@ -1130,9 +1130,8 @@ def _schedule_handoff_kick_retry(booth_id: str, replaced: list[Publisher]) -> No
             attempt += 1
             await asyncio.sleep(delay)
             booth = booths.get_booth_sync(booth_id)
-            if booth is None:
-                return
-            to_kick = take_replaced_publishers(booth_id, booth.active_interpreter_id)
+            active_id = booth.active_interpreter_id if booth else None
+            to_kick = take_replaced_publishers(booth_id, active_id)
             if not to_kick:
                 return
             await end_publishers(to_kick)
