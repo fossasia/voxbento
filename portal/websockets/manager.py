@@ -1115,20 +1115,24 @@ async def _handle_initiate_handoff(ws: WebSocket, session: Session, _data: dict)
     await broadcast_booth_state(session.booth_id, state)
 
 
-_HANDOFF_KICK_RETRY_DELAYS = (0.5, 2.0)
+_HANDOFF_KICK_RETRY_DELAYS = (0.5, 2.0, 5.0, 15.0, 30.0)
 
 
 def _schedule_handoff_kick_retry(booth_id: str, replaced: list[Publisher]) -> None:
-    """Retry failed MediaMTX kicks after handoff acceptance with a short bounded backoff."""
+    """Retry failed MediaMTX kicks after handoff acceptance with capped backoff until cleared."""
     if not replaced or not has_pending_publishers(booth_id, replaced):
         return
 
     async def retry() -> None:
-        for delay in _HANDOFF_KICK_RETRY_DELAYS:
+        attempt = 0
+        while True:
+            delay = _HANDOFF_KICK_RETRY_DELAYS[min(attempt, len(_HANDOFF_KICK_RETRY_DELAYS) - 1)]
+            attempt += 1
             await asyncio.sleep(delay)
             booth = booths.get_booth_sync(booth_id)
-            active_id = booth.active_interpreter_id if booth else None
-            to_kick = take_replaced_publishers(booth_id, active_id)
+            if booth is None:
+                return
+            to_kick = take_replaced_publishers(booth_id, booth.active_interpreter_id)
             if not to_kick:
                 return
             await end_publishers(to_kick)
@@ -1157,7 +1161,11 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
     # deleted or any transition (e.g. Stop/lock or reassignment) completed meanwhile,
     # its newer state was already broadcast, so do not overwrite it with a stale one.
     current_state = await booths.get_booth(session.booth_id)
-    if current_state is None or current_state != state:
+    if (
+        current_state is None
+        or current_state.get("active_interpreter_id") != state.get("active_interpreter_id")
+        or current_state.get("broadcast_unlocked") != state.get("broadcast_unlocked")
+    ):
         return
     await broadcast_booth_state(session.booth_id, current_state)
 
