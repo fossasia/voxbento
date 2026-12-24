@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import date, datetime, timezone
+from uuid import uuid4
 
 import sqlalchemy as sa
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
@@ -309,6 +310,12 @@ class TranscriptSegment(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    row_key: Mapped[str] = mapped_column(
+        String(32),
+        default=lambda: uuid4().hex,
+        unique=True,
+        index=True,
+    )
     room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"))
     booth_id: Mapped[int | None] = mapped_column(
         ForeignKey("booths.id", ondelete="SET NULL"), nullable=True, default=None
@@ -402,6 +409,12 @@ class TranscriptTranslation(Base):
     __table_args__ = (Index("ix_translation_segment_language", "segment_id", "language_code", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    row_key: Mapped[str] = mapped_column(
+        String(32),
+        default=lambda: uuid4().hex,
+        unique=True,
+        index=True,
+    )
     segment_id: Mapped[int] = mapped_column(ForeignKey("transcript_segments.id", ondelete="CASCADE"))
     language_code: Mapped[str] = mapped_column(String(20))
     text: Mapped[str] = mapped_column(Text)
@@ -1237,8 +1250,6 @@ class MeetingReport(Base):
     last_segment_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     session_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     session_ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
-    # Source ID at covered_until. Older reports only recorded the session's last_segment_id.
-    covered_segment_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     covered_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     segment_count: Mapped[int] = mapped_column(Integer, default=0)
     truncated: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -1249,3 +1260,6 @@ class MeetingReport(Base):
     automatic: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    transcript_row_ids: Mapped[list[str] | list[int] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True, default=None
+    )
