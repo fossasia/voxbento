@@ -16,7 +16,7 @@ import logging
 import re
 import unicodedata
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 
 from sqlalchemy import ColumnElement, case, false, select
@@ -125,11 +125,16 @@ class SpeechVocabulary:
 
 
 def speech_vocabulary(
-    entries: Sequence[AIVocabularyEntry], room_id: int | None = None, booth_id: int | None = None
+    entries: Sequence[AIVocabularyEntry],
+    room_id: int | None = None,
+    booth_id: int | None = None,
+    *,
+    sensitive_terms: Sequence[str] = (),
 ) -> SpeechVocabulary:
     """Only allow case corrections for names with explicit capitals and no exact-case requirement."""
     # One caption feeds all target languages. A losing hint can still require exact case in translation.
     exact = {clean_speech_term(row.source_term).casefold() for row in entries if row.case_sensitive}
+    exact.update(clean_speech_term(term).casefold() for term in sensitive_terms)
     winners = select_entries(entries, room_id, booth_id)
     names = (
         entry.source_term
@@ -218,13 +223,30 @@ async def _lookup_terms(event_slug: str, room_id: int, language_code: str) -> Sp
         booth_id = await session.scalar(
             select(DBBooth.id).where(DBBooth.room_id == room_id, DBBooth.language_code == language_code)
         )
+        scope = (AIVocabularyEntry.event_id == event.id, vocabulary_scope_filter(room_id, booth_id))
         entries = await session.scalars(
             select(AIVocabularyEntry)
-            .where(AIVocabularyEntry.event_id == event.id, vocabulary_scope_filter(room_id, booth_id))
+            .where(*scope)
             .order_by(*_scan_order(room_id, booth_id))
-            .limit(MAX_ENTRIES_SCANNED)
+            .limit(MAX_ENTRIES_SCANNED + 1)
         )
-        return speech_vocabulary(entries.all(), room_id, booth_id)
+        rows = entries.all()
+        if len(rows) <= MAX_ENTRIES_SCANNED:
+            return speech_vocabulary(rows, room_id, booth_id)
+
+        # Lower-ranked translations may still depend on the original case. Bound this read too.
+        guards = await session.scalars(
+            select(AIVocabularyEntry.source_term)
+            .where(*scope, AIVocabularyEntry.case_sensitive.is_(True))
+            .distinct()
+            .limit(MAX_ENTRIES_SCANNED + 1)
+        )
+        sensitive = guards.all()
+        hints = rows[:MAX_ENTRIES_SCANNED]
+        if len(sensitive) > MAX_ENTRIES_SCANNED:
+            # Keep provider hints, but never rewrite captions with incomplete case information.
+            return replace(speech_vocabulary(hints, room_id, booth_id), spellings=(), sensitive=frozenset())
+        return speech_vocabulary(hints, room_id, booth_id, sensitive_terms=sensitive)
 
 
 async def load_speech_vocabulary(event_slug: str, room_id: int | None, language_code: str) -> SpeechVocabulary:

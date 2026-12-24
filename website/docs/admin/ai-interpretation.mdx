@@ -100,7 +100,7 @@ With **Use the glossary** on, floor captions use source terms from the event and
 
 - Built-in Whisper and OpenAI’s chunk-based models receive up to 400 characters of hints. Whisper also trims whole terms to fit its token limit.
 - Deepgram and ElevenLabs receive keyterms within their own limits. Put difficult names first by giving them high priority.
-- All services, including OpenAI realtime, NVIDIA and AtlasCloud, can restore capitalization on whole matches. For example, `voxbento` becomes `VoxBento` when the glossary lists that name. This step skips lowercase-only names and matches that overlap a case-sensitive term in any applicable language and uses up to 100 names within 2,000 characters. It cannot recover a name the service heard as a different word.
+- All services, including OpenAI realtime, NVIDIA and AtlasCloud, can restore capitalization on whole matches. For example, `voxbento` becomes `VoxBento` when the glossary lists that name. This step skips lowercase-only names and matches that overlap a case-sensitive term in any applicable language and uses up to 100 names within 2,000 characters. If more than 1,000 distinct case-sensitive terms apply, captions keep their original capitalization and recognition hints still work. Capitalization correction cannot recover a name the service heard as a different word.
 
 ## Provider Compatibility
 

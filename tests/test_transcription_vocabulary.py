@@ -244,7 +244,25 @@ async def test_the_floor_has_no_booth_so_it_gets_event_and_room_terms(setup_db):
 
 
 @pytest.mark.anyio
-async def test_exact_case_in_one_target_blocks_caption_correction_across_targets(setup_db):
+async def test_incomplete_case_guards_keep_hints_without_rewriting_captions(setup_db, monkeypatch):
+    seeded = await seed_event_with_glossary()
+    monkeypatch.setattr(vocabulary, "MAX_ENTRIES_SCANNED", 1)
+    async with get_session() as session:
+        for term in ("US", "UK"):
+            session.add(
+                AIVocabularyEntry(event_id=seeded.event.id, source_term=term, target_term=term, case_sensitive=True)
+            )
+
+    snapshot = await vocabulary.load_speech_vocabulary("glossary-event", seeded.room.id, "floor")
+    assert snapshot.terms == snapshot.keyterms == ("MediaMTX",)
+    assert vocabulary.CaptionSpelling(snapshot).correct("mediamtx") == "mediamtx"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scan_limit", [3, 4])
+async def test_exact_case_in_one_target_blocks_caption_correction_across_targets(setup_db, monkeypatch, scan_limit):
+    # Both room rows and Eventyay rank ahead of the case-sensitive event row.
+    monkeypatch.setattr(vocabulary, "MAX_ENTRIES_SCANNED", scan_limit)
     seeded = await seed_event_with_glossary()
     async with get_session() as session:
         session.add_all(
