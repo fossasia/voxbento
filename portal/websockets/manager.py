@@ -1153,11 +1153,13 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
     replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
     await end_publishers(replaced)
     _schedule_handoff_kick_retry(session.booth_id, replaced)
-    # Suppress a superseded snapshot if another booth transition completed while awaiting MediaMTX.
-    booth = booths.get_booth_sync(session.booth_id)
-    if booth is not None and booth.active_interpreter_id != state.get("active_interpreter_id"):
+    # Refresh the current booth snapshot after awaiting MediaMTX: if the booth was
+    # deleted or any transition (e.g. Stop/lock or reassignment) completed meanwhile,
+    # its newer state was already broadcast, so do not overwrite it with a stale one.
+    current_state = await booths.get_booth(session.booth_id)
+    if current_state is None or current_state != state:
         return
-    await broadcast_booth_state(session.booth_id, state)
+    await broadcast_booth_state(session.booth_id, current_state)
 
 
 async def _handle_cancel_handoff(ws: WebSocket, session: Session, _data: dict) -> None:
