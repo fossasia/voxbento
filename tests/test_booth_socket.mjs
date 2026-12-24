@@ -53,15 +53,18 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
       classList: { toggle: () => {} },
       querySelector: () => null,
       setAttribute(name, value) {
-      this.attributes[name] = value
-    },
-  }
-  elements.micState = { textContent: '' }
-  elements.muteLabel = { textContent: '' }
-  elements.ingestStatus = {}
-  elements.micDeviceSelect = {}
-  elements.listenerUrlRow = { classList: { add: () => {}, remove: () => {} } }
-  elements.listenerUrlDisplay = { textContent: '' }
+        this.attributes[name] = value
+      },
+    }
+    elements.micState = { textContent: '' }
+    elements.muteLabel = { textContent: '' }
+    elements.ingestStatus = {}
+    elements.micDeviceSelect = {}
+    elements.listenerUrlRow = { classList: { add: () => {}, remove: () => {} } }
+    elements.listenerUrlDisplay = { textContent: '' }
+
+    startTranscription = async () => events.push('captions-started')
+    renderMicControls = () => {}
     startMicMeter = () => {};
     globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, renderMicControls, micButton: elements.toggleMic, micLabel: elements.muteLabel };
   `, context)
@@ -91,6 +94,7 @@ h.sockets[1].message({ type: 'booth:joined', participant_id: 'original', state: 
   active_interpreter_id: 'original', broadcast_unlocked: true,
 } })
 assert.equal(h.sockets[1].sent.at(-1).ingest_connected, true, 'surviving ingest is reported again')
+assert.equal(h.events.filter((event) => event === 'captions-started').length, 1, 'captions start again')
 assert.equal(h.events.filter((e) => e === 'monitor-started').length, 1, 'monitor is not reloaded')
 
 h.sockets[0].message({ type: 'booth:joined', participant_id: 'stale', state: {} })
