@@ -60,9 +60,10 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), re
     globalThis.api = {
       state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream,
       applyBoothState, coughKey, syncMicTracks, toggleMicMute, elements, bindCoughButton, bindCoughShortcuts,
+      bindEventHandlers,
     };
   `, context)
-  return { ...context.api, timers, sockets, events }
+  return { ...context.api, context, timers, sockets, events }
 }
 
 const h = harness()
@@ -465,6 +466,37 @@ for (let attempt = 0; attempt < 3; attempt++) {
     keyC('keydown')
     assert.equal(booth.coughKey.isHeld(), false, 'the cough key does nothing while muted')
     assert.equal(track.enabled, false)
+  }
+
+  {
+    // The page's own Space shortcut: holding it must flip Mute once, not on every key repeat.
+    const { booth, track } = await liveBooth()
+    const { document, window, navigator } = booth.context
+    const page = eventTarget()
+    document.activeElement = null
+    document.addEventListener = page.addEventListener
+    window.addEventListener = () => {}
+    navigator.mediaDevices.addEventListener = () => {}
+    for (const name of [
+      'handoverBtn', 'chatForm', 'toggleMic', 'micDeviceSelect', 'showVirtualDevices', 'micTestBtn', 'preflightRetry',
+    ]) booth.elements[name] = eventTarget()
+    booth.bindEventHandlers()
+
+    const holdSpace = () => {
+      page.fire('keydown', { code: 'Space' })
+      // An odd number of repeats, so toggling on each one would end on the wrong state.
+      for (let i = 0; i < 5; i++) page.fire('keydown', { code: 'Space', repeat: true })
+    }
+    const sent = booth.sockets[0].sent.length
+    holdSpace()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(booth.state.micMuted, true, 'holding Space mutes once')
+    assert.equal(track.enabled, false)
+    assert.equal(booth.sockets[0].sent.length, sent + 1, 'holding Space sends one update to the booth')
+    holdSpace()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(booth.state.micMuted, false, 'holding Space again unmutes once')
+    assert.equal(track.enabled, true)
   }
 
   {
