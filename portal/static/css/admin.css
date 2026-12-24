@@ -1528,6 +1528,8 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .me-empty-icon svg { width: 24px; height: 24px; }
 .me-empty-title { margin: 8px 0 6px; font-size: 1.25rem; font-weight: 700; color: var(--color-text); }
 .me-empty-text { margin: 0 auto; max-width: 440px; font-size: 0.9375rem; line-height: 1.6; color: var(--color-text-secondary); }
+.me-empty-next { margin-top: 20px; }
+.me-empty-action { margin-top: 16px; }
 
 @media (max-width: 1024px) {
   .me-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

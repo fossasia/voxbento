@@ -1977,6 +1977,7 @@ class TestRoomCRUD:
             )
         assert export.status_code == 200
         assert export.headers["content-type"].startswith("text/csv")
+        assert export.content.startswith(b"\xef\xbb\xbf"), "spreadsheet apps need the BOM to read UTF-8 terms"
         assert "Voxbento,all,Voxbento" in export.text
         assert "US,de,US" in export.text
         assert "us,de,uns" in export.text
@@ -3770,6 +3771,7 @@ class TestAPIKeyCRUD:
             assert len(keys) == 1
             assert keys[0]["id"] == key_id
             assert keys[0]["name"] == "Integration Key"
+            assert keys[0]["created_at"].endswith("+00:00")
             assert "raw_key" not in keys[0]
 
             # Revoke key

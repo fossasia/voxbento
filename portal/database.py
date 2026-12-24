@@ -25,7 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import sqlalchemy as sa
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import joinedload, selectinload
 
 from portal.config import settings
@@ -52,6 +52,7 @@ from portal.models import (
     utc_now,
 )
 from portal.roles import EVENT_OWNER
+from portal.webhooks.room_changes import ChangeTrackingSession
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,10 @@ logger = logging.getLogger(__name__)
 
 _engine = None
 _async_session_factory = None
+
+
+def _make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(engine, expire_on_commit=False, sync_session_class=ChangeTrackingSession)
 
 
 def _get_engine():
@@ -81,7 +86,7 @@ def _get_engine():
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.close()
 
-        _async_session_factory = async_sessionmaker(_engine, expire_on_commit=False)
+        _async_session_factory = _make_session_factory(_engine)
     return _engine
 
 
@@ -112,7 +117,7 @@ def configure(url: str, *, echo: bool = False) -> None:
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.close()
 
-    _async_session_factory = async_sessionmaker(_engine, expire_on_commit=False)
+    _async_session_factory = _make_session_factory(_engine)
 
 
 async def dispose() -> None:
