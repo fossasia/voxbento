@@ -217,3 +217,121 @@ def test_050_indexes_transcript_segments_idempotently() -> None:
         _run(db_path, migration.downgrade)
         _run(db_path, migration.downgrade)
         assert _index_columns(db_path, "transcript_segments") == {}
+
+
+def _create_050_booth_transcripts(db_path: str) -> None:
+    """Booths, transcript segments (unnamed CASCADE booth FK, as 010 created it) and translations, with data."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE booths (id INTEGER PRIMARY KEY, language_code VARCHAR(10) NOT NULL);
+            CREATE TABLE transcript_segments (
+                id INTEGER NOT NULL,
+                room_id INTEGER NOT NULL,
+                booth_id INTEGER,
+                language_code VARCHAR(10) NOT NULL,
+                text TEXT NOT NULL,
+                created_at DATETIME NOT NULL,
+                PRIMARY KEY (id),
+                FOREIGN KEY(booth_id) REFERENCES booths (id) ON DELETE CASCADE
+            );
+            CREATE INDEX ix_transcript_segments_booth_id ON transcript_segments (booth_id);
+            CREATE TABLE transcript_translations (
+                id INTEGER PRIMARY KEY,
+                segment_id INTEGER NOT NULL REFERENCES transcript_segments (id) ON DELETE CASCADE,
+                language_code VARCHAR(20) NOT NULL,
+                text TEXT NOT NULL
+            );
+            INSERT INTO booths (id, language_code) VALUES (1, 'fr');
+            INSERT INTO transcript_segments VALUES (1, 1, 1, 'fr', 'Bonjour', '2026-11-01 10:00:00');
+            INSERT INTO transcript_translations VALUES (1, 1, 'en', 'Hello');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _booth_fk_ondelete(db_path: str) -> str:
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute("PRAGMA foreign_key_list(transcript_segments)").fetchall()
+        return next(row[6] for row in rows if row[2] == "booths" and row[3] == "booth_id")
+    finally:
+        conn.close()
+
+
+def test_051_keeps_transcripts_when_a_booth_is_deleted() -> None:
+    migration = _load_migration("051_keep_transcripts_on_booth_delete.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = os.path.join(tmp, "t.db")
+        _create_050_booth_transcripts(db_path)
+
+        _run(db_path, migration.upgrade)
+        assert _booth_fk_ondelete(db_path) == "SET NULL"
+        assert "ix_transcript_segments_booth_id" in _index_columns(db_path, "transcript_segments")
+
+        conn = sqlite3.connect(db_path)
+        try:
+            # Rebuilding the table must not have cascaded into the stored translations.
+            assert conn.execute("SELECT COUNT(*) FROM transcript_translations").fetchone() == (1,)
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("DELETE FROM booths WHERE id = 1")
+            conn.commit()
+            assert conn.execute("SELECT booth_id, language_code, text FROM transcript_segments").fetchall() == [
+                (None, "fr", "Bonjour")
+            ]
+            assert conn.execute("SELECT text FROM transcript_translations").fetchall() == [("Hello",)]
+        finally:
+            conn.close()
+
+        _run(db_path, migration.downgrade)
+        assert _booth_fk_ondelete(db_path) == "CASCADE"
+
+
+def test_056_round_trip_clears_report_transcript_membership(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "migration_056.db")
+    migration = _load_migration("056_add_transcript_row_keys.py")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE transcript_segments (
+                id INTEGER PRIMARY KEY,
+                text TEXT NOT NULL
+            );
+            CREATE TABLE transcript_translations (
+                id INTEGER PRIMARY KEY,
+                segment_id INTEGER NOT NULL REFERENCES transcript_segments(id),
+                text TEXT NOT NULL
+            );
+            CREATE TABLE meeting_reports (
+                id INTEGER PRIMARY KEY,
+                transcript_row_ids JSON
+            );
+            """
+        )
+        _run(db_path, migration.upgrade)
+
+        row_key = "1234567890abcdef1234567890abcdef"
+        conn.execute(
+            "INSERT INTO transcript_segments (id, text, row_key) VALUES (1, ?, ?)",
+            ("Analyzed line.", row_key),
+        )
+        conn.executemany(
+            "INSERT INTO meeting_reports (id, transcript_row_ids) VALUES (?, ?)",
+            [(1, f'["{row_key}"]'), (2, None)],
+        )
+        conn.commit()
+
+        null_status = "SELECT id, transcript_row_ids IS NULL FROM meeting_reports ORDER BY id"
+        assert conn.execute(null_status).fetchall() == [(1, 0), (2, 1)]
+
+        _run(db_path, migration.downgrade)
+        assert conn.execute(null_status).fetchall() == [(1, 1), (2, 1)]
+
+        _run(db_path, migration.upgrade)
+        assert conn.execute(null_status).fetchall() == [(1, 1), (2, 1)]
+    finally:
+        conn.close()

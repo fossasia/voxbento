@@ -167,6 +167,10 @@ class AttendanceTracker:
                 res.append(replace(visit))
         return res
 
+    def live_visits(self, event_slug: str) -> list[Visit]:
+        """Open visits and visits closed since the last flush, for *event_slug*."""
+        return self.pending_visits(event_slug)
+
     def discard_event(self, event_slug: str, booth_ids: set[str] | None = None) -> None:
         """Discard in-memory visits (open, closed, or in-flight save) for a deleted event or specific booths."""
         all_visits = list(self._open.values()) + list(self._closed) + self._in_flight
@@ -438,7 +442,7 @@ def rows_for_event(db_rows: Iterable, pending_visits: Iterable[Visit], now: date
             left_at=left_at,
             interpreting_seconds=visit.interpreting_total(end),
         )
-    return sorted(rows.values(), key=lambda r: r.joined_at)
+    return sorted(rows.values(), key=lambda r: (r.joined_at, r.id))
 
 
 def booth_key(room_id: int | None, language_code: str) -> str:
@@ -521,3 +525,11 @@ def format_duration(seconds: int | float) -> str:
     if minutes < 60:
         return f"{minutes}m"
     return f"{minutes // 60}h {minutes % 60:02d}m"
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_text(value: str) -> str:
+    """Prefix a leading formula character so spreadsheets treat the cell as text."""
+    return "'" + value if value.lstrip().startswith(_CSV_FORMULA_PREFIXES) else value

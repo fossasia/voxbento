@@ -185,6 +185,104 @@ class TestApiV1IDOR:
         assert tracker.pending_visits(event_a.slug) == []
 
     @pytest.mark.anyio
+    async def test_delete_event_commits_and_discards_before_204(self, seed_data, monkeypatch):
+        """DELETE /api/v1/events/{slug} commits and discards pending attendance before returning 204."""
+        from portal.database import get_session
+        from portal.models import Event
+        from portal.routers import api_v1
+
+        event_a, room_a, *_rest, token_a = seed_data
+        tracker = AttendanceTracker()
+        monkeypatch.setattr(portal_globals.booths, "attendance", tracker)
+
+        visit = Visit(
+            id=uuid4().hex,
+            booth_id=f"{event_a.slug}-{room_a.id}-en",
+            event_slug=event_a.slug,
+            room_id=room_a.id,
+            language_code="en",
+            participant_id="part-1",
+            user_id=None,
+            invite_public_id=None,
+            display_name="Interpreter",
+            role="interpreter",
+            joined_at=tracker.clock(),
+            left_at=tracker.clock(),
+        )
+        tracker._closed.append(visit)
+
+        observed: dict[str, object] = {}
+
+        async def _check_after_commit(_keys):
+            async with get_session() as verify_session:
+                row = await verify_session.get(Event, event_a.id)
+                observed["deleted_at"] = row.deleted_at if row is not None else None
+            observed["pending_after_commit"] = tracker.pending_visits(event_a.slug)
+
+        monkeypatch.setattr(api_v1, "end_deleted_booths", _check_after_commit)
+
+        async with _client() as c:
+            response = await c.delete(
+                f"/api/v1/events/{event_a.slug}",
+                headers={"Authorization": f"Bearer {token_a}"},
+            )
+            assert response.status_code == 204
+
+        assert observed.get("deleted_at") is not None
+        assert observed.get("pending_after_commit") == []
+
+    @pytest.mark.anyio
+    async def test_delete_event_failed_commit_preserves_pending_attendance(self, seed_data, monkeypatch):
+        """A failed commit on DELETE /api/v1/events/{slug} must not discard pending attendance."""
+        from sqlalchemy.exc import OperationalError
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        from portal.database import get_session
+        from portal.models import Event
+
+        event_a, room_a, *_rest, token_a = seed_data
+        tracker = AttendanceTracker()
+        monkeypatch.setattr(portal_globals.booths, "attendance", tracker)
+
+        visit = Visit(
+            id=uuid4().hex,
+            booth_id=f"{event_a.slug}-{room_a.id}-en",
+            event_slug=event_a.slug,
+            room_id=room_a.id,
+            language_code="en",
+            participant_id="part-1",
+            user_id=None,
+            invite_public_id=None,
+            display_name="Interpreter",
+            role="interpreter",
+            joined_at=tracker.clock(),
+            left_at=tracker.clock(),
+        )
+        tracker._closed.append(visit)
+
+        original_commit = AsyncSession.commit
+
+        async def _failing_commit(self):
+            if any(isinstance(obj, Event) and obj.id == event_a.id and obj.deleted_at is not None for obj in self.dirty):
+                raise OperationalError("COMMIT", {}, Exception("simulated commit failure"))
+            return await original_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", _failing_commit)
+
+        async with _client() as c:
+            with pytest.raises(OperationalError, match="simulated commit failure"):
+                await c.delete(
+                    f"/api/v1/events/{event_a.slug}",
+                    headers={"Authorization": f"Bearer {token_a}"},
+                )
+
+        assert [v.id for v in tracker.pending_visits(event_a.slug)] == [visit.id]
+        async with get_session() as verify_session:
+            row = await verify_session.get(Event, event_a.id)
+            assert row is not None
+            assert row.deleted_at is None
+
+    @pytest.mark.anyio
     async def test_mutating_rbac_rechecks_deleted_event_state(self, seed_data):
         """Mutating authorization rejects an event deleted after its initial load."""
         event_a, *_rest, token_a = seed_data

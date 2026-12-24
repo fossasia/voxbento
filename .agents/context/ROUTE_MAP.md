@@ -14,10 +14,10 @@
 | GET | `/sitemap.xml` | open | — | XML sitemap; canonical URLs use `PUBLIC_BASE_URL` (default `https://voxbento.com`), not request `Host`; trailing slashes stripped, path prefix preserved, URLs XML-escaped |
 | GET | `/healthz` | open | — | JSON: `{ok, server, mediamtx_ok}` |
 | GET | `/api/demo/live/config` | open | — | Home-page live demo settings from `live_demo_settings` (cached ~10 s): `{enabled, languages:[{code,name,voice}], max_targets, max_seconds, sample_rate, max_glossary, glossary:[{term,lang,translation}]}`, or only `{enabled:false}` when it is off; `no-store` (`portal/live_demo.py`) |
-| GET | `/register` | open | `register.html` | Redirects to `/account` if already logged in |
-| POST | `/register` | open | `register.html` | Creates user, sets `user_token` cookie → `/account`; if `password` is set, `password_confirm` must match (422 otherwise) |
-| GET | `/login` | open | `login.html` | Redirects to `/account` or `?next=` if logged in |
-| POST | `/login` | open | `login.html` | Verifies bcrypt, sets `user_token` cookie |
+| GET | `/register` | open | `register.html` | If logged in, redirects to `?next=`, else `/admin/` (Admins) or `/workspace/` (everyone else) |
+| POST | `/register` | open | `register.html` | Creates an unverified user and emails a verification link, which carries `?next=`; if `password` is set, `password_confirm` must match (422 otherwise) |
+| GET | `/login` | open | `login.html` | If logged in, redirects to `?next=`, else `/admin/` (Admins) or `/workspace/` (everyone else) |
+| POST | `/login` | open | `login.html` | Verifies bcrypt, sets `user_token` cookie → `next_url`, else `/admin/` (Admins) or `/workspace/` (everyone else); email verification, sign-in links and password reset land the same way (`signed_in_home`), and their emailed links keep `?next=` (a sign-in link whose `next` is `/oauth/authorize…` renders `magic_success.html` instead of redirecting) |
 | GET | `/logout` | open | — | Deletes `user_token` cookie → `/` |
 | POST | `/auth/reset/{token}` | password-reset token | `reset_password.html` on error | Redeems token, changes password and advances the account session cutoff atomically; closes previous booth sockets after commit and sets a fresh `user_token` |
 | GET | `/account` | user | `account.html` | Account (#767): Profile (display name), Hosting events (Request access / Request sent / has access), Developer API (apply / pending / approved / rejected / suspended), Sign-in (change, set or remove password). Roles live on My events (`/workspace/`) |
@@ -88,13 +88,34 @@ user currently owns that event, so a client can retry an event it created.
 Removed or demoted public-client owners and inactive accounts get 403 before any
 event or membership changes. New-event creation checks and locks
 the grant's original event; a deleted authorizing event returns 404. Active Admins
-and trusted confidential clients retain their management access.
+and trusted clients (`OAUTH_TRUSTED_CLIENT_IDS`) retain their management access.
+
+`GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires `rooms:read`
+or `rooms:write` and returns the room with the settings `PUT` accepts.
+`target_languages` also lists languages that have captions but no booth. `PUT` with
+`room_id` links a room made in the portal that has no eventyay ID yet.
+
+Saving a change to a room, its booths or its caption languages, or deleting an
+event, queues a `room.*` or `event.deleted` webhook in the same transaction
+(`portal/webhooks/room_changes.py`). It goes only to apps that hold a token for
+that event.
 
 `DELETE /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires
 `rooms:write` and current event-management access. It uses the shared
 room-deletion helper to clear self-relay and incoming relay references and delete
 dependent data. Publishing booths return 409; missing or foreign events/rooms
 return 404; successful deletion returns 204.
+
+The event, room and booth deletes, from the admin pages or this API, the guided
+room setup and the v1 room update (`upsert_room`, for a language it drops) also
+close each removed booth's sockets, stop its transcription worker and drop its
+in-memory state.
+
+`GET /api/v1/events/{event_slug}/attendance` requires `events:read` and event
+ownership (or Admin / trusted client access). It merges saved
+`interpreter_attendance` rows with `AttendanceTracker.live_visits`, supports `day`,
+`tz`, `room_id`, `language_code`, `limit`/`offset`, and `format=json|csv` (UTF-8
+BOM with formula-escaped cells), and returns `Cache-Control: no-store`.
 
 ## WebSocket Endpoints
 
@@ -134,8 +155,11 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `/admin/events/` | — | Creates event (slug + display_name) |
 | GET | `/admin/events/{event_id}/` | `admin/event_detail.html` | Event + rooms + booths |
 | GET | `/admin/events/{event_id}/caption-overlays/` | `admin/caption_overlays.html` | Owner-only caption preview, appearance and OBS/vMix URLs; canonical `/workspace` mapping; no-store; linked from event quick actions |
+| POST | `/admin/events/{event_id}/apps/{client_id}/disconnect` | redirect | Owner-only: ends a connected OAuth app's access to the event and sends it `connection.revoked`; canonical `/workspace` mapping |
 | GET | `/admin/events/{event_id}/attendance/` | `admin/attendance.html` | Owner-only interpreter attendance (#1215): join/leave, time in booth, interpreting time; `day`/`booth` filters, days in the `vb_tz` cookie's time zone; canonical `/workspace` mapping; no-store |
 | GET | `/admin/events/{event_id}/attendance/export` | CSV | Owner-only per-visit CSV (UTC) honouring the same filters; formula cells neutralized |
+| GET | `/admin/events/{event_id}/usage/` | `admin/usage.html` | Owner-only usage (#1166): transcription, translation, AI voice and listening totals per room and provider, saved plus not yet saved; `start`/`end` UTC days; canonical `/workspace` mapping; no-store |
+| GET | `/admin/events/{event_id}/usage/export` | CSV | Owner-only usage CSV, one row per UTC day, room, service, provider, model and language, honouring the same dates; formula cells neutralized |
 | GET | `/admin/events/{event_id}/api-settings/` | `admin/api_settings.html` | View encrypted API keys |
 | POST | `/admin/events/{event_id}/api-settings` | — | Update transcription API keys (Fernet-encrypted) |
 | POST | `/admin/events/{event_id}/delete` | — | Cascade-deletes event |
@@ -160,6 +184,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `…/booths/{booth_id}/transcription-settings` | — | Updates provider/model; starts/stops worker |
 | POST | `…/booths/{booth_id}/tokens/` | — | Creates InviteToken with optional expiry |
 | POST | `…/booths/{booth_id}/tokens/{token_id}/revoke` | — | Marks token as used (revokes) |
+| POST | `…/booths/{booth_id}/edit` | — | Updates language name/code; a code change returns 409 while the booth has participants, Go Live on or a worker |
 | GET | `/admin/events/{event_id}/members/` | `admin/event_members.html` | EventMembership list |
 | POST | `/admin/events/{event_id}/members/` | — | Upserts EventMembership by email + role |
 | POST | `/admin/events/{event_id}/members/{membership_id}/delete` | — | Removes EventMembership |
@@ -174,7 +199,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `/admin/emails/{key}/draft` | — | Admin + same-origin; validates allowed placeholders and saves a draft |
 | POST | `/admin/emails/{key}/publish` | — | Admin + same-origin; publishes the draft and records a revision |
 | POST | `/admin/emails/{key}/test` | — | Admin + same-origin; queues a safe example message to the signed-in Admin |
-| GET | `/admin/translation-models/` | `admin/translation_models.html` | Admin-only (#1191); offered built-in models (`LOCAL_TRANSLATION_MODELS`) then the other registry models, with size, languages, licence and download status (`portal/routers/translation_models.py`) |
+| GET | `/admin/translation-models/` | `admin/translation_models.html` | Admin-only (#1191); offered built-in models (`LOCAL_TRANSLATION_MODELS`) then the other registry models, with size, languages, licence and download status (`portal/routers/translation_models.py`). Its **Translation health** section (#1194) shows each engine's running/waiting calls, per-model counts and p50/p95 start lag and inference time over the last 5 minutes (`portal/translations/metrics.py`), and the built-in models in memory |
 | POST | `/admin/translation-models/download` | — | Admin + CSRF; form `model` must be offered (else `404`); starts the download in the background and redirects `303` to the page |
 | GET | `/admin/live-demo/` | `admin/live_demo.html` | Admin-only settings for the home-page live demo: on/off, voice, AI engines (built-in models or independent provider/model settings and encrypted write-only keys), speech model, limits including demo minutes per day, site glossary; shows visitors using it now, today's minutes, whether models are loaded and why configured services cannot run the demo |
 | POST | `/admin/live-demo/` | — | Admin + same-origin; validates ranges, every glossary line and provider/model choices, saves the `live_demo_settings` row and replaces the cached settings; 400 re-renders with the error |
@@ -274,11 +299,19 @@ the admin CSRF token (`require_admin_csrf`, `X-CSRF-Token`).
   `{broadcast}` (link or id) links the room and, in relay mode, stores the bound stream's
   ingest address and key as the relay destination; 422 bad link / not on the channel / no
   bound stream, 409 sign in again, 502 YouTube unavailable. The key is never returned.
-  DELETE unlinks and keeps the relay destination.
+  DELETE unlinks, turns YouTube captions off and keeps the relay destination.
+- `PUT /workspace/events/{event_id}/rooms/{room_id}/youtube/captions` (plan 006): `{language}`
+  (`null`, `"floor"` or an enabled translation code). Sets the broadcast up for posted captions
+  (`liveBroadcasts.update`, only before it is live), fetches the caption address and starts
+  `portal/youtube_captions.py`; saves `rooms.youtube_captions_language` only on success.
+  409 no connection / no broadcast / ultra-low latency / ended / already live / sign in again,
+  422 language that would never post, 502 YouTube unavailable. The caption URL is never returned.
+  `portal/youtube_caption_sync.py` restores and stops delivery in the background (every 30 s).
 - `GET .../program-ingest` adds `youtube` (`broadcast_id`, `title`, `life_cycle_status`,
-  `stream_status`, `health`, `latency_preference`, `checked_at`, or `{error}`) when the room
-  has a linked broadcast on a connected channel; cached 60 s per room, five minutes after a
-  quota or rate-limit error.
+  `stream_status`, `health`, `latency_preference`, `checked_at`, `captions` = `{language,
+  state, reason, last_ok_at, choices}`, or `{error}`) when the room has a linked broadcast on
+  a connected channel; cached 60 s per room (captions are live), five minutes after a quota or
+  rate-limit error.
 
 ## Meeting report routes (#1080)
 
@@ -320,6 +353,13 @@ the admin CSRF token (`require_admin_csrf`, `X-CSRF-Token`).
   the legacy `running`, `stage` and `bot_reachable` fields with their original
   meaning: `stage` is the raw floor-bot stage (`launching`, `in_meeting`, `dead`, …;
   `unknown` when the service is unreachable); the managed lifecycle is in `state`.
+- `GET /api/rooms/{room_id}/translation-health` (room coordinators and owners, #1194)
+  returns `{state, translated, failed, stale, window_seconds, complete}` for the room's
+  translations over the last 5 minutes. `state` is `idle`, `healthy`, `lagging` (a
+  segment was dropped as stale, or p95 start lag is at least half of
+  `TRANSLATION_MAX_LAG_SECONDS`) or `failing` (at least 2 failures, and at least half
+  of all outcomes). Mission Control polls it for rooms that translate. `complete` is false while the
+  latest 100,000 outcomes no longer cover the whole window.
 
 `POST /oauth/token` accepts an optional `event` slug for the authorization-code
 grant. A mismatch is rejected before code consumption or membership grants.
@@ -329,6 +369,11 @@ behavior. See `website/docs/api/authentication.mdx` for integration rollout.
 
 `POST /login` requires verified email and uses the `login` rate-limit bucket:
 10 attempts per normalized email per hour. There is no separate admin sign-in form.
+
+`POST /api/auth/magic-link` and `POST /api/auth/forgot-password` send email, so they
+are limited twice: 5 requests per normalized email per hour, and 30 requests per
+client IP per 10 minutes (`magic_link_ip` / `forgot_password_ip` buckets, one per
+route). Going over the IP limit returns 429 with `Retry-After`.
 
 ## OAuth Routes (#980)
 

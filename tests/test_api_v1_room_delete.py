@@ -29,6 +29,7 @@ from portal.models import (
 )
 from portal.roles import EVENT_OWNER, INTERPRETER, ROOM_COORDINATOR
 from portal.routers import api_v1
+from portal.websockets import revocation
 
 HEADERS = {"Authorization": "Bearer room-delete-test-token"}
 PATH = "/api/v1/events/delete-event/rooms/main"
@@ -38,7 +39,10 @@ PATH = "/api/v1/events/delete-event/rooms/main"
 async def setup_db(monkeypatch):
     configure("sqlite+aiosqlite://")
     await init_db()
-    monkeypatch.setattr(api_v1, "booths", BoothRegistry())
+    registry = BoothRegistry()
+    # The delete checks for live booths here and drops them through the shared cleanup.
+    monkeypatch.setattr(api_v1, "booths", registry)
+    monkeypatch.setattr(revocation, "booths", registry)
     yield
     await dispose()
 

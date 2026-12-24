@@ -1679,6 +1679,113 @@ class TestRoomCRUD:
         assert b"No rooms match search" not in resp.content
 
     @pytest.mark.anyio
+    async def test_room_list_paginates_past_100_rooms_and_preserves_search(self, admin_cookie, seed_event):
+        from datetime import timedelta
+
+        from portal.database import create_room, get_session
+        from portal.models import utc_now
+
+        event, _, _ = seed_event
+        base = utc_now() - timedelta(minutes=5)
+        async with get_session() as session:
+            for index in range(1, 102):
+                room = await create_room(session, event_id=event.id, display_name=f"Hall {index:03d}")
+                room.created_at = base + timedelta(seconds=index)
+            extra = await create_room(session, event_id=event.id, display_name="Workshop")
+            extra.created_at = base + timedelta(seconds=102)
+            for index in range(1, 21):
+                room = await create_room(
+                    session, event_id=event.id, display_name=f"Auditorium {index:03d}"
+                )
+                room.created_at = base + timedelta(seconds=102 + index)
+
+        async with _client() as c:
+            # 123 total rooms (including 20 auditoriums) -> 7 pages at limit=20
+            page1 = await c.get(f"/admin/events/{event.id}/rooms/", cookies=admin_cookie)
+            assert page1.status_code == 200
+            assert 'aria-label="Page 1 of 7"' in page1.text
+            assert 'of 7</span>' in page1.text
+            assert "Hall 001" in page1.text
+            assert "Hall 101" not in page1.text
+            assert 'href="?page=2"' in page1.text
+            assert 'href="?page=7" class="btn btn-sm pagination-btn" aria-label="Last page"' in page1.text
+            assert 'name="page"' in page1.text and 'max="7"' in page1.text and 'value="1"' in page1.text
+
+            page6 = await c.get(f"/admin/events/{event.id}/rooms/", params={"page": 6}, cookies=admin_cookie)
+            assert page6.status_code == 200
+            assert "Hall 101" in page6.text
+            assert "Hall 001" not in page6.text
+            assert 'aria-label="Page 6 of 7"' in page6.text
+            assert 'href="?page=1" class="btn btn-sm pagination-btn" aria-label="First page"' in page6.text
+
+            # Search matching >100 rooms ("Hall") paginates and preserves query in links and jump form
+            search_p1 = await c.get(
+                f"/admin/events/{event.id}/rooms/", params={"search": "Hall"}, cookies=admin_cookie
+            )
+            assert search_p1.status_code == 200
+            assert 'aria-label="Page 1 of 6"' in search_p1.text
+            assert 'max="6"' in search_p1.text
+            assert 'href="?page=2&amp;search=Hall"' in search_p1.text
+            assert (
+                'href="?page=6&amp;search=Hall" class="btn btn-sm pagination-btn" aria-label="Last page"'
+                in search_p1.text
+            )
+            assert '<input type="hidden" name="search" value="Hall" />' in search_p1.text
+
+            search_p6 = await c.get(
+                f"/admin/events/{event.id}/rooms/", params={"search": "Hall", "page": 6}, cookies=admin_cookie
+            )
+            assert search_p6.status_code == 200
+            assert "Hall 101" in search_p6.text
+            assert "Workshop" not in search_p6.text
+
+            clamped = await c.get(
+                f"/admin/events/{event.id}/rooms/", params={"search": "Hall", "page": 99}, cookies=admin_cookie
+            )
+            assert clamped.status_code == 200
+            assert "Page 99 is out of range. Showing page 6." in clamped.text
+            assert 'href="?page=6&amp;search=Hall">View page 6</a>' in clamped.text
+            assert "Hall 101" in clamped.text
+
+    @pytest.mark.anyio
+    async def test_setup_rooms_paginates_past_100_rooms(self, admin_cookie, seed_event):
+        from datetime import timedelta
+
+        from portal.database import create_room, get_session
+        from portal.models import utc_now
+
+        event, _, _ = seed_event
+        base = utc_now() - timedelta(minutes=5)
+        async with get_session() as session:
+            for index in range(1, 102):
+                room = await create_room(session, event_id=event.id, display_name=f"Hall {index:03d}")
+                room.created_at = base + timedelta(seconds=index)
+
+        async with _client() as c:
+            # 102 total rooms (Main Hall + Hall 001..101) -> 6 pages at limit=20
+            page1 = await c.get(f"/admin/events/{event.id}/setup/rooms", cookies=admin_cookie)
+            assert page1.status_code == 200
+            assert 'aria-label="Page 1 of 6"' in page1.text
+            assert "Hall 001" in page1.text
+            assert "Hall 101" not in page1.text
+            assert 'href="?page=2"' in page1.text
+
+            page6 = await c.get(
+                f"/admin/events/{event.id}/setup/rooms", params={"page": 6}, cookies=admin_cookie
+            )
+            assert page6.status_code == 200
+            assert "Hall 101" in page6.text
+            assert "Hall 001" not in page6.text
+            assert 'aria-label="Page 6 of 6"' in page6.text
+
+            clamped = await c.get(
+                f"/admin/events/{event.id}/setup/rooms", params={"page": 99}, cookies=admin_cookie
+            )
+            assert clamped.status_code == 200
+            assert "Page 99 is out of range. Showing page 6." in clamped.text
+            assert "Hall 101" in clamped.text
+
+    @pytest.mark.anyio
     async def test_create_room(self, admin_cookie, seed_event):
         event, _, _ = seed_event
         async with _client() as c:
@@ -1870,6 +1977,7 @@ class TestRoomCRUD:
             )
         assert export.status_code == 200
         assert export.headers["content-type"].startswith("text/csv")
+        assert export.content.startswith(b"\xef\xbb\xbf"), "spreadsheet apps need the BOM to read UTF-8 terms"
         assert "Voxbento,all,Voxbento" in export.text
         assert "US,de,US" in export.text
         assert "us,de,uns" in export.text
@@ -2723,6 +2831,22 @@ class TestBoothCRUD:
         assert '<option value="anthropic" selected>Anthropic — add its API key to keep using it</option>' in html
 
     @pytest.mark.anyio
+    async def test_booth_detail_marks_a_shut_down_openai_realtime_model_as_retired(self, admin_cookie, seed_event):
+        from portal.models import DBBooth
+
+        event, room, booth = seed_event
+        await _update_row(
+            DBBooth, booth.id, transcription_provider="openai", transcription_model="gpt-4o-realtime-preview"
+        )
+        async with _client() as c:
+            html = (
+                await c.get(f"/admin/events/{event.id}/rooms/{room.id}/booths/{booth.id}/", cookies=admin_cookie)
+            ).text
+        assert 'data-provider="openai" selected>gpt-4o-realtime-preview (retired)' in html
+        assert 'value="gpt-live-transcribe" data-provider="openai"' in html
+        assert 'value="gpt-4o-mini-realtime-preview"' not in html
+
+    @pytest.mark.anyio
     async def test_retired_translation_models_are_not_offered_and_cannot_be_saved(self, admin_cookie, seed_event):
         from portal.models import DBBooth
         from portal.translations.constants import RETIRED_TRANSLATION_MODELS, TRANSLATION_MODELS
@@ -3400,6 +3524,8 @@ class TestBoothCRUD:
         async with _client() as c:
             page = await c.get(f"/interpreter/{event.slug}/{room.id}/en", cookies=session_cookie)
         assert resolve_relay_attr(page.text) != "", "relay was never configured, so nothing is proven"
+        # Interpreters listening to the relay booth are not listeners (#1166).
+        assert resolve_relay_attr(page.text).endswith("/whep?monitor=1")
 
         async with _client() as c:
             resp = await c.post(
@@ -3645,6 +3771,7 @@ class TestAPIKeyCRUD:
             assert len(keys) == 1
             assert keys[0]["id"] == key_id
             assert keys[0]["name"] == "Integration Key"
+            assert keys[0]["created_at"].endswith("+00:00")
             assert "raw_key" not in keys[0]
 
             # Revoke key

@@ -22,6 +22,9 @@ from portal.attendance import (
     rows_for_event,
     summarize,
 )
+from portal.attendance import (
+    csv_text as _csv_text,
+)
 from portal.auth import get_access_flags, require_event_owner
 from portal.database import get_session, list_booths_for_event, list_rooms_for_event
 from portal.globals import booths
@@ -31,13 +34,6 @@ from portal.routers.admin import templates
 
 router = APIRouter()
 templates.env.filters["duration"] = format_duration
-
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-
-
-def _csv_text(value: str) -> str:
-    """Prefix a leading formula character so spreadsheets treat the cell as text."""
-    return f"'{value}" if value.lstrip().startswith(_CSV_FORMULA_PREFIXES) else value
 
 
 @dataclass
@@ -139,10 +135,9 @@ def _filters(request: Request, data: _EventAttendance, day: str | None, booth: s
 async def event_attendance(request: Request, event_id: int, day: str | None = None, booth: str | None = None):
     data = await _load(event_id)
     chosen = _filters(request, data, day, booth)
-    # Day tabs reflect the booth filter, and the booth list reflects the day, so every choice shows something.
     days = days_with_visits(filter_rows(data.rows, chosen.tz, booth=chosen.booth), chosen.tz)
-    if chosen.day not in days:
-        chosen.day = None
+    if chosen.day is not None and chosen.day not in days:
+        days = sorted([*days, chosen.day])
     rows = filter_rows(data.rows, chosen.tz, day=chosen.day, booth=chosen.booth)
     people = summarize(rows, data.now, users=data.users, invite_labels=data.invite_labels)
     booth_options = sorted(
