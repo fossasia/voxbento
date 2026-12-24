@@ -133,6 +133,8 @@ jobs:
       - name: RTMPS auth, revoke, forwarding and destination-failure tests
         shell: bash
         run: |
+          RELAY_TEST_PORT_DIR=$(mktemp -d "$RUNNER_TEMP/relay-ports.XXXXXXXX")
+          export RELAY_TEST_PORT_DIR
           # Keep the two slow recovery scenarios apart. The complement includes new tests.
           stall_group='stops_consuming or extra_destination or obs_style'
           run_media() {
