@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
@@ -748,10 +749,14 @@ tts_manager = TTSConnectionManager()
 glossary_cache = GlossaryCache()
 #: Longest a join waits for the booth's glossary; a slower read follows as booth:glossary.
 JOIN_GLOSSARY_TIMEOUT = GLOSSARY_LOOKUP_TIMEOUT_SECONDS
-#: Longest a glossary edit's push waits for one booth's read, and then for its send. A booth that
-#: stalls on either misses this push; the room's other booths still get the new glossary.
+#: Longest a glossary edit's push waits for one booth's read, and then for its send. The room's
+#: other booths never wait for it.
 GLOSSARY_PUSH_READ_TIMEOUT = GLOSSARY_LOOKUP_TIMEOUT_SECONDS
 GLOSSARY_PUSH_SEND_TIMEOUT = DELIVERY_TIMEOUT_SECONDS
+#: Longest a push whose read was too slow keeps waiting in the background to follow it up.
+GLOSSARY_FOLLOW_UP_TIMEOUT = 60.0
+# One lock per booth with a glossary push under way; dropped when no push holds it.
+_glossary_send_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 floor_caption_relay = FloorCaptionRelay(
     send=manager.broadcast, booth_ids_in_room=manager.booth_ids_in_room, glossary=glossary_cache
 )
@@ -766,25 +771,58 @@ async def notify_glossary_changed(event_slug: str, room_id: int) -> None:
 
 async def _push_glossary(booth_id: str) -> None:
     """One booth's share of a glossary push: a slow read or send here never delays another booth."""
+    generation = glossary_cache.generation(booth_id)
     read = asyncio.create_task(glossary_cache.refresh(booth_id))
     track_task(read)  # logs a failure; a slow read still finishes and fills the cache
     try:
         glossary = await asyncio.wait_for(asyncio.shield(read), GLOSSARY_PUSH_READ_TIMEOUT)
     except TimeoutError:
-        logger.warning("Glossary read for booth %s timed out; it keeps its previous glossary", booth_id)
+        logger.warning("Glossary read for booth %s is slow; its push follows when the read finishes", booth_id)
+        track_task(asyncio.create_task(_push_glossary_when_read(booth_id, read, generation)))
         return
     except Exception:
         # Already logged by track_task; the room's other booths carry on.
         return
-    if glossary is None:
-        # The read failed: interpreters keep the list they have rather than an empty one.
-        return
+    await _send_glossary_push(booth_id, glossary, generation)
+
+
+async def _push_glossary_when_read(
+    booth_id: str, read: asyncio.Task[BoothGlossary | None], generation: int
+) -> None:
+    """Follow a push whose read was too slow, so the open booth does not keep its old glossary."""
     try:
-        await asyncio.wait_for(manager.broadcast(booth_id, dict(glossary.message())), GLOSSARY_PUSH_SEND_TIMEOUT)
+        glossary = await asyncio.wait_for(asyncio.shield(read), GLOSSARY_FOLLOW_UP_TIMEOUT)
     except TimeoutError:
-        logger.warning("Glossary push to booth %s timed out", booth_id)
+        logger.warning("Glossary read for booth %s did not finish; it keeps its previous glossary", booth_id)
+        return
     except Exception:
-        logger.exception("Glossary push to booth %s failed", booth_id)
+        # Already logged by track_task.
+        return
+    await _send_glossary_push(booth_id, glossary, generation)
+
+
+async def _send_glossary_push(booth_id: str, glossary: BoothGlossary | None, generation: int) -> None:
+    """Send a glossary read under ``generation`` to the booth, unless a newer edit has replaced it.
+
+    Sends to one booth take turns: an older one that is still on its way finishes, or is given up,
+    before the newer one starts, so the newest glossary is always the last to arrive.
+    """
+    if glossary is None:
+        # The read failed or a newer edit overtook it: interpreters keep the list they have
+        # rather than an empty one, and the newer edit sends its own.
+        return
+    lock = _glossary_send_locks.setdefault(booth_id, asyncio.Lock())
+    async with lock:
+        if generation != glossary_cache.generation(booth_id):
+            return
+        try:
+            await asyncio.wait_for(
+                manager.broadcast(booth_id, dict(glossary.message())), GLOSSARY_PUSH_SEND_TIMEOUT
+            )
+        except TimeoutError:
+            logger.warning("Glossary push to booth %s timed out", booth_id)
+        except Exception:
+            logger.exception("Glossary push to booth %s failed", booth_id)
 
 
 async def _join_glossary(ws: WebSocket, booth_id: str) -> GlossaryMessage:

@@ -148,7 +148,7 @@ Received when another participant sends a message.
 ### 3. `booth:glossary`
 The glossary entries that apply to this booth: event-wide entries, the room's entries and the booth's own, for the booth's language or `all`. When one source term has several entries, the booth's own wins over the room's, then the higher priority. Every entry is sent, highest priority first, and every one is marked in floor captions.
 
-The glossary arrives inside `booth:joined` (as its `glossary` field) and again as its own message whenever an event owner changes the room's glossary.
+The glossary arrives inside `booth:joined` (as its `glossary` field) and again as its own message whenever an event owner changes the room's glossary. If reading the new glossary is slow, the message follows once the read finishes; a list replaced by a newer edit is never sent after it.
 
 ```json
 {

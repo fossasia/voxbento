@@ -262,7 +262,11 @@ class GlossaryCache:
             return None
         return slug, room_id
 
-    def _generation(self, booth_id: str) -> int:
+    def generation(self, booth_id: str) -> int:
+        """How many times the glossary of this booth's room has been invalidated.
+
+        A glossary read under an older generation is out of date.
+        """
         return self._room_generations.get(self._room_key(booth_id), 0)
 
     def peek(self, booth_id: str) -> BoothGlossary | None:
@@ -294,9 +298,9 @@ class GlossaryCache:
         A read that an edit overtook must not reach a booth: the edit's own push already sent
         the newer glossary, and the cache never stores the older one.
         """
-        generation = self._generation(booth_id)
+        generation = self.generation(booth_id)
         glossary = await self.refresh(booth_id)
-        return glossary if generation == self._generation(booth_id) else None
+        return glossary if generation == self.generation(booth_id) else None
 
     def pending(self, booth_id: str) -> asyncio.Task[BoothGlossary | None] | None:
         """The booth's glossary read that is still running, if any."""
@@ -333,7 +337,7 @@ class GlossaryCache:
     async def refresh(self, booth_id: str) -> BoothGlossary | None:
         """Read the glossary again; None when the read failed (the last one stays cached)
         or a room edit overtook it."""
-        generation = self._generation(booth_id)
+        generation = self.generation(booth_id)
         try:
             glossary = await self._loader(booth_id)
         except (SQLAlchemyError, OSError):
@@ -343,14 +347,14 @@ class GlossaryCache:
             self._store(booth_id, fallback, self._clock() + self._retry_after, generation)
             return None
         self._outage.recovered()
-        if generation != self._generation(booth_id):
+        if generation != self.generation(booth_id):
             # A room edit overtook this read; that edit's own refresh sends the newer glossary.
             return None
         self._store(booth_id, glossary, self._clock() + self._ttl, generation)
         return glossary
 
     def _store(self, booth_id: str, glossary: BoothGlossary, until: float, generation: int) -> None:
-        if generation != self._generation(booth_id):
+        if generation != self.generation(booth_id):
             # The room's glossary changed while this read ran; the next request reads it again.
             return
         self._entries[booth_id] = (until, glossary)

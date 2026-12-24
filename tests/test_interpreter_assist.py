@@ -333,6 +333,13 @@ class _MockWebSocket:
         pass
 
 
+async def _until(condition, timeout: float = 1.0) -> None:
+    """Wait for a background task to make ``condition`` true."""
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
 def _booth_session(booth_id: str, role: str | None = "interpreter") -> Session:
     return Session(
         booth_id=booth_id, participant_id=None, language="German", channel_id=f"{booth_id}-audio", granted_role=role
@@ -740,6 +747,126 @@ async def test_a_booth_whose_socket_stalls_does_not_hold_up_a_healthy_booth(monk
     assert delivered == ["conf-1-fr"]
     # Both booths' reads finished, so the stalled booth's next join or caption has the new glossary.
     assert manager_module.glossary_cache.peek("conf-1-de").terms[0].target_term == "discours"
+
+
+@pytest.mark.anyio
+async def test_a_booth_whose_read_recovers_late_gets_the_new_glossary_without_reconnecting(monkeypatch):
+    from portal.websockets import manager as manager_module
+
+    recovered = asyncio.Event()
+
+    async def loader(booth_id: str) -> BoothGlossary:
+        if booth_id == "conf-1-de":
+            await recovered.wait()
+        return BoothGlossary(terms=(_term(1, "keynote", "new"),))
+
+    connections = ConnectionManager()
+    slow, revoked, healthy = _MockWebSocket(), _MockWebSocket(), _MockWebSocket()
+    connections.add(slow, _booth_session("conf-1-de"))
+    connections.add(revoked, _booth_session("conf-1-de"))
+    connections.add(healthy, _booth_session("conf-1-fr"))
+    monkeypatch.setattr(manager_module, "manager", connections)
+    monkeypatch.setattr(manager_module, "glossary_cache", GlossaryCache(loader=loader))
+    monkeypatch.setattr(manager_module, "GLOSSARY_PUSH_READ_TIMEOUT", 0.05)
+
+    await asyncio.wait_for(manager_module.notify_glossary_changed("conf", 1), 1)
+    # The healthy booth did not wait for the slow one.
+    assert [m["terms"][0]["target_term"] for m in healthy.sent] == ["new"]
+    assert slow.sent == []
+
+    connections.revoke_session(revoked)  # access ended while the read was still running
+    recovered.set()
+    await _until(lambda: slow.sent)
+
+    assert [(m["type"], m["terms"][0]["target_term"]) for m in slow.sent] == [("booth:glossary", "new")]
+    assert revoked.sent == []
+    assert len(healthy.sent) == 1
+
+
+@pytest.mark.anyio
+async def test_a_late_read_never_overwrites_a_newer_edit(monkeypatch):
+    from portal.websockets import manager as manager_module
+
+    release_old = asyncio.Event()
+    versions = ["old", "new"]
+
+    async def loader(_booth_id: str) -> BoothGlossary:
+        version = versions.pop(0)
+        if version == "old":
+            await release_old.wait()
+        return BoothGlossary(terms=(_term(1, "keynote", version),))
+
+    connections = ConnectionManager()
+    ws = _MockWebSocket()
+    connections.add(ws, _booth_session("conf-1-de"))
+    monkeypatch.setattr(manager_module, "manager", connections)
+    monkeypatch.setattr(manager_module, "glossary_cache", GlossaryCache(loader=loader))
+    monkeypatch.setattr(manager_module, "GLOSSARY_PUSH_READ_TIMEOUT", 0.05)
+
+    await manager_module.notify_glossary_changed("conf", 1)  # the "old" read is slow and is followed up
+    await manager_module.notify_glossary_changed("conf", 1)  # a newer edit goes out first
+    release_old.set()
+    await asyncio.sleep(0.05)
+
+    assert [m["terms"][0]["target_term"] for m in ws.sent] == ["new"]
+
+
+@pytest.mark.anyio
+async def test_an_older_push_still_being_sent_arrives_before_the_newer_one(monkeypatch):
+    from portal.websockets import manager as manager_module
+
+    versions = ["old", "new"]
+    sending_old, release_old = asyncio.Event(), asyncio.Event()
+    arrived: list[str] = []
+
+    async def loader(_booth_id: str) -> BoothGlossary:
+        return BoothGlossary(terms=(_term(1, "keynote", versions.pop(0)),))
+
+    async def broadcast(_booth_id: str, message: dict) -> None:
+        version = message["terms"][0]["target_term"]
+        if version == "old":
+            sending_old.set()
+            await release_old.wait()  # e.g. a slow membership check before the send
+        arrived.append(version)
+
+    monkeypatch.setattr(manager_module, "glossary_cache", GlossaryCache(loader=loader))
+    monkeypatch.setattr(manager_module.manager, "booth_ids_in_room", lambda slug, room: ["conf-1-de"])
+    monkeypatch.setattr(manager_module.manager, "broadcast", broadcast)
+
+    older = asyncio.create_task(manager_module.notify_glossary_changed("conf", 1))
+    await asyncio.wait_for(sending_old.wait(), 1)
+    newer = asyncio.create_task(manager_module.notify_glossary_changed("conf", 1))
+    await asyncio.sleep(0.05)
+    release_old.set()
+    await asyncio.wait_for(asyncio.gather(older, newer), 1)
+
+    assert arrived == ["old", "new"]
+
+
+@pytest.mark.anyio
+async def test_a_read_that_never_finishes_is_given_up(monkeypatch, caplog):
+    from portal.websockets import manager as manager_module
+
+    recovered = asyncio.Event()
+
+    async def loader(_booth_id: str) -> BoothGlossary:
+        await recovered.wait()
+        return BoothGlossary(terms=(_term(1, "keynote", "new"),))
+
+    connections = ConnectionManager()
+    ws = _MockWebSocket()
+    connections.add(ws, _booth_session("conf-1-de"))
+    monkeypatch.setattr(manager_module, "manager", connections)
+    monkeypatch.setattr(manager_module, "glossary_cache", GlossaryCache(loader=loader))
+    monkeypatch.setattr(manager_module, "GLOSSARY_PUSH_READ_TIMEOUT", 0.02)
+    monkeypatch.setattr(manager_module, "GLOSSARY_FOLLOW_UP_TIMEOUT", 0.02)
+
+    await manager_module.notify_glossary_changed("conf", 1)
+    await _until(lambda: "did not finish" in caplog.text)
+    recovered.set()
+    await asyncio.sleep(0.02)
+
+    assert ws.sent == []
 
 
 @pytest.mark.anyio
