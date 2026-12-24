@@ -13,7 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pycountry
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, WebSocketDisconnect, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -2550,6 +2550,30 @@ async def _load_room_notice_targets(
     return targets, actor_role, sender_name
 
 
+ROOM_NOTICE_BROADCAST_TIMEOUT_SECONDS = 5.0
+
+
+async def _deliver_room_notice_broadcasts(
+    deliveries: Sequence[tuple[str, dict]],
+    *,
+    timeout: float | None = None,
+) -> None:
+    """Fan out room notice state updates independently across booths with a per-booth bound."""
+    if not deliveries:
+        return
+    effective_timeout = ROOM_NOTICE_BROADCAST_TIMEOUT_SECONDS if timeout is None else timeout
+
+    async def _deliver_one(booth_id: str, state: dict) -> None:
+        try:
+            await asyncio.wait_for(broadcast_booth_state(booth_id, state), timeout=effective_timeout)
+        except TimeoutError:
+            logger.warning("Timed out broadcasting room notice update for booth %s", booth_id)
+        except (WebSocketDisconnect, RuntimeError, OSError, SQLAlchemyError):
+            logger.warning("Failed broadcasting room notice update for booth %s", booth_id, exc_info=True)
+
+    await asyncio.gather(*(_deliver_one(booth_id, state) for booth_id, state in deliveries))
+
+
 @router.post(
     "/api/rooms/{room_id}/notices",
     dependencies=[Depends(require_room_event_access), Depends(require_admin_csrf)],
@@ -2581,27 +2605,23 @@ async def api_send_room_notice(request: Request, room_id: int) -> JSONResponse:
         forbidden_detail="Only room coordinators, event owners and Admins can send booth notices.",
     )
 
+    try:
+        states = await booths.send_room_coordinator_notice(targets, actor_role, sender_name, cleaned_body)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
     notice_ids: dict[str, str] = {}
-    states: list[dict] = []
-    for booth_id, language_name, mediamtx_path in targets:
-        try:
-            state = await booths.send_coordinator_notice(
-                booth_id,
-                actor_role,
-                sender_name,
-                cleaned_body,
-                language_name,
-                mediamtx_path,
-            )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from None
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-        await broadcast_booth_state(booth_id, state)
+    deliveries: list[tuple[str, dict]] = []
+    for state in states:
+        booth_id = state["booth_id"]
         notice = state.get("coordinator_notice")
         if isinstance(notice, dict) and isinstance(notice.get("notice_id"), str):
             notice_ids[booth_id] = notice["notice_id"]
-        states.append(state)
+        deliveries.append((booth_id, state))
+
+    await _deliver_room_notice_broadcasts(deliveries)
 
     return JSONResponse(
         {
@@ -2648,30 +2668,24 @@ async def api_clear_room_notices(request: Request, room_id: int) -> JSONResponse
         forbidden_detail="Only room coordinators, event owners and Admins can clear booth notices.",
     )
     booth_ids = [booth_id for booth_id, _, _ in targets]
+    if expected_notice_ids is not None:
+        clear_targets = [(booth_id, expected_notice_ids[booth_id]) for booth_id in booth_ids if booth_id in expected_notice_ids]
+    else:
+        clear_targets = [(booth_id, None) for booth_id in booth_ids]
+
+    try:
+        results = await booths.clear_room_coordinator_notices(clear_targets, actor_role)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
 
     cleared = 0
     preserved = 0
-    attempted = 0
     states: list[dict] = []
-    for booth_id in booth_ids:
-        if expected_notice_ids is not None:
-            if booth_id not in expected_notice_ids:
-                continue
-            expected_id = expected_notice_ids[booth_id]
-        else:
-            expected_id = None
-        attempted += 1
-        try:
-            state, outcome = await booths.clear_coordinator_notice_with_status(
-                booth_id,
-                actor_role,
-                notice_id=expected_id,
-            )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from None
+    deliveries: list[tuple[str, dict]] = []
+    for booth_id, state, outcome in results:
         if outcome == "cleared" and state is not None:
             cleared += 1
-            await broadcast_booth_state(booth_id, state)
+            deliveries.append((booth_id, state))
             states.append(state)
         elif outcome == "preserved" and state is not None:
             preserved += 1
@@ -2679,11 +2693,13 @@ async def api_clear_room_notices(request: Request, room_id: int) -> JSONResponse
         elif outcome == "absent" and state is not None:
             states.append(state)
 
+    await _deliver_room_notice_broadcasts(deliveries)
+
     return JSONResponse(
         {
             "cleared": cleared,
             "preserved": preserved,
-            "total": attempted,
+            "total": len(clear_targets),
             "states": states,
         }
     )

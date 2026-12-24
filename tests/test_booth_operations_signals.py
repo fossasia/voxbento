@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -57,9 +58,13 @@ TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "portal" / "templates"
 class MockWebSocket:
     def __init__(self) -> None:
         self.sent_messages: list[str] = []
+        self.closed_with: tuple[int, str] | None = None
 
     async def send_text(self, data: str) -> None:
         self.sent_messages.append(data)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed_with = (code, reason)
 
     def decoded(self) -> list[dict]:
         return [json.loads(m) for m in self.sent_messages]
@@ -904,3 +909,334 @@ async def test_room_notice_api_enforces_auth_csrf_origin_and_payload_validation(
         for bad_delete in ({"notice_ids": "bad"}, {"notice_ids": {"es": 123}}, {"notice_ids": {"es": "  "}}):
             res = await http.request("DELETE", hall_url, json=bad_delete, cookies=coord_cookies, headers=coord_headers)
             assert res.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_room_notice_paused_first_broadcast_does_not_block_other_booths_or_clobber_concurrent_replacement(
+    room_notice_world, monkeypatch
+):
+    """A stalled first booth broadcast must not block sibling booths or let an older
+    room notice overwrite a concurrent replacement across the room."""
+    registry: BoothRegistry = room_notice_world["registry"]
+    conn_mgr: ConnectionManager = room_notice_world["conn_mgr"]
+    es_id = room_notice_world["es_booth_id"]
+    fr_id = room_notice_world["fr_booth_id"]
+    hall_url = f"/api/rooms/{room_notice_world['hall_id']}/notices"
+
+    alice, _ = await registry.join_participant(
+        booth_id=es_id,
+        display_name="Alice Interp",
+        role=INTERPRETER,
+        language="Spanish",
+        channel_id=room_notice_world["es_path"],
+    )
+    bob, _ = await registry.join_participant(
+        booth_id=fr_id,
+        display_name="Bob Interp",
+        role=INTERPRETER,
+        language="French",
+        channel_id=room_notice_world["fr_path"],
+    )
+    es_ws = MockWebSocket()
+    fr_ws = MockWebSocket()
+    conn_mgr.add(
+        es_ws,
+        Session(
+            booth_id=es_id,
+            participant_id=alice.participant_id,
+            language="Spanish",
+            channel_id=room_notice_world["es_path"],
+            granted_role=INTERPRETER,
+            display_name="Alice Interp",
+        ),
+    )
+    conn_mgr.add(
+        fr_ws,
+        Session(
+            booth_id=fr_id,
+            participant_id=bob.participant_id,
+            language="French",
+            channel_id=room_notice_world["fr_path"],
+            granted_role=INTERPRETER,
+            display_name="Bob Interp",
+        ),
+    )
+
+    real_broadcast = admin_router.broadcast_booth_state
+    es_paused = asyncio.Event()
+    fr_delivered_a = asyncio.Event()
+    release_es = asyncio.Event()
+    paused_once = False
+
+    async def scripted_broadcast(booth_id: str, state: dict) -> None:
+        nonlocal paused_once
+        notice = state.get("coordinator_notice")
+        if booth_id == es_id and not paused_once and isinstance(notice, dict) and notice.get("body") == "Notice A":
+            paused_once = True
+            es_paused.set()
+            await release_es.wait()
+        await real_broadcast(booth_id, state)
+        if booth_id == fr_id and isinstance(notice, dict) and notice.get("body") == "Notice A":
+            fr_delivered_a.set()
+
+    monkeypatch.setattr(admin_router, "broadcast_booth_state", scripted_broadcast)
+
+    cookies, headers = _csrf_auth(room_notice_world["tokens"]["coord"])
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        req_a = asyncio.create_task(http.post(hall_url, json={"body": "Notice A"}, cookies=cookies, headers=headers))
+        await asyncio.wait_for(es_paused.wait(), timeout=2.0)
+        # Sibling booth FR receives Notice A immediately even while ES's broadcast is paused.
+        await asyncio.wait_for(fr_delivered_a.wait(), timeout=2.0)
+
+        # Both booths were already mutated coherently before awaiting fan-out.
+        es_mid = await registry.get_booth(es_id)
+        fr_mid = await registry.get_booth(fr_id)
+        assert es_mid is not None and es_mid["coordinator_notice"]["body"] == "Notice A"
+        assert fr_mid is not None and fr_mid["coordinator_notice"]["body"] == "Notice A"
+
+        # Concurrent replacement Notice B succeeds across all booths while Request A is still paused.
+        res_b = await asyncio.wait_for(
+            http.post(hall_url, json={"body": "Notice B"}, cookies=cookies, headers=headers),
+            timeout=2.0,
+        )
+        assert res_b.status_code == 200
+        assert res_b.json()["updated"] == 2
+
+        release_es.set()
+        res_a = await asyncio.wait_for(req_a, timeout=2.0)
+        assert res_a.status_code == 200
+
+    # Both booths retain coherent Notice B; resuming Request A never overwrites FR or regresses ES.
+    es_final = await registry.get_booth(es_id)
+    fr_final = await registry.get_booth(fr_id)
+    assert es_final is not None and es_final["coordinator_notice"]["body"] == "Notice B"
+    assert fr_final is not None and fr_final["coordinator_notice"]["body"] == "Notice B"
+    assert es_ws.decoded()[-1]["state"]["coordinator_notice"]["body"] == "Notice B"
+    assert fr_ws.decoded()[-1]["state"]["coordinator_notice"]["body"] == "Notice B"
+
+
+@pytest.mark.anyio
+async def test_room_notice_paused_first_broadcast_with_concurrent_clear_and_replacement(room_notice_world, monkeypatch):
+    """A paused POST broadcast overlapped by DELETE keeps all booths cleared, and a paused
+    DELETE broadcast overlapped by POST keeps all booths on the newer notice."""
+    registry: BoothRegistry = room_notice_world["registry"]
+    conn_mgr: ConnectionManager = room_notice_world["conn_mgr"]
+    es_id = room_notice_world["es_booth_id"]
+    fr_id = room_notice_world["fr_booth_id"]
+    hall_url = f"/api/rooms/{room_notice_world['hall_id']}/notices"
+
+    alice, _ = await registry.join_participant(
+        booth_id=es_id,
+        display_name="Alice Interp",
+        role=INTERPRETER,
+        language="Spanish",
+        channel_id=room_notice_world["es_path"],
+    )
+    bob, _ = await registry.join_participant(
+        booth_id=fr_id,
+        display_name="Bob Interp",
+        role=INTERPRETER,
+        language="French",
+        channel_id=room_notice_world["fr_path"],
+    )
+    es_ws = MockWebSocket()
+    fr_ws = MockWebSocket()
+    conn_mgr.add(
+        es_ws,
+        Session(
+            booth_id=es_id,
+            participant_id=alice.participant_id,
+            language="Spanish",
+            channel_id=room_notice_world["es_path"],
+            granted_role=INTERPRETER,
+            display_name="Alice Interp",
+        ),
+    )
+    conn_mgr.add(
+        fr_ws,
+        Session(
+            booth_id=fr_id,
+            participant_id=bob.participant_id,
+            language="French",
+            channel_id=room_notice_world["fr_path"],
+            granted_role=INTERPRETER,
+            display_name="Bob Interp",
+        ),
+    )
+
+    real_broadcast = admin_router.broadcast_booth_state
+    pause_post_es = asyncio.Event()
+    release_post_es = asyncio.Event()
+    pause_clear_es = asyncio.Event()
+    release_clear_es = asyncio.Event()
+    paused_post = False
+    paused_clear = False
+
+    async def scripted_broadcast(booth_id: str, state: dict) -> None:
+        nonlocal paused_post, paused_clear
+        notice = state.get("coordinator_notice")
+        if booth_id == es_id and not paused_post and isinstance(notice, dict) and notice.get("body") == "Temp A":
+            paused_post = True
+            pause_post_es.set()
+            await release_post_es.wait()
+        elif booth_id == es_id and not paused_clear and notice is None and paused_post:
+            paused_clear = True
+            pause_clear_es.set()
+            await release_clear_es.wait()
+        await real_broadcast(booth_id, state)
+
+    monkeypatch.setattr(admin_router, "broadcast_booth_state", scripted_broadcast)
+
+    cookies, headers = _csrf_auth(room_notice_world["tokens"]["coord"])
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        # 1. Pause POST("Temp A") on ES, concurrently DELETE both booths, then resume POST.
+        post_task = asyncio.create_task(http.post(hall_url, json={"body": "Temp A"}, cookies=cookies, headers=headers))
+        await asyncio.wait_for(pause_post_es.wait(), timeout=2.0)
+
+        es_state = await registry.get_booth(es_id)
+        fr_state = await registry.get_booth(fr_id)
+        assert es_state is not None and fr_state is not None
+        captured_ids = {
+            es_id: es_state["coordinator_notice"]["notice_id"],
+            fr_id: fr_state["coordinator_notice"]["notice_id"],
+        }
+
+        clear_task = asyncio.create_task(
+            http.request("DELETE", hall_url, json={"notice_ids": captured_ids}, cookies=cookies, headers=headers)
+        )
+        await asyncio.wait_for(pause_clear_es.wait(), timeout=2.0)
+
+        # While DELETE is paused on ES, both booths are cleared coherently on the server.
+        es_cleared = await registry.get_booth(es_id)
+        fr_cleared = await registry.get_booth(fr_id)
+        assert es_cleared is not None and es_cleared["coordinator_notice"] is None
+        assert fr_cleared is not None and fr_cleared["coordinator_notice"] is None
+
+        # 2. While DELETE is still paused on ES, POST("Final Notice") replaces both booths coherently.
+        final_res = await asyncio.wait_for(
+            http.post(hall_url, json={"body": "Final Notice"}, cookies=cookies, headers=headers),
+            timeout=2.0,
+        )
+        assert final_res.status_code == 200
+        assert final_res.json()["updated"] == 2
+
+        release_post_es.set()
+        release_clear_es.set()
+        res_post, res_clear = await asyncio.wait_for(asyncio.gather(post_task, clear_task), timeout=2.0)
+        assert res_post.status_code == 200
+        assert res_clear.status_code == 200
+        assert res_clear.json()["cleared"] == 2
+
+    es_final = await registry.get_booth(es_id)
+    fr_final = await registry.get_booth(fr_id)
+    assert es_final is not None and es_final["coordinator_notice"]["body"] == "Final Notice"
+    assert fr_final is not None and fr_final["coordinator_notice"]["body"] == "Final Notice"
+    assert es_ws.decoded()[-1]["state"]["coordinator_notice"]["body"] == "Final Notice"
+    assert fr_ws.decoded()[-1]["state"]["coordinator_notice"]["body"] == "Final Notice"
+
+
+@pytest.mark.anyio
+async def test_room_notice_slow_socket_does_not_block_other_sockets_or_booths_and_bounds_request(
+    room_notice_world, monkeypatch
+):
+    """A permanently stalled WebSocket on one booth must not prevent healthy sockets on the
+    same booth or other booths from receiving the notice, and the HTTP request stays bounded."""
+    registry: BoothRegistry = room_notice_world["registry"]
+    conn_mgr: ConnectionManager = room_notice_world["conn_mgr"]
+    conn_mgr.send_timeout_seconds = 0.05
+    monkeypatch.setattr(admin_router, "ROOM_NOTICE_BROADCAST_TIMEOUT_SECONDS", 0.25)
+
+    es_id = room_notice_world["es_booth_id"]
+    fr_id = room_notice_world["fr_booth_id"]
+    hall_url = f"/api/rooms/{room_notice_world['hall_id']}/notices"
+
+    alice, _ = await registry.join_participant(
+        booth_id=es_id,
+        display_name="Alice Interp",
+        role=INTERPRETER,
+        language="Spanish",
+        channel_id=room_notice_world["es_path"],
+    )
+    bob, _ = await registry.join_participant(
+        booth_id=fr_id,
+        display_name="Bob Interp",
+        role=INTERPRETER,
+        language="French",
+        channel_id=room_notice_world["fr_path"],
+    )
+
+    class StalledWebSocket(MockWebSocket):
+        async def send_text(self, data: str) -> None:
+            await asyncio.Event().wait()
+
+    slow_ws = StalledWebSocket()
+    fast_es_ws = MockWebSocket()
+    fast_fr_ws = MockWebSocket()
+    conn_mgr.add(
+        slow_ws,
+        Session(
+            booth_id=es_id,
+            participant_id=None,
+            language="Spanish",
+            channel_id=room_notice_world["es_path"],
+            granted_role=ROOM_COORDINATOR,
+            display_name="Slow Observer",
+        ),
+    )
+    conn_mgr.add(
+        fast_es_ws,
+        Session(
+            booth_id=es_id,
+            participant_id=alice.participant_id,
+            language="Spanish",
+            channel_id=room_notice_world["es_path"],
+            granted_role=INTERPRETER,
+            display_name="Alice Interp",
+        ),
+    )
+    conn_mgr.add(
+        fast_fr_ws,
+        Session(
+            booth_id=fr_id,
+            participant_id=bob.participant_id,
+            language="French",
+            channel_id=room_notice_world["fr_path"],
+            granted_role=INTERPRETER,
+            display_name="Bob Interp",
+        ),
+    )
+
+    cookies, headers = _csrf_auth(room_notice_world["tokens"]["coord"])
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        res = await asyncio.wait_for(
+            http.post(hall_url, json={"body": "Urgent room update"}, cookies=cookies, headers=headers),
+            timeout=1.0,
+        )
+
+    assert res.status_code == 200
+    assert res.json()["updated"] == 2
+    assert res.json()["total"] == 2
+    assert fast_es_ws.decoded()[-1]["state"]["coordinator_notice"]["body"] == "Urgent room update"
+    assert fast_fr_ws.decoded()[-1]["state"]["coordinator_notice"]["body"] == "Urgent room update"
+    assert conn_mgr.get_session(slow_ws) is None
+    await asyncio.sleep(0)
+    assert slow_ws.closed_with == (1011, "Slow consumer timeout")
+    assert conn_mgr.get_session(fast_es_ws) is not None
+    assert conn_mgr.get_session(fast_fr_ws) is not None
+
+
+@pytest.mark.anyio
+async def test_room_notice_batch_prevalidates_targets_before_mutating_any_booth():
+    """An invalid target booth ID must not leave earlier booths in the room half-updated."""
+    registry = BoothRegistry()
+    with pytest.raises(ValueError):
+        await registry.send_room_coordinator_notice(
+            [
+                ("summit-1-es", "Spanish", "summit/1/es"),
+                ("summit-1-floor", "Floor", "summit/1/floor"),
+            ],
+            ROOM_COORDINATOR,
+            "Ops Lead",
+            "Standby",
+        )
+    assert await registry.get_booth("summit-1-es") is None

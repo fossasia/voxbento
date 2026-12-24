@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -232,6 +232,27 @@ def _pick_next_interpreter(booth: Booth) -> str | None:
         if can_go_live(p.role) and p.connected:
             return p.participant_id
     return None
+
+
+def validate_coordinator_notice_input(
+    requester_role: str | None,
+    sender_name: str,
+    body: str,
+) -> tuple[str, str]:
+    """Validate role, body, and sender name for a coordinator notice."""
+    if not can_set_active(requester_role):
+        raise PermissionError("Only room coordinators, event owners and Admins can send booth notices.")
+    if not isinstance(body, str):
+        raise ValueError("Notice body must be a string.")
+    cleaned_body = body.strip()
+    if not cleaned_body:
+        raise ValueError("Notice body cannot be empty.")
+    if len(cleaned_body) > COORDINATOR_NOTICE_MAX_LENGTH:
+        raise ValueError(f"Notice must not exceed {COORDINATOR_NOTICE_MAX_LENGTH} characters.")
+    cleaned_sender = sender_name.strip() if isinstance(sender_name, str) else ""
+    if not cleaned_sender:
+        cleaned_sender = role_label(requester_role) if requester_role else "Coordinator"
+    return cleaned_body, cleaned_sender
 
 
 class BoothRegistry:
@@ -1028,6 +1049,19 @@ class BoothRegistry:
                 booth.state_version = self._next_version()
             return booth.as_public_dict()
 
+    def _clear_notice_locked(self, booth_id: str, notice_id: str | None) -> tuple[dict | None, str]:
+        """Clear *booth_id*'s active coordinator notice under ``self._lock``."""
+        booth = self._booths.get(booth_id)
+        if booth is None:
+            return None, "absent"
+        if booth.coordinator_notice is None:
+            return booth.as_public_dict(), "absent"
+        if notice_id is not None and booth.coordinator_notice.notice_id != notice_id:
+            return booth.as_public_dict(), "preserved"
+        booth.coordinator_notice = None
+        booth.state_version = self._next_version()
+        return booth.as_public_dict(), "cleared"
+
     async def send_coordinator_notice(
         self,
         booth_id: str,
@@ -1038,18 +1072,7 @@ class BoothRegistry:
         channel_id: str,
     ) -> dict:
         """Set a live coordinator notice displayed inside a booth."""
-        if not can_set_active(requester_role):
-            raise PermissionError("Only room coordinators, event owners and Admins can send booth notices.")
-        if not isinstance(body, str):
-            raise ValueError("Notice body must be a string.")
-        cleaned_body = body.strip()
-        if not cleaned_body:
-            raise ValueError("Notice body cannot be empty.")
-        if len(cleaned_body) > COORDINATOR_NOTICE_MAX_LENGTH:
-            raise ValueError(f"Notice must not exceed {COORDINATOR_NOTICE_MAX_LENGTH} characters.")
-        cleaned_sender = sender_name.strip() if isinstance(sender_name, str) else ""
-        if not cleaned_sender:
-            cleaned_sender = role_label(requester_role) if requester_role else "Coordinator"
+        cleaned_body, cleaned_sender = validate_coordinator_notice_input(requester_role, sender_name, body)
         async with self._lock:
             booth = self._get_or_create_booth(booth_id, language, channel_id)
             booth.coordinator_notice = CoordinatorNotice(
@@ -1059,6 +1082,36 @@ class BoothRegistry:
             )
             booth.state_version = self._next_version()
             return booth.as_public_dict()
+
+    async def send_room_coordinator_notice(
+        self,
+        targets: Sequence[tuple[str, str, str]],
+        requester_role: str | None,
+        sender_name: str,
+        body: str,
+    ) -> list[dict]:
+        """Set a live coordinator notice coherently across all targeted booths under a single lock."""
+        cleaned_body, cleaned_sender = validate_coordinator_notice_input(requester_role, sender_name, body)
+        async with self._lock:
+            for booth_id, _, _ in targets:
+                if booth_id not in self._booths:
+                    try:
+                        _, _, language_code = parse_booth_id(booth_id)
+                    except ValueError:
+                        pass
+                    else:
+                        validate_booth_language_code(language_code)
+            states: list[dict] = []
+            for booth_id, language, channel_id in targets:
+                booth = self._get_or_create_booth(booth_id, language, channel_id)
+                booth.coordinator_notice = CoordinatorNotice(
+                    notice_id=uuid4().hex,
+                    body=cleaned_body,
+                    sender_name=cleaned_sender,
+                )
+                booth.state_version = self._next_version()
+                states.append(booth.as_public_dict())
+            return states
 
     async def clear_coordinator_notice_with_status(
         self,
@@ -1074,16 +1127,25 @@ class BoothRegistry:
         if not can_set_active(requester_role):
             raise PermissionError("Only room coordinators, event owners and Admins can clear booth notices.")
         async with self._lock:
-            booth = self._booths.get(booth_id)
-            if booth is None:
-                return None, "absent"
-            if booth.coordinator_notice is None:
-                return booth.as_public_dict(), "absent"
-            if notice_id is not None and booth.coordinator_notice.notice_id != notice_id:
-                return booth.as_public_dict(), "preserved"
-            booth.coordinator_notice = None
-            booth.state_version = self._next_version()
-            return booth.as_public_dict(), "cleared"
+            return self._clear_notice_locked(booth_id, notice_id)
+
+    async def clear_room_coordinator_notices(
+        self,
+        targets: Sequence[tuple[str, str | None]],
+        requester_role: str | None,
+    ) -> list[tuple[str, dict | None, str]]:
+        """Clear active coordinator notices coherently across all targeted booths under a single lock.
+
+        Returns ``(booth_id, state, outcome)`` per target where *outcome* is
+        ``cleared``, ``preserved``, or ``absent``.
+        """
+        if not can_set_active(requester_role):
+            raise PermissionError("Only room coordinators, event owners and Admins can clear booth notices.")
+        async with self._lock:
+            return [
+                (booth_id, *self._clear_notice_locked(booth_id, notice_id))
+                for booth_id, notice_id in targets
+            ]
 
     async def clear_coordinator_notice(
         self,
