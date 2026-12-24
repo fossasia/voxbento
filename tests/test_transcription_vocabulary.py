@@ -291,6 +291,14 @@ async def test_exact_case_in_one_target_blocks_caption_correction_across_targets
     assert spelling.correct("join us at eventyay in the US") == "join us at Eventyay in the US"
 
 
+def test_sensitive_caption_terms_only_protect_whole_words():
+    protected = entry("US")
+    protected.case_sensitive = True
+    snapshot = vocabulary.speech_vocabulary([protected, entry("Bus Stop"), entry("USB"), entry("US Open")])
+    spelling = vocabulary.CaptionSpelling(snapshot)
+    assert spelling.correct("Straße: bus stop, usb, watch us open!") == "Straße: Bus Stop, USB, watch us open!"
+
+
 @pytest.mark.parametrize(
     ("sensitive", "name", "phrase"),
     [

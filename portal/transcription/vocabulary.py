@@ -150,6 +150,11 @@ def speech_vocabulary(
     )
 
 
+def _word_char(char: str) -> bool:
+    """Match Python's Unicode regex word characters without compiling a pattern per guard."""
+    return char.isalnum() or char == "_"
+
+
 class CaptionSpelling:
     """Restore whole source terms, longest first. Never guess at similar-sounding words."""
 
@@ -173,7 +178,12 @@ class CaptionSpelling:
             for term in self.sensitive:
                 start = folded.find(term)
                 while start >= 0:
-                    protected[start : start + len(term)] = b"\x01" * len(term)
+                    end = start + len(term)
+                    # Match the spelling pattern's boundaries: US protects "US Open", not "Bus Stop".
+                    if (start == 0 or not _word_char(folded[start - 1])) and (
+                        end == len(folded) or not _word_char(folded[end])
+                    ):
+                        protected[start:end] = b"\x01" * len(term)
                     start = folded.find(term, start + 1)
 
         def replace(match: re.Match[str]) -> str:
