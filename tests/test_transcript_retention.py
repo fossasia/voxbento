@@ -131,7 +131,8 @@ async def _assert_still_readable(ids: dict[str, int], cookie: dict[str, str]) ->
         )
     assert [row["text"] for row in source.json()] == ["Bonjour, jour 1."]
     assert page.status_code == 200 and '<option value="fr">French (fr) — no current booth</option>' in page.text
-    assert reports.status_code == 200 and '<optgroup label="French booth — no current booth">' in reports.text
+    assert reports.status_code == 200
+    assert re.search(r'<optgroup label="French booth — no current booth">\s*<option value="fr:\d+">', reports.text)
     assert export.status_code == 200, export.text
     assert [row["text"] for row in export.json()["segments"]] == ["Hello, day 1."]
 

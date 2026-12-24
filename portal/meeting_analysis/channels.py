@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.database import list_booths_for_room
 from portal.meeting_analysis.sessions import Session, split_sessions
-from portal.models import Room, TranscriptSegment, TranscriptTranslation
+from portal.models import DBBooth, Room, TranscriptSegment, TranscriptTranslation
 from portal.room_setup import language_name
 
 FLOOR = "floor"
@@ -41,8 +41,10 @@ async def list_channels(session: AsyncSession, room: Room) -> list[Channel]:
     if rows.get(FLOOR):
         channels.append(Channel(FLOOR, "Floor audio", room.floor_language_code or FLOOR, split_sessions(rows[FLOOR])))
     booths = {booth.language_code: booth.language_name for booth in await list_booths_for_room(session, room.id)}
+    # Counts a booth recorded under another event too: list_booths_for_room leaves it out, but it wasn't removed.
+    taken = set(await session.scalars(select(DBBooth.language_code).where(DBBooth.room_id == room.id)))
     # A removed booth's transcript is kept (#1364), so it can still be reported on.
-    removed = {code: language_name(code) for code in rows if code != FLOOR and code not in booths}
+    removed = {code: language_name(code) for code in rows if code != FLOOR and code not in taken}
     for code, name in [*booths.items(), *sorted(removed.items(), key=lambda item: item[1])]:
         if rows.get(code):
             channels.append(Channel(code, f"{name} booth", code, split_sessions(rows[code]), removed=code in removed))
