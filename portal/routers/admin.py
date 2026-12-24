@@ -60,6 +60,7 @@ from portal.database import (
     close_hosting_request,
     count_active_admins,
     count_events,
+    count_rooms_for_event,
     count_users,
     create_api_key,
     create_auth_token,
@@ -1036,19 +1037,42 @@ async def _room_summaries(session: AsyncSession, event: Event, rooms: Sequence[R
     return {room.id: summarize(room, await load_snapshot(session, room, catalog)) for room in rooms}
 
 
+def _paginate_bounds(total: int, page: int, limit: int = 20) -> tuple[int, int, int]:
+    total_pages = max(1, math.ceil(total / limit))
+    clamped_page = min(max(page, 1), total_pages)
+    return clamped_page, total_pages, (clamped_page - 1) * limit
+
+
 @router.get("/admin/events/{event_id}/setup/rooms", dependencies=[Depends(require_event_owner)])
-async def admin_setup_rooms(request: Request, event_id: int):
+async def admin_setup_rooms(request: Request, event_id: int, page: int = Query(1)):
+    requested_page = page
+    limit = 20
     admin_flags = await get_access_flags(request, event_id=event_id)
     async with get_session() as session:
         event = await get_event_by_id(session, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
-        rooms = await list_rooms_for_event(session, event_id)
+        total_rooms = await count_rooms_for_event(session, event_id)
+        page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+        rooms = await list_rooms_for_event(session, event_id, limit=limit, offset=offset)
+        if not rooms and offset > 0:
+            total_rooms = await count_rooms_for_event(session, event_id)
+            page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+            rooms = await list_rooms_for_event(session, event_id, limit=limit, offset=offset)
         summaries = await _room_summaries(session, event, rooms)
     return templates.TemplateResponse(
         request=request,
         name="admin/wizard_rooms.html",
-        context={"event": event, "rooms": rooms, "summaries": summaries, **admin_flags},
+        context={
+            "event": event,
+            "rooms": rooms,
+            "summaries": summaries,
+            "page": page,
+            "requested_page": requested_page,
+            "total_pages": total_pages,
+            "total_rooms": total_rooms,
+            **admin_flags,
+        },
     )
 
 
@@ -1237,7 +1261,16 @@ async def admin_room_setup_create(request: Request, event_id: int):
         room.jitsi_url = default_jitsi_url(event.slug, room.id, plan.display_name)
         await apply_plan(session, event, room, plan, catalog)
         room_id = room.id
-    target = f"events/{event_id}/setup/rooms" if from_setup else f"events/{event_id}/rooms/{room_id}/?created=1"
+        if from_setup:
+            limit = 20
+            total_rooms = await count_rooms_for_event(session, event_id)
+            _, total_pages, _ = _paginate_bounds(total_rooms, 1, limit)
+
+    target = (
+        f"events/{event_id}/setup/rooms?page={total_pages}"
+        if from_setup
+        else f"events/{event_id}/rooms/{room_id}/?created=1"
+    )
     return safe_redirect(url=management_url(request, target), status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -1589,15 +1622,25 @@ async def admin_delete_event(request: Request, event_id: int):
 
 
 @router.get("/admin/events/{event_id}/rooms/", dependencies=[Depends(require_owner_or_coordinator)])
-async def admin_room_list(request: Request, event_id: int, search: str | None = Query(None)):
+async def admin_room_list(
+    request: Request, event_id: int, page: int = Query(1), search: str | None = Query(None)
+):
+    requested_page = page
     search_q = (search or "").strip()
     search_val = search_q if search_q else None
+    limit = 20
     admin_flags = await get_access_flags(request, event_id=event_id)
     async with get_session() as session:
         event = await get_event_by_id(session, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
-        rooms = await list_rooms_for_event(session, event_id, search=search_val)
+        total_rooms = await count_rooms_for_event(session, event_id, search=search_val)
+        page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+        rooms = await list_rooms_for_event(session, event_id, search=search_val, limit=limit, offset=offset)
+        if not rooms and offset > 0:
+            total_rooms = await count_rooms_for_event(session, event_id, search=search_val)
+            page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+            rooms = await list_rooms_for_event(session, event_id, search=search_val, limit=limit, offset=offset)
         room_data = [{"room": room} for room in rooms]
         summaries = await _room_summaries(session, event, rooms)
     return templates.TemplateResponse(
@@ -1607,6 +1650,10 @@ async def admin_room_list(request: Request, event_id: int, search: str | None = 
             "event": event,
             "room_data": room_data,
             "summaries": summaries,
+            "page": page,
+            "requested_page": requested_page,
+            "total_pages": total_pages,
+            "total_rooms": total_rooms,
             "search": search_val or "",
             **admin_flags,
         },
@@ -1834,13 +1881,29 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
             raise HTTPException(status_code=404, detail="Room not found.")
         booths = await list_booths_for_room(session, room_id)
         # A removed booth's transcript is kept (#1364); list its language so it can still be read.
-        stored_codes = await session.scalars(
-            select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+        stored_codes = set(
+            await session.scalars(
+                select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+            )
         )
         booth_codes = {b.language_code for b in booths}
         removed_booth_languages = sorted(
             ((code, room_language_name(code)) for code in stored_codes if code not in booth_codes and code != "floor"),
             key=lambda item: item[1],
+        )
+        # The floor's translations are kept too when translation is turned off or a language is removed.
+        translation_codes = set(
+            await session.scalars(
+                select(TranscriptTranslation.language_code)
+                .join(TranscriptSegment)
+                .where(TranscriptSegment.room_id == room_id, TranscriptSegment.language_code == "floor")
+                .distinct()
+            )
+        )
+        if room.floor_transcription_enabled and room.floor_translation_enabled:
+            translation_codes.update(_enabled_codes(room.translation_languages))
+        floor_translations = sorted(
+            ((code, room_language_name(code)) for code in translation_codes), key=lambda item: item[1]
         )
     admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
     return templates.TemplateResponse(
@@ -1851,6 +1914,8 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
             "room": room,
             "booths": booths,
             "removed_booth_languages": removed_booth_languages,
+            "has_floor_transcript": "floor" in stored_codes,
+            "floor_translations": floor_translations,
             **admin_flags,
         },
     )
