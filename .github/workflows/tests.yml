@@ -459,11 +459,27 @@ jobs:
 
       # ── Build all images ────────────────────────────────────
       - name: Pull service images while building the application images
-        run: |
-          docker compose pull --ignore-buildable &
-          pull_pid=$!
-          docker compose build
-          wait "$pull_pid"
+        # A JavaScript action provides BuildKit's GHA runtime credentials
+        # without exporting them to the remaining smoke-test steps.
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const bake = ['buildx', 'bake', '-f', 'docker-compose.yml', '--load'];
+            const warmCache = context.eventName === 'push' &&
+              ['refs/heads/dev', 'refs/heads/main'].includes(context.ref);
+            for (const service of ['portal', 'floor-bot']) {
+              const cache = `type=gha,scope=smoke-${service}`;
+              bake.push('--set', `${service}.cache-from=${cache}`);
+              // Reuse the deploy workflow's layers while the smoke cache warms.
+              bake.push('--set', `${service}.cache-from+=type=gha,scope=${service}`);
+              if (warmCache) {
+                bake.push('--set', `${service}.cache-to=${cache},mode=min,ignore-error=true`);
+              }
+            }
+            await Promise.all([
+              exec.exec('docker', ['compose', 'pull', '--ignore-buildable']),
+              exec.exec('docker', bake),
+            ]);
 
       # ── Start the full stack ────────────────────────────────
       - name: Start all services
