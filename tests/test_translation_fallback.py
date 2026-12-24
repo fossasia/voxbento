@@ -324,6 +324,25 @@ async def test_fallback_starts_within_upstream_lag_budget_when_primary_slot_is_b
 
 
 @pytest.mark.anyio
+async def test_primary_slot_timeouts_open_the_circuit_so_later_captions_do_not_wait(pipeline, monkeypatch):
+    env = pipeline
+    env.backup.result = ""
+    monkeypatch.setattr(worker_module, "PRIMARY_SLOT_WAIT_TIMEOUT", 0.02)
+    scheduler = worker_module.scheduler_for("self_hosted", "primary", env.event.id)
+    blocker = scheduler.admit(env.room.id, "busy:fr")
+    await blocker.__aenter__()
+    try:
+        for _ in range(circuit_module.FAILURE_THRESHOLD):
+            await run(env)
+        assert next(iter(circuit_module.CIRCUITS.values())).opened_until is not None
+        monkeypatch.setattr(worker_module, "PRIMARY_SLOT_WAIT_TIMEOUT", 5)
+        await asyncio.wait_for(run(env), 1)
+        assert not env.primary.calls and len(env.backup.calls) == circuit_module.FAILURE_THRESHOLD + 1
+    finally:
+        blocker.close()
+
+
+@pytest.mark.anyio
 async def test_listener_departure_during_primary_slot_wait_does_not_trip_circuit(pipeline, monkeypatch):
     env = pipeline
     monkeypatch.setattr(worker_module, "PRIMARY_SLOT_WAIT_TIMEOUT", 0.03)

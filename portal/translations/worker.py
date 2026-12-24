@@ -864,7 +864,9 @@ class TranslationWorker:
                 try:
                     translated_text, downloading = await infer(job, provider, model, api_key)
                 except TimeoutError:
-                    # Waiting for a primary slot took too long.
+                    # Waiting for a primary slot took too long. This counts against the primary though it
+                    # was never called: once the circuit opens, later captions skip the same wait, even
+                    # when a stuck call never gives its slot back.
                     if recheck_audience and target_booth_id:
                         nobody_listens = _audience(room.id, lang_code, booth_id_str, target_booth_id) is None
                     if not nobody_listens:

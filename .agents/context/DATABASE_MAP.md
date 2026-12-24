@@ -346,7 +346,7 @@ Tracks which languages the translation worker should generate for a given room o
 | 052 | `052_youtube_captions_language.py` | `rooms.youtube_captions_language` — the room's YouTube CC track language (#1087, plan 006) |
 | 053 | `053_add_booth_caption_seq.py` | `booths.caption_seq` durable interpreter-booth caption sequence (#1365) |
 | 054 | `054_add_usage_records.py` | `usage_records` table: hourly usage per event, room, service, provider, model and language (#1166) |
-| 055 | `055_room_translation_fallback.py` | `rooms.translation_fallback_provider`, `rooms.translation_fallback_model` — optional per-room fallback translator (#1195) |
+| 057 | `057_room_translation_fallback.py` | `rooms.translation_fallback_provider`, `rooms.translation_fallback_model` — optional per-room fallback translator (#1195) |
 
 Run migrations: `uv run alembic upgrade head`
 

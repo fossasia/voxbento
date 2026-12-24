@@ -62,7 +62,11 @@ cannot hold up that language's captions for everyone else; the listener's page r
 After three consecutive failed primary calls, that room uses the fallback directly for
 30 seconds. One call then probes the primary; other calls in that room continue using
 the fallback. A successful probe restores normal translation, while another failure
-starts a new cooldown. Cancellation does not count as an engine failure. This recovery
+starts a new cooldown. A wait for a primary engine slot that times out counts as a
+failed call, even though the primary never received the segment: it could not serve the
+room in time, and using the fallback directly spares later captions the same wait. A full
+primary queue does not count, because those segments go to the fallback without waiting.
+Cancellation does not count as an engine failure. This recovery
 state is held per room and engine configuration in the portal process and resets on a
 restart. Booth translations in the room also use the fallback when it is configured;
 ensure it supports their source and target languages too.
