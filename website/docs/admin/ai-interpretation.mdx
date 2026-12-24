@@ -42,13 +42,17 @@ its numbers are not measurements of a real model's translation speed.
 
 ## AI Vocabulary & Glossary CSV
 
-Event owners manage custom glossaries to enforce accurate translation of brand names, product terms, and technical acronyms. (The AI interpretation vocabulary card is displayed to event owners; room coordinators without event ownership do not have card access).
+Event owners and Admins can manage glossaries for names, product terms and technical acronyms.
 
 ### Uploading a Glossary
 
-On the room page's **AI settings** tab, use the **Glossary** card. Upload a UTF-8 CSV file (up to 2 MB) to append terms to the existing glossary or replace it entirely.
+Open an event in the workspace or Admin panel and select **Event glossary**. Upload a UTF-8 CSV file up to 2 MB. All current and future rooms and booths inherit the event terms automatically when **Use the glossary** is on in their room.
 
-The card is shown for every room that has captions, also when the room has no AI language. In a room with captions only, the **Use the glossary** switch sits in the **Captions** card, and each row needs `all` as `target_language` and the term repeated as `target_term`, because the glossary then only helps the captions spell the term correctly (see [Glossary in Speech Recognition](#glossary-in-speech-recognition)).
+For a room-specific translation, open the room’s **AI settings → Room glossary** and upload a CSV there. For the same term and language, a room entry overrides the event entry and a booth entry overrides both. Removing an override lets the inherited term apply again.
+
+You can append terms, replace the selected glossary, download it as CSV, delete one entry or clear it. These actions affect only the glossary you opened. For example, replacing the event glossary keeps every room and booth override.
+
+In rooms with captions only, find **Use the glossary** under **Captions**. For names that should stay the same in every language, use `all` for `target_language` and repeat the name in `target_term`. Restart captions to pick up glossary changes (see [Glossary in Speech Recognition](#glossary-in-speech-recognition)).
 
 #### CSV Format
 
@@ -92,11 +96,11 @@ This keeps real-time prompts compact, minimizing LLM inference latency.
 
 ## Glossary in Speech Recognition
 
-The glossary also helps the captions themselves. A product name or acronym that is transcribed wrongly can no longer be matched by the glossary, so the mistake would carry into the translation. When the room's **Use the glossary** switch is on, the built-in Whisper captions are given the source terms of the glossary (booth, room and event-wide entries, most important first, about 400 characters in total) to bias recognition towards their spelling. Whisper only keeps about 220 tokens of these terms. Scripts such as Thai, Hindi or Chinese need more tokens per character, so for them the least important terms are left out until the rest fit.
+With **Use the glossary** on, floor captions use source terms from the event and room. Booth captions also use that booth’s terms. Restart captions after editing the glossary. If the lookup fails or takes longer than two seconds, captions continue without it.
 
-- The terms are read once when the caption worker starts, so a glossary change applies the next time the worker starts. The lookup has a two-second timeout. If it times out or hits a database error, captions run without glossary terms.
-- Built-in Whisper, Deepgram and ElevenLabs captions use the glossary (Deepgram and ElevenLabs receive the room's source terms as keyterms). The other cloud transcription services (OpenAI, NVIDIA, AtlasCloud) don't use it yet.
-- A short glossary of difficult names helps most. Whisper may still mishear a very quiet or heavily accented word.
+- Built-in Whisper and OpenAI’s chunk-based models receive up to 400 characters of hints. Whisper also trims whole terms to fit its token limit.
+- Deepgram and ElevenLabs receive keyterms within their own limits. Put difficult names first by giving them high priority.
+- All services, including OpenAI realtime, NVIDIA and AtlasCloud, can restore capitalization on whole matches. For example, `voxbento` becomes `VoxBento` when the glossary lists that name. This step skips lowercase-only names and matches that overlap a case-sensitive term in any applicable language and uses up to 100 names within 2,000 characters. It cannot recover a name the service heard as a different word.
 
 ## Provider Compatibility
 
@@ -104,7 +108,7 @@ The glossary also helps the captions themselves. A product name or acronym that 
 - **Anthropic**: Persona, style, and glossary terms supplied through the top-level `system` prompt parameter.
 - **Google Gemini**: Applied via `systemInstruction`.
 - **Self-hosted LLM**: Same messages as OpenAI, sent to the operator's own OpenAI-compatible server (see below).
-- **LibreTranslate**: A small machine-translation server (Argos Translate under the hood). Like NLLB it takes no persona, style or glossary (those are stored but not applied), but it runs outside the portal process and supports CUDA, so it scales further than NLLB when the operator has one running.
+- **LibreTranslate**: VoxBento protects glossary terms with the same placeholders as the built-in models. LibreTranslate runs outside the portal process and supports CUDA. Persona and style settings do not apply.
 - **Built-in models (NLLB, MADLAD-400)**: Sequence-to-sequence models take no system prompt, so persona and style are stored but not applied. Glossary terms are applied by term protection: each whole-word match, even for `phrase` entries, is swapped for a numbered placeholder before translation and replaced with its target term afterwards. In Chinese, Japanese, Thai and other scripts written without spaces, a term is replaced wherever it appears, even inside a longer word: `ブース` (booth) also matches the start of `ブースター` (booster), and the fallback cannot detect the wrong translation that results. Whole-word matching prevents this in other scripts (`AI` is never replaced inside `said`), so keep glossary terms for these scripts specific. If the model drops or mangles a placeholder, the segment is translated again without the glossary, so listeners never see a placeholder. Segments that already contain bracketed numbers, such as `[1]`, are translated without the glossary.
 
 ## Built-in Translation Models
@@ -199,7 +203,7 @@ A single request on CPU can look fast; it is several rooms and languages at once
 
 [LibreTranslate](https://libretranslate.com) is a small self-hosted machine-translation server that runs on Argos Translate. It's a simpler alternative to the built-in NLLB model when the operator wants translation off the portal process, and it takes CUDA on machines that have a GPU.
 
-Like NLLB it takes no persona, style or glossary — those fields are stored on the room but not sent. Use it for straight translation; use the self-hosted LLM or a cloud service when you need the room's glossary applied.
+When the room’s glossary is enabled, VoxBento replaces matches from the event, room and source booth with numbered placeholders before sending the text to LibreTranslate. It inserts the target terms when the translation comes back. If a placeholder is missing, damaged or duplicated, VoxBento retries once with the original text. LibreTranslate receives no glossary list, persona or style instructions.
 
 The server URL is set only in the server environment. Event owners pick **LibreTranslate** as the service in room setup, the room's **AI settings** tab, or the booth's **Translations** tab. There is only one engine, so there is no model to pick.
 

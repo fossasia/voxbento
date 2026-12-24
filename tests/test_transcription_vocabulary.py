@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
@@ -13,7 +14,8 @@ from sqlalchemy.exc import OperationalError
 from portal.database import get_session
 from portal.models import AIVocabularyEntry, DBBooth, Event, Room
 from portal.transcription import vocabulary
-from portal.transcription.providers import local
+from portal.transcription.aggregator import CaptionAggregator
+from portal.transcription.providers import local, openai
 from portal.transcription.providers.base import ProviderConfig
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.vocabulary import MAX_TERMS_CHARS, clean_term, load_vocabulary_terms, select_terms
@@ -242,6 +244,52 @@ async def test_the_floor_has_no_booth_so_it_gets_event_and_room_terms(setup_db):
 
 
 @pytest.mark.anyio
+async def test_exact_case_in_one_target_blocks_caption_correction_across_targets(setup_db):
+    seeded = await seed_event_with_glossary()
+    async with get_session() as session:
+        session.add_all(
+            [
+                AIVocabularyEntry(
+                    event_id=seeded.event.id,
+                    source_term="US",
+                    target_language="de",
+                    target_term="USA",
+                    case_sensitive=True,
+                ),
+                AIVocabularyEntry(
+                    event_id=seeded.event.id,
+                    room_id=seeded.room.id,
+                    source_term="US",
+                    target_language="fr",
+                    target_term="États-Unis",
+                    case_sensitive=False,
+                ),
+            ]
+        )
+
+    snapshot = await vocabulary.load_speech_vocabulary("glossary-event", seeded.room.id, "floor")
+    assert snapshot.terms.count("US") == snapshot.keyterms.count("US") == 1
+    spelling = vocabulary.CaptionSpelling(snapshot)
+    assert spelling.correct("join us at eventyay in the US") == "join us at Eventyay in the US"
+
+
+@pytest.mark.parametrize(
+    ("sensitive", "name", "phrase"),
+    [
+        ("US", "US Open", "watch us open the package"),
+        ("US Open", "US", "watch us open the package"),
+        ("Watch US", "US Open", "watch us open the package"),
+    ],
+)
+def test_caption_spelling_protects_overlapping_sensitive_terms(sensitive, name, phrase):
+    protected = entry(sensitive)
+    protected.case_sensitive = True
+    snapshot = vocabulary.speech_vocabulary([protected, entry(name), entry("VoxBento")])
+    spelling = vocabulary.CaptionSpelling(snapshot)
+    assert spelling.correct(f"Straße: {phrase} at voxbento") == f"Straße: {phrase} at VoxBento"
+
+
+@pytest.mark.anyio
 async def test_switching_the_glossary_off_gives_no_terms(setup_db):
     seeded = await seed_event_with_glossary()
     async with get_session() as session:
@@ -463,3 +511,45 @@ async def test_process_chunk_hands_the_config_terms_to_whisper(monkeypatch):
 
     await LocalProvider().process_chunk(b"\x00" * 3200, "en", "base", ProviderConfig(api_key=None))
     assert seen["terms"] == ()
+
+
+@pytest.mark.anyio
+async def test_caption_spelling_only_changes_whole_names_before_publication():
+    sensitive = entry("PyCon")
+    sensitive.case_sensitive = True
+    snapshot = vocabulary.speech_vocabulary(
+        [sensitive, entry("AI"), entry("AI Lab"), entry("VoxBento"), entry("normal")]
+    )
+    broadcast = AsyncMock()
+    captions = CaptionAggregator(broadcast, vocabulary=snapshot)
+    raw = "Normal ai lab said pycon, voxbento! voxbentos VOX BENTO aí"
+    expected = "Normal AI Lab said pycon, VoxBento! voxbentos VOX BENTO aí"
+    await captions.handle_partial("demo", raw)
+    await captions.handle_final("demo", raw)
+    assert [call.args[1]["text"] for call in broadcast.await_args_list] == [expected, expected]
+
+
+@pytest.mark.anyio
+async def test_openai_retries_the_same_audio_without_a_refused_prompt(monkeypatch):
+    client = MagicMock()
+    accepted = MagicMock(status_code=200)
+    accepted.json.return_value = {"text": "Hello"}
+    client.post = AsyncMock(side_effect=[MagicMock(status_code=400), accepted])
+    monkeypatch.setattr(openai, "get_http_client", lambda: client)
+    config = ProviderConfig("test", terms=("MediaMTX", "Eventyay"))
+    text = await openai.OpenAIProvider().process_chunk(bytes(3200), "en", "whisper-1", config)
+    assert text == "Hello"
+    first, retry = client.post.await_args_list
+    assert first.kwargs["data"]["prompt"] == "MediaMTX, Eventyay"
+    assert retry.kwargs["data"] == {"model": "whisper-1", "language": "en"}
+    assert first.kwargs["files"] == retry.kwargs["files"]
+
+
+def test_caption_spelling_is_bounded_independently_of_prompt_and_keyterms():
+    entries = [entry(f"ProductName{i:03d}") for i in range(101)]
+    snapshot = vocabulary.speech_vocabulary(entries)
+    assert len(snapshot.spellings) == 100
+    assert len(snapshot.keyterms) == 101
+    assert len(", ".join(snapshot.terms)) <= MAX_TERMS_CHARS
+    long_names = vocabulary.speech_vocabulary([entry("A" * 99 + str(i)) for i in range(100)])
+    assert sum(map(len, long_names.spellings)) <= 2000
