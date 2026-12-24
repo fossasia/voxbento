@@ -291,6 +291,23 @@ async def test_exact_case_in_one_target_blocks_caption_correction_across_targets
     assert spelling.correct("join us at eventyay in the US") == "join us at Eventyay in the US"
 
 
+@pytest.mark.parametrize(
+    ("term", "name", "text", "expected"),
+    [
+        ("ios", "iOS开发", "ios开发", "ios开发"),
+        ("ios", "开发iOS", "开发ios", "开发ios"),
+        ("US", "İUS", "İus", "İUS"),
+        ("I", "İSTAN", "İstan", "İSTAN"),
+    ],
+)
+def test_sensitive_caption_boundaries_across_languages(term, name, text, expected):
+    protected = entry(term, language="de")
+    protected.case_sensitive = True
+    protected.match_type = "phrase"
+    snapshot = vocabulary.speech_vocabulary([protected, entry(name, language="fr")])
+    assert vocabulary.CaptionSpelling(snapshot).correct(text) == expected
+
+
 def test_sensitive_caption_terms_only_protect_whole_words():
     protected = entry("US")
     protected.case_sensitive = True

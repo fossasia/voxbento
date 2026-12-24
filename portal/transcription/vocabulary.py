@@ -28,6 +28,7 @@ from portal.translations.vocabulary import (
     HIGH_PRIORITY_THRESHOLD,
     clean_speech_term,
     fit_speech_terms,
+    has_term_boundaries,
     vocabulary_scope_filter,
     vocabulary_scope_rank,
 )
@@ -150,11 +151,6 @@ def speech_vocabulary(
     )
 
 
-def _word_char(char: str) -> bool:
-    """Match Python's Unicode regex word characters without compiling a pattern per guard."""
-    return char.isalnum() or char == "_"
-
-
 class CaptionSpelling:
     """Restore whole source terms, longest first. Never guess at similar-sounding words."""
 
@@ -169,25 +165,22 @@ class CaptionSpelling:
         if not self.pattern:
             return text
 
-        # Mark all occurrences, including overlapping phrases. Case folding may expand a character
-        # (ß to ss), so use folded offsets for both the protected spans and the proposed edits.
+        # Search case-insensitively, but check boundaries on the original caption. A folded
+        # character can expand (İ → i + combining dot), and must never be split by a match.
         if self.sensitive:
             folded = text.casefold()
-            offsets = list(accumulate((len(c.casefold()) for c in text), initial=0))
-            protected = bytearray(len(folded))
+            offsets = {pos: i for i, pos in enumerate(accumulate((len(c.casefold()) for c in text), initial=0))}
+            protected = bytearray(len(text))
             for term in self.sensitive:
-                start = folded.find(term)
-                while start >= 0:
-                    end = start + len(term)
-                    # Match the spelling pattern's boundaries: US protects "US Open", not "Bus Stop".
-                    if (start == 0 or not _word_char(folded[start - 1])) and (
-                        end == len(folded) or not _word_char(folded[end])
-                    ):
-                        protected[start:end] = b"\x01" * len(term)
-                    start = folded.find(term, start + 1)
+                pos = folded.find(term)
+                while pos >= 0:
+                    start, end = offsets.get(pos), offsets.get(pos + len(term))
+                    if start is not None and end is not None and has_term_boundaries(text, start, end):
+                        protected[start:end] = b"\x01" * (end - start)
+                    pos = folded.find(term, pos + 1)
 
         def replace(match: re.Match[str]) -> str:
-            if self.sensitive and any(protected[offsets[match.start()] : offsets[match.end()]]):
+            if self.sensitive and any(protected[match.start() : match.end()]):
                 return match[0]
             # Python's \w excludes combining marks, which can still belong to the same word.
             if any(
