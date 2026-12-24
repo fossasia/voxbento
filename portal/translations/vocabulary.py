@@ -8,6 +8,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 
 import pycountry
 from sqlalchemy import ColumnElement, case, or_, select
@@ -194,6 +195,12 @@ def parse_vocabulary_csv(file_content: str) -> tuple[list[VocabularyEntryInput],
     return entries, warnings
 
 
+@lru_cache(maxsize=32)
+def _marks_in(text: str) -> str:
+    """The combining marks in ``text``, escaped for use inside a regex character class."""
+    return re.escape("".join(sorted({char for char in text if unicodedata.category(char).startswith("M")})))
+
+
 def _term_matches(entry: AIVocabularyEntry, transcript_text: str) -> bool:
     if entry.priority >= HIGH_PRIORITY_THRESHOLD:
         return True
@@ -213,13 +220,10 @@ def _mentions(entry: AIVocabularyEntry, transcript_text: str, folded_text: str |
         # Word boundaries, so "US" does not match inside "USB" or "status".
         # Case folding rather than re.IGNORECASE, to stay consistent with the
         # phrase branch and the overlap rules (so "Straße" matches "STRASSE").
-        # _in_word rather than \w, which leaves out the vowel signs that "कमी" and "কমা" are spelled with.
-        return any(
-            not any(
-                map(_in_word, haystack[max(found.start() - 1, 0) : found.start()] + haystack[found.end(1) : found.end(1) + 1])
-            )
-            for found in re.finditer(rf"(?=({re.escape(term)}))", haystack)
-        )
+        # \w alone leaves out the vowel signs that "कमी" and "কমা" are spelled with, so add the marks in the text.
+        # One regex search, rather than checking each occurrence in Python, keeps long transcripts fast.
+        edge = rf"[\w{_marks_in(haystack)}]"
+        return re.search(rf"(?<!{edge}){re.escape(term)}(?!{edge})", haystack) is not None
     return term in haystack
 
 
