@@ -145,9 +145,7 @@ async def test_long_turn_is_finalized_once_after_cumulative_deltas(monkeypatch):
     _, messages = await _run(monkeypatch, "gpt-live-transcribe", events)
 
     finalized = [
-        message["text"]
-        for message in messages
-        if message.get("type") == "caption" and message.get("status") == "final"
+        message["text"] for message in messages if message.get("type") == "caption" and message.get("status") == "final"
     ]
     assert finalized == [transcript]
     assert finalized[0].split() == words
@@ -167,9 +165,7 @@ async def test_pending_long_turn_is_finalized_when_eof_drain_times_out(monkeypat
     _, messages = await _run(monkeypatch, "gpt-live-transcribe", events)
 
     finalized = [
-        message["text"]
-        for message in messages
-        if message.get("type") == "caption" and message.get("status") == "final"
+        message["text"] for message in messages if message.get("type") == "caption" and message.get("status") == "final"
     ]
     assert finalized == [transcript]
     assert finalized[0].split() == words
@@ -205,3 +201,29 @@ def test_a_live_demo_saved_with_a_retired_model_falls_back():
     ai = live_demo_ai.load_demo_ai(row)
     assert (ai.speech_provider, ai.speech_model) == ("local", "base")
     assert any("speech choice" in problem for problem in ai.problems)
+
+
+@pytest.mark.anyio
+async def test_a_stalled_final_cannot_hold_up_shutdown_after_eof(monkeypatch):
+    """The end-of-stream flush shares the drain deadline, so a send that never returns cannot hang it."""
+    socket = Socket([{"type": "conversation.item.input_audio_transcription.completed", "transcript": "Last words."}])
+    monkeypatch.setattr(websockets, "connect", socket.connect)
+    monkeypatch.setattr(openai, "FINAL_TRANSCRIPT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(openai, "EOF_FLUSH_MIN_SECONDS", 0.05)
+    pipe = AudioPipe()
+    pipe.write(b"\x01\x01" * 3000)
+    pipe.close()
+    attempts: list[str] = []
+
+    async def broadcast(_, message):
+        if message.get("status") == "final":
+            attempts.append(message["text"])
+            await asyncio.Future()  # a send that never completes
+
+    await asyncio.wait_for(
+        openai.OpenAIProvider().run_stream(
+            pipe, "en", "gpt-live-transcribe", ProviderConfig("sk-test"), broadcast, "demo"
+        ),
+        1,
+    )
+    assert attempts and set(attempts) == {"Last words."}

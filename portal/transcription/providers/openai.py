@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 # Allow delayed finals after audio EOF without retaining a session indefinitely.
 FINAL_TRANSCRIPT_TIMEOUT_SECONDS = 3.0
+#: The end-of-stream caption flush always gets at least this long, even after a slow drain.
+EOF_FLUSH_MIN_SECONDS = 0.5
 
 # A transcription session is opened by intent; the model goes in the session update, not the URL.
 REALTIME_TRANSCRIPTION_URL = "wss://api.openai.com/v1/realtime?intent=transcription"
@@ -188,12 +190,23 @@ class OpenAIProvider(TranscriptionProvider):
                             # Commit does not close the socket. Keep receiving delayed finals
                             # for a bounded interval, including replies to earlier VAD commits.
                             await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                            deadline = asyncio.get_running_loop().time() + FINAL_TRANSCRIPT_TIMEOUT_SECONDS
                             try:
                                 await asyncio.wait_for(receiver_task, FINAL_TRANSCRIPT_TIMEOUT_SECONDS)
                             except TimeoutError:
                                 logger.debug("[%s] Final transcript drain finished", booth_id)
                             finally:
-                                await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
+                                # The flush shares the drain's deadline (with a short floor so pending
+                                # words still get one attempt): a stalled send cannot hold up shutdown.
+                                # A final it cannot deliver in time stays queued for the next stream.
+                                remaining = deadline - asyncio.get_running_loop().time()
+                                try:
+                                    await asyncio.wait_for(
+                                        aggregator.handle_clear(booth_id, broadcast_if_empty=False),
+                                        max(remaining, EOF_FLUSH_MIN_SECONDS),
+                                    )
+                                except TimeoutError:
+                                    logger.warning("[%s] Final caption flush timed out at end of stream", booth_id)
                             return
                         if receiver_task in done:
                             receiver_task.result()

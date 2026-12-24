@@ -5,8 +5,6 @@ import logging
 import re
 import time
 import unicodedata
-import uuid
-from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
 
 from sqlalchemy import select, update
@@ -17,6 +15,7 @@ from portal.booth_identity import parse_booth_id
 from portal.database import get_session
 from portal.models import DBBooth, Event, Room
 from portal.tasks import track_task
+from portal.transcription.caption_stream import CaptionEvent, CaptionStream, FinalCaption, PartialCaption
 from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
 
 logger = logging.getLogger(__name__)
@@ -43,15 +42,6 @@ def booth_caption_lock(booth_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _booth_locks[booth_id] = lock
     return lock
-
-
-@dataclass
-class CaptionState:
-    booth_id: str
-    current_utterance: str = ""
-    utterance_start_time: float = 0.0
-    current_word_count: int = 0
-    segment_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
 
 class RunningTranscript:
@@ -88,8 +78,17 @@ class RunningTranscript:
         async with self.lock:
             words = transcript.split()
             new = self._unpublished(words)
-            if new and await self.aggregator.handle_partial(self.booth_id, " ".join(new)):
-                self.published = words
+            if not new:
+                return
+            stream = self.aggregator._get_state(self.booth_id)
+            finished_before = stream.finished_count
+            try:
+                await self.aggregator.handle_partial(self.booth_id, " ".join(new))
+            finally:
+                # A forced cut is recorded as soon as its final is queued, even if delivery then
+                # fails: the queue retries it, so the provider's own final must not queue it again.
+                if stream.finished_count != finished_before:
+                    self.published = words
 
     async def final(self, transcript: str) -> None:
         async with self.lock:
@@ -101,59 +100,131 @@ class RunningTranscript:
                 return
             if cut and words:
                 # Interim words can be revised: after a cut the final decides what follows it,
-                # so words it dropped are not published from the pending partial.
-                self.aggregator.states.pop(self.booth_id, None)
+                # so words it dropped are not published from the pending partial. Finished
+                # captions still waiting for delivery are kept.
+                if (stream := self.aggregator.states.get(self.booth_id)) is not None:
+                    stream.reset()
             await self.aggregator.handle_clear(self.booth_id)
 
 
 class CaptionAggregator:
+    """Run each booth's ``CaptionStream`` and carry out what its caption events require.
+
+    ``CaptionStream`` decides where captions split; this class owns every side effect:
+    WebSocket broadcast, caption sequence allocation, YouTube captions, persistence, and the
+    hand-off to translation and TTS.
+    """
+
     def __init__(self, broadcast_callback, room_id: int | None = None):
-        logger.info(f"CaptionAggregator initialized with room_id={room_id}")
+        logger.info("CaptionAggregator initialized with room_id=%s", room_id)
         self.broadcast_callback = broadcast_callback
         self.room_id = room_id
-        self.states: dict[str, CaptionState] = {}
+        self.states: dict[str, CaptionStream] = {}
         self._seq_counter = 0
+        # One delivery at a time per booth, so queued finals always leave in order.
+        self._delivery_locks: dict[str, asyncio.Lock] = {}
+        # Bumped on every batch of events, so a batch that waited can tell a newer one has run.
+        self._batch_counters: dict[str, int] = {}
+        # Sequence allocated to a final whose publication has not completed, by segment ID, so a
+        # retry reuses it: listeners key finals by sequence and would otherwise show it twice.
+        self._allocations: dict[str, tuple[int | None, SegmentTiming | None]] = {}
 
-    def _get_state(self, booth_id: str) -> CaptionState:
+    def _get_state(self, booth_id: str) -> CaptionStream:
         if booth_id not in self.states:
-            self.states[booth_id] = CaptionState(booth_id=booth_id)
+            self.states[booth_id] = CaptionStream()
         return self.states[booth_id]
+
+    async def _emit(self, booth_id: str, events: list[CaptionEvent]) -> None:
+        """Carry out caption events in the order the stream produced them.
+
+        Every final in the batch is queued before any is published, so a failure part-way
+        through keeps all of them, in order. Finals left over from an earlier failure are
+        delivered first, ahead of this batch.
+        """
+        stream = self._get_state(booth_id)
+        batch = self._batch_counters[booth_id] = self._batch_counters.get(booth_id, 0) + 1
+        has_finals = False
+        for event in events:
+            if isinstance(event, FinalCaption):
+                stream.queue_final(event)
+                has_finals = True
+        delivered = await self._deliver_pending(booth_id)
+        superseded = self._batch_counters[booth_id] != batch
+        for event in events:
+            if isinstance(event, FinalCaption):
+                continue
+            if has_finals or (delivered and superseded):
+                # A final cleared the partial line on screen, and other handlers for this booth may
+                # have moved the stream on meanwhile: show it as it is now, not this older snapshot.
+                await self._broadcast_current(booth_id)
+            elif superseded:
+                # A newer batch ran while this one waited for queued finals; it shows newer text.
+                continue
+            elif isinstance(event, PartialCaption):
+                await self._broadcast_partial(booth_id, event.text, event.segment_id)
+            else:
+                await self._broadcast_clear(booth_id)
+
+    async def _broadcast_partial(self, booth_id: str, text: str, segment_id: str) -> None:
+        await self.broadcast_callback(
+            booth_id,
+            {
+                "type": "caption",
+                "status": "partial",
+                "text": text,
+                "segment_id": segment_id,
+                **await self.partial_timing(booth_id),
+            },
+        )
+
+    async def _broadcast_clear(self, booth_id: str) -> None:
+        await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
+
+    async def _broadcast_current(self, booth_id: str) -> None:
+        """Show the booth's pending words as they are now, or clear the line if there are none."""
+        stream = self._get_state(booth_id)
+        if stream.current_utterance:
+            await self._broadcast_partial(booth_id, stream.current_utterance, stream.segment_id)
+        else:
+            await self._broadcast_clear(booth_id)
+
+    async def _deliver_pending(self, booth_id: str) -> bool:
+        """Publish the booth's queued finals, oldest first. Returns True if this call published any.
+
+        If a publication fails or is cancelled, that final goes back to the front of the queue,
+        unchanged, and the error propagates. It and every later final are retried, in order, the
+        next time this booth produces caption events.
+        """
+        stream = self._get_state(booth_id)
+        if not stream.pending_finals:
+            # Nothing to deliver: never wait behind another handler's slow publication.
+            return False
+        lock = self._delivery_locks.setdefault(booth_id, asyncio.Lock())
+        delivered = False
+        async with lock:
+            while (event := stream.next_final()) is not None:
+                try:
+                    await self._publish_final_event(booth_id, event)
+                except BaseException:
+                    # The floor or booth may have been deleted meanwhile (``discard()``): then the
+                    # caption is meant to be dropped, so only requeue into a stream still in use.
+                    if self.states.get(booth_id) is stream:
+                        stream.restore(event)
+                    raise
+                delivered = True
+        return delivered
 
     async def handle_partial(self, booth_id: str, text: str, *, finalize_on_limit: bool = True) -> bool:
         """Broadcast live partial text, finalizing utterances that exceed the size/time limits.
 
         Returns True when the limits made ``text`` final.
         """
-        if not text.strip():
-            return False
-
-        state = self._get_state(booth_id)
-
-        if not state.current_utterance:
-            state.utterance_start_time = time.time()
-
-        state.current_utterance = text
-        state.current_word_count = len(text.split())
-
-        # Check forced finalization rules (15s or 50 words)
-        if finalize_on_limit and (
-            state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0
-        ):
-            logger.info(f"[{booth_id}] Forced utterance finalization triggered (words: {state.current_word_count})")
-            await self.handle_final(booth_id, text)
-            return True
-
-        await self.broadcast_callback(
-            booth_id,
-            {
-                "type": "caption",
-                "status": "partial",
-                "text": state.current_utterance,
-                "segment_id": state.segment_id,
-                **await self.partial_timing(booth_id),
-            },
-        )
-        return False
+        events = self._get_state(booth_id).partial(text, finalize_on_limit=finalize_on_limit)
+        forced = bool(events) and isinstance(events[0], FinalCaption)
+        if forced:
+            logger.info("[%s] Forced utterance finalization triggered (words: %s)", booth_id, len(text.split()))
+        await self._emit(booth_id, events)
+        return forced
 
     async def partial_timing(self, booth_id: str) -> dict:
         """Return program presentation metadata when available, without blocking live text on DB errors."""
@@ -180,106 +251,40 @@ class CaptionAggregator:
         Used by streaming providers that settle audio in chunks (Deepgram): the next interim
         result replaces this one, and only settled chunks reach ``handle_chunk``.
         """
-        if not text.strip():
-            return
-        state = self._get_state(booth_id)
-        preview = f"{state.current_utterance} {text.strip()}".strip()
-        await self.broadcast_callback(
-            booth_id, {"type": "caption", "status": "partial", "text": preview,
-                       "segment_id": state.segment_id, **await self.partial_timing(booth_id)}
-        )
+        await self._emit(booth_id, self._get_state(booth_id).interim(text))
 
     async def handle_chunk(self, booth_id: str, text: str):
         """Used by Local Whisper and Deepgram. Appends finalized chunks and splits on punctuation."""
-        if not text.strip():
-            return
-
-        state = self._get_state(booth_id)
-
-        if not state.current_utterance:
-            state.utterance_start_time = time.time()
-
-        if state.current_utterance:
-            state.current_utterance += " " + text.strip()
-        else:
-            state.current_utterance = text.strip()
-
-        import re
-
-        has_finalized = False
-
-        # Find ALL sentence boundaries in the current utterance
-        matches = list(re.finditer(r"([^.?!]*[.?!]+)(?:\s+|$)", state.current_utterance))
-        if matches:
-            split_point = None
-            for match in matches:
-                candidate_text = state.current_utterance[: match.end()].strip()
-                if len(candidate_text.split()) >= 5:
-                    split_point = match.end()
-                    break
-
-            if split_point is not None:
-                sentence = state.current_utterance[:split_point].strip()
-                remainder = state.current_utterance[split_point:].strip()
-
-                if sentence:
-                    await self.handle_final(booth_id, sentence)
-                    has_finalized = True
-
-                state.current_utterance = remainder
-                state.utterance_start_time = time.time()
-
-        state.current_word_count = len(state.current_utterance.split()) if state.current_utterance else 0
-
-        if state.current_utterance:
-            if state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0:
-                logger.info(f"[{booth_id}] Forced chunk finalization triggered (words: {state.current_word_count})")
-                await self.handle_final(booth_id, state.current_utterance)
-                return
-
-            await self.broadcast_callback(
-                booth_id,
-                {
-                    "type": "caption",
-                    "status": "partial",
-                    "text": state.current_utterance,
-                    "segment_id": state.segment_id,
-                    **await self.partial_timing(booth_id),
-                },
-            )
-        elif has_finalized:
-            # Only send clear if we just finalized something and have nothing left,
-            # ensuring the frontend's partial box is cleared out.
-            await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
+        await self._emit(booth_id, self._get_state(booth_id).chunk(text))
 
     async def handle_final(self, booth_id: str, text: str):
+        """Finish the booth's open caption with ``text`` (or its pending words) and publish it."""
+        await self._emit(booth_id, [event] if (event := self._get_state(booth_id).finish(text)) else [])
+
+    async def _publish_final_event(self, booth_id: str, event: FinalCaption):
         """Publish final room captions in allocation order across concurrent aggregators."""
         if self.room_id is None:
-            await self._finalize(booth_id, text, stream=None)
+            await self._finalize(booth_id, event, stream=None)
         elif booth_id.endswith("-floor"):
             async with floor_caption_lock(self.room_id):
-                await self._finalize(booth_id, text, stream="floor")
+                await self._finalize(booth_id, event, stream="floor")
         else:
             async with booth_caption_lock(booth_id):
-                await self._finalize(booth_id, text, stream="booth")
+                await self._finalize(booth_id, event, stream="booth")
 
-    async def _finalize(self, booth_id: str, text: str, *, stream: str | None):
-        """Finalize one utterance, dropping deleted floors/booths and degrading DB outages to text."""
-        state = self._get_state(booth_id)
-        final_text = text.strip() or state.current_utterance
-
-        if not final_text:
-            return
-
-        segment_id = state.segment_id
-        if stream is None:
+    async def _finalize(self, booth_id: str, event: FinalCaption, *, stream: str | None):
+        """Sequence and publish one caption, dropping deleted floors/booths and degrading DB outages to text."""
+        if (allocation := self._allocations.get(event.segment_id)) is not None:
+            # A retry: keep the sequence the first attempt was given.
+            pass
+        elif stream is None:
             # Room-less streams (the home-page demo) have no stored counter.
             self._seq_counter += 1
             allocation = (self._seq_counter, None)
         else:
             try:
                 if stream == "floor":
-                    allocation = await self._allocate_floor_sequence(state)
+                    allocation = await self._allocate_floor_sequence(event)
                 else:
                     allocation = await self._allocate_booth_sequence(booth_id)
             except SQLAlchemyError:
@@ -290,21 +295,19 @@ class CaptionAggregator:
                 )
                 allocation = (None, None)
             if allocation is None:
-                self.states[booth_id] = CaptionState(booth_id=booth_id)
+                # The floor or booth was deleted: drop this caption and anything still pending.
+                self._get_state(booth_id).discard()
                 return
+        self._allocations[event.segment_id] = allocation
         seq, timing = allocation
         context_token = segment_timing.set(timing)
-
         try:
-            await self.publish_final(booth_id, final_text, segment_id, seq)
+            await self.publish_final(booth_id, event.text, event.segment_id, seq)
         finally:
             segment_timing.reset(context_token)
-        state.current_utterance = ""
-        state.utterance_start_time = 0.0
-        state.current_word_count = 0
-        state.segment_id = str(uuid.uuid4())
+        del self._allocations[event.segment_id]
 
-    async def _allocate_floor_sequence(self, state: CaptionState) -> tuple[int, SegmentTiming | None] | None:
+    async def _allocate_floor_sequence(self, event: FinalCaption) -> tuple[int, SegmentTiming | None] | None:
         """Commit a room sequence, returning no allocation if the floor room was deleted."""
         async with get_session() as session:
             room = await session.scalar(select(Room).where(Room.id == self.room_id))
@@ -320,9 +323,7 @@ class CaptionAggregator:
                 return None
             timing = None
             if room.floor_source == "program_ingest":
-                timing = SegmentTiming(
-                    int((state.utterance_start_time or time.time()) * 1000), room.program_sync_offset_ms
-                )
+                timing = SegmentTiming(int((event.started_at or time.time()) * 1000), room.program_sync_offset_ms)
         return seq, timing
 
     async def _allocate_booth_sequence(self, booth_id: str) -> tuple[int, None] | None:
@@ -384,15 +385,10 @@ class CaptionAggregator:
                             self.room_id, db_segment_id, final_text, booth_id, segment_id, seq
                         )
                 except Exception as e:
-                    logger.error(f"[{booth_id}] _save_and_translate failed: {e}", exc_info=True)
+                    logger.error("[%s] _save_and_translate failed: %s", booth_id, e, exc_info=True)
 
             track_task(asyncio.create_task(_save_and_translate()))
 
     async def handle_clear(self, booth_id: str, *, broadcast_if_empty: bool = True):
         """Called when silence is explicitly detected or a turn ends."""
-        state = self._get_state(booth_id)
-        if state.current_utterance:
-            # If we have a pending partial, finalize it instead of losing it.
-            await self.handle_final(booth_id, state.current_utterance)
-        elif broadcast_if_empty:
-            await self.broadcast_callback(booth_id, {"type": "caption", "status": "clear", "text": ""})
+        await self._emit(booth_id, self._get_state(booth_id).clear(emit_clear=broadcast_if_empty))
