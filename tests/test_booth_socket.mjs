@@ -12,7 +12,7 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } = {}) {
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), RTCPeerConnection } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
@@ -38,7 +38,7 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
   }
   const context = vm.createContext({
     console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
-    createBoothPublisher: () => publisher, PublishRefusedError, WhipError: Error,
+    createBoothPublisher: () => publisher, PublishRefusedError, WhipError: Error, RTCPeerConnection,
     document: { getElementById: (id) => id === 'interpreter-portal'
       ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } } : null },
     localStorage: { getItem: () => null },
@@ -70,7 +70,7 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     globalThis.api = {
       state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream,
       requestPublishTicket, handleServerMessage, startPublishingIfAllowed, deleteWhipResource,
-      clearEndedPublishRefusal,
+      clearEndedPublishRefusal, openPublishSession,
     };
   `, context)
   return {
@@ -356,6 +356,79 @@ for (let attempt = 0; attempt < 3; attempt++) {
   t.state.relayingOut = false
   t.startPublishingIfAllowed()
   assert.equal(t.events.filter((e) => e === 'publish-started').length, 1, 'starts once allowed again')
+}
+
+// Stopping a publish that is still opening settles it, so the next attempt can start (#1358).
+{
+  const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
+  const opening = async ({ getUserMedia } = {}) => {
+    const peers = []
+    class Peer {
+      constructor() { this.iceGatheringState = 'complete'; this.closed = false; this.answers = 0; peers.push(this) }
+      addTrack() {}
+      async createOffer() { return { type: 'offer', sdp: 'offer' } }
+      async setLocalDescription(offer) { this.localDescription = offer }
+      // Like a browser, a closed peer never settles this promise.
+      setRemoteDescription() { this.answers += 1; return new Promise(() => {}) }
+      close() { this.closed = true }
+    }
+    const t = harness({ RTCPeerConnection: Peer, ...(getUserMedia && { getUserMedia }) })
+    const sent = []
+    const requests = []
+    let answer
+    t.setFetch((url, init) => {
+      requests.push(`${init.method} ${url}`)
+      if (init.method === 'DELETE') return Promise.resolve({ ok: true, status: 200 })
+      return new Promise((resolve) => {
+        answer = () => resolve({
+          ok: true, headers: { get: () => '/demo/1/fr/whip/first' }, text: async () => 'answer',
+        })
+      })
+    })
+    Object.assign(t.state, {
+      joined: true, participantId: 'p1', whipBase: 'https://media.example', channelId: 'demo',
+      ws: { readyState: 1, send: (data) => sent.push(JSON.parse(data)) },
+    })
+    const controller = new AbortController()
+    const result = t.openPublishSession({ signal: controller.signal }).then(() => 'opened', () => 'failed')
+    await settle()
+    const grant = async () => {
+      t.handleServerMessage({ type: 'booth:publish-ticket', request_id: sent.at(-1).request_id, ticket: 'x' })
+      await settle()
+    }
+    return { peers, sent, requests, controller, result, grant, answer: () => answer() }
+  }
+
+  const waitingForMic = await opening({ getUserMedia: () => new Promise(() => {}) })
+  waitingForMic.controller.abort()
+  assert.equal(await waitingForMic.result, 'failed', 'an unanswered microphone prompt does not hold up the next attempt')
+
+  const waitingForTicket = await opening()
+  assert.equal(waitingForTicket.sent.length, 1, 'a ticket was requested')
+  waitingForTicket.controller.abort()
+  assert.equal(await waitingForTicket.result, 'failed', 'a stop ends the wait for a ticket')
+  assert.ok(waitingForTicket.peers[0].closed, 'its peer is closed')
+  await waitingForTicket.grant()
+  assert.deepEqual(waitingForTicket.requests, [], 'a ticket that arrives after the stop is never published')
+
+  const posted = await opening()
+  await posted.grant()
+  assert.deepEqual(posted.requests, ['POST https://media.example/demo/whip'])
+  posted.controller.abort()
+  assert.ok(posted.peers[0].closed, 'the peer is closed as soon as the publish stops')
+  posted.answer()
+  assert.equal(await posted.result, 'failed')
+  assert.equal(posted.requests.at(-1), 'DELETE https://media.example/demo/1/fr/whip/first', 'the session it opened is deleted')
+  assert.equal(posted.peers[0].answers, 0, 'the late answer is not applied')
+
+  const applying = await opening()
+  await applying.grant()
+  applying.answer()
+  await settle()
+  assert.equal(applying.peers[0].answers, 1, 'the answer is being applied')
+  applying.controller.abort()
+  assert.equal(await applying.result, 'failed', 'a closed peer that never settles does not hold up the next attempt')
+  assert.equal(applying.requests.at(-1), 'DELETE https://media.example/demo/1/fr/whip/first')
 }
 
 // A rejoin while a refusal still applies keeps the refusal's explanation on screen.

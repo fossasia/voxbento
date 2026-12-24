@@ -100,13 +100,23 @@ function setup({ results = [], shouldPublish = () => true, release = async () =>
   let opens = 0
   let opensDuringRelease = 0
   let releasing = 0
+  const signals = []
+  // Sessions opening or open and not yet given back; two at once would overlap on the path.
+  let held = 0
+  let maxHeld = 0
   const publisher = createBoothPublisher({
-    async openSession() {
+    async openSession({ signal }) {
       opens += 1
+      signals.push(signal)
+      held += 1
+      maxHeld = Math.max(maxHeld, held)
       if (releasing) opensDuringRelease += 1
       const next = results.length ? results.shift() : 'connected'
       const outcome = next instanceof Promise ? await next : next
-      if (outcome instanceof Error) throw outcome
+      if (outcome instanceof Error) {
+        held -= 1
+        throw outcome
+      }
       const pc = new FakePeer()
       if (outcome === 'connected') pc.connectionState = 'connected'
       peers.push(pc)
@@ -119,6 +129,7 @@ function setup({ results = [], shouldPublish = () => true, release = async () =>
         await release(session)
       } finally {
         releasing -= 1
+        held -= 1
       }
       closed.push(session.pc)
     },
@@ -137,8 +148,9 @@ function setup({ results = [], shouldPublish = () => true, release = async () =>
     clearTimer: clock.clearTimer,
   })
   return {
-    publisher, clock, peers, closed, statuses, changes, warnings,
+    publisher, clock, peers, closed, statuses, changes, warnings, signals,
     opens: () => opens,
+    maxHeld: () => maxHeld,
     opensDuringRelease: () => opensDuringRelease,
   }
 }
@@ -359,6 +371,67 @@ for (const [error, label] of [
   await flush()
   assert(t.closed.length === 1, 'a publish that finishes after stop() is released')
   assert(t.publisher.status === 'idle', 'a late publish does not bring the publisher back to live')
+}
+
+// Stop and Start before the first open completes: the attempts never overlap.
+{
+  let finish
+  let finishRelease
+  const slow = new Promise((resolve) => { finish = resolve })
+  const slowRelease = new Promise((resolve) => { finishRelease = resolve })
+  const t = setup({ results: [slow, 'connected'], release: () => slowRelease })
+  t.publisher.start()
+  await t.clock.advance(0)
+  assert(!t.signals[0].aborted, 'an attempt is not aborted while the publisher runs')
+  await t.publisher.stop()
+  assert(t.signals[0].aborted, 'stop() aborts the attempt still opening')
+  t.publisher.start()
+  await t.clock.advance(60000)
+  assert(t.opens() === 1, 'a restart does not open while the stopped attempt is unsettled')
+  assert(t.publisher.status === 'connecting', 'the restart is waiting to connect')
+  finish('connected')
+  await flush()
+  assert(t.opens() === 1, 'nor while the stopped attempt gives its session back')
+  finishRelease()
+  await flush()
+  assert(t.opens() === 2 && t.maxHeld() === 1, 'the new attempt opens after that, with no overlap')
+  assert(t.publisher.status === 'live', 'the newest session is live')
+  await t.clock.advance(60000)
+  assert(!t.peers[1].closed && t.closed.length === 1 && t.closed[0] === t.peers[0], 'only the stopped session was closed')
+  assert(!t.signals[1].aborted, 'the newest attempt was not aborted')
+}
+
+// The stopped attempt fails instead, after several quick restarts: only the last start opens.
+{
+  let finish
+  const slow = new Promise((resolve) => { finish = resolve })
+  const t = setup({ results: [slow, 'connected'] })
+  t.publisher.start()
+  await t.clock.advance(0)
+  for (let i = 0; i < 3; i++) {
+    await t.publisher.stop()
+    t.publisher.start()
+    await t.clock.advance(0)
+  }
+  finish(new PublishRefusedError('stopped'))
+  await flush()
+  assert(t.opens() === 2 && t.maxHeld() === 1, 'quick restarts open one new session')
+  assert(t.publisher.status === 'live', 'the stopped attempt cannot refuse or delay the newest one')
+}
+
+{
+  let finish
+  const slow = new Promise((resolve) => { finish = resolve })
+  const t = setup({ results: [slow] })
+  t.publisher.start()
+  await t.clock.advance(0)
+  await t.publisher.stop()
+  t.publisher.start()
+  await t.clock.advance(0)
+  await t.publisher.stop()
+  finish('connected')
+  await t.clock.advance(60000)
+  assert(t.opens() === 1 && t.publisher.status === 'idle', 'a restart stopped while waiting never opens')
 }
 
 {

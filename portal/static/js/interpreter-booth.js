@@ -1321,10 +1321,39 @@ async function deleteWhipResource(url) {
   }
 }
 
-/** POST the local SDP offer to MediaMTX with a fresh publish ticket; returns the WHIP resource URL. */
-async function doWhipIngest(peerConnection) {
+/** Settle like *promise*, or reject as soon as *signal* aborts. */
+function unlessAborted(promise, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
+}
+
+/** Ask for a publish ticket, and drop the request if *signal* aborts first. */
+async function requestTicketUnlessAborted(signal) {
+  signal.throwIfAborted()
+  const abandon = () => abandonPublishTicket(signal.reason)
+  signal.addEventListener('abort', abandon, { once: true })
+  try {
+    const ticket = await requestPublishTicket()
+    signal.throwIfAborted()
+    return ticket
+  } finally {
+    signal.removeEventListener('abort', abandon)
+  }
+}
+
+/**
+ * POST the local SDP offer to MediaMTX with a fresh publish ticket; returns the WHIP resource URL.
+ *
+ * When *signal* aborts, a POST already sent is still answered (within its deadline):
+ * only the answer names the session MediaMTX opened, which is then deleted.
+ */
+async function doWhipIngest(peerConnection, signal) {
   const whipUrl = `${state.whipBase}/${encodeURIComponent(state.channelId)}/whip`
-  const ticket = await requestPublishTicket()
+  const ticket = await requestTicketUnlessAborted(signal)
   const controller = new AbortController()
   const deadline = window.setTimeout(() => controller.abort(), WHIP_EXCHANGE_TIMEOUT_MS)
   let resourceUrl = null
@@ -1342,7 +1371,8 @@ async function doWhipIngest(peerConnection) {
     const location = response.headers.get('Location')
     resourceUrl = location ? new URL(location, whipUrl).href : null
     const answerSdp = await response.text()
-    await peerConnection.setRemoteDescription({ type: 'answer', sdp: answerSdp })
+    signal.throwIfAborted()
+    await unlessAborted(peerConnection.setRemoteDescription({ type: 'answer', sdp: answerSdp }), signal)
     return resourceUrl
   } catch (error) {
     // MediaMTX may already hold a session for this offer; give it back before retrying.
@@ -1359,24 +1389,33 @@ async function doWhipIngest(peerConnection) {
   }
 }
 
-/** Open one WHIP publish of the microphone. Used by the publisher for every attempt. */
-async function openPublishSession() {
+/**
+ * Open one WHIP publish of the microphone. Used by the publisher for every attempt.
+ *
+ * When *signal* aborts, the peer is closed at once so it can never send audio. The
+ * steps before the POST stop waiting too: a closed peer may never settle its promises.
+ */
+async function openPublishSession({ signal }) {
   if (!state.whipBase) {
     throw new PublishRefusedError('MEDIAMTX_WHIP_BASE is not configured. Set it in your .env and restart the server.')
   }
-  await ensureMicStream()
+  await unlessAborted(ensureMicStream(), signal)
   state.micStream.getAudioTracks().forEach((t) => { t.enabled = !state.micMuted })
   const pc = new RTCPeerConnection({ iceServers: [] })
+  const closePeer = () => pc.close()
+  signal.addEventListener('abort', closePeer, { once: true })
   try {
     state.micStream.getAudioTracks().forEach((t) => pc.addTrack(t, state.micStream))
-    const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false })
-    await pc.setLocalDescription(offer)
-    await waitForIceGathering(pc)
-    const resourceUrl = await doWhipIngest(pc)
+    const offer = await unlessAborted(pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false }), signal)
+    await unlessAborted(pc.setLocalDescription(offer), signal)
+    await unlessAborted(waitForIceGathering(pc), signal)
+    const resourceUrl = await doWhipIngest(pc, signal)
     return { pc, resourceUrl }
   } catch (error) {
     pc.close()
     throw error
+  } finally {
+    signal.removeEventListener('abort', closePeer)
   }
 }
 

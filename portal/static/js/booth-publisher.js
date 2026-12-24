@@ -54,8 +54,10 @@ export function isRetryable(error) {
 /**
  * Create a publisher.
  *
- * - `openSession()` builds a peer connection, publishes it over WHIP and resolves
- *   with `{ pc, ... }`. It throws `PublishRefusedError` or `WhipError` when refused.
+ * - `openSession({ signal })` builds a peer connection, publishes it over WHIP and
+ *   resolves with `{ pc, ... }`. It throws `PublishRefusedError` or `WhipError` when
+ *   refused. `signal` aborts when the publisher stops: it must then settle soon and
+ *   give back what it opened, since the next attempt waits for it.
  * - `closeSession(session)` closes the peer connection and deletes its WHIP resource.
  * - `shouldPublish()` says whether this participant may still publish (active
  *   interpreter, booth unlocked). When it turns false, the publisher stops.
@@ -91,6 +93,10 @@ export function createBoothPublisher({
   let sessionListener = null
   // The previous session's release, which a new attempt waits for so MediaMTX frees the path first.
   let releasing = Promise.resolve()
+  // The latest openSession() call, including giving back a session nobody will use. A new
+  // attempt waits for it, so a stopped one can never publish over its successor.
+  let opening = Promise.resolve()
+  let openController = null
 
   function setStatus(next, extra = {}) {
     status = next
@@ -186,10 +192,16 @@ export function createBoothPublisher({
     }
     const gen = generation
     connectingGeneration = gen
+    let controller = null
+    let openSettled = () => {}
     try {
       await release(takeSession())
+      await opening
       if (gen !== generation) return
-      const opened = await openSession()
+      opening = new Promise((resolve) => { openSettled = resolve })
+      controller = new AbortController()
+      openController = controller
+      const opened = await openSession({ signal: controller.signal })
       if (gen !== generation) {
         // Stopped or restarted while publishing: give back the session nobody will use.
         await release(opened)
@@ -221,6 +233,8 @@ export function createBoothPublisher({
       setStatus('reconnecting', { error, delayMs })
       schedule(delayMs)
     } finally {
+      if (openController === controller) openController = null
+      openSettled()
       if (connectingGeneration === gen) connectingGeneration = null
     }
   }
@@ -237,12 +251,16 @@ export function createBoothPublisher({
     schedule(0)
   }
 
-  /** Stop publishing and release the session. Safe to call at any time. */
+  /**
+   * Stop publishing and release the session. Safe to call at any time. An attempt
+   * still opening is aborted; the next start() waits for it to settle.
+   */
   async function stop() {
     const wasActive = running || session !== null || status !== 'idle'
     running = false
     generation += 1
     attempt = 0
+    openController?.abort()
     clearTimers()
     const old = takeSession()
     if (wasActive) setStatus('idle')
