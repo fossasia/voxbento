@@ -78,7 +78,7 @@ class FfmpegProcess:
                     value = line.partition(b"=")[2].strip()
                     if value.isdigit() and int(value) > 0:
                         audio_progress[self.booth_id] = asyncio.get_running_loop().time()
-                logger.debug(f"[{self.booth_id}] ffmpeg: {line.decode().strip()}")
+                logger.debug("[%s] ffmpeg: %s", self.booth_id, line.decode(errors="replace").strip())
         except Exception as e:
             logger.debug(f"[{self.booth_id}] ffmpeg stderr logger stopped: {e}")
 
