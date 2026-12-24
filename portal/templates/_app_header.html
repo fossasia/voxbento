@@ -79,7 +79,15 @@
       {% endif %}
     </div>
     {% if nav_links|trim %}
-    <nav class="app-header-nav" aria-label="{{ user_menu.area_label if user_menu else 'Main' }}">
+    <button class="app-header-menu-toggle" type="button"
+            aria-expanded="false" aria-controls="app-primary-navigation"
+            aria-label="Open navigation" data-app-nav-toggle>
+      <span aria-hidden="true"></span>
+      <span aria-hidden="true"></span>
+      <span aria-hidden="true"></span>
+    </button>
+    <nav class="app-header-nav" id="app-primary-navigation"
+         aria-label="{{ user_menu.area_label if user_menu else 'Main' }}">
       {{ nav_links }}
     </nav>
     {% endif %}

@@ -281,6 +281,7 @@ jobs:
 
       - name: Validate JS syntax
         run: |
+          node --check portal/static/js/user-menu.js
           node --check portal/static/js/interpreter-booth.js
           node --check portal/static/js/booth-reconnect.js
           node --check portal/static/js/mission-control.js
@@ -309,6 +310,7 @@ jobs:
         run: |
           node tests/test_audio_scheduler.js
           node tests/test_tts_parser.js
+          node --test tests/test_user_menu_nav.js
           node --test tests/test_demo_modal.js
           node tests/test_listener_event.js
           node tests/test_whep_listener.js
