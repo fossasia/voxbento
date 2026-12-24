@@ -27,6 +27,7 @@ from portal.database import (
     create_event,
     create_room,
     create_user,
+    delete_booth,
     dispose,
     get_session,
     init_db,
@@ -43,7 +44,7 @@ from portal.meeting_analysis.prompts import (
 )
 from portal.meeting_analysis.providers import Completion, get_provider
 from portal.meeting_analysis.schema import AnalysisError, parse_analysis
-from portal.models import Event, MeetingReport, Room, TranscriptSegment, TranscriptTranslation, User, utc_now
+from portal.models import DBBooth, Event, MeetingReport, Room, TranscriptSegment, TranscriptTranslation, User, utc_now
 from portal.roles import ROOM_COORDINATOR
 from portal.routers import meeting_analysis as analysis_router
 
@@ -1592,6 +1593,54 @@ async def test_an_automatic_report_covers_the_latest_session_once(world, monkeyp
             )
         )
     assert await auto.create_auto_report(world["room"], "floor") is not None, "the session went on, so it is due again"
+
+
+async def _remove_booth_with_a_transcript(world) -> None:
+    """Record one line in the Spanish booth, then remove the booth."""
+    async with get_session() as s:
+        booth = await s.scalar(select(DBBooth).where(DBBooth.room_id == world["room"], DBBooth.language_code == "es"))
+        s.add(
+            TranscriptSegment(
+                room_id=world["room"],
+                booth_id=booth.id,
+                language_code="es",
+                text="Reservamos la sala.",
+                created_at=utc_now(),
+            )
+        )
+        await s.flush()
+        assert await delete_booth(s, booth.id)
+
+
+@pytest.mark.anyio
+async def test_a_removed_booths_transcript_can_still_be_reported_on(world, monkeypatch):
+    await _enable(world)
+    await _remove_booth_with_a_transcript(world)
+    started: list[int] = []
+    monkeypatch.setattr(analysis_router, "start_analysis", started.append)
+    url = f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/"
+    async with _client() as c:
+        page = await c.get(url, cookies=world["admin"])
+        created = await c.post(url, data={"channel": "es"}, headers=ORIGIN, cookies=world["admin"])
+    assert '<optgroup label="Spanish booth — no current booth">' in page.text
+    assert created.headers["location"].endswith("/analysis/")
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+    await worker.run_analysis(started[0])
+    report = await _load(started[0])
+    assert (report.status, report.channel_label, report.language_code) == ("done", "Spanish booth", "es")
+    assert "Reservamos la sala." in fake.calls[0]["user"]
+
+
+@pytest.mark.anyio
+async def test_a_booth_removed_after_its_captions_stop_still_gets_its_automatic_report(world, monkeypatch):
+    from portal.meeting_analysis import auto
+
+    await _auto_on(world, monkeypatch, min_lines=1)
+    await _remove_booth_with_a_transcript(world)
+    report_id = await auto.create_auto_report(world["room"], "es")
+    assert report_id is not None
+    assert (await _load(report_id)).channel_label == "Spanish booth"
 
 
 @pytest.mark.anyio
