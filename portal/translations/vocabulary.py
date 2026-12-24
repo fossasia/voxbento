@@ -213,7 +213,11 @@ def _mentions(entry: AIVocabularyEntry, transcript_text: str, folded_text: str |
         # Word boundaries, so "US" does not match inside "USB" or "status".
         # Case folding rather than re.IGNORECASE, to stay consistent with the
         # phrase branch and the overlap rules (so "Straße" matches "STRASSE").
-        return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", haystack) is not None
+        # _in_word rather than \w, which leaves out the vowel signs that "कमी" and "কমা" are spelled with.
+        return any(
+            not any(map(_in_word, haystack[max(found.start() - 1, 0) : found.start()] + haystack[found.end(1) :][:1]))
+            for found in re.finditer(rf"(?=({re.escape(term)}))", haystack)
+        )
     return term in haystack
 
 
