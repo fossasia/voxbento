@@ -22,7 +22,7 @@ if not items or not fresh:
 
 
 def slowest(weights: dict[str, float]) -> float:
-    shards = Algorithms.duration_based_chunks.value(int(count), items, weights)
+    shards = Algorithms.least_duration.value(int(count), items, weights)
     return max(sum(fresh.get(item.nodeid, 0) for item in shard.selected) for shard in shards)
 
 
