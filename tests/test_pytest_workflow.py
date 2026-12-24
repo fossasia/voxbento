@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_duration_refresh_breaks_ties_by_pytest_item_name(tmp_path):
+    # CI places tmp_path inside the checkout. Give the nested pytest run its
+    # own root so its node IDs match the tests/... keys in the timing files.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
     tests = tmp_path / "tests"
     tests.mkdir()
     fresh = {}
