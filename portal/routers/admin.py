@@ -52,6 +52,7 @@ from portal.booth_identity import (
     validate_event_slug,
 )
 from portal.config import settings
+from portal.connected_apps import disconnect_app, list_connected_apps
 from portal.crypto import encrypt_val
 from portal.database import (
     USER_FILTERS,
@@ -59,6 +60,7 @@ from portal.database import (
     close_hosting_request,
     count_active_admins,
     count_events,
+    count_rooms_for_event,
     count_users,
     create_api_key,
     create_auth_token,
@@ -136,7 +138,7 @@ from portal.models import (
     User,
     utc_now,
 )
-from portal.my_events import list_my_events
+from portal.my_events import as_utc, list_my_events
 from portal.notifications import (
     NOTIFICATIONS,
     default_logo_url,
@@ -223,7 +225,7 @@ from portal.tts.worker import invalidate_config as invalidate_tts_config
 from portal.user_admin import ERROR_MESSAGES as USER_ADMIN_ERRORS
 from portal.user_admin import FIELDS as USER_ACCESS_FIELDS
 from portal.user_admin import AccessChange, UserAdminError, delete_user_account, is_last_active_admin, set_user_access
-from portal.user_menu import resolve_user_menu, user_menu_context
+from portal.user_menu import MY_EVENTS_URL, resolve_user_menu, user_menu_context
 from portal.utils import _check_mediamtx, _make_jitsi_url, get_client_ip, safe_redirect, verify_same_origin
 from portal.websockets.manager import broadcast_transcription, manager
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
@@ -813,12 +815,14 @@ async def my_events_page(request: Request):
     request.state.is_workspace = True
     async with get_session() as session:
         my_events = await list_my_events(session, user.id)
+        open_hosting_request = await get_open_hosting_request(session, user.id)
     return templates.TemplateResponse(
         request=request,
         name="admin/my_events.html",
         context={
             "my_events": my_events,
             "can_create_events": principal["can_host"] or principal["is_admin"],
+            "open_hosting_request": open_hosting_request,
         },
     )
 
@@ -1038,19 +1042,42 @@ async def _room_summaries(session: AsyncSession, event: Event, rooms: Sequence[R
     return {room.id: summarize(room, await load_snapshot(session, room, catalog)) for room in rooms}
 
 
+def _paginate_bounds(total: int, page: int, limit: int = 20) -> tuple[int, int, int]:
+    total_pages = max(1, math.ceil(total / limit))
+    clamped_page = min(max(page, 1), total_pages)
+    return clamped_page, total_pages, (clamped_page - 1) * limit
+
+
 @router.get("/admin/events/{event_id}/setup/rooms", dependencies=[Depends(require_event_owner)])
-async def admin_setup_rooms(request: Request, event_id: int):
+async def admin_setup_rooms(request: Request, event_id: int, page: int = Query(1)):
+    requested_page = page
+    limit = 20
     admin_flags = await get_access_flags(request, event_id=event_id)
     async with get_session() as session:
         event = await get_event_by_id(session, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
-        rooms = await list_rooms_for_event(session, event_id)
+        total_rooms = await count_rooms_for_event(session, event_id)
+        page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+        rooms = await list_rooms_for_event(session, event_id, limit=limit, offset=offset)
+        if not rooms and offset > 0:
+            total_rooms = await count_rooms_for_event(session, event_id)
+            page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+            rooms = await list_rooms_for_event(session, event_id, limit=limit, offset=offset)
         summaries = await _room_summaries(session, event, rooms)
     return templates.TemplateResponse(
         request=request,
         name="admin/wizard_rooms.html",
-        context={"event": event, "rooms": rooms, "summaries": summaries, **admin_flags},
+        context={
+            "event": event,
+            "rooms": rooms,
+            "summaries": summaries,
+            "page": page,
+            "requested_page": requested_page,
+            "total_pages": total_pages,
+            "total_rooms": total_rooms,
+            **admin_flags,
+        },
     )
 
 
@@ -1239,7 +1266,16 @@ async def admin_room_setup_create(request: Request, event_id: int):
         room.jitsi_url = default_jitsi_url(event.slug, room.id, plan.display_name)
         await apply_plan(session, event, room, plan, catalog)
         room_id = room.id
-    target = f"events/{event_id}/setup/rooms" if from_setup else f"events/{event_id}/rooms/{room_id}/?created=1"
+        if from_setup:
+            limit = 20
+            total_rooms = await count_rooms_for_event(session, event_id)
+            _, total_pages, _ = _paginate_bounds(total_rooms, 1, limit)
+
+    target = (
+        f"events/{event_id}/setup/rooms?page={total_pages}"
+        if from_setup
+        else f"events/{event_id}/rooms/{room_id}/?created=1"
+    )
     return safe_redirect(url=management_url(request, target), status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -1391,7 +1427,7 @@ async def admin_setup_add_invite(request: Request, event_id: int):
             event = await get_event_by_id(session, event_id)
             if event:
                 try:
-                    await _send_admin_invite(session, user, role, f"event {event.display_name}", "/account")
+                    await _send_admin_invite(session, user, role, f"event {event.display_name}", MY_EVENTS_URL)
                 except Exception as e:
                     logger.warning(f"Failed to send setup invite email to {email}: {e}")
     return safe_redirect(
@@ -1424,6 +1460,7 @@ async def admin_event_detail(request: Request, event_id: int):
         rooms = await list_rooms_for_event(session, event_id, limit=None)
         db_booths = await list_booths_for_event(session, event_id, limit=None)
         summaries = await _room_summaries(session, event, rooms)
+        connected_apps = await list_connected_apps(session, event_id) if admin_flags.get("is_event_owner") else []
     # Keep each room's booths together, in the same order as the Rooms list.
     room_order = {room.id: index for index, room in enumerate(rooms)}
     db_booths.sort(key=lambda b: (room_order.get(b.room_id, len(room_order)), b.language_code))
@@ -1442,8 +1479,22 @@ async def admin_event_detail(request: Request, event_id: int):
             "summaries": summaries,
             "booths": booth_statuses,
             "live_count": sum((1 for bs in booth_statuses if bs["is_live"])),
+            "connected_apps": connected_apps,
             **admin_flags,
         },
+    )
+
+
+@router.post(
+    "/admin/events/{event_id}/apps/{client_id}/disconnect",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_disconnect_app(request: Request, event_id: int, client_id: int):
+    """End an app's access to the event. Going back to the page is right even if it was already disconnected."""
+    async with get_session() as session:
+        await disconnect_app(session, event_id, client_id)
+    return safe_redirect(
+        url=management_url(request, f"events/{event_id}/#connected-apps"), status_code=status.HTTP_303_SEE_OTHER
     )
 
 
@@ -1597,15 +1648,25 @@ async def admin_delete_event(request: Request, event_id: int):
 
 
 @router.get("/admin/events/{event_id}/rooms/", dependencies=[Depends(require_owner_or_coordinator)])
-async def admin_room_list(request: Request, event_id: int, search: str | None = Query(None)):
+async def admin_room_list(
+    request: Request, event_id: int, page: int = Query(1), search: str | None = Query(None)
+):
+    requested_page = page
     search_q = (search or "").strip()
     search_val = search_q if search_q else None
+    limit = 20
     admin_flags = await get_access_flags(request, event_id=event_id)
     async with get_session() as session:
         event = await get_event_by_id(session, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
-        rooms = await list_rooms_for_event(session, event_id, search=search_val)
+        total_rooms = await count_rooms_for_event(session, event_id, search=search_val)
+        page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+        rooms = await list_rooms_for_event(session, event_id, search=search_val, limit=limit, offset=offset)
+        if not rooms and offset > 0:
+            total_rooms = await count_rooms_for_event(session, event_id, search=search_val)
+            page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+            rooms = await list_rooms_for_event(session, event_id, search=search_val, limit=limit, offset=offset)
         room_data = [{"room": room} for room in rooms]
         summaries = await _room_summaries(session, event, rooms)
     return templates.TemplateResponse(
@@ -1615,6 +1676,10 @@ async def admin_room_list(request: Request, event_id: int, search: str | None = 
             "event": event,
             "room_data": room_data,
             "summaries": summaries,
+            "page": page,
+            "requested_page": requested_page,
+            "total_pages": total_pages,
+            "total_rooms": total_rooms,
             "search": search_val or "",
             **admin_flags,
         },
@@ -1863,13 +1928,29 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
             raise HTTPException(status_code=404, detail="Room not found.")
         booths = await list_booths_for_room(session, room_id)
         # A removed booth's transcript is kept (#1364); list its language so it can still be read.
-        stored_codes = await session.scalars(
-            select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+        stored_codes = set(
+            await session.scalars(
+                select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+            )
         )
         booth_codes = {b.language_code for b in booths}
         removed_booth_languages = sorted(
             ((code, room_language_name(code)) for code in stored_codes if code not in booth_codes and code != "floor"),
             key=lambda item: item[1],
+        )
+        # The floor's translations are kept too when translation is turned off or a language is removed.
+        translation_codes = set(
+            await session.scalars(
+                select(TranscriptTranslation.language_code)
+                .join(TranscriptSegment)
+                .where(TranscriptSegment.room_id == room_id, TranscriptSegment.language_code == "floor")
+                .distinct()
+            )
+        )
+        if room.floor_transcription_enabled and room.floor_translation_enabled:
+            translation_codes.update(_enabled_codes(room.translation_languages))
+        floor_translations = sorted(
+            ((code, room_language_name(code)) for code in translation_codes), key=lambda item: item[1]
         )
     admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
     return templates.TemplateResponse(
@@ -1880,6 +1961,8 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
             "room": room,
             "booths": booths,
             "removed_booth_languages": removed_booth_languages,
+            "has_floor_transcript": "floor" in stored_codes,
+            "floor_translations": floor_translations,
             **admin_flags,
         },
     )
@@ -2414,7 +2497,7 @@ async def admin_export_ai_vocabulary(event_id: int, room_id: int):
             )
         )
     return Response(
-        serialize_vocabulary_csv(entries),
+        "\ufeff" + serialize_vocabulary_csv(entries),  # BOM so spreadsheet apps read UTF-8 terms correctly
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="room-{room_id}-ai-vocabulary.csv"'},
     )
@@ -2485,7 +2568,7 @@ async def admin_list_api_keys(request: Request, event_id: int):
                 "id": k.id,
                 "name": k.name,
                 "preview": k.preview,
-                "created_at": k.created_at.isoformat(),
+                "created_at": as_utc(k.created_at).isoformat(),
                 "active": k.active,
             }
             for k in keys
@@ -2912,7 +2995,7 @@ async def admin_add_room_member(request: Request, event_id: int, room_id: int):
                     # Send invite
                     event = await get_event_by_id(session, event_id)
                     if event and room:
-                        target_url = "/account"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(
                             session, user, role, f"room ({room.display_name}) for {event.display_name}", target_url
                         )
@@ -2953,7 +3036,7 @@ async def admin_invite_room_member(request: Request, event_id: int, room_id: int
         user = await get_user_by_id(session, membership.user_id)
         event = await get_event_by_id(session, event_id)
         if user and event:
-            target_url = "/account"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(
                 session, user, membership.role, f"room ({room.display_name}) for {event.display_name}", target_url
             )
@@ -3017,7 +3100,7 @@ async def admin_add_booth_member(request: Request, event_id: int, room_id: int, 
                     # Send invite
                     event = await get_event_by_id(session, event_id)
                     if event and booth:
-                        target_url = "/interpreter"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(
                             session, user, role, f"booth ({booth.language_code}) for {event.display_name}", target_url
                         )
@@ -3058,7 +3141,7 @@ async def admin_invite_booth_member(request: Request, event_id: int, room_id: in
         user = await get_user_by_id(session, membership.user_id)
         event = await get_event_by_id(session, event_id)
         if user and event and booth:
-            target_url = "/interpreter"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(
                 session, user, membership.role, f"booth ({booth.language_code}) for {event.display_name}", target_url
             )
@@ -4441,7 +4524,7 @@ async def admin_add_event_member(request: Request, event_id: int):
                     await revoke_membership_push(session, user_id=uid, level="event", target_id=event_id)
                     # Send invite
                     if event:
-                        target_url = "/account"
+                        target_url = MY_EVENTS_URL
                         await _send_admin_invite(session, user, role, f"event {event.display_name}", target_url)
                 except ValueError:
                     return safe_redirect(
@@ -4479,7 +4562,7 @@ async def admin_invite_event_member(request: Request, event_id: int, membership_
             raise HTTPException(status_code=404, detail="Membership not found.")
         user = await get_user_by_id(session, membership.user_id)
         if user and event:
-            target_url = "/account"
+            target_url = MY_EVENTS_URL
             await _send_admin_invite(session, user, membership.role, f"event {event.display_name}", target_url)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/members/?success=invite_sent"),
@@ -4592,7 +4675,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             translations = result.scalars().all()
-            return [{"id": t.id, "text": t.text, "created_at": t.created_at.isoformat()} for t in translations]
+            return [{"id": t.id, "text": t.text, "created_at": as_utc(t.created_at).isoformat()} for t in translations]
         else:
             stmt = (
                 select(TranscriptSegment)
@@ -4601,7 +4684,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             segments = result.scalars().all()
-            return [{"id": s.id, "text": s.text, "created_at": s.created_at.isoformat()} for s in segments]
+            return [{"id": s.id, "text": s.text, "created_at": as_utc(s.created_at).isoformat()} for s in segments]
 
 
 @router.post(

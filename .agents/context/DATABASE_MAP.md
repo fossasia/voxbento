@@ -465,6 +465,11 @@ captions stop), `meeting_reports.transcript_language` (nullable: the translation
 report read from `transcript_translations`; NULL for the spoken transcript) and
 `meeting_reports.automatic` (default false). See `docs/meeting-analysis.md`.
 
+
+## Migrations 055–056 — Meeting report transcript membership
+
+`transcript_segments` and `transcript_translations` each have a stable, unique `row_key`. New meeting reports store the keys of analyzed rows in `meeting_reports.transcript_row_ids`, in prompt order. The Transcript tab skips deleted rows. Older reports without stable keys use the existing cutoff.
+
 ## Migration 045 — meeting reports (#1080)
 
 Adds `events.meeting_analysis_enabled` (default false),
