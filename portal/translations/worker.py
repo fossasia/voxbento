@@ -754,6 +754,10 @@ class TranslationWorker:
             local_session.add(translation)
             await local_session.flush()
 
+        # Everyone who wanted speech may have left or turned AI voice off while the engine
+        # translated: then make none, as nobody would hear it (#1411).
+        synthesize_audio = synthesize_audio and tts_manager.has_audio_listeners(room.id, lang_code, booth_id_str)
+
         # Broadcast Stage 1 (Text Ready) immediately with empty audio
         await tts_manager.broadcast_bundle(
             room.id,

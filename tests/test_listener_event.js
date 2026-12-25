@@ -928,7 +928,7 @@ async function run() {
   const feedUrl = feed.url;
   // AI voice is off here: the feed asks for text only and no audio is set up (#1411).
   assert(feedUrl.endsWith('/ws/tts/1/fr/demo-1-floor?audio=0'), 'translated captions with AI voice off open a text-only feed, got ' + feedUrl);
-  assert(pageContext === null && schedulerCreates === 0, 'a text-only feed creates no audio scheduler');
+  assert(audioContexts === 0 && pageContext === null && schedulerCreates === 0, 'a text-only feed creates no audio context or scheduler');
   const contextsBefore = audioContexts;
   const schedulersBefore = schedulerCreates;
 
@@ -1110,6 +1110,31 @@ async function run() {
   runTimers(1000);
   assert(feedSockets().pop().url.endsWith('?audio=0'), 'a reconnected text-only feed still asks for text only');
   assert(statusText() === 'Live (WebRTC + Translation)', 'a translation-only feed drop leaves the WebRTC badge alone, got "' + statusText() + '"');
+
+  console.log('\n── Text-only feed with the AI voice on (#1411) ──');
+
+  // AI voice stays on and the page already has an audio context, but this language has no AI voice:
+  // the feed is text-only, so the server never sends it speech and the queue must not wait for any.
+  voiceToggle.checked = true;
+  voiceToggle.dispatchEvent(new Event('change'));
+  translationSelect.innerHTML = '<option value="de">German</option>';
+  translationSelect.children[0].dataset.voice = '0'; // the language has no AI voice
+  choose(translationSelect, 'de');
+  const noVoice = feedSockets().pop();
+  assert(noVoice.url.endsWith('/ws/tts/1/de/demo-1-floor?audio=0'), 'a language without AI voice opens a text-only feed, got ' + noVoice.url);
+  noVoice.onmessage({
+    data: bundleFrame({ segment_id: 'd1', seq: 1, caption: 'One', translation: 'Eins', error: null, audio_pending: true }),
+  });
+  noVoice.onmessage({
+    data: bundleFrame({ segment_id: 'd2', seq: 2, caption: 'Second line', translation: 'Zwei', error: null, audio_pending: false }),
+  });
+  // Segment 1 gets the usual reading time (2.5s), not the 65s wait for speech.
+  assert(pendingTimers(2500) === 1, 'a text-only feed gives a segment reading time instead of waiting for speech');
+  runTimers(2500);
+  assert(
+    historyBox.textContent.includes('Second line'),
+    'a text-only feed does not hold its queue for speech it will never be sent',
+  );
 
   console.log('\n── Optional captions focus control ──');
   const focusButtonUrl = pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js'));

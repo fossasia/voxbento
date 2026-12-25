@@ -702,6 +702,11 @@ class TTSConnectionManager:
         header_bytes = json.dumps(header).encode("utf-8")
         # Frame: [1-byte version][4-byte length L][L-bytes header][audio_bytes]
         frame = struct.pack(">BI", 1, len(header_bytes)) + header_bytes + audio_bytes
+        # Text-only subscribers are never sent the speech stage, so they must not be told to wait for it.
+        text_only_frame = frame
+        if header["audio_pending"]:
+            text_only_header = json.dumps({**header, "audio_pending": False}).encode("utf-8")
+            text_only_frame = struct.pack(">BI", 1, len(text_only_header)) + text_only_header + audio_bytes
 
         sockets = [
             (ws, self._authorizers.get(ws))
@@ -725,7 +730,7 @@ class TTSConnectionManager:
                             self._authorized_at[ws] = started
                 if ws not in self._rooms.get(key, set()):
                     return
-                await ws.send_bytes(frame)
+                await ws.send_bytes(text_only_frame if ws in self._text_only else frame)
             except WSAuthError:
                 self.remove(ws, room_id, language_code, booth_id)
                 try:
