@@ -532,6 +532,7 @@ async def test_a_segment_leaves_its_language_queue_before_its_speech_is_made(mon
         await finish_speaking.wait()
         return b"audio"
 
+    monkeypatch.setattr("portal.websockets.manager.tts_manager.has_audio_listeners", lambda room_id, lang, booth_id: True)
     monkeypatch.setattr("portal.tts.worker.synthesize", slow_synthesize)
 
     task = asyncio.create_task(
@@ -578,6 +579,7 @@ async def test_a_segment_counts_in_its_language_queue_until_its_text_is_delivere
     monkeypatch.setattr("portal.websockets.manager.tts_manager.broadcast_bundle", bundle)
     monkeypatch.setattr("portal.websockets.manager.listener_manager.broadcast", AsyncMock())
     monkeypatch.setattr(worker_module.youtube_captions, "offer", MagicMock())
+    monkeypatch.setattr("portal.websockets.manager.tts_manager.has_audio_listeners", lambda room_id, lang, booth_id: True)
     monkeypatch.setattr("portal.tts.worker.synthesize", AsyncMock(return_value=b"audio"))
 
     task = asyncio.create_task(

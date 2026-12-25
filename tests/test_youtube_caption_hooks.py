@@ -128,13 +128,18 @@ async def room_with_languages(setup_db):
         return {"room": room, "event": event, "segment": segment}
 
 
-async def translate(data, booth_id_str: str) -> list[str]:
-    """Run the translation worker for the segment; returns the language names that were actually translated."""
+async def translate(data, booth_id_str: str, while_translating=None) -> list[str]:
+    """Run the translation worker for the segment; returns the language names that were actually translated.
+
+    ``while_translating`` runs inside each engine call, to change who is listening mid-translation.
+    """
     worker = TranslationWorker(AsyncMock())
     translated: list[str] = []
     synth = data["synth"] = AsyncMock(return_value=b"audio")
 
     async def fake_llm(provider, model, api_key, text, lang_name, source_lang_name, **kwargs):
+        if while_translating is not None:
+            while_translating()
         translated.append(lang_name)
         return f"[{lang_name}] {text}"
 
@@ -234,7 +239,35 @@ async def test_text_only_tts_listeners_get_translations_but_no_speech(room_with_
         for call in data["bundle"].await_args_list
         if call.args[1] in ("fr", "es") and "audio_pending" in call.kwargs
     ]
-    # Each text bundle says no speech follows, so the listener page does not wait for any.
+    # Each text bundle carries the translation and says no speech follows, so the page does not wait for any.
+    assert sorted(call.args[7] for call in text_bundles) == ["[French] Hello world", "[Spanish] Hello world"]
+    assert [call.kwargs["audio_pending"] for call in text_bundles] == [False, False]
+
+
+@pytest.mark.anyio
+async def test_no_speech_is_made_when_its_listeners_leave_during_translation(room_with_languages, offered):
+    """Whoever wanted speech turned AI voice off or left while the engine ran: nobody would hear it (#1411)."""
+    data = room_with_languages
+    booth = f"{data['event'].slug}-{data['room'].id}-floor"
+    hearers = {"present": True}
+
+    def leave():
+        hearers["present"] = False
+
+    with (
+        patch("portal.websockets.manager.TTSConnectionManager.has_listeners", return_value=True),
+        patch(
+            "portal.websockets.manager.TTSConnectionManager.has_audio_listeners",
+            side_effect=lambda *args: hearers["present"],
+        ),
+    ):
+        assert sorted(await translate(data, booth, while_translating=leave)) == ["French", "Spanish"]
+    data["synth"].assert_not_awaited()
+    text_bundles = [
+        call
+        for call in data["bundle"].await_args_list
+        if call.args[1] in ("fr", "es") and "audio_pending" in call.kwargs
+    ]
     assert [call.kwargs["audio_pending"] for call in text_bundles] == [False, False]
 
 

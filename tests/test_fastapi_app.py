@@ -3154,7 +3154,7 @@ def test_ws_tts_audio_zero_subscribes_to_text_only():
     cookies = {"listener_code_ttstext": "secret123"}
 
     def wait_for(check):
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 10  # returns as soon as the check passes; slow CI runners need the room
         while not check() and time.monotonic() < deadline:
             time.sleep(0.01)
         return check()

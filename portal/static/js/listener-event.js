@@ -937,8 +937,9 @@ function pumpSegmentQueue() {
     }
   }
 
-  // 3. Play audio or timeout
+  // 3. Play audio or timeout. A text-only feed (?audio=0) is never sent speech, so it never waits for it.
   var isTtsActive =
+    ttsWantsAudio &&
     ttsSyncEnabled &&
     Boolean(translationLangSelect.value) &&
     mode !== "original";
