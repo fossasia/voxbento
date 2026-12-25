@@ -1239,6 +1239,14 @@ async def delete_booth_endpoint(
     if not booth:
         raise HTTPException(status_code=404, detail="Booth not found")
 
+    booth_id = make_booth_id(event_slug, target_room_id, language_code)
+    live_booth = await booths.get_booth(booth_id)
+    if live_booth and live_booth.get("ingest_status") == "connected":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete booth while an active session is running.",
+        )
+
     from portal.database import delete_booth
 
     await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
