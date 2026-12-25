@@ -136,7 +136,7 @@ async def test_active_interpreter_ticket_is_single_use_under_concurrency(booth):
     """Concurrent WHIP attempts with one ticket create only the winning publisher record."""
     client, (active, _) = booth
     reply = await request_ticket(active)
-    session_ids = [str(uuid4()), str(uuid4())]
+    session_ids = (str(uuid4()), str(uuid4()))
 
     statuses = await asyncio.gather(
         *(publish(client, token=reply["ticket"], id=session_id) for session_id in session_ids)
