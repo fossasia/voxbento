@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select
 
 from portal.database import configure, dispose, get_session, init_db
-from portal.models import AIVocabularyEntry, Event, Room
+from portal.models import AIVocabularyEntry, DBBooth, Event, Room
 from portal.translations import worker as worker_module
 from portal.translations.delivery import TranslationDeliveryOrder
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine
@@ -525,6 +525,47 @@ async def test_failed_notification_does_not_fail_siblings_or_wait_for_their_audi
     assert [call.args[1] for call in bundle.await_args_list if call.args[-1] == "pipeline_failed"] == ["fr"]
     assert [call.args[2] for call in delivery.await_args_list] == ["de"]
     assert worker_module.scheduler_for("local", NLLB, 1).idle()
+
+
+async def test_batch_merges_event_terms_with_each_targets_local_overrides(worker_env):
+    worker, job, engine, _, _ = worker_env
+    configure("sqlite+aiosqlite://")
+    await init_db()
+    try:
+        async with get_session() as session:
+            session.add(Event(id=1, slug="batch", display_name="Batch"))
+            await session.flush()
+            session.add(Room(id=7, event_id=1, display_name="Room"))
+            await session.flush()
+            session.add(DBBooth(id=9, event_id=1, room_id=7, language_code="en", language_name="English"))
+            await session.flush()
+            for term, language, target, room, booth in [
+                ("VoxBento", "all", "VoxBento", None, None),
+                ("hall", "all", "Hall", None, None),
+                ("hall", "fr", "salle", 7, None),
+                ("hall", "de", "Halle", 7, None),
+                ("hall", "de", "Saal", 7, 9),
+            ]:
+                session.add(
+                    AIVocabularyEntry(
+                        event_id=1,
+                        room_id=room,
+                        booth_id=booth,
+                        source_term=term,
+                        target_language=language,
+                        target_term=target,
+                    )
+                )
+        job.room.floor_ai_vocabulary_enabled = True
+        job.source_booth_id = 9
+        await worker._process_completed_sentence(job, 10, "VoxBento hall", "source")
+        context = engine.calls[0][3]
+        assert [[e.target_term for e in context.vocabulary_for(t)] for t in TARGETS] == [
+            ["salle", "VoxBento"],
+            ["Saal", "VoxBento"],
+        ]
+    finally:
+        await dispose()
 
 
 async def test_glossary_snapshot_survives_a_later_lookup_rolling_back(worker_env, monkeypatch):
