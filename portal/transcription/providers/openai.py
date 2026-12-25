@@ -294,10 +294,13 @@ def with_glossary_terms(prompted: str, plain: str, terms: Sequence[str]) -> str:
 
 
 async def load_prompt_terms(config: ProviderConfig, room_id: int | None) -> list[str]:
-    """The prompt's terms from the config (the live demo) or else the room's glossary."""
+    """The prompt's terms from the config (the live demo), the worker's glossary snapshot, or else the room's glossary."""
+    if config.keyterms:
+        return prompt_terms(config.keyterms)
+    if config.vocabulary is not None:
+        return prompt_terms(config.vocabulary.keyterms)
     return prompt_terms(
-        config.keyterms
-        or await load_glossary_terms(room_id, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost)
+        await load_glossary_terms(room_id, max_terms=MAX_KEYTERMS, budget=PROMPT_TERM_BUDGET, cost=prompt_term_cost)
     )
 
 

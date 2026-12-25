@@ -19,6 +19,7 @@ from portal.models import AIVocabularyEntry, Event, Room
 from portal.transcription.providers import base
 from portal.transcription.providers import openai as stt
 from portal.transcription.providers.base import ProviderConfig
+from portal.transcription.vocabulary import SpeechVocabulary
 
 CHUNK = 24000 * 2 * 3  # one 3 s request at OpenAI's 24 kHz
 #: 100 ms of a speaking level, and room noise below it.
@@ -598,6 +599,19 @@ async def test_terms_given_in_the_config_are_used_without_a_room_lookup(monkeypa
     await _run_batch(config, room_id=None)
     assert looked_up == []
     assert {_fields(r).get("prompt") for r in requests} == {"Glossary: Eventyay, VoxBento.", None}
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+@pytest.mark.parametrize(
+    ("keyterms", "prompt"), [(("Eventyay", "VoxBento"), "Glossary: Eventyay, VoxBento."), ((), None)]
+)
+async def test_the_workers_glossary_is_used_without_a_room_lookup(monkeypatch, requests, keyterms, prompt):
+    looked_up = _room_terms(monkeypatch, ["Must not be used"])
+    # The worker's snapshot holds the event, room and booth terms, so an empty one means no prompt.
+    await _run_batch(ProviderConfig("key", vocabulary=SpeechVocabulary(keyterms=keyterms)))
+    assert looked_up == []
+    assert {_fields(r).get("prompt") for r in requests} == {prompt, None}
 
 
 @pytest.mark.anyio

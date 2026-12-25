@@ -98,7 +98,7 @@ This keeps real-time prompts compact, minimizing LLM inference latency.
 
 With **Use the glossary** on, floor captions use source terms from the event and room. Booth captions also use that booth’s terms. Restart captions after editing the glossary. If the lookup fails or takes longer than two seconds, captions continue without it.
 
-- Built-in Whisper and OpenAI’s chunk-based models receive up to 400 characters of hints. Whisper also trims whole terms to fit its token limit.
+- Built-in Whisper receives up to 400 characters of hints and trims whole terms to fit its token limit. OpenAI’s chunk-based models get the terms that fit their prompt and only take the glossary spellings from the answer (see [Transcription](./transcription.mdx#available-transcription-providers)).
 - Deepgram and ElevenLabs receive keyterms within their own limits. Put difficult names first by giving them high priority.
 - All services, including OpenAI realtime, NVIDIA and AtlasCloud, can restore capitalization on whole matches. For example, `voxbento` becomes `VoxBento` when the glossary lists that name. This step skips lowercase-only names and matches that overlap a case-sensitive term in any applicable language and uses up to 100 names within 2,000 characters. If more than 1,000 distinct case-sensitive terms apply, captions keep their original capitalization and recognition hints still work. Capitalization correction cannot recover a name the service heard as a different word.
 
