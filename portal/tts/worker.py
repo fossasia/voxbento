@@ -33,6 +33,12 @@ async def _load_config_cached(room_id: int) -> dict | None:
     return cfg
 
 
+async def speaks(room_id: int, language_code: str) -> bool:
+    """Whether the room has an AI voice for this language, from the same cached settings synthesis uses."""
+    cfg = await _load_config_cached(room_id)
+    return cfg is not None and language_code in cfg["voice_languages"]
+
+
 async def _load_config(room_id: int) -> dict | None:
     from sqlalchemy import select
     from sqlalchemy.orm import selectinload

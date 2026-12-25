@@ -68,7 +68,7 @@ async def db_data(setup_db):
 
 
 @pytest.mark.anyio
-async def test_language_independence(db_data, mock_broadcast):
+async def test_language_independence(room_has_voice, db_data, mock_broadcast):
     worker = TranslationWorker(mock_broadcast)
     synthesized_text = {}
 
@@ -222,7 +222,7 @@ async def test_vocabulary_lookup_timeout_still_translates(db_data, mock_broadcas
 
 
 @pytest.mark.anyio
-async def test_captions_and_tts_share_one_contextual_translation(db_data, mock_broadcast):
+async def test_captions_and_tts_share_one_contextual_translation(room_has_voice, db_data, mock_broadcast):
     """The glossary-aware translation is produced once and reused for TTS.
 
     Verifies there is no second, context-free translation on the TTS path.
@@ -341,7 +341,7 @@ async def test_glossary_lookup_does_not_hold_an_inference_slot(db_data, mock_bro
 
 
 @pytest.mark.anyio
-async def test_pipeline_failure_degrades_gracefully(db_data, mock_broadcast):
+async def test_pipeline_failure_degrades_gracefully(room_has_voice, db_data, mock_broadcast):
     worker = TranslationWorker(mock_broadcast)
 
     # Simulate LLM failure for Spanish, and TTS timeout for French
@@ -834,7 +834,7 @@ async def test_handle_translation_aborts_when_job_unresolved(db_data):
 
 
 @pytest.mark.anyio
-async def test_handle_translation_holds_no_connection_while_translating(db_data, mock_broadcast):
+async def test_handle_translation_holds_no_connection_while_translating(room_has_voice, db_data, mock_broadcast):
     """A segment waiting for the engine must not keep a pooled connection (#1188).
 
     Each translation opens its own session to save its result. When every waiting segment also
@@ -899,7 +899,9 @@ async def test_handle_translation_holds_no_connection_while_translating(db_data,
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("failure_location", ["status_helper", "cache_probe"])
-async def test_download_status_failure_preserves_inference_timeout(db_data, mock_broadcast, caplog, failure_location):
+async def test_download_status_failure_preserves_inference_timeout(
+    room_has_voice, db_data, mock_broadcast, caplog, failure_location
+):
     """Both status-failure paths must preserve successful translation and its timeout."""
     worker = TranslationWorker(mock_broadcast)
     target = (
