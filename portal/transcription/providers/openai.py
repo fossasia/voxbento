@@ -391,7 +391,7 @@ class OpenAIProvider(TranscriptionProvider):
             return
         from portal.transcription.aggregator import CaptionAggregator
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         model_variant = RETIRED_OPENAI_REALTIME_MODELS.get(model_variant, model_variant)
         if model_variant in LANGUAGES_LIST_MODELS:
             language = {"languages": [language_code]}
