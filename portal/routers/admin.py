@@ -184,7 +184,13 @@ from portal.room_setup import SPEECH_MODELS as ROOM_SPEECH_MODELS
 from portal.room_setup import VOICE_PRESETS as ROOM_VOICE_PRESETS
 from portal.room_setup import language_name as room_language_name
 from portal.tasks import track_task
-from portal.team import INVALID_EMAIL, TeamError, clean_email, load_team
+from portal.team import (
+    INVALID_EMAIL,
+    TeamError,
+    clean_email,
+    finalize_invite_revocation,
+    load_team,
+)
 from portal.team import ROLE_CHOICES as TEAM_ROLE_CHOICES
 from portal.team import add_member as add_team_member
 from portal.team import create_invite_link as create_team_invite_link
@@ -4322,9 +4328,10 @@ async def admin_team_revoke_link(request: Request, event_id: int):
     try:
         async with get_session() as session:
             team = await load_team(session, event_id)
-            await revoke_team_invite_link(session, team=team, token=str(form.get("token", "")))
+            public_id, booth_id = await revoke_team_invite_link(session, team=team, token=str(form.get("token", "")))
     except TeamError as exc:
         return await render_team(request, event_id, error=str(exc), status_code=400)
+    await finalize_invite_revocation(public_id, booth_id=booth_id)
     return team_redirect(request, event_id, "link_revoked")
 
 
@@ -4479,11 +4486,14 @@ async def admin_create_token(request: Request, event_id: int, room_id: int, boot
 )
 async def admin_revoke_token(request: Request, event_id: int, room_id: int, booth_id: int, token_id: str):
     async with get_session() as session:
-        await booth_in_room(session, event_id, room_id, booth_id)
+        booth = await booth_in_room(session, event_id, room_id, booth_id)
         token = await get_invite_token(session, token_id)
         if token is None or token.booth_id != booth_id:
             raise HTTPException(status_code=404, detail="Invite link not found.")
-        await revoke_invite_token(session, token_id)
+        revoked = await revoke_invite_token(session, token_id)
+        public_id = revoked.public_id if revoked is not None else token.public_id
+        ws_booth_id = make_booth_id(booth.event.slug, booth.room_id, booth.language_code) if booth.event else None
+    await finalize_invite_revocation(public_id, booth_id=ws_booth_id)
     return safe_redirect(
         url=management_url(request, f"events/{event_id}/rooms/{room_id}/booths/{booth_id}/"),
         status_code=status.HTTP_303_SEE_OTHER,

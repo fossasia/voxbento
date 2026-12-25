@@ -1049,10 +1049,19 @@ async def list_booth_memberships_for_user(session: AsyncSession, user_id: int) -
 
 
 async def revoke_invite_token(session: AsyncSession, token_str: str) -> InviteToken | None:
-    """Mark an invite token as used without redeeming it for a membership."""
+    """Revoke an invite token so it can neither be redeemed nor keep an active session."""
     tok = await get_invite_token(session, token_str)
-    if tok and not tok.is_used:
-        tok.used_at = datetime.now(tz=timezone.utc)
+    if tok is None:
+        return None
+    now = utc_now()
+    changed = False
+    if tok.revoked_at is None:
+        tok.revoked_at = now
+        changed = True
+    if tok.used_at is None:
+        tok.used_at = now
+        changed = True
+    if changed:
         await session.flush()
     return tok
 

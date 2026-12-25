@@ -147,6 +147,18 @@ def booth_label(booth: DBBooth) -> str:
     return " · ".join(part for part in (room, booth.language_name) if part)
 
 
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def _is_active_invite(tok: InviteToken, now: datetime) -> bool:
+    if tok.revoked_at is not None:
+        return False
+    if tok.used_at is not None:
+        return _as_utc(tok.used_at) + timedelta(seconds=settings.jwt_expiry_seconds) > now
+    return tok.expires_at is None or _as_utc(tok.expires_at) > now
+
+
 async def load_team(session: AsyncSession, event_id: int) -> Team:
     rooms = await list_rooms_for_event(session, event_id)
     booths = await list_booths_for_event(session, event_id)
@@ -194,12 +206,13 @@ async def load_team(session: AsyncSession, event_id: int) -> Team:
         tokens = (
             await session.execute(
                 select(InviteToken)
-                .where(InviteToken.booth_id.in_(booth_ids), InviteToken.used_at.is_(None))
+                .where(InviteToken.booth_id.in_(booth_ids), InviteToken.revoked_at.is_(None))
                 .order_by(InviteToken.created_at.desc())
             )
         ).scalars().all()
         labels = {p.target_id: p.label for p in booth_places}
-        links = [InviteLink(t, labels.get(t.booth_id, "")) for t in tokens if not t.is_expired]
+        now = utc_now()
+        links = [InviteLink(t, labels.get(t.booth_id, "")) for t in tokens if _is_active_invite(t, now)]
 
     return Team(
         members=sorted(members.values(), key=lambda m: m.sort_key),
@@ -365,14 +378,24 @@ async def create_invite_link(
     )
 
 
-async def revoke_invite_link(session: AsyncSession, *, team: Team, token: str) -> None:
-    """Revoke an invite and close its sockets even if cache invalidation fails."""
-    import asyncio
-
-    link = next((link for link in team.invite_links if link.token.token == token), None)
-    if link is None:
+async def revoke_invite_link(session: AsyncSession, *, team: Team, token: str) -> tuple[str, str | None]:
+    """Revoke an invite inside the caller's transaction; call finalize_invite_revocation after commit."""
+    booth_ids = [p.target_id for p in team.booth_places]
+    tok = (
+        (
+            await session.execute(
+                select(InviteToken).where(
+                    InviteToken.token == token,
+                    InviteToken.booth_id.in_(booth_ids),
+                    InviteToken.revoked_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if booth_ids and token
+        else None
+    )
+    if tok is None:
         raise TeamError("That invite link no longer exists.")
-    tok = link.token
 
     now = utc_now()
     tok.revoked_at = now
@@ -380,12 +403,17 @@ async def revoke_invite_link(session: AsyncSession, *, team: Team, token: str) -
         tok.used_at = now
     await session.flush()
 
-    public_id = tok.public_id
     booth_id: str | None = None
     if tok.booth_id:
         booth = await get_booth_by_id(session, tok.booth_id)
         if booth and booth.event:
             booth_id = make_booth_id(booth.event.slug, booth.room_id, booth.language_code)
+    return tok.public_id, booth_id
+
+
+async def finalize_invite_revocation(public_id: str, booth_id: str | None = None) -> None:
+    """Clear the revocation cache and disconnect live sockets after DB commit."""
+    import asyncio
 
     try:
         from portal.auth import invalidate_token_revocation_cache

@@ -185,11 +185,15 @@
           <td>{{ link.token.label or '—' }}</td>
           <td>{{ link.token.expires_at.strftime('%b %d, %Y %H:%M') if link.token.expires_at else 'Never' }}</td>
           <td class="tm-link-cell">
+            {% if link.token.is_used %}
+            <span class="badge badge-valid">In use</span>
+            {% else %}
             <input id="tm-link-{{ loop.index }}" class="tm-link-input" type="text" readonly value="{{ public_base_url }}/join/{{ link.token.token }}" aria-label="Invite link for {{ link.booth_label }}" />
             <button type="button" class="btn btn-sm btn-copy" data-copy-target="tm-link-{{ loop.index }}">Copy</button>
+            {% endif %}
           </td>
           <td>
-            <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/team/links/revoke" data-confirm-message="Revoke this invite link? Anyone who has it can no longer join.">
+            <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/team/links/revoke" data-confirm-message="{{ 'Revoke this active invite session? The interpreter using it will be disconnected immediately.' if link.token.is_used else 'Revoke this invite link? Anyone who has it can no longer join.' }}">
               <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
               <input type="hidden" name="token" value="{{ link.token.token }}" />
               <button type="submit" class="btn btn-sm btn-outline tm-revoke">Revoke</button>
