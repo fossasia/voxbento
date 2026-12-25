@@ -206,7 +206,7 @@ async def test_a_language_only_youtube_needs_gets_no_speech_synthesis(room_with_
 async def test_a_language_with_a_tts_listener_still_gets_speech(room_with_languages, offered):
     data = room_with_languages
     booth = f"{data['event'].slug}-{data['room'].id}-floor"
-    with patch("portal.websockets.manager.TTSConnectionManager.has_listeners", return_value=True):
+    with patch("portal.websockets.manager.TTSConnectionManager.has_audio_listeners", return_value=True):
         assert sorted(await translate(data, booth)) == ["French", "Spanish"]
     assert data["synth"].await_count == 2
     # Each text bundle says speech follows.
@@ -216,6 +216,26 @@ async def test_a_language_with_a_tts_listener_still_gets_speech(room_with_langua
         if call.args[1] in ("fr", "es") and "audio_pending" in call.kwargs
     ]
     assert [call.kwargs["audio_pending"] for call in text_bundles] == [True, True]
+
+
+@pytest.mark.anyio
+async def test_text_only_tts_listeners_get_translations_but_no_speech(room_with_languages, offered):
+    """Listeners with captions on and AI voice off read the translation; nothing is spoken (#1411)."""
+    data = room_with_languages
+    booth = f"{data['event'].slug}-{data['room'].id}-floor"
+    with (
+        patch("portal.websockets.manager.TTSConnectionManager.has_listeners", return_value=True),
+        patch("portal.websockets.manager.TTSConnectionManager.has_audio_listeners", return_value=False),
+    ):
+        assert sorted(await translate(data, booth)) == ["French", "Spanish"]
+    data["synth"].assert_not_awaited()
+    text_bundles = [
+        call
+        for call in data["bundle"].await_args_list
+        if call.args[1] in ("fr", "es") and "audio_pending" in call.kwargs
+    ]
+    # Each text bundle says no speech follows, so the listener page does not wait for any.
+    assert [call.kwargs["audio_pending"] for call in text_bundles] == [False, False]
 
 
 @pytest.mark.anyio

@@ -617,6 +617,9 @@ class TTSConnectionManager:
         self._authorization_slots = asyncio.Semaphore(max_concurrent_authorizations)
         # What each socket listens to and since when, for listening time (#1166).
         self._subscribed: dict[WebSocket, tuple[int, str, str, datetime]] = {}
+        # Sockets that asked for the translated text only (AI voice off, captions on), so no
+        # speech is made or sent for them (#1411).
+        self._text_only: set[WebSocket] = set()
 
     def _get_key(self, room_id: int, language_code: str, booth_id: str) -> str:
         return f"{room_id}-{language_code}-{booth_id}"
@@ -629,10 +632,15 @@ class TTSConnectionManager:
         booth_id: str,
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
+        wants_audio: bool = True,
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         self._rooms.setdefault(key, set()).add(ws)
         self._subscribed[ws] = (room_id, language_code, booth_id, datetime.now(tz=timezone.utc))
+        if wants_audio:
+            self._text_only.discard(ws)
+        else:
+            self._text_only.add(ws)
         if authorize is not None:
             self._authorizers[ws] = authorize
 
@@ -640,6 +648,7 @@ class TTSConnectionManager:
         self._authorizers.pop(ws, None)
         self._authorized_at.pop(ws, None)
         self._subscribed.pop(ws, None)
+        self._text_only.discard(ws)
         key = self._get_key(room_id, language_code, booth_id)
         room = self._rooms.get(key, set())
         room.discard(ws)
@@ -649,6 +658,11 @@ class TTSConnectionManager:
     def has_listeners(self, room_id: int, language_code: str, booth_id: str) -> bool:
         key = self._get_key(room_id, language_code, booth_id)
         return bool(self._rooms.get(key, set()))
+
+    def has_audio_listeners(self, room_id: int, language_code: str, booth_id: str) -> bool:
+        """True when at least one subscriber of this channel wants the translated speech."""
+        key = self._get_key(room_id, language_code, booth_id)
+        return any(ws not in self._text_only for ws in self._rooms.get(key, ()))
 
     def subscriptions(self) -> list[tuple[WebSocket, int, str, str, datetime]]:
         """Every subscribed socket as ``(socket, room_id, language_code, booth_id, connected_at)``."""
@@ -666,7 +680,13 @@ class TTSConnectionManager:
         translation: str = "",
         error: str | None = None,
         audio_pending: bool | None = None,
+        audio_only: bool = False,
     ) -> None:
+        """Send one bundle to the channel's subscribers.
+
+        ``audio_only`` marks the speech stage of a segment: text-only subscribers already had
+        its text, so they are skipped instead of being sent audio they do not play.
+        """
         key = self._get_key(room_id, language_code, booth_id)
         from portal.transcription.timing import timing_metadata
 
@@ -683,7 +703,11 @@ class TTSConnectionManager:
         # Frame: [1-byte version][4-byte length L][L-bytes header][audio_bytes]
         frame = struct.pack(">BI", 1, len(header_bytes)) + header_bytes + audio_bytes
 
-        sockets = [(ws, self._authorizers.get(ws)) for ws in list(self._rooms.get(key, set()))]
+        sockets = [
+            (ws, self._authorizers.get(ws))
+            for ws in list(self._rooms.get(key, set()))
+            if not (audio_only and ws in self._text_only)
+        ]
         check_failed = False
 
         async def deliver(ws: WebSocket, authorize: Callable[[], Awaitable[None]] | None) -> None:

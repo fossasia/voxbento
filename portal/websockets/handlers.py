@@ -509,8 +509,11 @@ async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_i
     async def authorize() -> None:
         await _authorize_tts(websocket, room_id, language_code, booth_id, recheck=True)
 
+    # ``?audio=0`` subscribes to the translated text only, so no speech is made for this
+    # listener (#1411). Any other value, or none, keeps the old behaviour: text and speech.
+    wants_audio = websocket.query_params.get("audio") != "0"
     await websocket.accept()
-    tts_manager.add(websocket, room_id, language_code, booth_id, authorize=authorize)
+    tts_manager.add(websocket, room_id, language_code, booth_id, authorize=authorize, wants_audio=wants_audio)
     try:
         while True:
             await websocket.receive_text()
