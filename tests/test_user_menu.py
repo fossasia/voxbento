@@ -171,6 +171,36 @@ async def test_admin_area_keeps_its_page_links():
 
 
 @pytest.mark.anyio
+async def test_header_navigation_has_a_responsive_toggle_when_it_has_links():
+    _, cookies = await make_user("hong@example.org", "Hong", is_admin=True)
+    async with client() as http:
+        admin = await http.get("/admin/users/", cookies=cookies)
+        account = await http.get("/account", cookies=cookies)
+    admin_header = header_html(admin.text)
+    assert 'class="app-nav-toggle"' in admin_header
+    assert 'aria-expanded="false"' in admin_header
+    assert 'aria-controls="app-header-nav"' in admin_header
+    assert 'data-app-nav-toggle' in admin_header
+    assert '<nav class="app-header-nav" id="app-header-nav"' in admin_header
+    # Pages without page links do not render an empty disclosure.
+    assert "data-app-nav-toggle" not in header_html(account.text)
+
+
+@pytest.mark.anyio
+async def test_header_navigation_collapses_only_after_javascript_loads():
+    from pathlib import Path
+
+    css = (Path(__file__).resolve().parent.parent / "portal" / "static" / "css" / "app-header.css").read_text()
+    # Without JavaScript the links stay reachable in a horizontal strip.
+    assert ".app-header-nav { order: 4; flex-basis: 100%; flex-wrap: nowrap; overflow-x: auto;" in css
+    # The hidden panel and toggle only take effect once the script marks the header ready.
+    assert "@media (max-width: 1400px)" in css
+    assert ".app-header.is-nav-ready .app-nav-toggle" in css
+    assert ".app-header.is-nav-ready .app-header-nav.is-open" in css
+    assert re.search(r"\.app-header\.is-nav-ready \.app-header-nav \{[^}]*display:\s*none;", css)
+
+
+@pytest.mark.anyio
 async def test_room_coordinator_on_legacy_admin_room_page_is_in_my_events():
     async with get_session() as session:
         event = await create_event(session, slug="summit", display_name="Summit")
