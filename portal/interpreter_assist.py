@@ -249,7 +249,9 @@ class GlossaryCache:
         self._entries: dict[str, tuple[float, BoothGlossary]] = {}
         # Bumped per room by each invalidation: a read that overlaps an edit of its own room must
         # not be cached or delivered; edits in other rooms leave it alone.
-        self._room_generations: dict[tuple[str, int] | None, int] = {}
+        self._room_generations: dict[tuple[str, int], int] = {}
+        # Bumped per event by each edit of its event-wide glossary, which every room inherits.
+        self._event_generations: dict[str, int] = {}
         # One background read per booth, shared by everyone waiting for it.
         self._inflight: dict[str, asyncio.Task[BoothGlossary | None]] = {}
         self._outage = OutageLog(logger, "interpreter_assist_glossary_unavailable")
@@ -263,11 +265,14 @@ class GlossaryCache:
         return slug, room_id
 
     def generation(self, booth_id: str) -> int:
-        """How many times the glossary of this booth's room has been invalidated.
+        """How many times the glossary of this booth's room or event has been invalidated.
 
         A glossary read under an older generation is out of date.
         """
-        return self._room_generations.get(self._room_key(booth_id), 0)
+        key = self._room_key(booth_id)
+        if key is None:
+            return 0
+        return self._room_generations.get(key, 0) + self._event_generations.get(key[0], 0)
 
     def peek(self, booth_id: str) -> BoothGlossary | None:
         """The last glossary read for this booth, fresh or not, without reading the database."""
@@ -366,15 +371,19 @@ class GlossaryCache:
                 # Oldest insertion first: dicts keep insertion order.
                 del self._entries[next(iter(self._entries))]
 
-    def invalidate_room(self, event_slug: str, room_id: int) -> None:
-        key = (event_slug, room_id)
-        self._room_generations[key] = self._room_generations.get(key, 0) + 1
+    def invalidate_room(self, event_slug: str, room_id: int | None) -> None:
+        """Read the room's glossaries again from now on; ``room_id`` None means every room of the event."""
+        if room_id is None:
+            self._event_generations[event_slug] = self._event_generations.get(event_slug, 0) + 1
+        else:
+            key = (event_slug, room_id)
+            self._room_generations[key] = self._room_generations.get(key, 0) + 1
         for booth_id, (_, glossary) in list(self._entries.items()):
             try:
                 slug, booth_room_id, _ = parse_booth_id(booth_id)
             except ValueError:
                 continue
-            if slug == event_slug and booth_room_id == room_id:
+            if slug == event_slug and room_id in (None, booth_room_id):
                 # Expired, but kept as the fallback should the next read fail.
                 self._entries[booth_id] = (-math.inf, glossary)
         for booth_id in list(self._inflight):
@@ -382,7 +391,7 @@ class GlossaryCache:
                 slug, booth_room_id, _ = parse_booth_id(booth_id)
             except ValueError:
                 continue
-            if slug == event_slug and booth_room_id == room_id:
+            if slug == event_slug and room_id in (None, booth_room_id):
                 # The running read is out of date; whoever asks next starts a new one.
                 del self._inflight[booth_id]
 

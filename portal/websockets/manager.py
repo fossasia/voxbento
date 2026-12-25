@@ -43,6 +43,7 @@ from portal.interpreter_assist import (
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
+from portal.webhooks.payloads import booth_payload
 
 
 def utc_now() -> datetime:
@@ -217,15 +218,16 @@ class ConnectionManager:
     def get_session(self, ws: WebSocket) -> Session | None:
         return self._sessions.get(id(ws))
 
-    def booth_ids_in_room(self, event_slug: str, room_id: int) -> list[str]:
-        """Interpreter booths of one room that have at least one socket open, floor excluded."""
+    def booth_ids_in_room(self, event_slug: str, room_id: int | None) -> list[str]:
+        """Interpreter booths with at least one socket open, floor excluded: the room's, or the
+        whole event's when ``room_id`` is None."""
         booth_ids = []
         for booth_id in self._rooms:
             try:
                 slug, booth_room_id, language_code = parse_booth_id(booth_id)
             except ValueError:
                 continue
-            if slug == event_slug and booth_room_id == room_id and language_code != FLOOR_LANGUAGE:
+            if slug == event_slug and room_id in (None, booth_room_id) and language_code != FLOOR_LANGUAGE:
                 booth_ids.append(booth_id)
         return sorted(booth_ids)
 
@@ -762,8 +764,11 @@ floor_caption_relay = FloorCaptionRelay(
 )
 
 
-async def notify_glossary_changed(event_slug: str, room_id: int) -> None:
-    """Send the new glossary to every booth of the room that is open now, each booth on its own."""
+async def notify_glossary_changed(event_slug: str, room_id: int | None) -> None:
+    """Send the new glossary to every booth of the room that is open now, each booth on its own.
+
+    ``room_id`` is None for an edit of the event-wide glossary, which every room inherits.
+    """
     glossary_cache.invalidate_room(event_slug, room_id)
     booth_ids = list(manager.booth_ids_in_room(event_slug, room_id))
     await asyncio.gather(*(_push_glossary(booth_id) for booth_id in booth_ids))
@@ -977,12 +982,12 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     if role == INTERPRETER:
         await _wh_worker.enqueue_webhook(
             BOOTH_INTERPRETER_JOINED,
-            {
-                "booth_id": session.booth_id,
-                "participant_id": participant.participant_id,
-                "display_name": display_name,
-                "language": language,
-            },
+            booth_payload(
+                session.booth_id,
+                participant_id=participant.participant_id,
+                display_name=display_name,
+                language=language,
+            ),
         )
 
 

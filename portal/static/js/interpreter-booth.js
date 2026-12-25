@@ -251,6 +251,8 @@ function reconcileIngestAfterRejoin() {
   if (!state.ingestConnected || state.relayingOut) return
   if (state.activeInterpreterId === state.participantId && state.broadcastUnlocked) {
     wsSend({ type: 'booth:update-state', mic_active: currentMicActive(), ingest_connected: true })
+    // A restarted server has lost the caption worker too. Starting a running one changes nothing.
+    startTranscription()
   } else {
     stopLiveIngest().catch((error) => console.warn('Could not finish stopping previous booth audio:', error))
   }
@@ -390,7 +392,8 @@ function bindEventHandlers() {
     state.micDeviceId = elements.micDeviceSelect.value
     localStorage.setItem('mic-device-id', state.micDeviceId)
     if (micTestStream) {
-      stopMicTest().then(startMicTest).catch(() => {})
+      stopMicTest()
+      startMicTest()
     }
   })
 

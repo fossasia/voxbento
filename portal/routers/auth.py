@@ -38,6 +38,7 @@ from portal.auth import (
     require_admin_csrf,
     require_user,
     resolve_request_principal,
+    resolve_session_user,
     user_session_is_valid,
     user_session_version,
     verify_password,
@@ -66,8 +67,8 @@ from portal.notifications import queue_notification
 from portal.rate_limit import check_rate_limit, login_email_rule, login_ip_rule, login_limiter
 from portal.registration_protection import limit_registration, verify_registration_challenge
 from portal.schemas.auth import TokenRequest, TokenResponse
-from portal.user_menu import resolve_user_menu, user_menu_context
-from portal.utils import safe_redirect, verify_same_origin
+from portal.user_menu import resolve_user_menu, signed_in_home, user_menu_context
+from portal.utils import local_path, safe_redirect, verify_same_origin
 from portal.websockets.manager import REASON_SESSION_EXPIRED, manager
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
@@ -89,10 +90,23 @@ def _is_retryable_sign_in_write_conflict(exc: SQLAlchemyError) -> bool:
     return any(marker in message for marker in ("busy", "locked", "snapshot"))
 
 
+def _with_next(link: str, next_url: str) -> str:
+    """Carry the page someone was opening through an emailed link."""
+    next_url = local_path(next_url)
+    return f"{link}?next={urllib.parse.quote(next_url, safe='')}" if next_url else link
+
+
+async def _signed_in_home_for(current_user: dict) -> str:
+    # The token's is_admin claim can be out of date, so ask the database.
+    user = await resolve_session_user(current_user)
+    return signed_in_home(is_admin=bool(user and user.is_admin))
+
+
 async def _queue_verification_email(
     session,
     email: str,
     user_id: int,
+    next_url: str,
 ) -> None:
     """Create the token and its durable message in one transaction.
 
@@ -105,7 +119,7 @@ async def _queue_verification_email(
         session,
         "verification",
         email,
-        {"verification_link": f"{settings.public_base_url.rstrip('/')}/auth/verify/{token_val}"},
+        {"verification_link": _with_next(f"{settings.public_base_url.rstrip('/')}/auth/verify/{token_val}", next_url)},
         expires_at=auth_token.expires_at,
         idempotency_key=f"verification:{token_val}",
         auth_token_id=auth_token.id,
@@ -269,7 +283,8 @@ def render_registration(
 async def register_page(request: Request):
     current_user = await get_current_user(request)
     if current_user:
-        return safe_redirect(url="/account", status_code=status.HTTP_303_SEE_OTHER)
+        redirect_to = local_path(request.query_params.get("next", "")) or await _signed_in_home_for(current_user)
+        return safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
     return render_registration(request)
 
 
@@ -286,6 +301,7 @@ async def register_submit(request: Request):
     password_raw = form.get("password", "")
     password = password_raw.strip()
     password_confirm = form.get("password_confirm", "")
+    next_url = request.query_params.get("next", "")
 
     errors = []
     if not email or "@" not in email:
@@ -328,7 +344,7 @@ async def register_submit(request: Request):
                         # can use the resulting magic-link session to set a
                         # new password.
                         existing.password_hash = None
-                        await _queue_verification_email(session, email, existing.id)
+                        await _queue_verification_email(session, email, existing.id, next_url)
                 return _registration_success(request, email)
 
             try:
@@ -352,10 +368,10 @@ async def register_submit(request: Request):
                 ):
                     if existing.is_active:
                         existing.password_hash = None
-                        await _queue_verification_email(session, email, existing.id)
+                        await _queue_verification_email(session, email, existing.id, next_url)
                 return _registration_success(request, email)
 
-            await _queue_verification_email(session, email, user.id)
+            await _queue_verification_email(session, email, user.id, next_url)
             return _registration_success(request, email)
 
     return render_registration(
@@ -368,7 +384,7 @@ async def register_submit(request: Request):
 
 
 @router.get("/auth/verify/{token}")
-async def verify_email_route(request: Request, token: str):
+async def verify_email_route(request: Request, token: str, next: str = ""):
     async with get_session() as session:
         try:
             auth_token = await redeem_auth_token(session, token, "verification")
@@ -391,7 +407,8 @@ async def verify_email_route(request: Request, token: str):
             jwt_token = create_user_token(
                 user_id=user.id, email=user.email, display_name=user.display_name, is_admin=user.is_admin
             )
-            response = safe_redirect(url="/account", status_code=status.HTTP_303_SEE_OTHER)
+            redirect_to = local_path(next) or signed_in_home(is_admin=user.is_admin)
+            response = safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
             response.set_cookie(
                 key="user_token",
                 value=jwt_token,
@@ -411,7 +428,7 @@ async def user_login_page(request: Request, next: str = "", email: str = "", swi
     if not switch:
         current_user = await get_current_user(request)
         if current_user:
-            redirect_to = next if next and next.startswith("/") and not next.startswith("//") else "/account"
+            redirect_to = local_path(next) or await _signed_in_home_for(current_user)
             return safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
     return templates.TemplateResponse(
         request=request, name="login.html", context={"next_url": next, "email": email, "prefill_email": email}
@@ -483,7 +500,7 @@ async def user_login_submit(request: Request):
                 logger.warning("Failed to record last_sign_in_at for user %s", user.id, exc_info=True)
                 break
             await asyncio.sleep(0)
-    redirect_to = next_url if next_url else "/account"
+    redirect_to = local_path(next_url) or signed_in_home(is_admin=user.is_admin)
     response = safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(
         key="user_token",
@@ -617,7 +634,7 @@ async def redeem_magic_link(request: Request, token: str, next: str | None = Non
                 redirect_to = (
                     next
                     if next and next.startswith("/") and not next.startswith("//") and not urlparse(next).netloc
-                    else "/account"
+                    else signed_in_home(is_admin=user.is_admin)
                 )
                 parsed = urlparse(redirect_to)
                 q_pairs = parse_qsl(parsed.query, keep_blank_values=True)
@@ -652,6 +669,7 @@ async def forgot_password_request(request: Request):
     limit_email_requests_per_ip(request, "forgot_password")
     data = await read_json_body(request)
     email = read_string_field(data, "email").strip().lower()
+    next_url = read_string_field(data, "next_url")
 
     if not check_rate_limit("forgot_password", email, max_requests=5, window_seconds=3600):
         raise HTTPException(status_code=429, detail="Too many requests")
@@ -672,7 +690,7 @@ async def forgot_password_request(request: Request):
                 session,
                 "password_reset",
                 email,
-                {"reset_link": f"{settings.public_base_url.rstrip('/')}/auth/reset/{token_val}"},
+                {"reset_link": _with_next(f"{settings.public_base_url.rstrip('/')}/auth/reset/{token_val}", next_url)},
                 expires_at=reset_token.expires_at if reset_token else None,
                 idempotency_key=f"password-reset:{token_val}",
                 auth_token_id=reset_token.id if reset_token else None,
@@ -766,7 +784,8 @@ async def reset_password_submit(request: Request, token: str):
 
     await asyncio.shield(manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED))
 
-    response = safe_redirect(url="/account", status_code=status.HTTP_303_SEE_OTHER)
+    redirect_to = local_path(request.query_params.get("next", "")) or signed_in_home(is_admin=user.is_admin)
+    response = safe_redirect(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(
         key="user_token",
         value=jwt_token,
@@ -804,7 +823,7 @@ async def account_page(request: Request):
     """The person's profile, access (hosting, developer API) and sign-in settings (#767)."""
     current_user = await get_current_user(request)
     if current_user is None:
-        return safe_redirect(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+        return safe_redirect(url="/login?next=/account", status_code=status.HTTP_303_SEE_OTHER)
 
     async with get_session() as session:
         user = await get_user_by_id(session, int(current_user["sub"]))
@@ -841,7 +860,7 @@ async def update_profile(request: Request):
         raise HTTPException(status_code=400, detail="Invalid request origin.")
     current_user = await get_current_user(request)
     if current_user is None:
-        return safe_redirect(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+        return safe_redirect(url="/login?next=/account", status_code=status.HTTP_303_SEE_OTHER)
 
     form = await request.form()
     display_name = clean_display_name(form.get("display_name"))

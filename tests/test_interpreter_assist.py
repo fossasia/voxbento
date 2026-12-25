@@ -986,3 +986,87 @@ async def test_an_edit_in_another_room_does_not_suppress_a_slow_read():
 
     assert (await pending).terms[0].target_term == "Hauptvortrag"
     assert cache.peek("conf-2-de") is not None  # and it was cached
+
+
+@pytest.mark.anyio
+async def test_an_event_glossary_edit_reaches_the_open_booths_of_every_room(monkeypatch):
+    from portal.websockets import manager as manager_module
+
+    version = "old"
+
+    async def loader(_booth_id: str) -> BoothGlossary:
+        return BoothGlossary(terms=(_term(1, "keynote", version),))
+
+    cache = GlossaryCache(loader=loader)
+    monkeypatch.setattr(manager_module, "glossary_cache", cache)
+    manager = ConnectionManager()
+    monkeypatch.setattr(manager_module, "manager", manager)
+    booths = ("conf-1-de", "conf-2-fr", "other-1-de")
+    sockets = {booth_id: _MockWebSocket() for booth_id in booths}
+    for booth_id, ws in sockets.items():
+        manager.add(ws, _booth_session(booth_id))
+        await cache.get(booth_id)
+
+    version = "new"
+    await manager_module.notify_glossary_changed("conf", None)
+
+    for booth_id in ("conf-1-de", "conf-2-fr"):
+        assert [m["terms"][0]["target_term"] for m in sockets[booth_id].sent] == ["new"]
+    assert sockets["other-1-de"].sent == []  # another event keeps its glossary
+    assert (await cache.get("other-1-de")).terms[0].target_term == "old"
+
+
+@pytest.mark.anyio
+async def test_a_read_that_overlaps_an_event_glossary_edit_is_not_cached():
+    release = asyncio.Event()
+    versions = ["old", "new"]
+
+    async def loader(_booth_id: str) -> BoothGlossary:
+        version = versions.pop(0)
+        if version == "old":
+            await release.wait()
+        return BoothGlossary(terms=(_term(1, "term", version),))
+
+    cache = GlossaryCache(loader=loader, ttl=60, clock=_Clock())
+    slow_read = asyncio.create_task(cache.get("conf-1-de"))
+    await asyncio.sleep(0)
+    cache.invalidate_room("conf", None)
+    release.set()
+    assert (await slow_read).terms == ()
+    assert (await cache.get("conf-1-de")).terms[0].target_term == "new"
+
+
+@pytest.mark.anyio
+async def test_the_event_glossary_page_pushes_uploads_and_deletes_to_the_whole_event(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from starlette.datastructures import FormData
+
+    from portal.database import configure, create_event, dispose, init_db
+    from portal.routers import admin
+
+    configure("sqlite+aiosqlite://")
+    await init_db()
+    try:
+        async with get_session() as session:
+            event = await create_event(session, slug="conf", display_name="Conf")
+        pushed: list[tuple[str, int | None]] = []
+
+        async def notify(event_slug: str, room_id: int | None) -> None:
+            pushed.append((event_slug, room_id))
+
+        monkeypatch.setattr(admin, "notify_glossary_changed", notify)
+        upload = MagicMock(filename="terms.csv")
+        upload.read = AsyncMock(return_value=b"source_term,target_language,target_term\nkeynote,all,discours\n")
+        request = MagicMock(query_params={})
+        request.url.path = f"/admin/events/{event.id}/ai-vocabulary/upload"
+
+        request.form = AsyncMock(return_value={"vocabulary_file": upload})
+        await admin.admin_upload_event_vocabulary(request, event.id)
+        await _until(lambda: pushed == [("conf", None)])
+
+        request.form = AsyncMock(return_value=FormData({"entry_id": "all"}))
+        await admin.admin_delete_event_vocabulary(request, event.id)
+        await _until(lambda: pushed == [("conf", None)] * 2)
+    finally:
+        await dispose()

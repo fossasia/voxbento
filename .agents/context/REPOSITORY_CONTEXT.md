@@ -149,8 +149,8 @@ Client → Server messages:
 
 Server → Client broadcasts: `booth:joined`, `booth:state`, `booth:chat`, `booth:error`, `booth:glossary`, `booth:floor-caption`; direct reply: `booth:publish-ticket`
 
-Interpreter Assist (#1375, `portal/interpreter_assist.py`): `booth:joined` includes the booth's glossary; room glossary
-edits push `booth:glossary`; the room's floor captions (from `broadcast_transcription`) are queued per floor and sent to
+Interpreter Assist (#1375, `portal/interpreter_assist.py`): `booth:joined` includes the booth's glossary; room and event
+glossary edits push `booth:glossary`; the room's floor captions (from `broadcast_transcription`) are queued per floor and sent to
 the room's open booths as `booth:floor-caption` with glossary hits, without delaying listener captions.
 
 Role is NEVER trusted from client data — always read from the server-side `Session.granted_role` derived from cookies at connect time.
