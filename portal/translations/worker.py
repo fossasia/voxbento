@@ -174,6 +174,18 @@ LISTENERS = "listeners"
 YOUTUBE_ONLY = "youtube"
 
 
+async def _speaks(room_id: int, lang_code: str, booth_id_str: str) -> bool:
+    """Whether the room has an AI voice for this language. A voice that cannot be loaded (a key that
+    does not decrypt, a database error) makes no speech but must not cost the segment its captions."""
+    from portal.tts.worker import speaks
+
+    try:
+        return await speaks(room_id, lang_code)
+    except Exception as e:
+        logger.warning(f"[{booth_id_str}] AI voice settings for {lang_code} could not be loaded: {e}")
+        return False
+
+
 def _audience(room_id: int, lang_code: str, booth_id_str: str, target_booth_id: str) -> str | None:
     """Who a translation into ``lang_code`` is for right now, or None when nobody takes it."""
     from portal.websockets.manager import listener_manager, tts_manager
@@ -758,10 +770,8 @@ class TranslationWorker:
         # the engine translated) and the room has a voice for this language, so a disabled voice sends
         # no empty speech stage (#1411).
         if synthesize_audio:
-            from portal.tts.worker import speaks
-
-            synthesize_audio = tts_manager.has_audio_listeners(room.id, lang_code, booth_id_str) and await speaks(
-                room.id, lang_code
+            synthesize_audio = tts_manager.has_audio_listeners(room.id, lang_code, booth_id_str) and await _speaks(
+                room.id, lang_code, booth_id_str
             )
 
         # Broadcast Stage 1 (Text Ready) immediately with empty audio
@@ -802,7 +812,8 @@ class TranslationWorker:
         # synthesis below does not hold back new segments.
         delivered()
 
-        if not synthesize_audio:
+        # The last audio listener may have left while the text was being sent (#1411).
+        if not synthesize_audio or not tts_manager.has_audio_listeners(room.id, lang_code, booth_id_str):
             return
 
         from portal.tts.worker import synthesize
