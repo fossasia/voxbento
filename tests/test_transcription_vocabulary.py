@@ -308,6 +308,21 @@ def test_sensitive_caption_boundaries_across_languages(term, name, text, expecte
     assert vocabulary.CaptionSpelling(snapshot).correct(text) == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("欢迎使用voxbento平台", "欢迎使用VoxBento平台"),
+        ("これはvoxbentoです", "これはVoxBentoです"),
+        ("ใช้voxbentoที่นี่", "ใช้VoxBentoที่นี่"),
+        ("foo barx and foo bar", "Foo barx and Foo Bar"),
+        ("xvoxbento voxbento2 voxbento_ voxbentó", "xvoxbento voxbento2 voxbento_ voxbentó"),
+    ],
+)
+def test_caption_spelling_selects_longest_whole_match(text, expected):
+    snapshot = vocabulary.speech_vocabulary([entry("VoxBento"), entry("Foo"), entry("Foo Bar")])
+    assert vocabulary.CaptionSpelling(snapshot).correct(text) == expected
+
+
 def test_sensitive_caption_terms_only_protect_whole_words():
     protected = entry("US")
     protected.case_sensitive = True

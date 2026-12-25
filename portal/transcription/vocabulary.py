@@ -13,9 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate
 
@@ -158,40 +156,46 @@ class CaptionSpelling:
         terms = vocabulary.spellings if vocabulary else ()
         self.sensitive = vocabulary.sensitive if vocabulary else frozenset()
         self.spellings = {term.casefold(): term for term in terms}
-        alternatives = "|".join(map(re.escape, sorted(terms, key=len, reverse=True)))
-        self.pattern = re.compile(r"(?<!\w)(?:" + alternatives + r")(?!\w)", re.IGNORECASE) if terms else None
 
     def correct(self, text: str) -> str:
-        if not self.pattern:
+        if not self.spellings:
             return text
 
         # Search case-insensitively, but check boundaries on the original caption. A folded
         # character can expand (İ → i + combining dot), and must never be split by a match.
-        if self.sensitive:
-            folded = text.casefold()
-            offsets = {pos: i for i, pos in enumerate(accumulate((len(c.casefold()) for c in text), initial=0))}
-            protected = bytearray(len(text))
-            for term in self.sensitive:
-                pos = folded.find(term)
-                while pos >= 0:
-                    start, end = offsets.get(pos), offsets.get(pos + len(term))
-                    if start is not None and end is not None and has_term_boundaries(text, start, end):
-                        protected[start:end] = b"\x01" * (end - start)
-                    pos = folded.find(term, pos + 1)
+        folded = text.casefold()
+        offsets = {pos: i for i, pos in enumerate(accumulate((len(c.casefold()) for c in text), initial=0))}
 
-        def replace(match: re.Match[str]) -> str:
-            if self.sensitive and any(protected[match.start() : match.end()]):
-                return match[0]
-            # Python's \w excludes combining marks, which can still belong to the same word.
-            if any(
-                unicodedata.category(text[i]).startswith("M")
-                for i in (match.start() - 1, match.end())
-                if 0 <= i < len(text)
-            ):
-                return match[0]
-            return self.spellings.get(match[0].casefold(), match[0])
+        def spans(term: str) -> Iterator[tuple[int, int]]:
+            pos = folded.find(term)
+            while pos >= 0:
+                start, end = offsets.get(pos), offsets.get(pos + len(term))
+                if start is not None and end is not None and has_term_boundaries(text, start, end):
+                    yield start, end
+                pos = folded.find(term, pos + 1)
 
-        return self.pattern.sub(replace, text)
+        protected = bytearray(len(text))
+        for term in self.sensitive:
+            for start, end in spans(term):
+                protected[start:end] = b"\x01" * (end - start)
+
+        # Check boundaries before choosing the longest match: "Foo" still fits in "Foo Barx".
+        matches: dict[int, tuple[int, str]] = {}
+        for term, spelling in self.spellings.items():
+            for start, end in spans(term):
+                if not any(protected[start:end]) and (start not in matches or end > matches[start][0]):
+                    matches[start] = end, spelling
+
+        parts = []
+        cursor = 0
+        for start in sorted(matches):
+            if start < cursor:
+                continue
+            end, spelling = matches[start]
+            parts.extend((text[cursor:start], spelling))
+            cursor = end
+        parts.append(text[cursor:])
+        return "".join(parts)
 
 
 def _scan_order(room_id: int, booth_id: int | None) -> tuple[ColumnElement, ...]:
