@@ -208,7 +208,7 @@ async def test_a_language_only_youtube_needs_gets_no_speech_synthesis(room_with_
 
 
 @pytest.mark.anyio
-async def test_a_language_with_a_tts_listener_still_gets_speech(room_with_languages, offered):
+async def test_a_language_with_a_tts_listener_still_gets_speech(room_has_voice, room_with_languages, offered):
     data = room_with_languages
     booth = f"{data['event'].slug}-{data['room'].id}-floor"
     with patch("portal.websockets.manager.TTSConnectionManager.has_audio_listeners", return_value=True):
@@ -221,6 +221,49 @@ async def test_a_language_with_a_tts_listener_still_gets_speech(room_with_langua
         if call.args[1] in ("fr", "es") and "audio_pending" in call.kwargs
     ]
     assert [call.kwargs["audio_pending"] for call in text_bundles] == [True, True]
+
+
+@pytest.mark.anyio
+async def test_a_room_without_ai_voice_makes_no_speech_for_audio_listeners(room_with_languages, offered):
+    """With the room's AI voice off, nothing is synthesized and no empty speech stage is sent (#1411)."""
+    from portal.tts.worker import invalidate_config
+
+    data = room_with_languages
+    invalidate_config(data["room"].id)  # the fixture room has floor_tts_enabled off
+    booth = f"{data['event'].slug}-{data['room'].id}-floor"
+    with patch("portal.websockets.manager.TTSConnectionManager.has_audio_listeners", return_value=True):
+        assert sorted(await translate(data, booth)) == ["French", "Spanish"]
+    data["synth"].assert_not_awaited()
+    fr_es = [call for call in data["bundle"].await_args_list if call.args[1] in ("fr", "es")]
+    # Only the text stage, saying no speech follows: no "tts_unavailable" speech stage.
+    assert len(fr_es) == 2
+    assert [call.kwargs.get("audio_pending") for call in fr_es] == [False, False]
+
+
+@pytest.mark.anyio
+async def test_speaks_follows_the_room_and_language_voice_settings(room_with_languages):
+    from sqlalchemy import update
+
+    from portal.tts.worker import invalidate_config, speaks
+
+    room_id = room_with_languages["room"].id
+    invalidate_config(room_id)
+    assert not await speaks(room_id, "fr")  # the room's AI voice is off
+
+    async with get_session() as s:
+        await s.execute(
+            update(Room).where(Room.id == room_id).values(floor_tts_enabled=True, floor_tts_provider="supertonic")
+        )
+        await s.execute(
+            update(RoomTranslationLanguage)
+            .where(RoomTranslationLanguage.room_id == room_id, RoomTranslationLanguage.language_code == "es")
+            .values(tts_enabled=False)
+        )
+    invalidate_config(room_id)
+    assert await speaks(room_id, "fr")
+    assert not await speaks(room_id, "es")  # set to AI text: translated, never spoken
+    assert not await speaks(room_id, "de")  # not a language of this room
+    invalidate_config(room_id)
 
 
 @pytest.mark.anyio

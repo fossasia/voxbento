@@ -61,7 +61,7 @@ def offered(monkeypatch):
 @pytest.mark.anyio
 @pytest.mark.parametrize("source", ["jitsi_bot", "program_ingest"])
 @pytest.mark.parametrize("recovery", ["retry", "replacement"])
-async def test_recovered_floor_keeps_sequence_identity(source, recovery, monkeypatch, sequence_db):
+async def test_recovered_floor_keeps_sequence_identity(room_has_voice, source, recovery, monkeypatch, sequence_db):
     """Real provider retries/replacement keep captions and translated PCM in one sequence."""
     async with db.get_session() as session:
         event = Event(slug="sequence-demo", display_name="Sequence demo")
