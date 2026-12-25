@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -203,15 +203,20 @@ async def load_team(session: AsyncSession, event_id: int) -> Team:
 
     links: list[InviteLink] = []
     if booth_ids:
+        now = utc_now()
+        session_cutoff = now - timedelta(seconds=settings.jwt_expiry_seconds)
         tokens = (
             await session.execute(
                 select(InviteToken)
-                .where(InviteToken.booth_id.in_(booth_ids), InviteToken.revoked_at.is_(None))
+                .where(
+                    InviteToken.booth_id.in_(booth_ids),
+                    InviteToken.revoked_at.is_(None),
+                    or_(InviteToken.used_at.is_(None), InviteToken.used_at > session_cutoff),
+                )
                 .order_by(InviteToken.created_at.desc())
             )
         ).scalars().all()
         labels = {p.target_id: p.label for p in booth_places}
-        now = utc_now()
         links = [InviteLink(t, labels.get(t.booth_id, "")) for t in tokens if _is_active_invite(t, now)]
 
     return Team(

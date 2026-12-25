@@ -21,6 +21,7 @@ from datetime import timedelta, timezone
 import pytest
 
 from portal.auth import create_user_token, decode_token, generate_admin_csrf_token, hash_password
+from portal.database import create_invite_token, get_session, redeem_invite_token, revoke_invite_token
 from portal.roles import INTERPRETER
 
 # ---------------------------------------------------------------------------
@@ -223,8 +224,6 @@ class TestTokenDB:
 
     @pytest.mark.anyio
     async def test_revoke_unredeemed_invite_token_sets_revoked_at_and_used_at(self, setup_db):
-        from portal.database import create_invite_token, get_session, revoke_invite_token
-
         _, _, booth = await _seed_event_room_booth()
         async with get_session() as s:
             tok = await create_invite_token(s, booth_id=booth.id, role=INTERPRETER)
@@ -249,8 +248,6 @@ class TestTokenDB:
 
     @pytest.mark.anyio
     async def test_revoke_redeemed_invite_token_sets_revoked_at_and_preserves_used_at(self, setup_db):
-        from portal.database import create_invite_token, get_session, redeem_invite_token, revoke_invite_token
-
         _, _, booth = await _seed_event_room_booth()
         async with get_session() as s:
             tok = await create_invite_token(s, booth_id=booth.id, role=INTERPRETER)

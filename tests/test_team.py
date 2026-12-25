@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+from contextlib import closing
 from datetime import timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -10,13 +12,17 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+import portal.auth as auth_mod
 from fastapi_app import app
 from portal.auth import (
     create_user_token,
     decode_token,
     generate_admin_csrf_token,
     hash_password,
+    invalidate_token_revocation_cache,
+    is_invite_token_revoked,
 )
+from portal.config import settings
 from portal.database import (
     configure,
     create_booth,
@@ -606,8 +612,6 @@ def _utc(dt):
 
 @pytest.mark.anyio
 async def test_redeemed_invite_link_stays_visible_and_revocable_on_team_page(event):
-    from portal.auth import invalidate_token_revocation_cache, is_invite_token_revoked
-
     invalidate_token_revocation_cache()
     try:
         async with client() as http:
@@ -664,8 +668,6 @@ async def test_redeemed_invite_link_stays_visible_and_revocable_on_team_page(eve
 
 @pytest.mark.anyio
 async def test_redeemed_invite_link_visibility_follows_session_ttl_not_link_expiry(event):
-    from portal.config import settings
-
     now = utc_now()
     async with get_session() as s:
         expired_link_active_session = InviteToken(
@@ -713,13 +715,11 @@ async def test_redeemed_invite_link_visibility_follows_session_ttl_not_link_expi
 
 @pytest.mark.anyio
 async def test_team_revoke_commits_before_cache_invalidation_and_socket_close(tmp_path):
-    import portal.auth as auth_mod
-    from portal.auth import invalidate_token_revocation_cache, is_invite_token_revoked
-
     invalidate_token_revocation_cache()
     real_invalidate = auth_mod.invalidate_token_revocation_cache
+    db_path = tmp_path / "team_race.db"
     await dispose()
-    configure(f"sqlite+aiosqlite:///{tmp_path / 'team_race.db'}")
+    configure(f"sqlite+aiosqlite:///{db_path}")
     await init_db()
     try:
         async with get_session() as s:
@@ -742,10 +742,18 @@ async def test_team_revoke_commits_before_cache_invalidation_and_socket_close(tm
         assert await is_invite_token_revoked(tok_public_id) is False
 
         call_order: list[str] = []
+        revoked_at_at_invalidate: str | None = None
         seen_during_close: bool | None = None
 
         def spy_invalidate(token_str=None):
+            nonlocal revoked_at_at_invalidate
             call_order.append("invalidate")
+            with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
+                row = conn.execute(
+                    "SELECT revoked_at FROM invite_tokens WHERE public_id = ?",
+                    (tok_public_id,),
+                ).fetchone()
+                revoked_at_at_invalidate = row[0] if row else None
             real_invalidate(token_str)
 
         async def spy_close(public_id, booth_id=None):
@@ -769,6 +777,7 @@ async def test_team_revoke_commits_before_cache_invalidation_and_socket_close(tm
         assert res.status_code == 303
         assert res.headers["location"].endswith("?notice=link_revoked")
         assert call_order == ["invalidate", "close_sockets"]
+        assert revoked_at_at_invalidate is not None
         assert seen_during_close is True
         assert await is_invite_token_revoked(tok_public_id) is True
     finally:
@@ -777,13 +786,11 @@ async def test_team_revoke_commits_before_cache_invalidation_and_socket_close(tm
 
 @pytest.mark.anyio
 async def test_direct_booth_token_revoke_revokes_redeemed_post_commit_and_is_idempotent(tmp_path):
-    import portal.auth as auth_mod
-    from portal.auth import invalidate_token_revocation_cache, is_invite_token_revoked
-
     invalidate_token_revocation_cache()
     real_invalidate = auth_mod.invalidate_token_revocation_cache
+    db_path = tmp_path / "direct_race.db"
     await dispose()
-    configure(f"sqlite+aiosqlite:///{tmp_path / 'direct_race.db'}")
+    configure(f"sqlite+aiosqlite:///{db_path}")
     await init_db()
     try:
         original_used_at = utc_now() - timedelta(minutes=5)
@@ -817,10 +824,18 @@ async def test_direct_booth_token_revoke_revokes_redeemed_post_commit_and_is_ide
 
         call_order: list[str] = []
         close_args: list[tuple[str, str | None]] = []
+        revoked_at_at_invalidate: str | None = None
         seen_during_close: bool | None = None
 
         def spy_invalidate(token_str=None):
+            nonlocal revoked_at_at_invalidate
             call_order.append("invalidate")
+            with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
+                row = conn.execute(
+                    "SELECT revoked_at FROM invite_tokens WHERE public_id = ?",
+                    (ids["public_id"],),
+                ).fetchone()
+                revoked_at_at_invalidate = row[0] if row else None
             real_invalidate(token_str)
 
         async def spy_close(public_id, booth_id=None):
@@ -843,6 +858,7 @@ async def test_direct_booth_token_revoke_revokes_redeemed_post_commit_and_is_ide
 
             assert res.status_code == 303
             assert call_order == ["invalidate", "close_sockets"]
+            assert revoked_at_at_invalidate is not None
             assert seen_during_close is True
             assert close_args == [(ids["public_id"], f"summit-{ids['room']}-de")]
 
