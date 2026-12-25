@@ -572,7 +572,7 @@ class ListenerConnectionManager:
         dead: list[WebSocket] = []
         for ws in list(self._rooms.get(booth_id, set())):
             try:
-                await ws.send_text(payload)
+                await asyncio.wait_for(ws.send_text(payload), timeout=2.0)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -598,7 +598,13 @@ class ListenerConnectionManager:
         async with self._state_lock(booth_id):
             listener_state = _current_listener_state(booth_id)
             if listener_state is not None:
-                await ws.send_text(json.dumps({"type": "booth:state", "state": listener_state}))
+                try:
+                    await asyncio.wait_for(
+                        ws.send_text(json.dumps({"type": "booth:state", "state": listener_state})),
+                        timeout=2.0,
+                    )
+                except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
+                    self.remove(ws, booth_id)
 
 
 logger = logging.getLogger(__name__)
@@ -996,6 +1002,7 @@ async def _handle_set_active(ws: WebSocket, session: Session, data: dict) -> Non
             json.dumps({"type": "booth:error", "message": "expected_active_id must be a string or null."})
         )
         return
+    error_message: str | None = None
     async with _booth_active_lock(session.booth_id):
         try:
             if session.participant_id:
@@ -1012,14 +1019,17 @@ async def _handle_set_active(ws: WebSocket, session: Session, data: dict) -> Non
                     session.booth_id, session.granted_role, target_id, expected_active_id
                 )
         except (ValueError, PermissionError) as exc:
-            await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
-            return
-        # End the audio of whoever was taken off air, even if their socket is down.
-        state = await _end_replaced_and_refresh_state(session.booth_id, state)
-        # Broadcast first, so a requester that drops now cannot keep the booth from
-        # hearing about the change. Then answer it directly: the broadcast skips
-        # sockets whose membership check fails, and it would wait with no reply.
-        await broadcast_booth_state(session.booth_id, state)
+            error_message = str(exc)
+        else:
+            # End the audio of whoever was taken off air, even if their socket is down.
+            state = await _end_replaced_and_refresh_state(session.booth_id, state)
+            # Broadcast first, so a requester that drops now cannot keep the booth from
+            # hearing about the change. Then answer it directly: the broadcast skips
+            # sockets whose membership check fails, and it would wait with no reply.
+            await broadcast_booth_state(session.booth_id, state)
+    if error_message is not None:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": error_message}))
+        return
     await ws.send_text(json.dumps({"type": "booth:state", "state": state}))
 
 
@@ -1150,17 +1160,20 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
     if not session.participant_id:
         await ws.send_text(json.dumps({"type": "booth:error", "message": "Join the booth first."}))
         return
+    error_message: str | None = None
     async with _booth_active_lock(session.booth_id):
         try:
             state = await booths.accept_handoff(
                 session.booth_id, session.participant_id, session.language, session.channel_id
             )
         except (ValueError, PermissionError) as exc:
-            await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
-            return
-        # End the audio of whoever was taken off air, even if their socket is down.
-        state = await _end_replaced_and_refresh_state(session.booth_id, state)
-        await broadcast_booth_state(session.booth_id, state)
+            error_message = str(exc)
+        else:
+            # End the audio of whoever was taken off air, even if their socket is down.
+            state = await _end_replaced_and_refresh_state(session.booth_id, state)
+            await broadcast_booth_state(session.booth_id, state)
+    if error_message is not None:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": error_message}))
 
 
 async def _handle_cancel_handoff(ws: WebSocket, session: Session, _data: dict) -> None:

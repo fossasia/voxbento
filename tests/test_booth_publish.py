@@ -820,3 +820,112 @@ async def test_accepting_handoff_reconciles_state_after_kick(media, monkeypatch)
     assert kicks == [session_id]
     assert broadcasted[-1]["broadcast_unlocked"] is False
     assert BOOTH_ID not in manager_module._booth_active_locks
+
+
+@pytest.mark.anyio
+async def test_pending_kick_preserves_reselected_active_interpreter(media, monkeypatch):
+    """A pending kick for an interpreter selected again is preserved by replace/depart/unowned-source."""
+    import asyncio
+
+    from portal import program_ingest
+
+    client, (active, backup), paths, kicks, _ = media
+    session_id = await go_live(client, active, paths)
+
+    async def cancel_kick(path, source):
+        raise asyncio.CancelledError
+
+    replaced = booth_publish.take_replaced_publishers(BOOTH_ID, backup)
+    with monkeypatch.context() as mp:
+        mp.setattr(program_ingest, "kick", cancel_kick)
+        with pytest.raises(asyncio.CancelledError):
+            await booth_publish.end_publishers(replaced)
+
+    # Active interpreter is still selected again and still in booth participants.
+    assert booth_publish.take_replaced_publishers(BOOTH_ID, active) == []
+    state = await booths.get_booth(BOOTH_ID)
+    assert booth_publish.take_departed_publishers(BOOTH_ID, state) == []
+
+    # Ending another publisher does not kick the pending session via _end_unowned_source.
+    await booths.set_active_interpreter(BOOTH_ID, active, backup, "English", PATH)
+    other_id = await go_live(client, backup, paths)
+    # Keep active's session as the reported path source to exercise _end_unowned_source.
+    paths[PATH]["source"] = {"type": "webRTCSession", "id": session_id}
+    await booths.set_active_interpreter(BOOTH_ID, backup, active, "English", PATH)
+    other = booth_publish.take_replaced_publishers(BOOTH_ID, active)
+    assert [p.session_id for p in other] == [other_id]
+    await booth_publish.end_publishers(other)
+    assert kicks == [other_id]
+    assert session_id not in kicks
+
+    # Stop / booth deletion cleanup remains unconditional.
+    forced = booth_publish.take_booth_publishers(BOOTH_ID)
+    assert [p.session_id for p in forced] == [session_id]
+
+
+@pytest.mark.anyio
+async def test_listener_broadcast_and_send_state_time_out_stalled_socket(media, monkeypatch):
+    """Stalled listener sockets time out and are removed in both broadcast and send_booth_state."""
+    import asyncio
+
+    class StalledWS:
+        async def send_text(self, _text: str) -> None:
+            await asyncio.sleep(10)
+
+    class HealthyWS:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send_text(self, text: str) -> None:
+            self.sent.append(text)
+
+    booth_id = "listener-timeout-test"
+    stalled_b = StalledWS()
+    healthy_b = HealthyWS()
+    manager_module.listener_manager.add(stalled_b, booth_id)
+    manager_module.listener_manager.add(healthy_b, booth_id)
+
+    orig_wait_for = asyncio.wait_for
+
+    async def fast_wait_for(coro, timeout=None):
+        return await orig_wait_for(coro, timeout=0.01)
+
+    monkeypatch.setattr(manager_module.asyncio, "wait_for", fast_wait_for)
+    try:
+        await manager_module.listener_manager.broadcast(booth_id, {"type": "booth:state", "state": {}})
+        assert len(healthy_b.sent) == 1
+        assert stalled_b not in manager_module.listener_manager._rooms.get(booth_id, set())
+
+        stalled_init = StalledWS()
+        manager_module.listener_manager.add(stalled_init, BOOTH_ID)
+        await manager_module.listener_manager.send_booth_state(stalled_init, BOOTH_ID)
+        assert stalled_init not in manager_module.listener_manager._rooms.get(BOOTH_ID, set())
+    finally:
+        manager_module.listener_manager.remove(stalled_b, booth_id)
+        manager_module.listener_manager.remove(healthy_b, booth_id)
+        manager_module.listener_manager.remove(stalled_init, BOOTH_ID)
+
+
+@pytest.mark.anyio
+async def test_validation_error_sends_after_releasing_active_lock(media):
+    """Rejection error responses in set_active and accept_handoff are sent outside _booth_active_lock."""
+    _, (active, backup), _, _, _ = media
+    lock_held_on_send: list[bool] = []
+
+    class TrackingWS(MockWebSocket):
+        async def send_text(self, text: str) -> None:
+            entry = manager_module._booth_active_locks.get(BOOTH_ID)
+            lock_held_on_send.append(bool(entry and entry.lock.locked()))
+            await super().send_text(text)
+
+    ws = TrackingWS()
+    # Stale expected_active_id triggers ValueError in set_active.
+    await manager_module._handle_set_active(
+        ws, socket_session(active), {"target_id": backup, "expected_active_id": "stale-id"}
+    )
+    # No pending handoff triggers ValueError in accept_handoff.
+    await _handle_accept_handoff(ws, socket_session(backup), {})
+
+    assert lock_held_on_send == [False, False]
+    assert len(ws.sent) == 2
+    assert BOOTH_ID not in manager_module._booth_active_locks

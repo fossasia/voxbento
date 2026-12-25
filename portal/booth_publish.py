@@ -182,7 +182,9 @@ def take_departed_publishers(booth_id: str, state: dict) -> list[Publisher]:
     departed = _claim_from_store(
         _publishers, booth_id, lambda p: p.participant_id not in present
     )
-    departed.extend(_claim_from_store(_pending_kicks, booth_id))
+    departed.extend(
+        _claim_from_store(_pending_kicks, booth_id, lambda p: p.participant_id not in present)
+    )
     return departed
 
 
@@ -197,7 +199,9 @@ def take_replaced_publishers(booth_id: str, active_id: str | None) -> list[Publi
     replaced = _claim_from_store(
         _publishers, booth_id, lambda p: p.participant_id != active_id
     )
-    replaced.extend(_claim_from_store(_pending_kicks, booth_id))
+    replaced.extend(
+        _claim_from_store(_pending_kicks, booth_id, lambda p: p.participant_id != active_id)
+    )
     return replaced
 
 
@@ -246,7 +250,11 @@ async def _end_unowned_source(booth_id: str, path: str, *, only_while_locked: bo
     try:
         current = await program_ingest.media_path(path)
         source = current.source if current else None
-        if source is not None and source.id not in _publishers.get(booth_id, {}):
+        if (
+            source is not None
+            and source.id not in _publishers.get(booth_id, {})
+            and source.id not in _pending_kicks.get(booth_id, {})
+        ):
             booth = booths.get_booth_sync(booth_id)
             if only_while_locked and booth is not None and booth.broadcast_unlocked:
                 return
