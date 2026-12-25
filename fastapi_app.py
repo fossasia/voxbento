@@ -133,6 +133,10 @@ async def lifespan(app: FastAPI):
         recovery_task = asyncio.create_task(booth_recovery.run(booths))
 
     dg.track_task(asyncio.create_task(_gen()))
+    # Load the built-in voice now, so the first spoken segment does not wait for it (#1698).
+    from portal.tts.worker import warm_up_local_voice
+
+    voice_warmup_task = asyncio.create_task(warm_up_local_voice())
 
     logging.getLogger("uvicorn.access").addFilter(_UvicornTokenRedactor())
     logging.getLogger("uvicorn.access").addFilter(_HealthCheckFilter())
@@ -146,6 +150,7 @@ async def lifespan(app: FastAPI):
         meeting_task,
         attendance_task,
         listening_task,
+        voice_warmup_task,
     ]
     if ingest_task:
         tasks_to_cancel.append(ingest_task)

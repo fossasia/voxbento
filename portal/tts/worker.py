@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
+
+from sqlalchemy import select
 
 from portal import usage
 from portal.crypto import decrypt_val
@@ -16,6 +19,38 @@ _config_cache: dict[int, tuple[float, dict | None]] = {}
 # Every provider produces 16-bit mono PCM at 24 kHz (see portal.tts.providers.base).
 PCM_BYTES_PER_SECOND = 24000 * 2
 _CONFIG_TTL_SECONDS = 300.0
+
+
+async def warm_up_local_voice() -> None:
+    """Build the built-in Supertonic voice at startup when a room speaks with it (#1698).
+
+    Otherwise the first segment after a restart builds it inside its speech timeout. Loading the model
+    takes seconds, so that segment's speech times out. Skipped when the model is not on disk yet (a fresh
+    install must not start a download on boot) and when no room uses it (no model in memory for nothing).
+    A failure only logs: the first segment then builds the engine as before.
+    """
+    from portal.tts.providers.supertonic import SupertonicTTSProvider, model_downloaded
+
+    try:
+        if SupertonicTTSProvider.engine_loaded() or not await asyncio.to_thread(model_downloaded):
+            return
+        async with get_session() as session:
+            room_id = await session.scalar(
+                select(Room.id)
+                .where(
+                    Room.floor_translation_enabled.is_(True),
+                    Room.floor_tts_enabled.is_(True),
+                    Room.floor_tts_provider == TTSProviderEnum.SUPERTONIC.value,
+                )
+                .limit(1)
+            )
+        if room_id is None:
+            return
+        started = time.monotonic()
+        await asyncio.to_thread(SupertonicTTSProvider._get_engine)
+        logger.info("[TTS] Supertonic engine warmed up in %.1fs", time.monotonic() - started)
+    except Exception as e:
+        logger.warning("[TTS] Supertonic warm-up failed; the first segment will load it: %s", e)
 
 
 def invalidate_config(room_id: int) -> None:
