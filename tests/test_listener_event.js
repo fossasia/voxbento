@@ -1070,6 +1070,9 @@ async function run() {
   assert(voice.url.endsWith('/ws/tts/1/fr/demo-1-floor'), 'with the AI voice on the feed asks for speech, got ' + voice.url);
   voice.onopen();
   runTimers(500);
+  const voiceContexts = audioContexts;
+  const voiceSchedulers = schedulerCreates;
+  const voiceResets = schedulerResets;
   voice.onclose({ code: 1006 });
   assert(statusText() === 'Reconnecting...', 'a dropped AI voice feed shows Reconnecting, got "' + statusText() + '"');
   whepOpts.onState({ peerConnection: 'connected', ice: 'connected', audioActive: true });
@@ -1077,6 +1080,11 @@ async function run() {
   runTimers(1000);
   // The server accepts a throttled socket before refusing it: that must never show Live.
   const refused = feedSockets().pop();
+  assert(refused.url === voice.url, 'a dropped AI voice feed reopens the same speech feed, got ' + refused.url);
+  assert(
+    audioContexts === voiceContexts && schedulerCreates === voiceSchedulers && schedulerResets === voiceResets,
+    'reconnecting an AI voice feed keeps its audio context and the speech already scheduled on it',
+  );
   refused.onopen();
   assert(statusText() === 'Reconnecting...', 'a socket that just opened is not called live yet');
   refused.onclose({ code: 1008 });
@@ -1135,6 +1143,24 @@ async function run() {
     historyBox.textContent.includes('Second line'),
     'a text-only feed does not hold its queue for speech it will never be sent',
   );
+
+  // A segment queued while AI voice was on waits for speech; turning the voice off starts the queue over,
+  // so the text-only feed does not hold its first segment behind speech it will never be sent.
+  translationSelect.innerHTML = '<option value="fr">French</option>';
+  choose(translationSelect, 'fr');
+  const speaking = feedSockets().pop();
+  assert(!speaking.url.includes('audio=0'), 'French with AI voice on opens a speech feed, got ' + speaking.url);
+  speaking.onmessage({
+    data: bundleFrame({ segment_id: 'f1', seq: 1, caption: 'Waiting for speech', translation: 'Attente', error: null, audio_pending: true }),
+  });
+  voiceToggle.checked = false;
+  voiceToggle.dispatchEvent(new Event('change'));
+  const reading = feedSockets().pop();
+  assert(reading.url.endsWith('?audio=0'), 'turning the AI voice off opens a text-only feed, got ' + reading.url);
+  reading.onmessage({
+    data: bundleFrame({ segment_id: 'f2', seq: 2, caption: 'Fresh start', translation: 'Nouveau départ', error: null, audio_pending: false }),
+  });
+  assert(historyBox.textContent.includes('Fresh start'), 'turning the AI voice off does not hold the new feed behind a segment waiting for speech');
 
   console.log('\n── Optional captions focus control ──');
   const focusButtonUrl = pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js'));

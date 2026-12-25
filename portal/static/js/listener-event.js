@@ -507,7 +507,13 @@ function stopCurrentStream() {
 function startTtsWs(roomId, langCode, boothId, audioDelayMs, wantsAudio) {
   speechDelivery.reset();
   stopTtsWs();
+  var wantedAudio = ttsWantsAudio;
   ttsWantsAudio = wantsAudio !== false;
+  // Segments queued by the old feed may wait for speech the new feed is never sent (or skip speech it
+  // now wants), so turning AI voice on or off starts the queue over. Captions already shown stay.
+  if (ttsWantsAudio !== wantedAudio) {
+    resetSegmentQueue();
+  }
 
   if (audioScheduler) {
     audioScheduler.reset();
