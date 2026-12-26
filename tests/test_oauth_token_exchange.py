@@ -20,7 +20,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import Update, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.database import configure, create_event, create_user, dispose, get_session, init_db
 from portal.models import DeveloperAccount, OAuthAuthorizationCode, OAuthClient, OAuthToken
@@ -394,12 +395,26 @@ async def test_token_exchange_replayed_authorization_code_issues_no_second_token
 
 
 @pytest.mark.anyio
-async def test_concurrent_authorization_code_exchange_issues_one_token(tmp_path):
+async def test_concurrent_authorization_code_exchange_issues_one_token(tmp_path, monkeypatch):
     """Use separate SQLite connections so the two exchanges have independent transactions."""
     await dispose()
     configure(f"sqlite+aiosqlite:///{tmp_path / 'exchange.db'}")
     await init_db()
     exchange = await _seed_authorization_code("concurrent-code-client")
+
+    # Both requests must observe the unused code before either transaction can claim it.
+    claims = asyncio.Barrier(2)
+    execute = AsyncSession.execute
+    claim_count = 0
+
+    async def synchronize_claim(session, statement, *args, **kwargs):
+        nonlocal claim_count
+        if isinstance(statement, Update) and statement.table.name == OAuthAuthorizationCode.__tablename__:
+            claim_count += 1
+            await asyncio.wait_for(claims.wait(), timeout=5)
+        return await execute(session, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", synchronize_claim)
 
     async with _client() as http:
         responses = await asyncio.gather(
@@ -407,6 +422,7 @@ async def test_concurrent_authorization_code_exchange_issues_one_token(tmp_path)
             http.post("/oauth/token", data=exchange),
         )
 
+    assert claim_count == 2
     success, rejected = sorted(responses, key=lambda response: response.status_code)
     assert success.status_code == 200
     assert rejected.status_code == 400
