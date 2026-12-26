@@ -222,7 +222,7 @@ from portal.user_admin import FIELDS as USER_ACCESS_FIELDS
 from portal.user_admin import AccessChange, UserAdminError, delete_user_account, is_last_active_admin, set_user_access
 from portal.user_menu import MY_EVENTS_URL, resolve_user_menu, user_menu_context
 from portal.utils import _check_mediamtx, _make_jitsi_url, get_client_ip, safe_redirect, verify_same_origin
-from portal.websockets.manager import broadcast_transcription, manager
+from portal.websockets.manager import broadcast_transcription, manager, notify_glossary_changed
 from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
 from portal.workspace_routing import management_template_context, management_url
 
@@ -2374,7 +2374,9 @@ async def admin_upload_ai_vocabulary(request: Request, event_id: int, room_id: i
             )
             imported += 1
         await session.flush()
+        event_slug = await session.scalar(select(Event.slug).where(Event.id == event_id))
 
+    _push_glossary_edit(event_slug, room_id)
     return safe_redirect(
         url=_vocabulary_result_url(request, event_id, room_id, imported, warnings, languages),
         status_code=status.HTTP_303_SEE_OTHER,
@@ -2429,7 +2431,19 @@ async def admin_delete_ai_vocabulary(request: Request, event_id: int, room_id: i
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Invalid vocabulary entry ID.") from exc
         await session.execute(statement)
+        event_slug = await session.scalar(select(Event.slug).where(Event.id == event_id))
+    _push_glossary_edit(event_slug, room_id)
     return safe_redirect(url=glossary_url(request, event_id, room_id), status_code=status.HTTP_303_SEE_OTHER)
+
+
+def _push_glossary_edit(event_slug: str | None, room_id: int | None) -> None:
+    """Show the edited glossary in the open booths of the room (or event), after the edit is saved.
+
+    Runs in the background, so a slow booth socket never holds up the owner's redirect;
+    track_task logs it if the push fails.
+    """
+    if event_slug:
+        track_task(asyncio.create_task(notify_glossary_changed(event_slug, room_id)))
 
 
 @router.get("/api/admin/providers/translation/models", dependencies=[Depends(require_owner_or_coordinator)])

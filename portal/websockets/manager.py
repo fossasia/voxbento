@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,6 +31,15 @@ from portal.booth_publish import (
 from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
 from portal.globals import booths
+from portal.interpreter_assist import (
+    DELIVERY_TIMEOUT_SECONDS,
+    FLOOR_LANGUAGE,
+    GLOSSARY_LOOKUP_TIMEOUT_SECONDS,
+    BoothGlossary,
+    FloorCaptionRelay,
+    GlossaryCache,
+    GlossaryMessage,
+)
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
@@ -207,6 +217,19 @@ class ConnectionManager:
 
     def get_session(self, ws: WebSocket) -> Session | None:
         return self._sessions.get(id(ws))
+
+    def booth_ids_in_room(self, event_slug: str, room_id: int | None) -> list[str]:
+        """Interpreter booths with at least one socket open, floor excluded: the room's, or the
+        whole event's when ``room_id`` is None."""
+        booth_ids = []
+        for booth_id in self._rooms:
+            try:
+                slug, booth_room_id, language_code = parse_booth_id(booth_id)
+            except ValueError:
+                continue
+            if slug == event_slug and room_id in (None, booth_room_id) and language_code != FLOOR_LANGUAGE:
+                booth_ids.append(booth_id)
+        return sorted(booth_ids)
 
     def detach_participant(self, booth_id: str, participant_id: str, keep: WebSocket) -> list[WebSocket]:
         """Take *participant_id* away from every socket in the booth but *keep*.
@@ -723,6 +746,110 @@ class TTSConnectionManager:
 manager = ConnectionManager()
 listener_manager = ListenerConnectionManager()
 tts_manager = TTSConnectionManager()
+# Interpreter Assist (#1375): delivered through manager.broadcast, so only sockets that hold
+# a role in the receiving booth get the room's glossary and floor captions.
+glossary_cache = GlossaryCache()
+#: Longest a join waits for the booth's glossary; a slower read follows as booth:glossary.
+JOIN_GLOSSARY_TIMEOUT = GLOSSARY_LOOKUP_TIMEOUT_SECONDS
+#: Longest a glossary edit's push waits for one booth's read, and then for its send. The room's
+#: other booths never wait for it.
+GLOSSARY_PUSH_READ_TIMEOUT = GLOSSARY_LOOKUP_TIMEOUT_SECONDS
+GLOSSARY_PUSH_SEND_TIMEOUT = DELIVERY_TIMEOUT_SECONDS
+#: Longest a push whose read was too slow keeps waiting in the background to follow it up.
+GLOSSARY_FOLLOW_UP_TIMEOUT = 60.0
+# One lock per booth with a glossary push under way; dropped when no push holds it.
+_glossary_send_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+floor_caption_relay = FloorCaptionRelay(
+    send=manager.broadcast, booth_ids_in_room=manager.booth_ids_in_room, glossary=glossary_cache
+)
+
+
+async def notify_glossary_changed(event_slug: str, room_id: int | None) -> None:
+    """Send the new glossary to every booth of the room that is open now, each booth on its own.
+
+    ``room_id`` is None for an edit of the event-wide glossary, which every room inherits.
+    """
+    glossary_cache.invalidate_room(event_slug, room_id)
+    booth_ids = list(manager.booth_ids_in_room(event_slug, room_id))
+    await asyncio.gather(*(_push_glossary(booth_id) for booth_id in booth_ids))
+
+
+async def _push_glossary(booth_id: str) -> None:
+    """One booth's share of a glossary push: a slow read or send here never delays another booth."""
+    generation = glossary_cache.generation(booth_id)
+    read = asyncio.create_task(glossary_cache.refresh(booth_id))
+    track_task(read)  # logs a failure; a slow read still finishes and fills the cache
+    try:
+        glossary = await asyncio.wait_for(asyncio.shield(read), GLOSSARY_PUSH_READ_TIMEOUT)
+    except TimeoutError:
+        logger.warning("Glossary read for booth %s is slow; its push follows when the read finishes", booth_id)
+        track_task(asyncio.create_task(_push_glossary_when_read(booth_id, read, generation)))
+        return
+    except Exception:
+        # Already logged by track_task; the room's other booths carry on.
+        return
+    await _send_glossary_push(booth_id, glossary, generation)
+
+
+async def _push_glossary_when_read(
+    booth_id: str, read: asyncio.Task[BoothGlossary | None], generation: int
+) -> None:
+    """Follow a push whose read was too slow, so the open booth does not keep its old glossary."""
+    try:
+        glossary = await asyncio.wait_for(asyncio.shield(read), GLOSSARY_FOLLOW_UP_TIMEOUT)
+    except TimeoutError:
+        logger.warning("Glossary read for booth %s did not finish; it keeps its previous glossary", booth_id)
+        return
+    except Exception:
+        # Already logged by track_task.
+        return
+    await _send_glossary_push(booth_id, glossary, generation)
+
+
+async def _send_glossary_push(booth_id: str, glossary: BoothGlossary | None, generation: int) -> None:
+    """Send a glossary read under ``generation`` to the booth, unless a newer edit has replaced it.
+
+    Sends to one booth take turns: an older one that is still on its way finishes, or is given up,
+    before the newer one starts, so the newest glossary is always the last to arrive.
+    """
+    if glossary is None:
+        # The read failed or a newer edit overtook it: interpreters keep the list they have
+        # rather than an empty one, and the newer edit sends its own.
+        return
+    lock = _glossary_send_locks.setdefault(booth_id, asyncio.Lock())
+    async with lock:
+        if generation != glossary_cache.generation(booth_id):
+            return
+        try:
+            await asyncio.wait_for(
+                manager.broadcast(booth_id, dict(glossary.message())), GLOSSARY_PUSH_SEND_TIMEOUT
+            )
+        except TimeoutError:
+            logger.warning("Glossary push to booth %s timed out", booth_id)
+        except Exception:
+            logger.exception("Glossary push to booth %s failed", booth_id)
+
+
+async def _join_glossary(ws: WebSocket, booth_id: str) -> GlossaryMessage:
+    """The glossary for booth:joined, never holding the join up for longer than JOIN_GLOSSARY_TIMEOUT."""
+    glossary = await glossary_cache.get_within(booth_id, JOIN_GLOSSARY_TIMEOUT)
+    pending = glossary_cache.pending(booth_id)
+    if pending is not None:
+        # The read was too slow for the join; it keeps running and its result follows.
+        track_task(asyncio.create_task(_send_glossary_when_read(ws, pending)))
+    return glossary.message()
+
+
+async def _send_glossary_when_read(ws: WebSocket, pending: asyncio.Task[BoothGlossary | None]) -> None:
+    """Follow a join that went out without its glossary once the slow read finishes."""
+    glossary = await asyncio.shield(pending)
+    session = manager.get_session(ws)
+    if glossary is None or session is None or session.revoked:
+        return
+    try:
+        await ws.send_text(json.dumps(glossary.message()))
+    except (WebSocketDisconnect, RuntimeError, OSError):
+        logger.debug("Booth socket closed before its glossary was sent", exc_info=True)
 
 
 async def broadcast_booth_state(booth_id: str, state: dict) -> None:
@@ -744,6 +871,9 @@ async def broadcast_transcription(booth_id: str, payload: str | dict):
     else:
         # Aggregator payload
         await listener_manager.broadcast(booth_id, payload)
+        if booth_id.endswith(f"-{FLOOR_LANGUAGE}"):
+            # Queued, never awaited: the booths of the room get it without delaying listeners.
+            floor_caption_relay.offer(booth_id, payload)
 
 
 async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
@@ -834,8 +964,18 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     # never change it, so we deliberately do NOT re-apply any persisted value
     # here — doing so would flip an interpreter live (or Mission Control to
     # "Stop") simply because they reconnected.
+    # Interpreter Assist: the booth's glossary comes with the join, so only someone who joined
+    # with a role in this booth receives it. Later edits arrive as booth:glossary.
+    glossary = await _join_glossary(ws, session.booth_id)
     await ws.send_text(
-        json.dumps({"type": "booth:joined", "participant_id": participant.participant_id, "state": state})
+        json.dumps(
+            {
+                "type": "booth:joined",
+                "participant_id": participant.participant_id,
+                "state": state,
+                "glossary": glossary,
+            }
+        )
     )
     await broadcast_booth_state(session.booth_id, state)
 
