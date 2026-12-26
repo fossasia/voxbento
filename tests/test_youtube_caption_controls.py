@@ -199,7 +199,11 @@ async def test_loop_checks_again_while_a_previous_tick_is_slow(captions_env, mon
         loop.cancel()
         await asyncio.gather(loop, return_exceptions=True)
         release.set()
-        await sync.shutdown()
+        # Let ticks finish their SQLite work before shutdown cancels pending tasks.
+        try:
+            await asyncio.gather(*sync._kicks)
+        finally:
+            await sync.shutdown()
 
 
 @pytest.mark.anyio
