@@ -114,7 +114,10 @@ async def stop(task):
     await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
 
 
-async def test_stalled_initial_legacy_write_does_not_prevent_inference_or_streaming(setup):
+async def test_stalled_initial_legacy_write_does_not_prevent_inference_or_streaming(
+    setup, monkeypatch
+):
+    monkeypatch.setattr(manager_module, "TTS_STREAM_SEND_SECONDS", 1.0)
     modern, legacy = Socket(), Socket("initial")
     setup.add(modern, 1, "fr", "floor", streaming=True)
     setup.add(legacy, 1, "fr", "floor")
@@ -248,19 +251,34 @@ async def test_repeated_cancellation_does_not_restart_cleanup_or_orphan_sends(se
         await stop(task)
 
 
-async def test_slow_legacy_final_audio_retains_normal_delivery_without_streaming_deadline(setup, monkeypatch):
-    monkeypatch.setattr(manager_module, "TTS_STREAM_SEND_SECONDS", 0.01, raising=False)
+
+async def test_stalled_legacy_final_audio_is_bounded_and_does_not_block_streaming(
+    setup, monkeypatch
+):
+    monkeypatch.setattr(
+        manager_module, "TTS_STREAM_SEND_SECONDS", 0.01, raising=False
+    )
+
     modern, legacy = Socket(), Socket("legacy_final")
     setup.add(modern, 1, "fr", "floor", streaming=True)
     setup.add(legacy, 1, "fr", "floor")
+
     task = asyncio.create_task(deliver())
+
     try:
         await asyncio.wait_for(legacy.entered.wait(), 1)
-        await asyncio.sleep(0.04)
-        assert modern.terminal.is_set() and not task.done() and not legacy.closed.is_set()
-        legacy.release.set()
+        await asyncio.wait_for(modern.terminal.wait(), 1)
         await asyncio.wait_for(task, 1)
-        assert legacy.frames[-1][1] == b"\x01\x00"
+
+        assert legacy.closed.is_set()
+        assert legacy.active == 0
+
+        assert modern.terminal.is_set()
+        assert sum(
+            bool(header.get("audio_final"))
+            for header, _ in modern.frames
+        ) == 1
+
     finally:
         legacy.release.set()
         await stop(task)
@@ -477,9 +495,15 @@ async def test_stalled_legacy_delivery_retains_channel_admission_without_holding
             assert reservation is not None
             reservations.append(reservation)
         assert scheduler.admit(1, "floor:fr") is None, "a stalled subscriber cannot admit unlimited full segments"
-        legacy.release.set()
+        # The stalled listener must time out without manual intervention.
         await asyncio.wait_for(task, 1)
+
+        assert legacy.closed.is_set()
+        assert legacy.active == 0
+
+        # Only the 14 deliberate test reservations should remain.
         assert scheduler.admitted(1, "floor:fr") == 14
+        
         for reservation in reservations:
             reservation.close()
         assert scheduler.idle()
@@ -584,3 +608,42 @@ async def test_identical_speech_failure_terminal_is_not_broadcast_twice(setup, m
     monkeypatch.setattr(streaming, "synthesize_stream", speak)
     await deliver()
     assert sum(bool(header.get("audio_final")) for header, _ in modern.frames) == 1
+
+async def test_stalled_legacy_listener_does_not_block_later_segments(
+    setup, monkeypatch
+):
+    monkeypatch.setattr(
+        manager_module, "TTS_STREAM_SEND_SECONDS", 0.01, raising=False
+    )
+
+    modern, legacy = Socket(), Socket("legacy_final")
+    setup.add(modern, 1, "fr", "floor", streaming=True)
+    setup.add(legacy, 1, "fr", "floor")
+
+    async def deliver_segment(segment_id, seq):
+        await streaming.deliver_stream(
+            tokens(),
+            room_id=1,
+            language_code="fr",
+            booth_id="floor",
+            segment_id=segment_id,
+            seq=seq,
+            caption="Hello",
+            completed=AsyncMock(),
+        )
+
+    await asyncio.wait_for(deliver_segment("s1", 1), 1)
+
+    assert legacy.entered.is_set()
+    assert legacy.closed.is_set()
+    assert legacy.active == 0
+
+    await asyncio.wait_for(deliver_segment("s2", 2), 1)
+
+    terminals = [
+        header
+        for header, _ in modern.frames
+        if header.get("audio_final")
+    ]
+
+    assert [header["seq"] for header in terminals] == [1, 2]

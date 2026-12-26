@@ -733,9 +733,9 @@ class TTSConnectionManager:
                 await ws.send_bytes(frame)
 
             try:
-                # Include authorization waits: a stuck recheck must not hold
-                # streaming startup or finality beyond the socket's send budget.
-                async with asyncio.timeout(TTS_STREAM_SEND_SECONDS if streaming_only is True else None):
+                # Bound authorization and delivery for every TTS socket. A stalled
+                # legacy listener must not hold segment finality or worker admission.
+                async with asyncio.timeout(TTS_STREAM_SEND_SECONDS):
                     await write()
             except asyncio.CancelledError:
                 # A cancelled ASGI write has unknown wire state. Never reuse the
