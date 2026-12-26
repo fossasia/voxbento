@@ -28,6 +28,12 @@ def test_wrapped_caption_actions_stay_right_aligned():
     assert _declarations(".captions-toolbar__actions").get("margin-left") == "auto"
 
 
+def test_caption_label_gap_follows_the_line_direction():
+    label = _declarations(".caption-history-block .lang-label")
+    assert label.get("margin-inline-end") == "0.5rem"
+    assert "margin-right" not in label
+
+
 def test_no_caption_toolbar_rule_turns_wrapping_off():
     for selector, body in _rules():
         if selector.endswith(".captions-toolbar__top"):

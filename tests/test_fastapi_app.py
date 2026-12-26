@@ -2953,6 +2953,15 @@ def test_embed_headless_mode_config():
     assert '"headless": true' in res.text
 
 
+def test_embed_current_caption_takes_its_direction_from_the_text():
+    _seed_embed_event("test-event", "ar")
+    token = _embed_listener_token(event_slug="test-event")
+
+    res = client.get(f"/embed/test-event/ar?token={token}&captions=true", headers={"accept": "text/html"})
+    assert res.status_code == 200, res.text
+    assert '<div id="embed-caption-current" class="embed-caption-current" dir="auto">' in res.text
+
+
 def test_embed_postmessage_target_origin_single(monkeypatch):
     """When one origin is configured, target_origin matches it exactly."""
     from portal.config import settings
