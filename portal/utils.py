@@ -10,6 +10,8 @@ import jwt as pyjwt
 from fastapi import HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import TypeAdapter, ValidationError
+from starlette.requests import HTTPConnection
 
 from portal.auth import decode_token, is_listener_token
 from portal.config import settings
@@ -268,3 +270,41 @@ def get_client_ip(request: Request) -> str:
     parsed directly from raw request headers.
     """
     return request.client.host if request.client else "unknown"
+
+
+# The IDs an INTEGER primary key holds in PostgreSQL (signed 32-bit). SQLite holds more,
+# but an ID that only fits there is never the ID of a row.
+MIN_DB_ID = -(2**31)
+MAX_DB_ID = 2**31 - 1
+_INT_PATH_PARAM = TypeAdapter(int)
+
+
+def is_out_of_range_id(value: str | int) -> bool:
+    """Tell whether a number is one no INTEGER primary key can hold.
+
+    A string is read the way an ``int`` path parameter reads it, so a value that is not a
+    number at all is left for the normal validation error.
+    """
+    try:
+        number = _INT_PATH_PARAM.validate_python(value)
+    except ValidationError as error:
+        # More digits than an int may have is out of range; anything else is not a number.
+        return any(detail["type"] == "int_parsing_size" for detail in error.errors())
+    return not MIN_DB_ID <= number <= MAX_DB_ID
+
+
+async def reject_out_of_range_ids(connection: HTTPConnection) -> None:
+    """Answer 404 for an integer ID in the URL path that no row can have.
+
+    Path parameters typed ``int`` accept any number of digits, and a query with a number
+    outside the range of the column raises instead of finding nothing. Text IDs are left alone.
+    """
+    if connection.scope["type"] != "http":
+        return
+    dependant = getattr(connection.scope.get("route"), "dependant", None)
+    if dependant is None:
+        return
+    for param in dependant.path_params:
+        value = connection.path_params.get(param.name)
+        if param.field_info.annotation is int and isinstance(value, str) and is_out_of_range_id(value):
+            raise HTTPException(status_code=404, detail="Not found.")
