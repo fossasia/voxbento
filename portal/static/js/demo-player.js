@@ -157,7 +157,46 @@ function switchLang(code) {
     }
 }
 
+const HERO_GREETINGS = Object.freeze({
+    en: "Hello",
+    fr: "Bonjour",
+    es: "Hola",
+    de: "Hallo",
+});
+
+function updateHeroGreeting(code) {
+    const greeting = document.getElementById("hero-greeting");
+    const aiBadge = document.getElementById("hero-greeting-ai");
+
+    if (greeting) {
+        const supported = Object.hasOwn(HERO_GREETINGS, code);
+        const nextGreeting = supported
+            ? HERO_GREETINGS[code]
+            : code.toUpperCase();
+
+        const changed = greeting.textContent !== nextGreeting;
+
+        greeting.textContent = nextGreeting;
+        greeting.lang = supported ? code : "";
+
+        if (changed) {
+            const badge = greeting.closest(".hero-greeting-float");
+
+            if (badge) {
+                badge.classList.remove("hero-greeting-float");
+                void badge.offsetWidth;
+                badge.classList.add("hero-greeting-float");
+            }
+        }
+    }
+
+    if (aiBadge) {
+        aiBadge.hidden = code === "en";
+    }
+}
+
 function activateLangButton(code) {
+    updateHeroGreeting(code);
     const activeTokens = ["bg-brand-600", "border-brand-500", "text-white", "shadow-lg"];
     const inactiveTokens = ["border-white/20", "text-white/60", "hover:text-white", "hover:border-white/50", "bg-white/5"];
 
