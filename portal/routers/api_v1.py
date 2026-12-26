@@ -875,7 +875,9 @@ async def _create_missing_languages_and_booths(
                     await db.flush()
             except IntegrityError:
                 pass
-
+        else:
+            if not existing_langs[code].enabled:
+                existing_langs[code].enabled = True
         if code not in existing_booths:
             try:
                 async with db.begin_nested():
