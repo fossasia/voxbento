@@ -106,6 +106,12 @@ room-deletion helper to clear self-relay and incoming relay references and delet
 dependent data. Publishing booths return 409; missing or foreign events/rooms
 return 404; successful deletion returns 204.
 
+`DELETE /api/v1/events/{event_slug}/rooms/{room_id}/booths/{language_code}`
+requires `booths:write` and management access. It returns 409 for connected
+ingest, a recorded WHIP publisher that MediaMTX has not confirmed ended, or
+a deletion already in progress. An open microphone alone does not count as
+publishing. An idle booth returns 200 after deletion.
+
 The event, room and booth deletes, from the admin pages or this API, the guided
 room setup and the v1 room update (`upsert_room`, for a language it drops) also
 close each removed booth's sockets, stop its transcription worker and drop its
