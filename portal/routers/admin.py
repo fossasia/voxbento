@@ -641,10 +641,6 @@ def _generated_slug_candidate(base_slug: str, attempt: int) -> str:
     return f"{prefix}{suffix}"
 
 
-async def _event_slug_exists(session: AsyncSession, slug: str) -> bool:
-    return await session.scalar(select(Event.id).where(Event.slug == slug)) is not None
-
-
 def _render_event_setup_error(
     request: Request,
     display_name: str,
@@ -1018,18 +1014,20 @@ async def admin_setup_create_event(request: Request, principal: dict = Depends(r
 
     max_attempts = _MAX_GENERATED_SLUG_ATTEMPTS if generated_slug else 1
     async with get_session() as session:
-        for attempt in range(1, max_attempts + 1):
-            slug = _generated_slug_candidate(candidate, attempt) if generated_slug else candidate
-            if not await _event_slug_exists(session, slug):
-                break
+        candidates = [
+            _generated_slug_candidate(candidate, attempt) if generated_slug else candidate
+            for attempt in range(1, max_attempts + 1)
+        ]
+        occupied_slugs = set((await session.scalars(select(Event.slug).where(Event.slug.in_(candidates)))).all())
+        slug = next((slug for slug in candidates if slug not in occupied_slugs), None)
+        if slug is None:
             if not generated_slug:
                 return _render_event_setup_error(
                     request=request,
                     display_name=display_name,
-                    slug=slug,
-                    message=f"An event with the slug '{slug}' already exists. Choose another.",
+                    slug=candidate,
+                    message=f"An event with the slug '{candidate}' already exists. Choose another.",
                 )
-        else:
             return _render_event_setup_error(
                 request,
                 display_name,

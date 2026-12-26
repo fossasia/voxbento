@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import Update, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1455,26 +1456,83 @@ class TestEventCRUD:
 
     @pytest.mark.anyio
     async def test_setup_stops_after_bounded_generated_slug_collisions(self, admin_cookie, monkeypatch):
+        import portal.database
+        import portal.rate_limit
         from portal.database import create_event
-        from portal.routers import admin
+        from portal.models import Event
 
-        max_attempts = 4
-        monkeypatch.setattr(admin, "_MAX_GENERATED_SLUG_ATTEMPTS", max_attempts)
+        monkeypatch.setattr(portal.rate_limit, "_rates", {})
         async with get_session() as session:
-            for attempt in range(1, max_attempts + 1):
+            for attempt in range(1, 101):
                 slug = "exhaust" if attempt == 1 else f"exhaust-{attempt}"
                 await create_event(session, slug=slug, display_name=f"Existing {attempt}")
 
-        async with _client() as c:
-            response = await c.post(
-                "/admin/setup",
-                data={"display_name": "Exhaust"},
-                cookies=admin_cookie,
-                follow_redirects=False,
-            )
+        availability_queries = []
 
-        assert response.status_code == 400
-        assert "Could not generate an available URL slug" in response.text
+        def record_availability_query(
+            _connection,
+            _cursor,
+            statement,
+            _parameters,
+            _context,
+            _executemany,
+        ):
+            normalized = " ".join(statement.lower().split())
+            if (
+                "from events where events.slug" in normalized
+                and (
+                    normalized.startswith("select events.slug ")
+                    or normalized.startswith("select events.id ")
+                )
+            ):
+                availability_queries.append(normalized)
+
+        engine = portal.database._engine
+        sa.event.listen(engine.sync_engine, "before_cursor_execute", record_availability_query)
+        try:
+            async with _client() as c:
+                for attempt in range(12):
+                    response = await c.post(
+                        "/admin/setup",
+                        data={"display_name": "Exhaust"},
+                        cookies=admin_cookie,
+                        follow_redirects=False,
+                    )
+                    assert response.status_code == 400
+                    assert "Could not generate an available URL slug" in response.text
+                    assert len(availability_queries) == attempt + 1
+
+                exhausted_query_count = len(availability_queries)
+                assert exhausted_query_count == 12
+
+                for attempt in range(1, 11):
+                    response = await c.post(
+                        "/admin/setup",
+                        data={"display_name": f"Valid Event {attempt}"},
+                        cookies=admin_cookie,
+                        follow_redirects=False,
+                    )
+                    assert response.status_code == 303
+
+                response = await c.post(
+                    "/admin/setup",
+                    data={"display_name": "Valid Event 11"},
+                    cookies=admin_cookie,
+                    follow_redirects=False,
+                )
+                assert response.status_code == 429
+                assert "Rate limit exceeded" in response.text
+        finally:
+            sa.event.remove(engine.sync_engine, "before_cursor_execute", record_availability_query)
+
+        assert len(availability_queries) == exhausted_query_count + 11
+        assert all("events.slug in" in query for query in availability_queries)
+        async with get_session() as session:
+            event_count = await session.scalar(select(func.count()).select_from(Event))
+            unintended = await session.scalar(select(Event.id).where(Event.display_name == "Exhaust"))
+
+        assert event_count == 110
+        assert unintended is None
 
     @pytest.mark.anyio
     @pytest.mark.parametrize(
