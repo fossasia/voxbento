@@ -18,6 +18,7 @@ export function initLangPicker({ tagsEl, searchEl, dropdownEl, hiddenEl, languag
   const selected = new Set(selectedCodes);
   let matches = [];
   let focusedIndex = -1;
+  let hideTimer;
 
   function renderTags() {
     // A saved code the language list does not know (such as an older "pt-BR") gets a tag with
@@ -77,8 +78,9 @@ export function initLangPicker({ tagsEl, searchEl, dropdownEl, hiddenEl, languag
     selected.add(code);
     searchEl.value = '';
     renderSelection();
-    dropdownEl.hidden = true;
+    // Restoring focus after a click during the blur delay can reopen the list.
     searchEl.focus();
+    dropdownEl.hidden = true;
   }
 
   function moveFocus(next) {
@@ -89,9 +91,14 @@ export function initLangPicker({ tagsEl, searchEl, dropdownEl, hiddenEl, languag
   }
 
   searchEl.addEventListener('input', () => renderDropdown(searchEl.value));
-  searchEl.addEventListener('focus', () => renderDropdown(searchEl.value));
+  searchEl.addEventListener('focus', () => {
+    clearTimeout(hideTimer);
+    renderDropdown(searchEl.value);
+  });
   // Wait a moment so a click on a suggestion still lands before the list hides.
-  searchEl.addEventListener('blur', () => { setTimeout(() => { dropdownEl.hidden = true; }, 150); });
+  searchEl.addEventListener('blur', () => {
+    hideTimer = setTimeout(() => { dropdownEl.hidden = true; }, 150);
+  });
   searchEl.addEventListener('keydown', (e) => {
     // The Enter that confirms an IME composition must not pick a suggestion.
     if (dropdownEl.hidden || e.isComposing) return;

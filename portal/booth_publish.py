@@ -14,6 +14,7 @@ kicks that session itself instead of relying on the interpreter's browser (#1285
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import secrets
@@ -26,7 +27,8 @@ import httpx
 from fastapi import HTTPException
 
 from portal.booth_identity import booth_id_to_mediamtx_path
-from portal.globals import booths
+from portal.config import settings
+from portal.globals import booths, get_http_client
 from portal.roles import Permission, has_permission
 
 logger = logging.getLogger(__name__)
@@ -175,6 +177,46 @@ def take_replaced_publishers(booth_id: str, active_id: str | None) -> list[Publi
     if not sessions:
         del _publishers[booth_id]
     return replaced
+
+
+async def has_recorded_publisher(booth_id: str) -> bool:
+    """Protect authorized WHIP sessions even before the browser reports connected ingest.
+
+    A failed negotiation or a disconnected browser can leave stale records. Only forget
+    them when MediaMTX confirms every recorded session is gone and the path has no source.
+    """
+    from portal import program_ingest  # circular import, see _kick_session
+
+    sessions = _publishers.get(booth_id)
+    if not sessions:
+        return False
+    snapshot = tuple(sessions.values())
+    try:
+        async with asyncio.timeout(program_ingest.MEDIA_CONTROL_TIMEOUT):
+            for publisher in reversed(snapshot):
+                response = await get_http_client().get(
+                    f"{settings.mediamtx_api_base}/v3/webrtcsessions/get/{publisher.session_id}",
+                    timeout=program_ingest.MEDIA_CONTROL_TIMEOUT,
+                )
+                if response.status_code != 404:
+                    response.raise_for_status()
+                    return True
+            # Repeated retries can evict an earlier, still-live session from the bounded store.
+            current = await program_ingest.media_path(snapshot[0].path)
+            if current is not None and current.source is not None:
+                return True
+    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        logger.warning("Could not verify the publisher of booth %s (%s)", booth_id, type(exc).__name__)
+        return True
+
+    # A new ticket may have been redeemed during either lookup. Remove only the exact
+    # records we checked, then let the caller reserve the booth without another await.
+    for publisher in snapshot:
+        if sessions.get(publisher.session_id) is publisher:
+            del sessions[publisher.session_id]
+    if not sessions and _publishers.get(booth_id) is sessions:
+        del _publishers[booth_id]
+    return bool(_publishers.get(booth_id))
 
 
 def take_booth_publishers(booth_id: str) -> list[Publisher]:
