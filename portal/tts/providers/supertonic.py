@@ -30,6 +30,15 @@ _download_progress = {"n": 0, "total": 0, "rate": 0, "status": "pending"}
 _progress_lock = threading.Lock()
 
 
+def model_downloaded() -> bool:
+    """Whether the engine's model is already on disk, so building the engine starts no download."""
+    try:
+        from supertonic.loader import get_cache_dir, has_all_onnx_modules
+    except ImportError:  # the optional ``supertonic`` extra is not installed
+        return False
+    return has_all_onnx_modules(get_cache_dir())
+
+
 def get_supertonic_download_progress():
     with _progress_lock:
         if SupertonicTTSProvider._tts is not None:
