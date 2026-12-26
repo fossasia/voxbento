@@ -328,6 +328,50 @@ async def test_explicit_language_list_still_reconciles():
 
 
 @pytest.mark.anyio
+async def test_upsert_reenables_existing_language():
+    from sqlalchemy import select
+
+    from portal.database import get_session
+    from portal.models import RoomTranslationLanguage
+
+    event = await _seed()
+    async with _client() as c:
+        created = await c.put(
+            f"/api/v1/events/{event.slug}/rooms/room-1",
+            json={"name": "Main Hall", "target_languages": ["fr"]},
+            headers=_auth(),
+        )
+        assert created.status_code in (200, 201)
+        room_id = created.json()["room_id"]
+    async with get_session() as s:
+        language = await s.scalar(
+            select(RoomTranslationLanguage).where(
+                RoomTranslationLanguage.room_id == room_id,
+                RoomTranslationLanguage.language_code == "fr",
+            )
+        )
+        assert language is not None
+        language.enabled = False
+        await s.commit()
+    async with _client() as c:
+        resp = await c.put(
+            f"/api/v1/events/{event.slug}/rooms/room-1",
+            json={"name": "Main Hall", "target_languages": ["fr"]},
+            headers=_auth(),
+        )
+
+    assert resp.status_code == 200
+    async with get_session() as s:
+        language = await s.scalar(
+            select(RoomTranslationLanguage).where(
+                RoomTranslationLanguage.room_id == room_id,
+                RoomTranslationLanguage.language_code == "fr",
+            )
+        )
+        assert language.enabled is True
+
+
+@pytest.mark.anyio
 async def test_explicit_language_list_reconciles_languages_and_booths():
     """Verify explicitly providing target_languages adds missing and deletes unrequested booths/languages."""
     event = await _seed()
