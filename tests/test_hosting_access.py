@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import os
 import secrets
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -16,7 +16,7 @@ from sqlalchemy import select
 from starlette.requests import Request
 
 from fastapi_app import app
-from portal import database, rate_limit
+from portal import rate_limit
 from portal.auth import (
     create_user_token,
     decode_token,
@@ -25,6 +25,7 @@ from portal.auth import (
     hash_password,
     verify_password,
 )
+from portal.config import settings
 from portal.database import (
     configure,
     create_auth_token,
@@ -100,14 +101,27 @@ def create_mock_request(path: str = "/admin/", cookies: dict | None = None, head
 
 
 @pytest.mark.anyio
-async def test_sqlite_busy_timeout_before_wal():
-    """Verify that PRAGMA busy_timeout=5000 is executed before PRAGMA journal_mode=WAL."""
-    source = inspect.getsource(database)
-    idx_busy = source.find("PRAGMA busy_timeout=5000")
-    idx_wal = source.find("PRAGMA journal_mode=WAL")
-    assert idx_busy != -1
-    assert idx_wal != -1
-    assert idx_busy < idx_wal
+@pytest.mark.parametrize("lazy", [False, True], ids=["configure", "lazy"])
+async def test_sqlite_busy_timeout_before_wal(monkeypatch, lazy: bool):
+    """Trace a fresh connection so the check covers the PRAGMAs SQLite actually executes."""
+    await dispose()
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(settings, "database_url", "sqlite+aiosqlite://")
+    if not lazy:
+        configure(settings.database_url)
+    async with get_session() as session:
+        await session.scalar(select(1))
+
+    assert "PRAGMA foreign_keys=ON" in statements
+    assert statements.index("PRAGMA busy_timeout=5000") < statements.index("PRAGMA journal_mode=WAL")
 
 
 @pytest.mark.anyio
@@ -1642,7 +1656,6 @@ async def test_alembic_028_migration_with_pre_existing_memberships():
     Also verifies clean downgrade to 027.
     """
     import importlib.util
-    import sqlite3
     import tempfile
     from pathlib import Path
 
