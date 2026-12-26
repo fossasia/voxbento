@@ -95,8 +95,8 @@ YouTube keeps receiving the tool's own output, so a VoxBento outage never touche
 YouTube. Nothing is relayed and `program-relay` is not needed. The server operator
 turns it on once with `scripts/setup-youtube-relay.sh --ingest-only`, which sets
 `PROGRAM_RTMPS_ENABLED=true` through `docker-compose.rtmps.yml`
-([server setup](program-relay.md#rtmps-ingest-only-no-relay)); until then the option
-says *Not switched on for this server yet*.
+([server setup](program-relay.md#rtmps-ingest-only-no-relay)); until then the room page
+does not show the option; ask the server operator to turn it on.
 
 1. Room page → **Room audio → From streaming software** → **Add VoxBento as an extra
    destination**, then **Create stream key**.

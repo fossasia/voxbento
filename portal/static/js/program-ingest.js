@@ -14,9 +14,16 @@ const relayKey = document.getElementById('program-relay-key');
 const relayServer = document.getElementById('program-relay-server');
 const fullUrlRow = document.getElementById('program-full-url-row');
 const fullUrl = document.getElementById('program-full-url');
+const whipRadio = card.querySelector('input[name="program-mode"][value="whip"]');
+const modePicker = card.querySelector('.program-mode-picker');
+const modeNote = document.getElementById('program-mode-note');
 let busy = false;
-let modeChosen = false;
+// The mode the owner picked, kept while the server cannot offer it.
+let chosenMode = '';
 let latest = null;
+let statusRequest = 0;
+// Why the selected mode is not the one the owner wanted: {mode, text}, shown while that mode stays selected.
+let fallbackNote = null;
 
 const stateLabels = {
   disabled: 'Disabled',
@@ -80,7 +87,7 @@ function setStep(name, status) {
 }
 
 function selectedMode() {
-  return card.querySelector('input[name="program-mode"]:checked')?.value || 'whip';
+  return card.querySelector('input[name="program-mode"]:checked')?.value || '';
 }
 
 function applyMode(mode) {
@@ -90,6 +97,8 @@ function applyMode(mode) {
   const relay = mode === 'rtmps_relay';
   const streamKey = RTMPS_MODES.includes(mode);
   relayRisk.hidden = !relay;
+  // With no mode on offer every panel is hidden above, and there is nothing to label.
+  if (!mode) return;
   document.getElementById('program-connect-step').textContent = relay ? '2' : '1';
   document.getElementById('program-monitor-step').textContent = relay ? '3' : '2';
   document.getElementById('program-monitor-title').textContent = relay ? 'Go live and check' : 'Monitor the feed';
@@ -217,36 +226,61 @@ async function readError(response) {
 
 async function refresh() {
   if (busy || document.hidden) return;
+  // A check that finishes after a newer one was started must not overwrite what the newer one showed.
+  const request = ++statusRequest;
   try {
     const response = await fetch(card.dataset.url, {cache: 'no-store'});
     if (!response.ok) throw new Error('Cannot load program ingest status');
     const data = await response.json();
+    if (request !== statusRequest) return;
     latest = data;
-    if (!modeChosen && data.enabled) {
-      card.querySelector(`input[name="program-mode"][value="${data.mode}"]`).checked = true;
+    // An option this server can't run is not shown at all. The status below says why a room that was set
+    // up for it is not working.
+    const offered = {whip: data.available, rtmps: data.rtmps_available, rtmps_relay: data.relay_available};
+    const modeRadios = {whip: whipRadio, rtmps: rtmpsRadio, rtmps_relay: relayRadio};
+    Object.entries(modeRadios).forEach(([mode, radio]) => {
+      radio.disabled = !offered[mode];
+      radio.closest('.program-mode-option').hidden = !offered[mode];
+    });
+    // With nothing on offer the picker would be an empty frame; the warning below says what is missing.
+    modePicker.classList.toggle('is-empty', !Object.values(offered).some(Boolean));
+    // The mode the owner wants: the room's saved one until they pick, then the one they picked. Nothing may be
+    // checked (program ingest was off), and then there is nothing to explain.
+    const checkedMode = () => card.querySelector('input[name="program-mode"]:checked')?.value || '';
+    const wanted = chosenMode || (data.enabled ? data.mode : checkedMode());
+    const target = wanted && offered[wanted] ? wanted : Object.keys(modeRadios).find(mode => offered[mode]) || '';
+    Object.entries(modeRadios).forEach(([mode, radio]) => { radio.checked = mode === target; });
+    // A wanted mode the server does not offer is replaced by one it does: say so.
+    if (wanted && !offered[wanted] && target) {
+      fallbackNote = {
+        mode: target,
+        text: `${modeLabels[wanted]} isn't available on this server, so ${modeLabels[target]} is selected.`,
+      };
     }
-    relayRadio.disabled = !data.relay_available;
-    document.getElementById('program-relay-unavailable').hidden = data.relay_available;
-    rtmpsRadio.disabled = !data.rtmps_available;
-    document.getElementById('program-rtmps-unavailable').hidden = data.rtmps_available;
+    // The note stays only while the mode it names is the selected one.
+    if (fallbackNote && checkedMode() !== fallbackNote.mode) fallbackNote = null;
+    modeNote.textContent = fallbackNote ? fallbackNote.text : '';
+    modeNote.hidden = !fallbackNote;
     applyMode(selectedMode());
     document.getElementById('program-endpoint').value = data.endpoint;
     document.getElementById('program-rtmps-server').value = data.rtmps_server;
     renderStatus(data);
     // The "From a YouTube stream" guide follows the room's saved source from here (#1087).
-    card.dispatchEvent(new CustomEvent('program-ingest:status', {detail: {enabled: data.enabled, mode: data.mode}}));
+    card.dispatchEvent(new CustomEvent('program-ingest:status', {detail: {enabled: data.enabled, mode: data.mode, available: data.available}}));
     card.querySelectorAll('[data-ingest-action]').forEach(button => {
       const action = button.dataset.ingestAction;
       const relayBlocked = action === 'enable' && selectedMode() === 'rtmps_relay' && !data.relay_available;
       const rtmpsBlocked = action === 'enable' && selectedMode() === 'rtmps' && !data.rtmps_available;
       button.disabled = (['enable', 'rotate'].includes(action) && !data.available) || relayBlocked || rtmpsBlocked ||
-        (['rotate', 'revoke', 'disable'].includes(action) && !data.enabled);
+        (['rotate', 'revoke', 'disable'].includes(action) && !data.enabled) ||
+        (action === 'rotate' && !offered[data.mode]);
     });
     destinationForm.querySelectorAll('input, button[type="submit"]').forEach(item => {
       item.disabled = !data.relay_available;
     });
     updateFullUrl();
   } catch (error) {
+    if (request !== statusRequest) return;
     console.error('Program ingest status unavailable', error);
     status.textContent = 'Status unavailable. Check your connection and try again.';
   }
@@ -266,7 +300,9 @@ function showSecret(data) {
 
 card.querySelectorAll('input[name="program-mode"]').forEach(radio => {
   radio.addEventListener('change', () => {
-    modeChosen = true;
+    chosenMode = radio.value;
+    fallbackNote = null;
+    modeNote.hidden = true;
     applyMode(selectedMode());
     if (latest) renderStatus(latest);
   });
@@ -284,6 +320,7 @@ card.querySelectorAll('[data-ingest-action]').forEach(button => {
     if (action !== 'sync' && !firstCredential && !window.confirm(`${confirmations[action]}${relayNotice} Continue?`)) return;
     if (!offset.reportValidity()) return;
     busy = true;
+    statusRequest += 1;
     let shouldRefresh = false;
     card.querySelectorAll('button').forEach(item => { item.disabled = true; });
     secret.value = '';
@@ -299,11 +336,12 @@ card.querySelectorAll('[data-ingest-action]').forEach(button => {
           'Content-Type': 'application/json',
           'X-CSRF-Token': csrfToken()
         },
-        body: JSON.stringify({action, sync_offset_ms: Number(offset.value), mode}),
+        // No mode on offer leaves it '', which the server rejects; only enable reads it.
+        body: JSON.stringify({action, sync_offset_ms: Number(offset.value), mode: mode || undefined}),
       });
       const data = await readError(response);
       if (data.secret) showSecret(data);
-      if (action === 'enable') modeChosen = false;
+      if (action === 'enable') chosenMode = '';
       shouldRefresh = true;
     } catch (error) {
       console.error('Program ingest update failed', error);
