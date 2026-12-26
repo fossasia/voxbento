@@ -27,6 +27,7 @@ from portal.database import (
     init_db,
 )
 from portal.models import (
+    AIVocabularyEntry,
     Event,
     Room,
     RoomTranslationLanguage,
@@ -41,6 +42,7 @@ from portal.translations.providers.libretranslate import (
     language_to_iso,
     libretranslate_endpoint,
 )
+from portal.translations.vocabulary import VocabularyEntryInput
 from portal.translations.worker import KEYLESS_PROVIDERS, TranslationWorker
 
 # These tests are not about CSRF; their requests carry the token a real page would send.
@@ -239,8 +241,6 @@ async def test_optional_key_is_sent_in_the_json_body(libre, libre_server):
 @pytest.mark.anyio
 async def test_persona_style_and_glossary_are_not_sent(libre, libre_server):
     """LibreTranslate is sequence-to-sequence: it takes no prompt context."""
-    from portal.models import AIVocabularyEntry
-
     requests, _ = libre_server
     entry = AIVocabularyEntry(event_id=1, source_term="booth", target_language="de", target_term="Kabine")
     assert await _translate(persona="Formal", style="Concise", vocabulary_entries=[entry]) == "Hallo Welt"
@@ -248,6 +248,23 @@ async def test_persona_style_and_glossary_are_not_sent(libre, libre_server):
     assert set(body) == {"q", "source", "target", "format"}
     assert "Formal" not in str(body)
     assert "Kabine" not in str(body)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("damaged", ["Hallo", "Hallo [ 1]", "Hallo [1] [1]"])
+async def test_damaged_placeholder_retries_once_with_original_text(libre, monkeypatch, damaged):
+    queries = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries.append(json.loads(request.content)["q"])
+        return httpx.Response(200, json={"translatedText": damaged if len(queries) == 1 else "Hallo Welt"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(pg, "shared_http_client", client)
+        result = await _translate(vocabulary_entries=[VocabularyEntryInput("world", "de", "Erde")])
+
+    assert queries == ["Hello [1]", "Hello world"]
+    assert result == "Hallo Welt"
 
 
 @pytest.mark.anyio
@@ -601,9 +618,17 @@ async def test_worker_runs_libretranslate_without_an_event_key(setup_db, libre):
 
 
 @pytest.mark.anyio
-async def test_worker_sends_libretranslate_segments_through_the_real_provider(setup_db, libre, libre_server):
-    requests, _ = libre_server
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_worker_applies_event_glossary_with_libretranslate(setup_db, libre, libre_server, enabled):
+    requests, state = libre_server
     room_id, segment_id = await _floor_segment("libretranslate")
+    async with get_session() as session:
+        room = await session.get(Room, room_id)
+        room.floor_ai_vocabulary_enabled = enabled
+        session.add(
+            AIVocabularyEntry(event_id=room.event_id, source_term="world", target_language="de", target_term="Erde")
+        )
+    state["translated"] = "Hallo [1]" if enabled else "Hallo Welt"
     worker = TranslationWorker(AsyncMock())
     with (
         patch("portal.tts.worker.synthesize", new=AsyncMock(return_value=b"")),
@@ -613,7 +638,8 @@ async def test_worker_sends_libretranslate_segments_through_the_real_provider(se
         await worker.handle_translation(room_id, segment_id, "Hello world", "floor", "uuid-1", 1)
 
     assert [str(r.url) for r in requests] == [f"{BASE_URL}/translate"]
-    assert "Hallo Welt" in [c.args[7] for c in sent.await_args_list]
+    assert json.loads(requests[0].content)["q"] == ("Hello [1]" if enabled else "Hello world")
+    assert ("Hallo Erde" if enabled else "Hallo Welt") in [c.args[7] for c in sent.await_args_list]
 
 
 @pytest.mark.anyio

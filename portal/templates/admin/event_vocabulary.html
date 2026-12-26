@@ -1,0 +1,19 @@
+{% extends 'admin/base.html' %}
+{% block title %}Event glossary · {{ event.display_name }}{% endblock %}
+
+{% block breadcrumb %}
+<nav class='breadcrumb'>
+  <a href='{{ management_prefix }}/events/'>Events</a> <span>/</span>
+  <a href='{{ management_prefix }}/events/{{ event.id }}/'>{{ event.display_name }}</a> <span>/</span>
+  <span class='breadcrumb-current' aria-current='page'>Event glossary</span>
+</nav>
+{% endblock %}
+
+{% block content %}
+<div class='page-header'><h1>{{ event.display_name }}</h1></div>
+<div class='rs'>
+  {% set glossary_url = management_prefix ~ '/events/' ~ event.id ~ '/ai-vocabulary' %}
+  {% set glossary_scope = 'event' %}
+  {% include 'admin/_ai_vocabulary.html' %}
+</div>
+{% endblock %}

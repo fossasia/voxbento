@@ -260,6 +260,15 @@ def _cuts_word(edge: str, neighbour: str) -> bool:
     return _in_word(neighbour) and not any(_in_scripts(char, _UNSPACED_SCRIPTS) for char in (edge, neighbour))
 
 
+def has_term_boundaries(text: str, start: int, end: int) -> bool:
+    """Check a nonempty span without splitting words or detaching a combining mark."""
+    if start > 0 and _cuts_word(text[start], text[start - 1]):
+        return False
+    return end == len(text) or (
+        not unicodedata.category(text[end]).startswith("M") and not _cuts_word(text[end - 1], text[end])
+    )
+
+
 def _keeps_case(entry: VocabularyEntryInput | AIVocabularyEntry) -> bool:
     # "Keep as is" entries (npm -> npm) and case-sensitive ones are written exactly as the glossary says.
     return entry.case_sensitive or entry.target_term.casefold() == entry.source_term.casefold()
@@ -316,14 +325,8 @@ def find_term_spans(entry: VocabularyEntryInput | AIVocabularyEntry, text: str) 
         # the term did not match; that occurrence is translated as usual.
         if start not in offsets or end not in offsets:
             continue
-        if start > 0 and _cuts_word(folded[start], folded[start - 1]):
-            continue
-        # A combining mark after the match belongs to its last letter, whatever the script.
-        if end < len(folded) and (
-            unicodedata.category(folded[end]).startswith("M") or _cuts_word(folded[end - 1], folded[end])
-        ):
-            continue
-        spans.append((offsets[start], offsets[end]))
+        if has_term_boundaries(folded, start, end):
+            spans.append((offsets[start], offsets[end]))
     return spans
 
 

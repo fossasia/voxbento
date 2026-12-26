@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from portal.database import get_session
 from portal.models import Event
 from portal.transcription.constants import ProviderEnum
+from portal.transcription.vocabulary import SpeechVocabulary
 from portal.translations.vocabulary import speech_keyterms
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,8 @@ class ProviderConfig:
     #: Glossary terms for the recogniser to listen for. Empty: the room's glossary is looked up as before.
     keyterms: tuple[str, ...] = ()
 
+    vocabulary: SpeechVocabulary | None = None
+
     def get_key(self) -> str | None:
         return self.api_key
 
@@ -105,7 +108,7 @@ class TranscriptionProvider:
     ) -> None:
         from portal.transcription.aggregator import CaptionAggregator
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         chunk_size_bytes = self.sample_rate * 2 * 3  # 3 seconds
         queue = asyncio.Queue(maxsize=2)
         booth_state = BoothTranscriptionState(booth_id=booth_id)
