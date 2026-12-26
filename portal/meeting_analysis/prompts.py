@@ -20,6 +20,7 @@ class TranscriptLine:
     offset_seconds: int
     text: str
     created_at: datetime | None = None
+    row_key: str | None = None
 
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -45,7 +46,14 @@ def transcript_lines(segments: Sequence[Segment], origin: datetime | None = None
     for segment in segments:
         text = _clean(_TRANSCRIPT_TAG.sub(" ", segment.text or ""), 2000)
         if text:
-            lines.append(TranscriptLine(int((segment.created_at - first).total_seconds()), text, segment.created_at))
+            lines.append(
+                TranscriptLine(
+                    offset_seconds=int((segment.created_at - first).total_seconds()),
+                    text=text,
+                    created_at=segment.created_at,
+                    row_key=getattr(segment, "row_key", None),
+                )
+            )
     return lines
 
 

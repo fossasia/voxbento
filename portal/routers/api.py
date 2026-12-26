@@ -719,6 +719,8 @@ async def event_booth_state(
     try:
         slug = validate_event_slug(event_slug)
         code = validate_booth_language_code(language_code)
+        if room_id is not None:
+            validate_room_id(room_id)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if room_id is None:
