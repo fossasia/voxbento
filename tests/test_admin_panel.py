@@ -1724,6 +1724,113 @@ class TestRoomCRUD:
         assert b"No rooms match search" not in resp.content
 
     @pytest.mark.anyio
+    async def test_room_list_paginates_past_100_rooms_and_preserves_search(self, admin_cookie, seed_event):
+        from datetime import timedelta
+
+        from portal.database import create_room, get_session
+        from portal.models import utc_now
+
+        event, _, _ = seed_event
+        base = utc_now() - timedelta(minutes=5)
+        async with get_session() as session:
+            for index in range(1, 102):
+                room = await create_room(session, event_id=event.id, display_name=f"Hall {index:03d}")
+                room.created_at = base + timedelta(seconds=index)
+            extra = await create_room(session, event_id=event.id, display_name="Workshop")
+            extra.created_at = base + timedelta(seconds=102)
+            for index in range(1, 21):
+                room = await create_room(
+                    session, event_id=event.id, display_name=f"Auditorium {index:03d}"
+                )
+                room.created_at = base + timedelta(seconds=102 + index)
+
+        async with _client() as c:
+            # 123 total rooms (including 20 auditoriums) -> 7 pages at limit=20
+            page1 = await c.get(f"/admin/events/{event.id}/rooms/", cookies=admin_cookie)
+            assert page1.status_code == 200
+            assert 'aria-label="Page 1 of 7"' in page1.text
+            assert 'of 7</span>' in page1.text
+            assert "Hall 001" in page1.text
+            assert "Hall 101" not in page1.text
+            assert 'href="?page=2"' in page1.text
+            assert 'href="?page=7" class="btn btn-sm pagination-btn" aria-label="Last page"' in page1.text
+            assert 'name="page"' in page1.text and 'max="7"' in page1.text and 'value="1"' in page1.text
+
+            page6 = await c.get(f"/admin/events/{event.id}/rooms/", params={"page": 6}, cookies=admin_cookie)
+            assert page6.status_code == 200
+            assert "Hall 101" in page6.text
+            assert "Hall 001" not in page6.text
+            assert 'aria-label="Page 6 of 7"' in page6.text
+            assert 'href="?page=1" class="btn btn-sm pagination-btn" aria-label="First page"' in page6.text
+
+            # Search matching >100 rooms ("Hall") paginates and preserves query in links and jump form
+            search_p1 = await c.get(
+                f"/admin/events/{event.id}/rooms/", params={"search": "Hall"}, cookies=admin_cookie
+            )
+            assert search_p1.status_code == 200
+            assert 'aria-label="Page 1 of 6"' in search_p1.text
+            assert 'max="6"' in search_p1.text
+            assert 'href="?page=2&amp;search=Hall"' in search_p1.text
+            assert (
+                'href="?page=6&amp;search=Hall" class="btn btn-sm pagination-btn" aria-label="Last page"'
+                in search_p1.text
+            )
+            assert '<input type="hidden" name="search" value="Hall" />' in search_p1.text
+
+            search_p6 = await c.get(
+                f"/admin/events/{event.id}/rooms/", params={"search": "Hall", "page": 6}, cookies=admin_cookie
+            )
+            assert search_p6.status_code == 200
+            assert "Hall 101" in search_p6.text
+            assert "Workshop" not in search_p6.text
+
+            clamped = await c.get(
+                f"/admin/events/{event.id}/rooms/", params={"search": "Hall", "page": 99}, cookies=admin_cookie
+            )
+            assert clamped.status_code == 200
+            assert "Page 99 is out of range. Showing page 6." in clamped.text
+            assert 'href="?page=6&amp;search=Hall">View page 6</a>' in clamped.text
+            assert "Hall 101" in clamped.text
+
+    @pytest.mark.anyio
+    async def test_setup_rooms_paginates_past_100_rooms(self, admin_cookie, seed_event):
+        from datetime import timedelta
+
+        from portal.database import create_room, get_session
+        from portal.models import utc_now
+
+        event, _, _ = seed_event
+        base = utc_now() - timedelta(minutes=5)
+        async with get_session() as session:
+            for index in range(1, 102):
+                room = await create_room(session, event_id=event.id, display_name=f"Hall {index:03d}")
+                room.created_at = base + timedelta(seconds=index)
+
+        async with _client() as c:
+            # 102 total rooms (Main Hall + Hall 001..101) -> 6 pages at limit=20
+            page1 = await c.get(f"/admin/events/{event.id}/setup/rooms", cookies=admin_cookie)
+            assert page1.status_code == 200
+            assert 'aria-label="Page 1 of 6"' in page1.text
+            assert "Hall 001" in page1.text
+            assert "Hall 101" not in page1.text
+            assert 'href="?page=2"' in page1.text
+
+            page6 = await c.get(
+                f"/admin/events/{event.id}/setup/rooms", params={"page": 6}, cookies=admin_cookie
+            )
+            assert page6.status_code == 200
+            assert "Hall 101" in page6.text
+            assert "Hall 001" not in page6.text
+            assert 'aria-label="Page 6 of 6"' in page6.text
+
+            clamped = await c.get(
+                f"/admin/events/{event.id}/setup/rooms", params={"page": 99}, cookies=admin_cookie
+            )
+            assert clamped.status_code == 200
+            assert "Page 99 is out of range. Showing page 6." in clamped.text
+            assert "Hall 101" in clamped.text
+
+    @pytest.mark.anyio
     async def test_create_room(self, admin_cookie, seed_event):
         event, _, _ = seed_event
         async with _client() as c:
@@ -1859,6 +1966,121 @@ class TestRoomCRUD:
             assert updated.floor_tts_voice == "F1"
 
     @pytest.mark.anyio
+    async def test_event_glossary_workspace_access_and_csrf(self, room_scope_events):
+        scope = room_scope_events
+        page = f"/workspace/events/{scope['event_a']}/ai-vocabulary"
+        other = f"/workspace/events/{scope['event_b']}/ai-vocabulary"
+        owner = scope["owner_cookie"]
+        async with _raw_client() as http:
+            for action in ("upload", "delete"):
+                assert (await http.post(f"{page}/{action}", cookies=owner)).status_code == 403
+        async with _client() as http:
+            dashboard = await http.get(f"/workspace/events/{scope['event_a']}/", cookies=owner)
+            assert f"href='{page}/'" in dashboard.text
+            for url, cookie in ((other, owner), (page, scope["coordinator_cookie"])):
+                for action in ("", "export"):
+                    assert (await http.get(f"{url}/{action}", cookies=cookie)).status_code == 403
+                for action in ("upload", "delete"):
+                    assert (await http.post(f"{url}/{action}", cookies=cookie)).status_code == 403
+            result = await http.post(
+                f"{page}/upload",
+                cookies=owner,
+                files={"vocabulary_file": ("terms.csv", "source_term,target_language,target_term\nWebRTC,all,WebRTC\n")},
+            )
+            assert result.status_code == 303
+            assert result.headers["location"].startswith(f"{page}/?")
+            html = (await http.get(result.headers["location"], cookies=owner)).text
+            assert f'action="{page}/delete"' in html and "WebRTC" in html
+            assert "WebRTC" in (await http.get(f"{page}/export", cookies=owner)).text
+            result = await http.post(f"{page}/delete", cookies=owner, data={"entry_id": "all"})
+            assert result.status_code == 303 and result.headers["location"] == f"{page}/"
+
+    @pytest.mark.anyio
+    async def test_event_and_room_glossaries_edit_only_their_own_rows(self, admin_cookie, seed_event):
+        from portal.database import create_event
+        from portal.models import AIVocabularyEntry
+
+        event, room, booth = seed_event
+        event_page = f"/admin/events/{event.id}/ai-vocabulary"
+        room_page = f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary"
+        async with get_session() as session:
+            other = await create_event(session, slug="other", display_name="Other")
+            for event_id, room_id, booth_id, term in (
+                (other.id, None, None, "OtherEvent"),
+                (event.id, room.id, booth.id, "BoothOnly"),
+                (event.id, None, booth.id, "IndependentBooth"),
+                (event.id, room.id, None, "RoomOnly"),
+            ):
+                session.add(
+                    AIVocabularyEntry(
+                        event_id=event_id, room_id=room_id, booth_id=booth_id, source_term=term, target_term=term
+                    )
+                )
+
+        async with _client() as http:
+
+            async def upload(url, rows, mode="append"):
+                csv = "source_term,target_language,target_term\n" + rows
+                result = await http.post(
+                    url,
+                    cookies=admin_cookie,
+                    data={"import_mode": mode},
+                    files={"vocabulary_file": ("terms.csv", csv, "text/csv")},
+                )
+                assert result.status_code == 303
+                return (await http.get(result.headers["location"], cookies=admin_cookie)).text
+
+            html = await upload(f"{event_page}/upload?room_id={room.id}", "RoomOnly,all,Shared\nEventOnly,de,Event\n")
+            assert "Added 2 terms" in html
+            assert f'action="{event_page}/upload"' in html
+            assert "EventOnly" in html and "BoothOnly" not in html and "OtherEvent" not in html
+            html = await upload(f"{event_page}/upload", "EventOnly,de,Duplicate\nNewTerm,en,New\n")
+            assert "Added 1 term" in html and "Existing duplicate" in html
+            exported = await http.get(f"{event_page}/export?room_id={room.id}", cookies=admin_cookie)
+            assert f"event-{event.id}-ai-vocabulary.csv" in exported.headers["content-disposition"]
+            assert "NewTerm" in exported.text and "EventOnly" in exported.text
+            assert "BoothOnly" not in exported.text and "IndependentBooth" not in exported.text
+            assert "OtherEvent" not in exported.text
+            room_export = await http.get(f"{room_page}/export", cookies=admin_cookie)
+            assert "RoomOnly" in room_export.text and "BoothOnly" not in room_export.text
+            assert "EventOnly" not in room_export.text
+            async with get_session() as session:
+                ids = dict(
+                    (
+                        await session.execute(
+                            select(AIVocabularyEntry.source_term, AIVocabularyEntry.id).where(
+                                AIVocabularyEntry.room_id.is_(None)
+                            )
+                        )
+                    ).all()
+                )
+            for page, entry in ((event_page, "OtherEvent"), (room_page, "EventOnly"), (event_page, "NewTerm")):
+                result = await http.post(f"{page}/delete", cookies=admin_cookie, data={"entry_id": ids[entry]})
+                assert result.status_code == 303
+            html = (await http.get(f"{event_page}/", cookies=admin_cookie)).text
+            assert "EventOnly" in html and "NewTerm" not in html
+            html = await upload(f"{event_page}/upload", "BadTerm,de,\n", "replace")
+            assert "EventOnly" in html and "Some rows were skipped" in html
+            html = await upload(f"{event_page}/upload", "Replacement,de,Test\n", "replace")
+            assert "Replacement" in html and "EventOnly" not in html
+            assert "RoomOnly" in (await http.get(f"{room_page}/export", cookies=admin_cookie)).text
+            await upload(f"{room_page}/upload", "Replacement,de,Local\n", "replace")
+            result = await http.post(
+                f"{event_page}/delete?room_id={room.id}", cookies=admin_cookie, data={"entry_id": "all"}
+            )
+            assert result.status_code == 303
+            assert "Local" in (await http.get(f"{room_page}/export", cookies=admin_cookie)).text
+            result = await http.post(f"{room_page}/delete", cookies=admin_cookie, data={"entry_id": "all"})
+            assert result.status_code == 303
+
+        async with get_session() as session:
+            assert set(await session.scalars(select(AIVocabularyEntry.source_term))) == {
+                "OtherEvent",
+                "BoothOnly",
+                "IndependentBooth",
+            }
+
+    @pytest.mark.anyio
     async def test_room_vocabulary_upload_preview_and_export(self, admin_cookie, seed_event):
         event, room, _ = seed_event
         from portal.database import get_room_by_id, get_session
@@ -1915,6 +2137,7 @@ class TestRoomCRUD:
             )
         assert export.status_code == 200
         assert export.headers["content-type"].startswith("text/csv")
+        assert export.content.startswith(b"\xef\xbb\xbf"), "spreadsheet apps need the BOM to read UTF-8 terms"
         assert "Voxbento,all,Voxbento" in export.text
         assert "US,de,US" in export.text
         assert "us,de,uns" in export.text
@@ -3708,6 +3931,7 @@ class TestAPIKeyCRUD:
             assert len(keys) == 1
             assert keys[0]["id"] == key_id
             assert keys[0]["name"] == "Integration Key"
+            assert keys[0]["created_at"].endswith("+00:00")
             assert "raw_key" not in keys[0]
 
             # Revoke key

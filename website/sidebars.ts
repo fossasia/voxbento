@@ -33,6 +33,7 @@ const sidebars: SidebarsConfig = {
             'admin/ai-interpretation',
             'admin/program-ingest',
             'admin/youtube',
+            'admin/eventyay',
             'admin/live-demo',
           ],
         },
@@ -74,7 +75,7 @@ const sidebars: SidebarsConfig = {
         {
           type: 'category',
           label: 'Overview',
-          items: ['api/overview', 'api/authentication'],
+          items: ['api/overview', 'api/authentication', 'api/webhooks'],
         },
         {
           type: 'category',
