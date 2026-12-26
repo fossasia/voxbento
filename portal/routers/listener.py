@@ -18,7 +18,7 @@ from portal.auth import (
     is_cookie_secure,
     is_listener_token,
 )
-from portal.booth_identity import make_booth_id
+from portal.booth_identity import make_booth_id, make_mediamtx_path
 from portal.config import settings
 from portal.database import (
     get_event_by_slug,
@@ -30,8 +30,10 @@ from portal.database import (
 )
 from portal.globals import _JS_CACHE_BUST, asset_version_context
 from portal.join_code_limit import JoinCodeThrottled, join_codes_match, verify_join_code
+from portal.models import Room
 from portal.overlay_channels import overlay_channels
-from portal.room_setup import floor_feed_choice
+from portal.program_ingest import has_valid_credential
+from portal.program_relay import RELAY_MODE, RTMPS_MODE
 from portal.utils import _ensure_mediamtx_path
 
 # Allowlists for embed theming params — no free-text values accepted.
@@ -64,6 +66,20 @@ def _set_listener_code_cookie(request: Request, response: Response, event_slug: 
         samesite="lax",
         max_age=31536000,
     )
+
+
+def has_floor_audio_source(room: Room) -> bool:
+    """Offer configured floor audio independently of floor captions."""
+    if room.floor_source != "program_ingest":
+        return room.meeting_agent_enabled
+    if not settings.program_ingest_enabled:
+        return False
+    if room.program_ingest_mode == RTMPS_MODE and not settings.rtmps_ingest_enabled:
+        return False
+    if room.program_ingest_mode == RELAY_MODE and not settings.program_relay_enabled:
+        return False
+    # Expiry prevents a new publish. The reconciler clears the session when the existing sender leaves.
+    return bool(room.program_session_id) or has_valid_credential(room)
 
 
 async def has_listener_access(
@@ -139,12 +155,8 @@ async def listen_event_page(request: Request, event_slug: str, code: str | None 
             }
         )
 
-        # The original floor audio is offered whenever something feeds the floor (audio desk, encoder or
-        # meeting agent), whether or not captions are on (#1082). Rooms with floor captions keep the entry,
-        # since it also carries the floor caption channel.
-        if floor_feed_choice(r) or r.floor_transcription_enabled:
-            from portal.booth_identity import make_mediamtx_path
-
+        # Caption-only rooms still need their floor channel even without a publisher.
+        if r.floor_transcription_enabled or has_floor_audio_source(r):
             channel_id = make_mediamtx_path(ev.slug, r.id, "floor")
             # Floor translations and AI voice come from floor captions, so without them the entry is
             # plain audio and must not offer modes that can never produce output.
@@ -307,8 +319,6 @@ async def _resolve_embed_channel(
     session: Any, ev: Any, event_slug: str, room_id: int, language_code: str
 ) -> tuple[str, str]:
     """Resolve the booth id and mediamtx channel id for the requested language."""
-    from portal.booth_identity import make_booth_id, make_mediamtx_path
-
     try:
         booth_id = make_booth_id(ev.slug, room_id, language_code.lower())
         channel_id = make_mediamtx_path(ev.slug, room_id, language_code.lower())

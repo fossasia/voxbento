@@ -15,10 +15,17 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import UTC, datetime, timedelta
+from typing import TypedDict
 
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
 import pytest
+
+from portal.config import settings
+from portal.database import get_session
+from portal.models import Room
+from portal.program_relay import RELAY_MODE, RTMPS_MODE, WHIP_MODE
 
 
 @pytest.fixture(autouse=True)
@@ -244,19 +251,23 @@ class TestListenerRoutes:
         assert resp.status_code == 404
 
 
-def _listener_booths(html: str) -> list[dict]:
+class ListenerBooth(TypedDict):
+    language_code: str
+    language_name: str
+    translation_enabled: bool
+    translation_languages: list[dict[str, str | bool]]
+
+
+def _listener_booths(html: str) -> list[ListenerBooth]:
     """The booth list the listener page hands to listener-event.js."""
     match = re.search(r'<script id="listener-data" type="application/json">(.*?)</script>', html, re.DOTALL)
     assert match is not None
     return json.loads(match.group(1))["booths"]
 
 
-async def _floor_entries(seed_event, **room_fields) -> list[dict]:
+async def _floor_entries(seed_event, **room_fields) -> list[ListenerBooth]:
     """The floor entries a listener page carries after setting these room fields."""
     event, room, _ = seed_event
-
-    from portal.database import get_session
-    from portal.models import Room
 
     async with get_session() as s:
         db_event = await s.get(type(event), event.id)
@@ -280,6 +291,11 @@ async def _floor_names(seed_event, **room_fields) -> list[str]:
 class TestListenerFloorAudio:
     """The original floor audio is offered when the room has a floor feed, with or without captions (#1082)."""
 
+    @pytest.fixture(autouse=True)
+    @staticmethod
+    def enable_ingest(monkeypatch):
+        monkeypatch.setattr(settings, "program_ingest_enabled", True)
+
     @pytest.mark.anyio
     @pytest.mark.parametrize(
         "room_fields",
@@ -290,9 +306,46 @@ class TestListenerFloorAudio:
         ],
     )
     async def test_floor_audio_offered_without_captions(self, seed_event, room_fields):
-        names = await _floor_names(seed_event, floor_transcription_enabled=False, **room_fields)
-
+        expiry = datetime.now(UTC) + timedelta(hours=1)
+        names = await _floor_names(
+            seed_event,
+            floor_transcription_enabled=False,
+            program_key_expires_at=expiry,
+            program_session_secret_expires_at=expiry,
+            **room_fields,
+        )
         assert names == ["Floor Audio (Original)"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("session_id", [None, "connected-sender"])
+    async def test_expiry_only_blocks_new_publishers(self, seed_event, session_id):
+        expired = datetime.now(UTC) - timedelta(hours=1)
+        names = await _floor_names(
+            seed_event,
+            floor_source="program_ingest",
+            floor_transcription_enabled=False,
+            program_key_hash="a" * 64,
+            program_key_expires_at=expired,
+            program_session_secret_hash="b" * 64,
+            program_session_secret_expires_at=expired,
+            program_session_id=session_id,
+        )
+        assert names == (["Floor Audio (Original)"] if session_id else [])
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("mode", [WHIP_MODE, RTMPS_MODE, RELAY_MODE])
+    async def test_disabled_ingest_hides_saved_feed(self, seed_event, monkeypatch, mode):
+        monkeypatch.setattr(settings, "program_ingest_enabled", mode != WHIP_MODE)
+        monkeypatch.setattr(settings, "program_rtmps_enabled", False)
+        monkeypatch.setattr(settings, "program_relay_enabled", False)
+        assert not await _floor_names(
+            seed_event,
+            program_ingest_mode=mode,
+            floor_source="program_ingest",
+            floor_transcription_enabled=False,
+            program_key_hash="a" * 64,
+            program_key_expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
 
     @pytest.mark.anyio
     async def test_floor_audio_offers_no_translation_without_captions(self, seed_event):
