@@ -43,17 +43,14 @@ MIN_SPEECH_START_FRAMES = 2
 MIN_SPEECH_FRAMES = 5
 #: Trailing silence frames (~416 ms) that signal a natural end-of-phrase pause.
 SILENCE_END_FRAMES = 13
-#: Brief inter-word micro-pause (~160 ms) eligible for a clean split once soft max is reached.
-MICRO_PAUSE_FRAMES = 5
-#: Continuous speech duration (~2.3 s) after which a micro-pause triggers a clean commit.
-SOFT_MAX_SPEECH_FRAMES = 72
-#: Hard ceiling on continuous speech (~3.07 s) when no pause occurs; triggers a boundary-guarded
-#: overlap cut so even under multi-stream contention (when interims yield) latency stays bounded.
-HARD_MAX_SPEECH_FRAMES = 96
+#: Prefer a 192 ms gap after 3.07 s of speech. Force a guarded cut at 4.10 s.
+MICRO_PAUSE_FRAMES = 6
+SOFT_MAX_SPEECH_FRAMES = 96
+HARD_MAX_SPEECH_FRAMES = 128
 #: First live interim preview (~1.02 s after speech onset) for low first-word latency.
 INTERIM_FIRST_FRAMES = 32
-#: Interval before any second interim within one segment (> hard cap, so at most 1 interim per segment).
-INTERIM_INTERVAL_FRAMES = 120
+#: Keep the early preview on long turns, but don't decode every onset in rapid conversation.
+INTERIM_INTERVAL_FRAMES = 250  # 8 s of audio, including pauses between turns.
 #: Do not start an interim preview within ~0.77 s of the hard commit cap to avoid head-of-line blocking.
 INTERIM_COMMIT_GUARD_FRAMES = 24
 #: Skip best-effort interim previews when smoothed commit latency exceeds this budget (ms).
@@ -165,6 +162,7 @@ class AcousticSegmenter:
         self._speech_frames = 0
         self._silence_frames = 0
         self._next_interim_frame = interim_first_frames
+        self._preview_cooldown = 0
         # Kept strictly separate from current speech/onset detection so a brief noise click
         # (e.g. 64 ms) after a soft/hard cut never drops finalization of the prior utterance.
         self._has_unfinalized_utterance = False
@@ -237,6 +235,8 @@ class AcousticSegmenter:
         self._next_interim_frame = self.interim_first_frames
 
     def _process_frame(self, frame: bytes, prob: float) -> SpeechSegment | None:
+        if self._preview_cooldown:
+            self._preview_cooldown -= 1
         if not self._in_speech:
             if prob >= self.speech_threshold:
                 self._onset_buf.append(frame)
@@ -334,6 +334,10 @@ class AcousticSegmenter:
             and self._speech_frames <= self.hard_max_speech_frames - INTERIM_COMMIT_GUARD_FRAMES
         ):
             self._next_interim_frame = self._speech_frames + self.interim_interval_frames
+            # Skip this opportunity completely instead of starting late near a commit.
+            if self._preview_cooldown:
+                return None
+            self._preview_cooldown = self.interim_interval_frames
             return SpeechSegment(
                 audio=bytes(self._speech_buf),
                 is_natural_pause=False,
@@ -609,25 +613,32 @@ def _deduplicate_overlap_words(
 
     matched_cand_end, consumed_tail = _match_monotonic(0, 0)
 
-    # If Whisper clipped or garbled the opening words at the 0.0 s edge of the overlap buffer
-    # (e.g. "audio pipelines must" -> "Highplines must" or "une avancée" -> "c'est une avancée"),
-    # find the first confirmed same-utterance anchor inside the overlap whose preceding tokens
-    # lie strictly earlier in time (end <= anchor_cand.start + 0.05 s) and align monotonically
-    # from that first anchor so genuine words AFTER the anchor (e.g. "not", 2nd "no") are kept.
+    # A later matching word alone cannot justify deleting an unmatched prefix ("not", "不").
+    # Recover one clipped word at the left edge only with lexical and acoustic evidence
+    # immediately before a verified anchor ("going to" -> "ing to").
     if matched_cand_end == 0 and len(cand_units) >= 2:
-        for start_c in range(1, len(cand_units)):
-            cand_u = cand_units[start_c][0]
-            anchor_j = None
-            for j, prev_u in enumerate(emitted_tail_units):
-                if prev_u.unit == cand_u.unit and _is_same_utterance_unit(prev_u, cand_u, overlap_audio_seconds):
-                    anchor_j = j
-                    break
-            if anchor_j is not None:
-                if cand_units[0][0].start < 0.25 and all(
-                    cand_units[i][0].end <= cand_u.start + 0.05 for i in range(start_c)
+        first, anchor = cand_units[0][0], cand_units[1][0]
+        for j in range(1, len(emitted_tail_units)):
+            prior, match = emitted_tail_units[j - 1], emitted_tail_units[j]
+            if (
+                first.start < 0.25
+                and first.end <= anchor.start + 0.05
+                and max(first.start, prior.start) < min(first.end, prior.end)
+                and first.unit != prior.unit
+                and anchor.unit == match.unit
+                and _is_same_utterance_unit(match, anchor, overlap_audio_seconds)
+            ):
+                end, consumed = _match_monotonic(1, j)
+                suffix_len = max(3, len(prior.unit) // 2 + 1, (len(first.unit) + 1) // 2)
+                # A shorter shared stem needs two following matches and tight timing.
+                half = max(4, (len(prior.unit) + 1) // 2)
+                clipped = len(first.unit) >= half and prior.unit.endswith(first.unit)
+                extended = len(prior.unit) >= 5 and first.unit[:-1] == prior.unit
+                if first.unit[-suffix_len:] == prior.unit[-suffix_len:] or (
+                    end >= 3 and (clipped or extended) and _is_same_utterance_unit(prior, first, overlap_audio_seconds)
                 ):
-                    matched_cand_end, consumed_tail = _match_monotonic(start_c, anchor_j)
-                break
+                    matched_cand_end, consumed_tail = end, consumed
+                    break
 
     if matched_cand_end == 0:
         return raw_texts, 0
@@ -689,13 +700,23 @@ class LocalProvider(TranscriptionProvider):
     ) -> None:
         from portal.transcription.aggregator import CaptionAggregator
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         commit_queue: asyncio.Queue[SpeechSegment | None] = asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
         work_available = asyncio.Event()
         pending_interim: SpeechSegment | None = None
         booth_state = BoothTranscriptionState(booth_id=booth_id)
         overlap_state = _StreamOverlapState()
-        segmenter = AcousticSegmenter()
+        language = (language_code or "").lower().replace("_", "-").partition("-")[0]
+        if language in {"zh", "en", "es"}:
+            language_code = language
+        if language in {"zh", "es"}:
+            # Fewer forced cuts reduce re-decoding the same syllables with different
+            # spellings, especially across Chinese script variants.
+            segmenter = AcousticSegmenter(soft_max_speech_frames=112, hard_max_speech_frames=160, micro_pause_frames=8)
+        elif language == "en":
+            segmenter = AcousticSegmenter(soft_max_speech_frames=72, hard_max_speech_frames=96, micro_pause_frames=5)
+        else:
+            segmenter = AcousticSegmenter()
         dropped_since_last = False
         inference_busy = False
         has_active_interim = False

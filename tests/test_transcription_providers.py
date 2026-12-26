@@ -22,9 +22,11 @@ from portal.live_demo import AudioPipe
 from portal.transcription import aggregator as aggregator_module
 from portal.transcription.aggregator import CaptionAggregator
 from portal.transcription.providers import elevenlabs
+from portal.transcription.providers import local as local_provider
 from portal.transcription.providers.base import ProviderConfig, TranscriptionProvider, pcm_to_wav
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
+from portal.transcription.vocabulary import SpeechVocabulary
 
 
 def _atlas_response(status: int, body: object) -> httpx.Response:
@@ -1660,7 +1662,7 @@ async def test_local_run_stream_multi_stream_isolation_and_interim_throttling() 
         await asyncio.wait_for(task, timeout=5)
 
     with (
-        patch.object(local_mod, "AcousticSegmenter", side_effect=lambda: next(segmenters)),
+        patch.object(local_mod, "AcousticSegmenter", side_effect=lambda **kwargs: next(segmenters)),
         patch.object(local_mod, "get_model", return_value=SharedSlowModel()),
     ):
         await asyncio.gather(*(run_one(lang) for lang in langs))
@@ -2192,3 +2194,74 @@ async def test_local_run_stream_propagates_vad_exception_and_cleans_up_on_cancel
 
     pipe_cancel.close()
     assert _get_active_inferences() == 0
+
+
+def test_preview_budget_spans_pauses_without_delaying_commits() -> None:
+    turn = [0.9] * 40 + [0.02] * 13
+    probs = turn * 2 + [0.02] * 150 + turn
+    segmenter = local_provider.AcousticSegmenter(vad_fn=_make_vad_sequence(probs))
+    pcm = bytes(len(probs) * local_provider.VAD_FRAME_BYTES)
+    events = segmenter.push(pcm)
+    assert [event.is_interim for event in events] == [True, False, False, True, False]
+    assert all(event.is_natural_pause for event in events if not event.is_interim)
+    assert segmenter.flush() == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("language", ["zh", "zh-TW", "ZH_hant"])
+async def test_chinese_stream_keeps_context_and_commits_short_turns(language: str) -> None:
+    # The second turn crosses the default ceiling without a pause. No extra decode or
+    # overlap should separate the two halves. The final short command ends at EOF.
+    probs = [0.9] * 7 + [0.01] * 13 + [0.9] * 140 + [0.01] * 13 + [0.9] * 7
+    pipe = AudioPipe()
+    pipe.write(bytes(len(probs) * local_provider.VAD_FRAME_BYTES))
+    pipe.close()
+    provider = LocalProvider()
+    config = ProviderConfig(None, vocabulary=SpeechVocabulary(spellings=("VoxBento",)))
+    broadcast = AsyncMock()
+    with (
+        patch.object(local_provider, "SileroStreamVAD", return_value=_make_vad_sequence(probs)),
+        patch.object(
+            provider, "process_chunk", new=AsyncMock(side_effect=["等等", "不要關閉 voxbento", "不行"])
+        ) as decode,
+    ):
+        await provider.run_stream(pipe, language, "base", config, broadcast, "demo")
+    assert _finals([call.args[1] for call in broadcast.await_args_list]) == ["等等", "不要關閉 VoxBento", "不行"]
+    assert decode.await_count == 3
+    assert all(call.args[1] == "zh" and not call.kwargs["trim_right_edge_seconds"] for call in decode.await_args_list)
+
+
+@pytest.mark.parametrize(
+    ("previous", "prefix", "anchor"),
+    [("can", "not", "stop"), ("cannot", "not", "go"), ("先", "不", "要"), ("等", "等", "我")],
+)
+def test_later_overlap_match_cannot_erase_unverified_prefix(previous: str, prefix: str, anchor: str) -> None:
+    tail = [
+        local_provider._TimedAlignmentUnit(previous, 0.15, 0.30),
+        local_provider._TimedAlignmentUnit(anchor, 0.32, 0.55),
+    ]
+    words = [
+        SimpleNamespace(word=prefix, start=0.0, end=0.16),
+        SimpleNamespace(word=anchor, start=0.32, end=0.55),
+    ]
+    assert local_provider._strip_overlap_boundary_duplicates(tail, words, 1.0) == [prefix, anchor]
+
+
+@pytest.mark.parametrize(("previous", "prefix"), [("schedule", "scheduled"), ("download", "load")])
+def test_clipped_or_extended_stem_needs_two_timed_matches(previous: str, prefix: str) -> None:
+    tail = [
+        local_provider._TimedAlignmentUnit(previous, 0.0, 0.20),
+        local_provider._TimedAlignmentUnit("the", 0.20, 0.40),
+        local_provider._TimedAlignmentUnit("update", 0.40, 0.72),
+    ]
+    words = [
+        SimpleNamespace(word=prefix, start=0.0, end=0.20),
+        SimpleNamespace(word=" the", start=0.20, end=0.40),
+        SimpleNamespace(word=" update", start=0.40, end=0.72),
+        SimpleNamespace(word=" now", start=0.72, end=0.95),
+    ]
+    strip = local_provider._strip_overlap_boundary_duplicates
+    assert strip(tail, words[:2], 1.0) == [prefix, " the"]
+    assert strip(tail, words, 1.0) == [" now"]
+    words[2].start, words[2].end = 0.75, 0.92
+    assert strip(tail, words, 1.0) == [word.word for word in words]
