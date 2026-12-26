@@ -108,3 +108,31 @@ async def test_transcripts_page_loads_external_module_and_exposes_ids(client):
     assert f'data-room-id="{room_a}"' in r.text
     assert 'onclick="fetchTranscripts()"' not in r.text
     assert "function fetchTranscripts" not in r.text
+
+
+@pytest.mark.anyio
+async def test_translated_transcript_uses_source_times_when_translations_finish_out_of_order(client):
+    token, event_id, room_id, _ = await _setup()
+    client.cookies.set("user_token", token)
+    async with get_session() as s:
+        for second, finished, text in [(0, 8, "Bonjour"), (3, 5, "Merci")]:
+            segment = TranscriptSegment(
+                room_id=room_id, language_code="floor", text="Speech", created_at=datetime(2026, 1, 1, 9, 0, second)
+            )
+            s.add(segment)
+            await s.flush()
+            s.add(
+                TranscriptTranslation(
+                    segment_id=segment.id,
+                    language_code="fr",
+                    text=text,
+                    created_at=datetime(2026, 1, 1, 9, 0, finished),
+                )
+            )
+
+    response = await client.get(f"/api/workspace/events/{event_id}/rooms/{room_id}/transcripts/floor?target_lang=fr")
+    assert response.status_code == 200
+    assert [(row["text"], row["created_at"]) for row in response.json()] == [
+        ("Bonjour", "2026-01-01T09:00:00+00:00"),
+        ("Merci", "2026-01-01T09:00:03+00:00"),
+    ]
