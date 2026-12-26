@@ -373,6 +373,33 @@ async def test_room_sync_keeps_spanish_disabled_without_both_fields(payload, exp
 
 
 @pytest.mark.anyio
+async def test_room_round_trip_keeps_interpreter_only_language_disabled():
+    """GET includes booth languages even when their AI captions have been turned off."""
+    url, room_id, spanish_id = await _room_with_disabled_spanish(translation_enabled=True)
+    async with database.get_session() as s:
+        room = await s.get(models.Room, room_id)
+        await database.create_booth(
+            s, event_id=room.event_id, room_id=room_id, language_code="es", language_name="Spanish"
+        )
+        s.add(models.RoomTranslationLanguage(room_id=room_id, language_code="fr", language_name="French", enabled=True))
+
+    async with _client() as c:
+        result = await c.get(url, headers=_auth())
+        assert result.status_code == 200
+        payload = result.json()
+        assert payload["target_languages"] == ["es", "fr"]
+        assert payload["enable_translation"] is True
+        response = await c.put(url, json={**payload, "name": "Main Hall"}, headers=_auth())
+        assert response.status_code == 200, response.text
+
+    async with database.get_session() as s:
+        room = await database.get_room_by_id(s, room_id)
+        assert room.display_name == "Main Hall"
+        assert not (await s.get(models.RoomTranslationLanguage, spanish_id)).enabled
+        assert [lang.language_code for lang in room.translation_languages if lang.enabled] == ["fr"]
+
+
+@pytest.mark.anyio
 async def test_room_sync_rejects_unsupported_target_before_restoring_spanish():
     url, room_id, spanish_id = await _room_with_disabled_spanish()
     async with _client() as c:

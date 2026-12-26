@@ -876,7 +876,9 @@ async def _create_missing_languages_and_booths(
                     await db.flush()
             except IntegrityError:
                 pass
-        elif restore_disabled_targets and not existing_langs[code].enabled:
+        elif restore_disabled_targets and code not in existing_booths and not existing_langs[code].enabled:
+            # GET includes interpreter-only booths in target_languages. Saving that list again
+            # must preserve their disabled captions. Restore a removed target when adding it back.
             existing_langs[code].enabled = True
 
         if code not in existing_booths:
