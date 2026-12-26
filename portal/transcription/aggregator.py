@@ -18,11 +18,16 @@ from portal.database import get_session
 from portal.models import DBBooth, Event, Room
 from portal.tasks import track_task
 from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
+from portal.transcription.vocabulary import CaptionSpelling, SpeechVocabulary
 
 logger = logging.getLogger(__name__)
 
 # Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer, CJK punctuation, kana and CJK.
 _UNSPACED = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
+# Sentence ends: ".?!", the danda "।" and double danda "॥" of Hindi, Bengali and other Indic scripts,
+# and the Arabic question mark "؟" and Urdu full stop "۔".
+_SENTENCE_END = ".?!\u0964\u0965\u061f\u06d4"
+_SENTENCE = re.compile(rf"([^{_SENTENCE_END}]*[{_SENTENCE_END}]+)(?:\s+|$)")
 _floor_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _booth_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -107,7 +112,8 @@ class RunningTranscript:
 
 
 class CaptionAggregator:
-    def __init__(self, broadcast_callback, room_id: int | None = None):
+    def __init__(self, broadcast_callback, room_id: int | None = None, vocabulary: SpeechVocabulary | None = None):
+        self.spelling = CaptionSpelling(vocabulary)
         logger.info(f"CaptionAggregator initialized with room_id={room_id}")
         self.broadcast_callback = broadcast_callback
         self.room_id = room_id
@@ -148,7 +154,7 @@ class CaptionAggregator:
             {
                 "type": "caption",
                 "status": "partial",
-                "text": state.current_utterance,
+                "text": self.spelling.correct(state.current_utterance),
                 "segment_id": state.segment_id,
                 **await self.partial_timing(booth_id),
             },
@@ -185,7 +191,7 @@ class CaptionAggregator:
         state = self._get_state(booth_id)
         preview = f"{state.current_utterance} {text.strip()}".strip()
         await self.broadcast_callback(
-            booth_id, {"type": "caption", "status": "partial", "text": preview,
+            booth_id, {"type": "caption", "status": "partial", "text": self.spelling.correct(preview),
                        "segment_id": state.segment_id, **await self.partial_timing(booth_id)}
         )
 
@@ -204,12 +210,10 @@ class CaptionAggregator:
         else:
             state.current_utterance = text.strip()
 
-        import re
-
         has_finalized = False
 
         # Find ALL sentence boundaries in the current utterance
-        matches = list(re.finditer(r"([^.?!]*[.?!]+)(?:\s+|$)", state.current_utterance))
+        matches = list(_SENTENCE.finditer(state.current_utterance))
         if matches:
             split_point = None
             for match in matches:
@@ -242,7 +246,7 @@ class CaptionAggregator:
                 {
                     "type": "caption",
                     "status": "partial",
-                    "text": state.current_utterance,
+                    "text": self.spelling.correct(state.current_utterance),
                     "segment_id": state.segment_id,
                     **await self.partial_timing(booth_id),
                 },
@@ -266,7 +270,7 @@ class CaptionAggregator:
     async def _finalize(self, booth_id: str, text: str, *, stream: str | None):
         """Finalize one utterance, dropping deleted floors/booths and degrading DB outages to text."""
         state = self._get_state(booth_id)
-        final_text = text.strip() or state.current_utterance
+        final_text = self.spelling.correct(text.strip() or state.current_utterance)
 
         if not final_text:
             return

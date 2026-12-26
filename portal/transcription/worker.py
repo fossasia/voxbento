@@ -19,7 +19,7 @@ from portal.transcription.providers.elevenlabs import ElevenLabsProvider
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
 from portal.transcription.providers.openai import OpenAIProvider
-from portal.transcription.vocabulary import VOCABULARY_LOOKUP_TIMEOUT, load_vocabulary_terms
+from portal.transcription.vocabulary import VOCABULARY_LOOKUP_TIMEOUT, load_speech_vocabulary
 from portal.webhooks.events import BOOTH_TRANSCRIPTION_STARTED, BOOTH_TRANSCRIPTION_STOPPED
 from portal.webhooks.payloads import booth_payload
 
@@ -164,19 +164,13 @@ class TranscriptionWorkerSession:
         retry_count = 0
         try:
             # Looked up once for the whole session: ffmpeg retries below reuse the same terms.
-            # Only the local Whisper provider reads them. For the others the lookup would just delay
-            # the start of ffmpeg and the captions (more so when the database is busy). The type is
-            # checked, not the name, because an unknown name falls back to local Whisper.
-            terms = (
-                await load_vocabulary_terms(self.event_slug, self.room_id, self.language_code)
-                if isinstance(self.provider, LocalProvider) and self.state != State.STOPPING
-                else ()
-            )
-            if terms:
-                self.config = dataclasses.replace(self.config, terms=terms)
-                logger.info(
-                    "[%s][%s] Using %d glossary terms for recognition", self.booth_id, self.session_id, len(terms)
-                )
+            if self.state != State.STOPPING:
+                vocabulary = await load_speech_vocabulary(self.event_slug, self.room_id, self.language_code)
+                if vocabulary.keyterms or isinstance(self.provider, (DeepgramProvider, ElevenLabsProvider)):
+                    # Even an empty snapshot prevents a second, room-wide lookup by streaming providers.
+                    self.config = dataclasses.replace(
+                        self.config, terms=vocabulary.terms, vocabulary=vocabulary
+                    )
             while self.state != State.STOPPING:
                 # Narrow the race window: check STOPPING immediately before spawning ffmpeg
                 if self.state == State.STOPPING:
@@ -204,7 +198,9 @@ class TranscriptionWorkerSession:
                             ingester = AudioIngester(process, sample_rate=self.sample_rate)
                             from portal.transcription.aggregator import CaptionAggregator
 
-                            aggregator = CaptionAggregator(self.broadcast_callback, room_id=self.room_id)
+                            aggregator = CaptionAggregator(
+                                self.broadcast_callback, room_id=self.room_id, vocabulary=self.config.vocabulary
+                            )
 
                             async def notify_gap(start: float, end: float):
                                 logger.warning(f"[{self.booth_id}] Audio gap: {start:.1f}s - {end:.1f}s")
@@ -348,8 +344,8 @@ async def wait_for_worker_start(booth_id: str, timeout: float = 3.0) -> bool:
     session = active_workers.get(booth_id)
     if session is None:
         return True
-    if isinstance(session.provider, LocalProvider):
-        # Local Whisper reads the glossary before it launches ffmpeg; ffmpeg still gets the full timeout.
+    if session.room_id is not None:
+        # Leave ffmpeg its full startup timeout after the bounded glossary read.
         timeout += VOCABULARY_LOOKUP_TIMEOUT
     try:
         await asyncio.wait_for(session.ready.wait(), timeout=timeout)

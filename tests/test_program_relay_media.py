@@ -61,6 +61,22 @@ IO_TIMEOUT_SECS = 8.0
 _RESERVED_PORTS: set[int] = set()
 
 
+def _reserve_port(port: int) -> bool:
+    # Keep claims for the entire job, including the gap between the probe
+    # socket closing and MediaMTX or the HTTP server binding the port.
+    shared = os.environ.get("RELAY_TEST_PORT_DIR")
+    if shared:
+        try:
+            (Path(shared) / str(port)).mkdir()
+        except FileExistsError:
+            return False
+        return True
+    if port in _RESERVED_PORTS:
+        return False
+    _RESERVED_PORTS.add(port)
+    return True
+
+
 def free_ports(*names: str) -> dict[str, int]:
     """Allocate distinct, unreserved ephemeral ports for the named services."""
     sockets: list[socket.socket] = []
@@ -72,8 +88,7 @@ def free_ports(*names: str) -> dict[str, int]:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
-                if port not in _RESERVED_PORTS:
-                    _RESERVED_PORTS.add(port)
+                if _reserve_port(port):
                     sockets.append(sock)
                     result[name] = port
                     break
@@ -90,8 +105,7 @@ def free_port() -> int:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-            if port not in _RESERVED_PORTS:
-                _RESERVED_PORTS.add(port)
+            if _reserve_port(port):
                 return port
 
 
@@ -177,8 +191,7 @@ class FreezingProxy:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-            if port not in _RESERVED_PORTS:
-                _RESERVED_PORTS.add(port)
+            if _reserve_port(port):
                 break
             sock.close()
         sock.listen()

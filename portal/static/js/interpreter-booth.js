@@ -145,17 +145,26 @@ async function boot() {
 // ── JWT and WebSocket lifecycle ───────────────────────────────────────────────
 
 async function acquireJwt() {
+  // Session cookies already authorize booth pages; only exchange an explicitly
+  // supplied legacy access token for the API/WebSocket JWT.
+  if (!state.token) return
   try {
     const response = await fetch('/api/auth/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: state.token }),
     })
-    if (!response.ok) return
+    if (!response.ok) {
+      state.jwt = null
+      console.warn(`Legacy API JWT exchange failed with HTTP ${response.status}; continuing with session-cookie authorization.`)
+      return
+    }
     const data = await response.json()
     state.jwt = data.access_token || null
   } catch {
-    // Server may not require auth; proceed without JWT
+    // An old JWT would be rejected before the server can check the session cookie.
+    state.jwt = null
+    console.warn('Legacy API JWT exchange failed; continuing with session-cookie authorization.')
   }
 }
 
@@ -179,7 +188,7 @@ function connectWebSocket() {
       clearTimeout(openTimer)
       if (state.ws !== ws || state.stopReconnecting) return
       state.wsConnected = true
-      setBadge(elements.connectionStatus, 'Connected', 'success')
+      setBadge(elements.connectionStatus, 'Joining booth', 'warning')
       // Once boot() has asked to join, every new socket (re)joins with the same
       // participant ID so the server can give this interpreter back their place.
       if (state.joinRequested) joinBooth()
@@ -260,6 +269,7 @@ function handleServerMessage(data) {
   const type = data.type
   if (type === 'booth:joined') {
     reconnectBackoff.reset()
+    setBadge(elements.connectionStatus, 'Connected', 'success')
     const rejoined = state.monitoringStarted
     state.participantId = data.participant_id
     state.joined = true
@@ -286,6 +296,7 @@ function handleServerMessage(data) {
     state.chatMessages.push(data.message)
     renderChat()
   } else if (type === 'booth:error') {
+    if (!state.joined && data.request_type === 'booth:join') setBadge(elements.connectionStatus, 'Booth join failed', 'danger')
     showError(data.message || 'An unknown booth error occurred.')
   }
 }
