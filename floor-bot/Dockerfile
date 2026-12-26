@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 # Keep the floor bot image focused on the only browser it launches.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
