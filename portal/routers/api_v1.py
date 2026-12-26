@@ -23,9 +23,10 @@ from portal.booth_identity import (
     validate_booth_language_code,
     validate_language_code,
 )
+from portal.booth_publish import has_recorded_publisher
 from portal.config import settings
+from portal.database import delete_booth, get_db_session
 from portal.database import delete_room as delete_db_room
-from portal.database import get_db_session
 from portal.globals import booths
 from portal.models import (
     DBBooth,
@@ -310,7 +311,7 @@ async def get_event(
         "slug": event.slug,
         "display_name": event.display_name,
         "owner_id": owner_id,
-        "created_at": event.created_at.isoformat(),
+        "created_at": _format_timestamp(event.created_at),
     }
 
 
@@ -340,7 +341,7 @@ async def get_rooms(
         {
             "id": r.id,
             "display_name": r.display_name,
-            "created_at": r.created_at.isoformat(),
+            "created_at": _format_timestamp(r.created_at),
         }
         for r in rooms
     ]
@@ -1149,7 +1150,7 @@ async def list_booths(
             "id": b.id,
             "language_code": b.language_code,
             "whip_path": make_mediamtx_path(event.slug, target_room_id, b.language_code),
-            "created_at": b.created_at.isoformat(),
+            "created_at": _format_timestamp(b.created_at),
         }
         for b in booths_list
     ]
@@ -1186,7 +1187,7 @@ async def get_booth(
         "id": booth.id,
         "language_code": booth.language_code,
         "whip_path": make_mediamtx_path(event.slug, target_room_id, booth.language_code),
-        "created_at": booth.created_at.isoformat(),
+        "created_at": _format_timestamp(booth.created_at),
     }
 
 
@@ -1229,7 +1230,12 @@ async def create_booth(
     return {"status": "success", "booth_id": booth.id, "whip_path": whip_path}
 
 
-@router.delete("/events/{event_slug}/rooms/{room_id}/booths/{language_code}")
+@router.delete(
+    "/events/{event_slug}/rooms/{room_id}/booths/{language_code}",
+    responses={
+        409: {"description": "Connected ingest, an active or unverified WHIP publisher, or deletion in progress."}
+    },
+)
 async def delete_booth_endpoint(
     event_slug: str,
     room_id: int | str,
@@ -1237,7 +1243,11 @@ async def delete_booth_endpoint(
     db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("booths:write")),
 ):
-    """Delete a language booth from a room and revoke active connections."""
+    """Delete an idle booth and revoke its connections.
+
+    Connected ingest or a recorded WHIP session prevents deletion until publishing ends.
+    An open microphone alone does not establish that audio is being published.
+    """
     event = await _get_event_for_request(db, event_slug, write_lock=True)
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -1255,12 +1265,21 @@ async def delete_booth_endpoint(
     if not booth:
         raise HTTPException(status_code=404, detail="Booth not found")
 
-    from portal.database import delete_booth
-
-    await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
-    await delete_booth(db, booth.id)
-    await db.commit()
-    await end_deleted_booths([(event_slug, target_room_id, language_code)])
+    booth_id = make_booth_id(event_slug, target_room_id, language_code)
+    if await has_recorded_publisher(booth_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Cannot confirm the booth has stopped publishing."
+        )
+    # No await between checking the publisher records and blocking new ticket redemptions.
+    with booths.reserve_idle_booth_for_deletion(booth_id) as reserved:
+        if not reserved:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="Cannot delete a live booth or one already being deleted."
+            )
+        await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
+        await delete_booth(db, booth.id)
+        await db.commit()
+        await end_deleted_booths([(event_slug, target_room_id, language_code)])
     return {"status": "deleted"}
 
 
@@ -1349,9 +1368,11 @@ async def get_transcription_status(
 
 
 def _format_timestamp(dt: datetime) -> str:
-    """Normalize naive datetimes to UTC before formatting as ISO 8601 string."""
+    """Normalize datetimes to UTC before formatting as ISO 8601 string."""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
     return dt.isoformat()
 
 
