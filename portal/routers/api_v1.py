@@ -23,6 +23,7 @@ from portal.booth_identity import (
     validate_booth_language_code,
     validate_language_code,
 )
+from portal.booth_publish import has_recorded_publisher
 from portal.config import settings
 from portal.database import delete_booth, get_db_session
 from portal.database import delete_room as delete_db_room
@@ -1213,7 +1214,12 @@ async def create_booth(
     return {"status": "success", "booth_id": booth.id, "whip_path": whip_path}
 
 
-@router.delete("/events/{event_slug}/rooms/{room_id}/booths/{language_code}")
+@router.delete(
+    "/events/{event_slug}/rooms/{room_id}/booths/{language_code}",
+    responses={
+        409: {"description": "Connected ingest, an active or unverified WHIP publisher, or deletion in progress."}
+    },
+)
 async def delete_booth_endpoint(
     event_slug: str,
     room_id: int | str,
@@ -1221,7 +1227,11 @@ async def delete_booth_endpoint(
     db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("booths:write")),
 ):
-    """Delete a language booth from a room and revoke active connections."""
+    """Delete an idle booth and revoke its connections.
+
+    Connected ingest or a recorded WHIP session prevents deletion until publishing ends.
+    An open microphone alone does not establish that audio is being published.
+    """
     event = await _get_event_for_request(db, event_slug, write_lock=True)
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -1240,6 +1250,11 @@ async def delete_booth_endpoint(
         raise HTTPException(status_code=404, detail="Booth not found")
 
     booth_id = make_booth_id(event_slug, target_room_id, language_code)
+    if await has_recorded_publisher(booth_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Cannot confirm the booth has stopped publishing."
+        )
+    # No await between checking the publisher records and blocking new ticket redemptions.
     with booths.reserve_idle_booth_for_deletion(booth_id) as reserved:
         if not reserved:
             raise HTTPException(

@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -14,6 +16,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app import app
+from portal import booth_publish
+from portal import globals as portal_globals
 from portal.auth import create_user_token
 from portal.booth_identity import make_booth_id, make_mediamtx_path, parse_booth_id
 from portal.booth_publish import PublishTicket, still_entitled
@@ -338,6 +342,65 @@ async def test_api_v1_booth_delete_is_refused_while_the_booth_is_live(site):
     _assert_running(booth_id, await booths.take_changes())
     async with get_session() as s:
         assert await s.get(DBBooth, site["es"]) is not None
+
+
+@pytest.mark.parametrize("case", ["publishing", "ended", "retry", "older_live", "unavailable", "path_source"])
+async def test_api_v1_booth_delete_checks_whip_before_browser_reports_ingest(site, monkeypatch, case):
+    booth_id = site["booth_ids"]["es"]
+    channel = make_mediamtx_path("main", site["hall"], "es")
+    booth = booths.get_booth_sync(booth_id)
+    monkeypatch.setattr(booth_publish, "_publishers", {})
+
+    async def publish():
+        ticket = booth_publish.issue_ticket(booth_id, booth.active_interpreter_id, channel)
+        session_id = str(uuid4())
+        assert await booth_publish.authorize_booth_publish(channel, ticket, session_id)
+        return session_id
+
+    original = await publish()
+    failed_retry = await publish() if case == "older_live" else None
+    assert booth.ingest_status == "disconnected"
+    kicks = []
+
+    async def control(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            kicks.append(request.url.path)
+            return httpx.Response(200)
+        if failed_retry and request.url.path == f"/v3/webrtcsessions/get/{failed_retry}":
+            return httpx.Response(404)
+        if request.url.path == f"/v3/webrtcsessions/get/{original}":
+            if case in ("publishing", "older_live"):
+                return httpx.Response(200, json={"id": original})
+            if case == "unavailable":
+                raise httpx.ReadTimeout("MediaMTX unavailable")
+            if case == "retry":
+                await publish()  # A new publisher arrives while the stale session is being checked.
+            return httpx.Response(404)
+        assert request.url.path == f"/v3/paths/get/{channel}"
+        if case == "path_source":
+            return httpx.Response(200, json={"name": channel, "source": {"type": "webRTCSession", "id": str(uuid4())}})
+        return httpx.Response(404)
+
+    async with AsyncClient(transport=httpx.MockTransport(control)) as media, _client() as c:
+        monkeypatch.setattr(portal_globals, "shared_http_client", media)
+        response = await c.delete("/api/v1/events/main/rooms/hall/booths/es", headers=API_HEADERS)
+
+    assert not kicks
+    if case == "ended":
+        assert response.status_code == 200
+        assert not booth_publish.take_booth_publishers(booth_id)
+        await _assert_ended(booth_id, await booths.take_changes())
+    else:
+        assert response.status_code == 409
+        _assert_running(booth_id, await booths.take_changes())
+        records = booth_publish.take_booth_publishers(booth_id)
+        recorded = {record.session_id for record in records}
+        if case == "retry":
+            assert recorded - {original}
+        else:
+            assert original in recorded
+        async with get_session() as s:
+            assert await s.get(DBBooth, site["es"]) is not None
 
 
 async def test_api_v1_booth_delete_blocks_publish_from_before_revocation_through_commit(site, monkeypatch):
