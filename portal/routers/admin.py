@@ -4597,23 +4597,25 @@ async def api_admin_get_transcripts(
 
         if target_lang:
             stmt = (
-                select(TranscriptTranslation)
+                select(TranscriptTranslation.id, TranscriptTranslation.text, TranscriptSegment.created_at)
                 .join(TranscriptSegment)
                 .where(
                     TranscriptSegment.room_id == room_id,
                     TranscriptSegment.language_code == language_code,
                     TranscriptTranslation.language_code == target_lang,
                 )
-                .order_by(TranscriptSegment.created_at)
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
             )
             result = await session.execute(stmt)
-            translations = result.scalars().all()
-            return [{"id": t.id, "text": t.text, "created_at": as_utc(t.created_at).isoformat()} for t in translations]
+            return [
+                {"id": translation_id, "text": text, "created_at": as_utc(spoken_at).isoformat()}
+                for translation_id, text, spoken_at in result
+            ]
         else:
             stmt = (
                 select(TranscriptSegment)
                 .where(TranscriptSegment.room_id == room_id, TranscriptSegment.language_code == language_code)
-                .order_by(TranscriptSegment.created_at)
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
             )
             result = await session.execute(stmt)
             segments = result.scalars().all()
