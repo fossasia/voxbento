@@ -44,6 +44,7 @@ from portal.routers.oauth import router as oauth_router
 from portal.routers.program_ingest import router as program_ingest_router
 from portal.routers.public import router as public_router
 from portal.routers.translation_models import router as translation_models_router
+from portal.routers.usage import router as usage_router
 from portal.routers.webhooks import router as webhooks_router
 from portal.routers.youtube import router as youtube_router
 from portal.security_headers import SecurityHeadersMiddleware, apply_security_headers, forwarded_https
@@ -144,7 +145,6 @@ async def lifespan(app: FastAPI):
         rate_limit_cleanup_task,
         meeting_task,
         attendance_task,
-        usage_task,
         listening_task,
     ]
     if ingest_task:
@@ -156,6 +156,9 @@ async def lifespan(app: FastAPI):
     for task in tasks_to_cancel:
         task.cancel()
     await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+    # The sampler may still have been draining into the meter during cancellation.
+    usage_task.cancel()
+    await asyncio.gather(usage_task, return_exceptions=True)
     # The coordinator is gone; stop its caption senders so no posting task outlives the app.
     await youtube_caption_sync.shutdown()
 
@@ -431,6 +434,7 @@ app.include_router(program_ingest_router)
 app.include_router(youtube_router)
 app.include_router(meeting_source_router)
 app.include_router(attendance_router)
+app.include_router(usage_router)
 app.include_router(translation_models_router)
 app.include_router(meeting_analysis_router)
 

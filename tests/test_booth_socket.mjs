@@ -10,14 +10,17 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } = {}) {
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), boothToken = '', fetchImpl } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
+  const badge = { label: '' }
+  const fetchCalls = []
+  const fetchRequest = fetchImpl || (async () => { throw new Error('Unexpected fetch') })
   let timerId = 0
   class Socket {
     static OPEN = 1
-    constructor() { this.handlers = {}; this.sent = []; sockets.push(this) }
+    constructor(url) { this.url = url; this.handlers = {}; this.sent = []; sockets.push(this) }
     addEventListener(type, fn) { this.handlers[type] = fn }
     send(data) { this.sent.push(JSON.parse(data)) }
     open() { this.readyState = 1; this.handlers.open() }
@@ -27,30 +30,90 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
   const context = vm.createContext({
     console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
     document: { getElementById: (id) => id === 'interpreter-portal'
-      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } } : null },
+      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1', boothToken } } : null },
+    fetch: (...args) => { fetchCalls.push(args); return fetchRequest(...args) },
     localStorage: { getItem: () => null },
     window: { location: { protocol: 'https:', host: 'example.test' } },
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
     clearTimeout: (id) => timers.delete(id),
     navigator: { mediaDevices: { getUserMedia } },
-    events,
+    events, badge,
   })
   vm.runInContext(source + `
     render = () => {};
-    setBadge = (_, label) => events.push(label);
+    setBadge = (_, label) => { badge.label = label; events.push(label); };
     showError = (message) => events.push(message);
-    acquireJwt = async () => {};
     applyBoothState = (payload) => {
       state.activeInterpreterId = payload.active_interpreter_id;
       state.broadcastUnlocked = payload.broadcast_unlocked;
     };
     joinMonitoringFeed = () => events.push('monitor-started');
     stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
+    startTranscription = async () => events.push('captions-started');
     renderMicControls = () => {};
     startMicMeter = () => {};
-    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
+    globalThis.api = { state, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
   `, context)
-  return { ...context.api, timers, sockets, events }
+  return { ...context.api, timers, sockets, events, fetchCalls, badge }
+}
+
+// Validate requests at the mock boundary and again in the test because the
+// production exchange deliberately catches network errors.
+function legacyExchange(expectedToken, respond) {
+  return async (url, options) => {
+    assert.equal(url, '/api/auth/token')
+    assert.equal(options?.method, 'POST')
+    assert.equal(options?.headers?.['Content-Type'], 'application/json')
+    assert.deepEqual(JSON.parse(options.body), { token: expectedToken })
+    assert.ok(expectedToken, 'a legacy token is required')
+    return respond()
+  }
+}
+
+function assertLegacyRequests(h, token, count) {
+  assert.equal(h.fetchCalls.length, count)
+  for (const [url, options] of h.fetchCalls) {
+    assert.equal(url, '/api/auth/token')
+    assert.equal(options.method, 'POST')
+    assert.deepEqual(JSON.parse(options.body), { token })
+  }
+}
+
+const issued = () => ({ ok: true, json: async () => ({ access_token: 'issued-jwt' }) })
+const refused = () => ({ ok: false, status: 401 })
+{
+  const sessionAuth = harness()
+  await sessionAuth.acquireJwt()
+  assert.equal(sessionAuth.fetchCalls.length, 0, 'no token means no legacy exchange')
+
+  const legacyAuth = harness({
+    boothToken: 'configured-master-token',
+    fetchImpl: legacyExchange('configured-master-token', issued),
+  })
+  await legacyAuth.acquireJwt()
+  assertLegacyRequests(legacyAuth, 'configured-master-token', 1)
+  assert.equal(legacyAuth.state.jwt, 'issued-jwt')
+
+  const rejectedLegacyToken = harness({
+    boothToken: 'invalid-secret',
+    fetchImpl: legacyExchange('invalid-secret', refused),
+  })
+  const warnings = []
+  const warn = console.warn
+  console.warn = (...args) => warnings.push(args)
+  try {
+    await rejectedLegacyToken.acquireJwt()
+  } finally {
+    console.warn = warn
+  }
+  assertLegacyRequests(rejectedLegacyToken, 'invalid-secret', 1)
+  assert.equal(rejectedLegacyToken.state.jwt, null)
+  assert.match(warnings[0][0], /HTTP 401/)
+  assert.equal(JSON.stringify(warnings).includes('invalid-secret'), false)
+  const opening = rejectedLegacyToken.connectWebSocket()
+  assert.equal(new URL(rejectedLegacyToken.sockets[0].url).searchParams.has('token'), false)
+  rejectedLegacyToken.sockets[0].open()
+  await opening
 }
 
 const h = harness()
@@ -59,10 +122,13 @@ const connected = h.connectWebSocket()
 h.sockets[0].open()
 await connected
 assert.equal(h.sockets[0].sent.length, 1, 'opening a socket joins once')
+assert.equal(h.badge.label, 'Joining booth', 'socket open is still joining')
+assert.equal(h.events.includes('Connected'), false, 'no premature connected badge')
 h.sockets[0].message({ type: 'booth:joined', participant_id: 'original', state: {
   active_interpreter_id: 'original', broadcast_unlocked: true,
 } })
 assert.equal(h.state.participantId, 'original')
+assert.equal(h.badge.label, 'Connected', 'Connected is shown after booth:joined')
 h.state.ingestConnected = true
 h.sockets[0].close()
 assert.equal(h.state.joined, false)
@@ -76,6 +142,7 @@ h.sockets[1].message({ type: 'booth:joined', participant_id: 'original', state: 
   active_interpreter_id: 'original', broadcast_unlocked: true,
 } })
 assert.equal(h.sockets[1].sent.at(-1).ingest_connected, true, 'surviving ingest is reported again')
+assert.equal(h.events.filter((event) => event === 'captions-started').length, 1, 'captions start again')
 assert.equal(h.events.filter((e) => e === 'monitor-started').length, 1, 'monitor is not reloaded')
 
 h.sockets[0].message({ type: 'booth:joined', participant_id: 'stale', state: {} })
@@ -87,6 +154,56 @@ h.sockets[1].message({ type: 'booth:joined', participant_id: 'new-id', state: {
   active_interpreter_id: 'backup', broadcast_unlocked: true,
 } })
 assert.ok(h.events.includes('publish-stopped'), 'rejoin cannot keep publishing over the backup')
+
+const deniedJoin = harness()
+deniedJoin.state.joinRequested = true
+const deniedOpening = deniedJoin.connectWebSocket()
+deniedJoin.sockets[0].open()
+await deniedOpening
+deniedJoin.sockets[0].message({ type: 'booth:error', message: 'Caption provider failed.' })
+assert.equal(deniedJoin.badge.label, 'Joining booth', 'operational errors do not imply join failure')
+assert.equal(deniedJoin.events.at(-1), 'Caption provider failed.')
+deniedJoin.sockets[0].message({
+  type: 'booth:error', request_type: 'booth:join', message: 'No role assigned for this session.',
+})
+assert.equal(deniedJoin.events.at(-1), 'No role assigned for this session.')
+assert.equal(deniedJoin.badge.label, 'Booth join failed')
+h.sockets[1].message({ type: 'booth:error', message: 'Transcription provider failed.' })
+assert.equal(h.badge.label, 'Connected', 'operational errors after joining keep the connection badge')
+assert.equal(h.events.at(-1), 'Transcription provider failed.')
+
+// A failed renewal must drop the old query JWT so cookie auth can settle the reconnect.
+for (const failure of [refused, () => { throw new Error('network unavailable') }]) {
+  let renewal = false
+  const retrying = harness({
+    boothToken: 'configured-master-token',
+    fetchImpl: legacyExchange('configured-master-token', () => renewal ? failure() : issued()),
+  })
+  await retrying.acquireJwt()
+  const opening = retrying.connectWebSocket()
+  assert.equal(new URL(retrying.sockets[0].url).searchParams.get('token'), 'issued-jwt')
+  retrying.sockets[0].open()
+  await opening
+  retrying.sockets[0].message({ type: 'booth:joined', participant_id: 'me', state: {} })
+  retrying.sockets[0].close()
+  renewal = true
+  const retry = [...retrying.timers.values()][0]
+  retrying.timers.clear()
+  const warn = console.warn
+  console.warn = () => {}
+  try {
+    await retry.fn()
+  } finally {
+    console.warn = warn
+  }
+  assertLegacyRequests(retrying, 'configured-master-token', 2)
+  assert.equal(retrying.state.jwt, null)
+  assert.equal(new URL(retrying.sockets[1].url).searchParams.has('token'), false)
+  retrying.sockets[1].open()
+  retrying.sockets[1].message({ type: 'booth:joined', participant_id: 'me', state: {} })
+  assert.equal(retrying.badge.label, 'Connected')
+}
+
 
 for (const code of [4001, 4003]) {
   const revoked = harness()

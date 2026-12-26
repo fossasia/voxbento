@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -11,13 +13,19 @@ from portal.booth_identity import (
     make_booth_id,
     make_mediamtx_path,
     parse_booth_id,
+    validate_booth_language_code,
     validate_event_slug,
     validate_instance,
-    validate_language_code,
 )
-from portal.roles import Role, can_go_live, can_set_active, role_label
+from portal.roles import INTERPRETER, Role, can_go_live, can_set_active, role_label
 from portal.tasks import track_task
-from portal.webhooks.events import SESSION_STATUS_CHANGED
+from portal.webhooks.events import (
+    BOOTH_INTERPRETER_LEFT,
+    BOOTH_LIVE_STARTED,
+    BOOTH_LIVE_STOPPED,
+    SESSION_STATUS_CHANGED,
+)
+from portal.webhooks.payloads import booth_payload
 
 # Booth roles come from portal.roles, the one place roles are defined (#757).
 ParticipantRole = Role
@@ -191,17 +199,39 @@ def _pick_next_interpreter(booth: Booth) -> str | None:
 class BoothRegistry:
     def __init__(self, attendance: AttendanceTracker | None = None) -> None:
         self._booths: dict[str, Booth] = {}
+        self._deleting: set[str] = set()
         self._lock = asyncio.Lock()
         # Told about every participant change, under the lock (#1215).
         self.attendance = attendance or AttendanceTracker()
         # Booths whose live record may have changed since portal.booth_recovery last saved it.
         self._dirty: set[str] = set()
         self._dirty_event = asyncio.Event()
+        # Booths that webhooks last reported as live.
+        self._reported_live: set[str] = set()
 
     def _changed(self, booth: Booth) -> None:
         """Record a change to *booth*'s participants or live state. Caller holds the lock."""
         self.attendance.observe(booth)
         self._mark_dirty(booth.booth_id)
+        self._report_live(booth)
+
+    def _report_live(self, booth: Booth) -> None:
+        """Send a webhook when listeners start or stop hearing an interpreter in *booth*."""
+        is_live = booth.ingest_status == "connected"
+        if is_live == (booth.booth_id in self._reported_live):
+            return
+        if is_live:
+            self._reported_live.add(booth.booth_id)
+        else:
+            self._reported_live.discard(booth.booth_id)
+        self._send_webhook(BOOTH_LIVE_STARTED if is_live else BOOTH_LIVE_STOPPED, booth_payload(booth.booth_id))
+
+    @staticmethod
+    def _send_webhook(event_type: str, payload: dict) -> None:
+        """Queue a webhook in the background. A caller that holds the lock must not wait for the database."""
+        import portal.webhooks.worker as _wh
+
+        track_task(asyncio.create_task(_wh.enqueue_webhook(event_type, payload)))
 
     def _mark_dirty(self, booth_id: str) -> None:
         self._dirty.add(booth_id)
@@ -241,9 +271,12 @@ class BoothRegistry:
         placeholders = []
         async with self._lock:
             for record in records:
-                booth = self._get_or_create_booth(
-                    record["booth_id"], record["language"], record["channel_id"], room_id=record["room_id"]
-                )
+                try:
+                    booth = self._get_or_create_booth(
+                        record["booth_id"], record["language"], record["channel_id"], room_id=record["room_id"]
+                    )
+                except ValueError:
+                    continue
                 booth.broadcast_unlocked = bool(record["broadcast_unlocked"])
                 participant_id = record.get("active_participant_id")
                 session_key = record.get("active_session_key")
@@ -265,6 +298,8 @@ class BoothRegistry:
                     booth.active_interpreter_id = participant_id
                     placeholders.append((booth.booth_id, participant_id))
                 booth.refresh_ingest_status()
+                if booth.ingest_status == "connected":
+                    self._reported_live.add(booth.booth_id)
                 self.attendance.observe(booth)
                 # Saved again so the recovery heartbeat keeps these rows current.
                 self._mark_dirty(booth.booth_id)
@@ -297,6 +332,8 @@ class BoothRegistry:
             except ValueError:
                 event_slug = ""
                 language_code = ""
+            else:
+                language_code = validate_booth_language_code(language_code)
             booth = Booth(
                 booth_id=booth_id,
                 event_slug=event_slug,
@@ -331,7 +368,7 @@ class BoothRegistry:
         invalid, or if a booth with the same ID already exists.
         """
         slug = validate_event_slug(event_slug)
-        code = validate_language_code(language_code)
+        code = validate_booth_language_code(language_code)
         inst = validate_instance(instance)
         booth_id = make_booth_id(slug, room_id, code)
         mtx_path = make_mediamtx_path(slug, room_id, code)
@@ -569,6 +606,11 @@ class BoothRegistry:
             # The booth is no longer live if the participant who left was the one publishing.
             if participant.ingest_connected:
                 booth.refresh_ingest_status()
+            if participant.role == INTERPRETER:
+                self._send_webhook(
+                    BOOTH_INTERPRETER_LEFT,
+                    booth_payload(booth.booth_id, participant_id=participant_id, display_name=participant.display_name),
+                )
         if not booth.participants:
             booth.ingest_status = "disconnected"
             booth.handoff_state = "idle"
@@ -588,6 +630,8 @@ class BoothRegistry:
         session.status_changed webhook event.
         """
         async with self._lock:
+            if unlocked and booth_id in self._deleting:
+                raise PermissionError("The booth is being deleted.")
             booth = self._get_or_create_booth(booth_id, language, channel_id)
             booth.broadcast_unlocked = unlocked
             # Locking the booth (Mission Control "Stop") forces every publisher
@@ -603,16 +647,7 @@ class BoothRegistry:
                 booth.ingest_status = "disconnected"
             self._changed(booth)
 
-            # Enqueue webhook in background
-            import asyncio
-
-            import portal.webhooks.worker as _wh
-
-            track_task(
-                asyncio.create_task(
-                    _wh.enqueue_webhook(SESSION_STATUS_CHANGED, {"booth_id": booth_id, "is_active": unlocked})
-                )
-            )
+            self._send_webhook(SESSION_STATUS_CHANGED, booth_payload(booth_id, is_active=unlocked))
 
             return booth.as_public_dict()
 
@@ -856,6 +891,8 @@ class BoothRegistry:
         connected: bool | None = None,
     ) -> dict:
         async with self._lock:
+            if booth_id in self._deleting and (mic_active is True or ingest_connected is True):
+                raise PermissionError("The booth is being deleted.")
             booth = self._get_or_create_booth(booth_id, language, channel_id)
             participant = booth.participants.get(participant_id)
             if participant is None:
@@ -923,6 +960,24 @@ class BoothRegistry:
         async with self._lock:
             booth = self._booths.get(booth_id)
             return booth.as_public_dict() if booth is not None else None
+
+    @contextmanager
+    def reserve_idle_booth_for_deletion(self, booth_id: str) -> Iterator[bool]:
+        """Check and block publishing without yielding to the event loop between those steps.
+
+        Keep the booth in memory until the database commits. A failed delete must leave
+        its chat and captions intact and allow Mission Control to unlock it again.
+        """
+        booth = self._booths.get(booth_id)
+        if booth_id in self._deleting or (booth is not None and booth.ingest_status == "connected"):
+            yield False
+            return
+        self._deleting.add(booth_id)
+        try:
+            self.lock_broadcast_sync(booth_id)
+            yield True
+        finally:
+            self._deleting.remove(booth_id)
 
     def lock_broadcast_sync(self, booth_id: str) -> None:
         """Stop the booth's broadcast at once, without awaiting the lock.

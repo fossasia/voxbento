@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import csv
 import json
 import logging
 import os
@@ -308,6 +310,9 @@ async def test_a_failed_save_is_logged_once_and_its_counts_are_kept(event_setup,
         assert await meter.flush() == 1
     assert [record.getMessage() for record in caplog.records].count("usage_flush_failed") == 1
     assert "usage_flush_failed recovered failures=2" in caplog.text
+    assert [row[7] for row in await saved()] == [1.0]
+    assert sum(meter.pending().values()) == 2
+    assert await meter.flush() == 1
     assert [row[7] for row in await saved()] == [3.0]
 
 
@@ -435,7 +440,7 @@ async def test_the_loop_saves_every_interval(event_setup, meter):
 
 
 @pytest.mark.anyio
-async def test_counts_kept_after_a_failed_save_respect_the_cap(meter, monkeypatch, caplog):
+async def test_failed_save_keeps_one_retry_batch_and_one_pending_batch(meter, monkeypatch):
     monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
 
     async def fails(batch, now):
@@ -444,10 +449,26 @@ async def test_counts_kept_after_a_failed_save_respect_the_cap(meter, monkeypatc
 
     monkeypatch.setattr(usage, "save_usage", fails)
     meter.record(usage.SPEECH, 1, event_id=1, language_code="de")
-    with caplog.at_level(logging.WARNING, logger="portal.usage"):
-        await meter.flush()
-    assert [key.language_code for key in meter.pending()] == ["fr"]
-    assert "usage_counters_full" in caplog.text
+    for _ in range(3):
+        assert await meter.flush() == 0
+    assert [(key.language_code, amount) for key, amount in meter.pending().items()] == [("de", 1), ("fr", 3)]
+
+
+@pytest.mark.anyio
+async def test_failed_flush_keeps_accepted_listening_when_another_service_records(meter, monkeypatch):
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    meter.record(usage.LISTENING, 10, event_id=1)
+
+    async def fails(batch, now):
+        meter.record(usage.SPEECH, 1, event_id=1)
+        raise OSError("down")
+
+    monkeypatch.setattr(usage, "save_usage", fails)
+    assert await meter.flush() == 0
+    assert [(key.service, amount) for key, amount in meter.pending().items()] == [
+        (usage.LISTENING, 10),
+        (usage.SPEECH, 1),
+    ]
 
 
 def test_record_repr():
@@ -489,6 +510,7 @@ async def test_the_app_starts_and_stops_the_usage_tasks(monkeypatch):
     monkeypatch.setattr(fastapi_app.settings, "debug", True)
 
     running = {}
+    stopped = []
 
     def tracked(name):
         async def run(*args, **kwargs):
@@ -496,6 +518,9 @@ async def test_the_app_starts_and_stops_the_usage_tasks(monkeypatch):
             try:
                 await asyncio.Event().wait()
             finally:
+                if name == "listening":
+                    await asyncio.sleep(0)  # draining can suspend before the meter's final save
+                stopped.append(name)
                 running[name] = "stopped"
 
         return run
@@ -505,7 +530,8 @@ async def test_the_app_starts_and_stops_the_usage_tasks(monkeypatch):
     async with fastapi_app.app.router.lifespan_context(fastapi_app.app):
         await asyncio.sleep(0)
         assert running == {"meter": "running", "listening": "running"}
-    assert running == {"meter": "stopped", "listening": "stopped"}, "shutdown ends both, so the meter saves"
+    assert running == {"meter": "stopped", "listening": "stopped"}
+    assert stopped == ["listening", "meter"]
 
 
 def test_request_flush_before_the_loop_starts_is_harmless():
@@ -1150,6 +1176,61 @@ async def test_a_failed_sample_is_logged_once_and_the_gap_is_credited_after(samp
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("seconds_after_boundary", [0, 5])
+async def test_listening_sample_splits_at_utc_hour(sampler, clock, meter, seconds_after_boundary):
+    tracker, live = sampler
+    boundary = HOUR + timedelta(hours=1)
+    clock.now = boundary - timedelta(seconds=10)
+    live.append(_whep("listener", clock.now))
+    await tracker.sample()
+    clock.now = boundary + timedelta(seconds=seconds_after_boundary)
+    await tracker.sample()
+
+    actual = {key.period_start: value for key, value in meter.pending().items() if key.service == usage.LISTENING}
+    expected = {HOUR: 10}
+    if seconds_after_boundary:
+        expected[boundary] = seconds_after_boundary
+    assert actual == expected
+    assert sum(actual.values()) == 10 + seconds_after_boundary
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("persisted", [False, True], ids=["pending", "flushed"])
+async def test_listening_usage_csv_splits_poll_recovery_at_utc_midnight(event_setup, sampler, clock, meter, persisted):
+    tracker, live = sampler
+    midnight = datetime(2026, 11, 11, tzinfo=timezone.utc)
+    clock.now = midnight - timedelta(minutes=2)
+    live.append(_whep("listener", clock.now, f"conf/{event_setup['room']}/de"))
+    await tracker.sample()
+
+    usage.whep_sessions.side_effect = httpx.ConnectError("MediaMTX unavailable")
+    for _ in range(8):
+        clock.advance(15)
+        await tracker.sample()
+    assert not any(key.service == usage.LISTENING for key in meter.pending())
+
+    usage.whep_sessions.side_effect = lambda: list(live)
+    clock.advance(15)
+    await tracker.sample()
+    assert sum(value for key, value in meter.pending().items() if key.service == usage.LISTENING) == 135
+    assert sum(value for key, value in meter.pending().items() if key.service == usage.LISTENERS) == 1
+    if persisted:
+        await meter.flush()
+        assert not meter.pending()
+
+    async with client() as http:
+        response = await http.get(
+            f"/workspace/events/{event_setup['event']}/usage/export",
+            params={"start": "2026-11-10", "end": "2026-11-11"},
+            cookies=cookies(event_setup["owner"], "owner@example.com"),
+        )
+    assert response.status_code == 200
+    rows = csv.DictReader(response.text.lstrip("\ufeff").splitlines())
+    actual = [(row["Date (UTC)"], row["Amount"]) for row in rows if row["Service"] == "Listening"]
+    assert actual == [("2026-11-10", "2.00"), ("2026-11-11", "0.25")]
+
+
+@pytest.mark.anyio
 async def test_mediamtx_clock_ahead_of_the_portal_never_credits_negative_time(sampler, clock, meter):
     sampler, live = sampler
     live.append(_whep("a", T0 + timedelta(seconds=30)))
@@ -1251,3 +1332,508 @@ def test_tts_sockets_remember_what_they_listen_to_and_since_when():
     assert abs((datetime.now(tz=timezone.utc) - since).total_seconds()) < 5
     manager.remove(ws, 4, "de", "conf-4-floor")
     assert [entry[0] for entry in manager.subscriptions()] == [other]
+
+
+# ── Page and CSV ──────────────────────────────────────────────────────────────
+
+
+def client():
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+def cookies(user_id, email):
+    return {"user_token": create_user_token(user_id=user_id, email=email)}
+
+
+async def _seed(event_setup):
+    """Two days of saved usage, plus counters from this hour not saved yet."""
+    e, room, side = event_setup["event"], event_setup["room"], event_setup["side"]
+    day1 = datetime(2026, 11, 10, 9, tzinfo=timezone.utc)
+    day2 = datetime(2026, 11, 11, 23, tzinfo=timezone.utc)
+    rows = [
+        (room, "transcription", "local", "tiny", "floor", "seconds", 1800.0, day1),
+        (room, "transcription", "local", "tiny", "floor", "seconds", 1200.0, day2),
+        (room, "translation", "local", "nllb-200-distilled-600M", "de", "characters", 12345.0, day1),
+        (side, "speech", "deepgram", "aura-2-thalia-en", "en", "seconds", 90.0, day2),
+        (9999, "listening", "webrtc", "", "de", "seconds", 600.0, day2),
+        (room, "listeners", "webrtc", "", "de", "connections", 3.0, day1),
+    ]
+    async with get_session() as session:
+        for room_id, service, provider, model, code, unit, quantity, start in rows:
+            session.add(
+                UsageRecord(
+                    event_id=e,
+                    room_id=room_id,
+                    service=service,
+                    provider=provider,
+                    model=model,
+                    language_code=code,
+                    unit=unit,
+                    quantity=quantity,
+                    period_start=start,
+                    updated_at=start,
+                )
+            )
+        session.add(
+            UsageRecord(
+                event_id=event_setup["other"],
+                room_id=None,
+                service="transcription",
+                provider="x",
+                model="",
+                language_code="",
+                unit="seconds",
+                quantity=999999.0,
+                period_start=day1,
+                updated_at=day1,
+            )
+        )
+
+
+@pytest.mark.anyio
+async def test_owner_sees_saved_and_unsaved_usage_per_room_and_provider(event_setup, meter, clock):
+    await _seed(event_setup)
+    clock.now = datetime(2026, 11, 11, 23, 30, tzinfo=timezone.utc)
+    meter.record(
+        usage.TRANSCRIPTION,
+        600,
+        event_slug="conf",
+        room_id=event_setup["room"],
+        provider="local",
+        model="tiny",
+        language_code="floor",
+    )
+    meter.record(usage.LISTENING, 60, event_slug="other", room_id=1, provider=usage.WEBRTC)
+    # A room id no room of the event has: the save drops it, so the page leaves it out too.
+    meter.record(usage.LISTENING, 120, event_slug="conf", room_id=4321, provider=usage.WEBRTC, language_code="de")
+    owner = cookies(event_setup["owner"], "owner@example.com")
+    async with client() as http:
+        page = await http.get(f"/workspace/events/{event_setup['event']}/usage/", cookies=owner)
+        export = await http.get(f"/workspace/events/{event_setup['event']}/usage/export", cookies=owner)
+        event_page = await http.get(f"/workspace/events/{event_setup['event']}/", cookies=owner)
+
+    assert page.status_code == 200
+    assert page.headers["cache-control"] == "no-store"
+    text = page.text
+    assert "1h 00m" in text, "30 + 20 saved minutes and 10 not saved yet"
+    assert "12,345" in text
+    assert "1m" in text  # 90 s of AI voice
+    assert "10m" in text  # listening in a room deleted since
+    assert "Deleted room" in text and "Main hall" in text and "Audio stream" in text
+    assert "Floor" in text and "German" in text
+    assert "999999" not in text and "16666" not in text, "another event's usage stays out"
+    assert "Download CSV" in text
+
+    assert export.status_code == 200
+    assert export.headers["content-type"].startswith("text/csv")
+    assert 'filename="conf-usage.csv"' in export.headers["content-disposition"]
+    lines = export.text.lstrip("\ufeff").splitlines()
+    assert lines[0] == "Date (UTC),Room,Service,Provider,Model,Language,Amount,Unit"
+    assert "2026-11-10,Main hall,Transcription,local,tiny,Floor,30.00,minutes" in lines
+    assert "2026-11-11,Main hall,Transcription,local,tiny,Floor,30.00,minutes" in lines, "20 saved + 10 not saved"
+    assert "2026-11-10,Main hall,Translation,local,nllb-200-distilled-600M,German,12345,characters" in lines
+    assert "2026-11-10,Main hall,Listener connections,Audio stream,,German,3,connections" in lines
+    assert "2026-11-11,'=SUM(A1:A9),AI voice,deepgram,aura-2-thalia-en,English,1.50,minutes" in lines
+    assert "2026-11-11,Deleted room,Listening,Audio stream,,German,10.00,minutes" in lines
+    assert len(lines) == 7
+
+    assert f"/workspace/events/{event_setup['event']}/usage/" in event_page.text
+
+
+@pytest.mark.anyio
+async def test_usage_being_saved_is_on_the_page_once(event_setup, meter, monkeypatch):
+    """A save takes the counters out of memory before it commits; the page waits for it to end."""
+    real_save = usage.save_usage
+    started, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def held_save(batch, now):
+        started.set()
+        await release.wait()
+        return await real_save(batch, now)
+
+    real_settled = meter.settled
+
+    @contextlib.asynccontextmanager
+    async def watched_settled():
+        waiting.set()
+        async with real_settled():
+            yield
+
+    monkeypatch.setattr(usage, "save_usage", held_save)
+    monkeypatch.setattr(meter, "settled", watched_settled)
+    where = {"event_slug": "conf", "room_id": event_setup["room"], "provider": "local", "model": "tiny"}
+    meter.record(usage.TRANSCRIPTION, 600, language_code="floor", **where)
+    flush = asyncio.create_task(meter.flush())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        async with client() as http:
+            export = asyncio.create_task(
+                http.get(
+                    f"/workspace/events/{event_setup['event']}/usage/export",
+                    cookies=cookies(event_setup["owner"], "owner@example.com"),
+                )
+            )
+            # The export reaches the wait while the save is still held, and can't finish until it ends.
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            await asyncio.sleep(0.05)
+            assert not export.done()
+            release.set()
+            response = await asyncio.wait_for(export, timeout=5)
+    finally:
+        release.set()
+        await flush
+    assert response.text.lstrip("\ufeff").splitlines()[1:] == [
+        "2026-11-10,Main hall,Transcription,local,tiny,Floor,10.00,minutes"
+    ]
+
+
+@pytest.mark.anyio
+async def test_dates_narrow_the_page_and_the_csv(event_setup, meter):
+    await _seed(event_setup)
+    # Not saved yet, on the first day (the meter's clock): left out when that day is not chosen.
+    meter.record(usage.SPEECH, 30, event_id=event_setup["event"], room_id=event_setup["room"], language_code="de")
+    owner = cookies(event_setup["owner"], "owner@example.com")
+    base = f"/workspace/events/{event_setup['event']}/usage/"
+    async with client() as http:
+        one_day = await http.get(f"{base}export?start=2026-11-11&end=2026-11-11", cookies=owner)
+        swapped = await http.get(f"{base}export?start=2026-11-11&end=2026-11-10", cookies=owner)
+        open_end = await http.get(f"{base}export?start=2026-11-11", cookies=owner)
+        bad = await http.get(f"{base}export?start=11/10/2026&end=never", cookies=owner)
+        far = await http.get(f"{base}export?start=0001-01-01&end=9999-12-31", cookies=owner)
+        page = await http.get(f"{base}?start=2026-11-11", cookies=owner)
+        both = await http.get(f"{base}?start=2026-11-10&end=2026-11-10", cookies=owner)
+        empty = await http.get(f"{base}?start=2027-01-01&end=2027-01-31", cookies=owner)
+
+    def days(response):
+        return {line.split(",")[0] for line in response.text.lstrip("\ufeff").splitlines()[1:]}
+
+    assert days(one_day) == {"2026-11-11"}
+    assert 'filename="conf-usage-2026-11-11-2026-11-11.csv"' in one_day.headers["content-disposition"]
+    assert days(swapped) == {"2026-11-10", "2026-11-11"}
+    assert days(open_end) == {"2026-11-11"}
+    assert days(bad) == {"2026-11-10", "2026-11-11"}, "unreadable dates are ignored"
+    assert far.status_code == 200 and days(far) == {"2026-11-10", "2026-11-11"}, "the widest dates still work"
+    assert "value='2026-11-11'" in page.text and "12,345" not in page.text and "All dates" in page.text
+    assert "30s" not in page.text, "unsaved usage from another day stays out"
+    assert "30s" in both.text and "12,345" in both.text
+    assert f"{base}export?start=2026-11-10&amp;end=2026-11-10" in both.text, "the CSV keeps the chosen dates"
+    assert "Nothing used on these dates" in empty.text and "Download CSV" not in empty.text
+
+
+@pytest.mark.anyio
+async def test_empty_usage_explains_what_will_appear(event_setup, meter):
+    owner = cookies(event_setup["owner"], "owner@example.com")
+    async with client() as http:
+        page = await http.get(f"/workspace/events/{event_setup['event']}/usage/", cookies=owner)
+    assert page.status_code == 200
+    assert "Nothing used yet" in page.text
+    assert "Download CSV" not in page.text
+
+
+@pytest.mark.anyio
+async def test_only_the_event_owner_and_admins_see_usage(event_setup, meter):
+    e = event_setup["event"]
+    async with client() as http:
+        for who, email in (("coord", "coord@example.com"), ("stranger", "stranger@example.com")):
+            for path in ("usage/", "usage/export"):
+                response = await http.get(f"/admin/events/{e}/{path}", cookies=cookies(event_setup[who], email))
+                assert response.status_code in (302, 303, 403), (who, path)
+        anonymous = await http.get(f"/admin/events/{e}/usage/export")
+        admin = await http.get(f"/admin/events/{e}/usage/", cookies=cookies(event_setup["admin"], "admin@example.com"))
+        coordinator_event_page = await http.get(
+            f"/admin/events/{e}/", cookies=cookies(event_setup["coord"], "coord@example.com")
+        )
+    assert anonymous.status_code in (302, 303, 401, 403)
+    assert admin.status_code == 200
+    # The coordinator gets the event page itself, with the tiles they may use, just not Usage.
+    assert coordinator_event_page.status_code == 200
+    assert f"/events/{e}/setup/rooms" in coordinator_event_page.text
+    assert "/usage/" not in coordinator_event_page.text
+
+
+@pytest.mark.anyio
+async def test_a_deleted_event_has_no_usage_page(event_setup, meter):
+    async with get_session() as session:
+        event = await session.get(Event, event_setup["event"])
+        event.deleted_at = datetime.now(tz=timezone.utc)
+    async with client() as http:
+        response = await http.get(
+            f"/admin/events/{event_setup['event']}/usage/", cookies=cookies(event_setup["admin"], "admin@example.com")
+        )
+    assert response.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_deleting_an_event_deletes_its_usage(event_setup, meter):
+    meter.record(usage.SPEECH, 3, event_id=event_setup["event"])
+    await meter.flush()
+    async with get_session() as session:
+        await session.execute(delete(Event).where(Event.id == event_setup["event"]))
+    assert await saved() == []
+
+
+def test_workspace_paths_map_to_usage_handlers():
+    assert workspace_to_admin_path("/workspace/events/4/usage/") == "/admin/events/4/usage/"
+    assert workspace_to_admin_path("/workspace/events/4/usage/export") == "/admin/events/4/usage/export"
+    assert workspace_to_admin_path("/workspace/events/4/usage/other") is None
+
+
+@pytest.mark.anyio
+async def test_recovered_listening_survives_pending_capacity_after_listener_leaves(
+    event_setup, sampler, clock, meter, monkeypatch
+):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 2)
+    clock.now = HOUR + timedelta(minutes=59, seconds=55)
+    live.append(_whep("listener", clock.now, f"conf/{event_setup['room']}/de"))
+    await tracker.sample()
+    usage.whep_sessions.side_effect = httpx.ConnectError("outage")
+    clock.advance(5)
+    await tracker.sample()
+    usage.whep_sessions.side_effect = lambda: list(live)
+    clock.advance(5)
+    await tracker.sample()
+
+    await meter.flush()
+    live.clear()
+    await tracker.sample()
+    await meter.flush()
+    rows = await saved()
+    assert sum(row[7] for row in rows if row[2] == usage.LISTENING) == 10
+    assert sum(row[7] for row in rows if row[2] == usage.LISTENERS) == 1
+
+
+@pytest.mark.anyio
+async def test_long_listening_recovery_yields_while_splitting(sampler, clock, meter, monkeypatch):
+    tracker, live = sampler
+    live.append(_whep("listener", clock.now))
+    await tracker.sample()
+    usage.whep_sessions.side_effect = httpx.ConnectError("outage")
+    clock.advance(100 * 3600)
+    await tracker.sample()
+    usage.whep_sessions.side_effect = lambda: list(live)
+    clock.advance(300 * 3600)
+
+    original_record = meter.record
+    writes = 0
+    observed = []
+
+    def record(service, amount, **kwargs):
+        nonlocal writes
+        if service == usage.LISTENING:
+            writes += 1
+            if writes == 1:
+                asyncio.get_running_loop().call_soon(lambda: observed.append(writes))
+        return original_record(service, amount, **kwargs)
+
+    monkeypatch.setattr(meter, "record", record)
+    await tracker.sample()
+    await asyncio.sleep(0)
+    assert sum(value for key, value in meter.pending().items() if key.service == usage.LISTENING) == 400 * 3600
+    # Upstream records a single bucket and has no split work during which to yield.
+    if writes > 1:
+        assert observed and observed[0] < writes
+
+
+@pytest.mark.anyio
+async def test_review_retained_intervals_are_bounded_during_usage_outage(sampler, clock, meter, monkeypatch, caplog):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "MAX_UNRECORDED_INTERVALS", 3, raising=False)
+    monkeypatch.setattr(usage, "save_usage", AsyncMock(side_effect=OSError("database unavailable")))
+    meter.record(usage.SPEECH, 1, event_id=1)
+    for index in range(10):
+        live[:] = [_whep(str(index), clock.now)]
+        clock.advance(1)
+        await tracker.sample()
+        await meter.flush()
+    assert len(tracker._unrecorded) == 3
+    monkeypatch.setattr(usage, "save_usage", AsyncMock(return_value=1))
+    await meter.flush()
+    await meter.flush()
+    live.clear()
+    await tracker.sample()
+    assert listening(meter)[("listening", "webrtc", "de", 4)] == 3
+    assert "usage_listening_rejected seconds=7.0" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_review_successful_listening_save_leaves_room_for_other_services(meter, monkeypatch):
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    batches = []
+
+    async def save(batch, now):
+        batches.append(batch)
+        if len(batches) == 1:
+            meter.record(usage.SPEECH, 7, event_id=1)
+        return len(batch)
+
+    monkeypatch.setattr(usage, "save_usage", save)
+    meter.record(usage.LISTENING, 10, event_id=1)
+    await meter.flush()
+    await meter.flush()
+    actual = [(key.service, amount) for batch in batches for key, amount in batch.items()]
+    assert actual == [(usage.LISTENING, 10), (usage.SPEECH, 7)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("capacity", [1, 10])
+async def test_review_shutdown_saves_sampled_voice_while_mediamtx_poll_is_pending(
+    sampler, clock, meter, monkeypatch, capacity
+):
+    tracker, _ = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", capacity)
+    polling = asyncio.Event()
+    batches = []
+
+    async def poll():
+        polling.set()
+        await asyncio.Future()
+
+    async def save(batch, now):
+        batches.append(batch)
+        return len(batch)
+
+    monkeypatch.setattr(usage, "whep_sessions", poll)
+    monkeypatch.setattr(usage, "save_usage", save)
+    subscribed = [(object(), 4, "de", "conf-4-floor", clock.now)]
+    monkeypatch.setattr(usage.tts_manager, "subscriptions", lambda: subscribed)
+    clock.advance(15)
+    meter_task = asyncio.create_task(meter.run(interval=3600))
+    sampler_task = asyncio.create_task(tracker.run(interval=0))
+    try:
+        await asyncio.wait_for(polling.wait(), timeout=2)
+    finally:
+        sampler_task.cancel()
+        await asyncio.gather(sampler_task, return_exceptions=True)
+        meter_task.cancel()
+        await asyncio.gather(meter_task, return_exceptions=True)
+    actual = {key.service: amount for batch in batches for key, amount in batch.items()}
+    assert actual == {usage.LISTENERS: 1, usage.LISTENING: 15}
+
+
+@pytest.mark.anyio
+async def test_shutdown_drains_valid_listening_after_zero_row_saves(event_setup, sampler, clock, meter, monkeypatch):
+    tracker, _ = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "SHUTDOWN_RETRY_DELAY_SECS", 0)
+    # Each missing room fills a batch but successfully saves zero rows.
+    for room_id in [4321, 4322, 4323, event_setup["room"]]:
+        channel = usage._Channel("conf", room_id, "de", usage.WEBRTC)
+        tracker._unrecorded[channel, clock.now, clock.now + timedelta(seconds=15)] = 1
+
+    await tracker._drain_on_shutdown()
+    await meter.flush()
+    assert [(row[1], row[7]) for row in await saved()] == [(event_setup["room"], 15.0)]
+
+
+@pytest.mark.anyio
+async def test_shutdown_listening_limits_database_failures(sampler, clock, monkeypatch, caplog):
+    tracker, _ = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "SHUTDOWN_RETRY_DELAY_SECS", 0)
+    save = AsyncMock(side_effect=OSError("database unavailable"))
+    monkeypatch.setattr(usage, "save_usage", save)
+    for room_id in (1, 2, 3):
+        channel = usage._Channel("conf", room_id, "de", usage.WEBRTC)
+        tracker._unrecorded[channel, clock.now, clock.now + timedelta(seconds=15)] = 1
+
+    await asyncio.wait_for(tracker._drain_on_shutdown(), timeout=2)
+    assert save.await_count == usage.SHUTDOWN_FLUSH_ATTEMPTS
+    assert "usage_listening_shutdown_unrecorded" in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("hours", [1, 15], ids=["hour", "midnight"])
+async def test_new_connection_after_split_fills_meter(event_setup, sampler, clock, meter, monkeypatch, hours):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 2)
+    boundary = HOUR + timedelta(hours=hours)
+    path = f"conf/{event_setup['room']}/de"
+    clock.now = boundary - timedelta(seconds=5)
+    live.append(_whep("active", clock.now, path))
+    await tracker.sample()
+    await meter.flush()
+    clock.advance(10)
+    await tracker.sample()  # The active listener now occupies both hourly keys.
+    live.append(_whep("new", clock.now, path))
+    for _ in range(2):
+        clock.advance(1)
+        await tracker.sample()
+    await meter.flush()
+    for _ in range(2):
+        clock.advance(1)
+        await tracker.sample()
+    await meter.flush()
+
+    rows = await saved()
+    assert sum(row[7] for row in rows if row[2] == usage.LISTENING) == 18
+    assert [(row[8], row[7]) for row in rows if row[2] == usage.LISTENERS] == [
+        (boundary - timedelta(hours=1), 1),
+        (boundary, 1),
+    ]
+    assert {row[8]: row[7] for row in rows if row[2] == usage.LISTENING} == {
+        boundary - timedelta(hours=1): 5,
+        boundary: 13,
+    }
+
+
+@pytest.mark.anyio
+async def test_deferred_connections_survive_departure_and_reconnect(event_setup, sampler, clock, meter, monkeypatch):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    meter.record(usage.SPEECH, 1, event_id=event_setup["event"])
+    midnight = HOUR + timedelta(hours=15)
+    clock.now = midnight - timedelta(seconds=5)
+    path = f"conf/{event_setup['room']}/de"
+    live.extend(_whep(name, clock.now, path) for name in ("first", "second"))
+    for _ in range(3):
+        clock.advance(1)
+        await tracker.sample()
+    live.clear()
+    await tracker.sample()
+    await tracker.sample()
+    clock.advance(3)
+    await meter.flush()
+    await tracker.sample()
+    await meter.flush()
+    live.append(_whep("reconnected", clock.now, path))
+    clock.advance(2)
+    await tracker.sample()
+    await tracker._drain_on_shutdown()
+    await meter.flush()
+
+    rows = await saved()
+    assert {(row[2], row[8]): row[7] for row in rows if row[2] != usage.SPEECH} == {
+        (usage.LISTENERS, midnight - timedelta(hours=1)): 2,
+        (usage.LISTENING, midnight - timedelta(hours=1)): 6,
+        (usage.LISTENERS, midnight): 1,
+        (usage.LISTENING, midnight): 2,
+    }
+
+
+@pytest.mark.anyio
+async def test_shutdown_retries_bounded_voice_connections(sampler, clock, meter, monkeypatch, caplog):
+    tracker, _ = sampler
+    monkeypatch.setattr(usage, "MAX_PENDING_KEYS", 1)
+    monkeypatch.setattr(usage, "save_usage", AsyncMock(return_value=1))
+    meter.record(usage.SPEECH, 1, event_id=1)
+    await tracker.sample([(object(), room, "de", f"conf-{room}-floor", clock.now) for room in (4, 5, 4)])
+    assert "usage_listener_connections_retry_full" in caplog.text
+    await tracker._drain_on_shutdown()
+    assert [(key.room_id, value) for key, value in meter.pending().items()] == [(4, 2)]
+
+
+@pytest.mark.anyio
+async def test_shutdown_stops_when_meter_keeps_rejecting_connections(sampler, clock, meter, monkeypatch, caplog):
+    tracker, live = sampler
+    monkeypatch.setattr(usage, "SHUTDOWN_RETRY_DELAY_SECS", 0)
+    monkeypatch.setattr(meter, "record", lambda *args, **kwargs: False)
+    live.append(_whep("blocked", clock.now))
+    await tracker.sample()
+    # A finite side effect also catches a tight loop that never yields to asyncio.
+    flush = AsyncMock(side_effect=[0] * usage.SHUTDOWN_FLUSH_ATTEMPTS)
+    monkeypatch.setattr(meter, "flush", flush)
+    await tracker._drain_on_shutdown()
+    assert flush.await_count == usage.SHUTDOWN_FLUSH_ATTEMPTS
+    assert "usage_listening_shutdown_unrecorded seconds=0 connections=1" in caplog.text

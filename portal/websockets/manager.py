@@ -33,6 +33,7 @@ from portal.globals import booths
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
+from portal.webhooks.payloads import booth_payload
 
 
 def utc_now() -> datetime:
@@ -442,7 +443,7 @@ class ConnectionManager:
                     return_exceptions=True,
                 )
 
-            asyncio.create_task(_close_stale_users(stale_user_sockets))
+            track_task(asyncio.create_task(_close_stale_users(stale_user_sockets), name="ws-close-stale-users"))
 
         if stale_token_sockets:
             for ws in stale_token_sockets:
@@ -457,7 +458,7 @@ class ConnectionManager:
                     return_exceptions=True,
                 )
 
-            asyncio.create_task(_close_stale_tokens(stale_token_sockets))
+            track_task(asyncio.create_task(_close_stale_tokens(stale_token_sockets), name="ws-close-stale-tokens"))
 
         if not valid_recipients:
             return
@@ -735,11 +736,8 @@ async def broadcast_transcription(booth_id: str, payload: str | dict):
         # Legacy support and error handling
         text = payload
         if text.startswith("[Server overloaded") or text.startswith("[Transcription provider failed"):
+            # Captions failing does not stop the interpreter's audio: ingest_status stays as it is.
             await manager.broadcast(booth_id, {"type": "booth:error", "message": text})
-            booth = booths.get_booth_sync(booth_id)
-            if booth:
-                booth.ingest_status = "overloaded"
-                await broadcast_booth_state(booth_id, booth.as_public_dict())
         else:
             msg = {"type": "caption", "status": "final", "text": text}
             await listener_manager.broadcast(booth_id, msg)
@@ -754,30 +752,46 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     Validates client role and language parameters, initializes participant state,
     and broadcasts state updates to listeners.
     """
+    # Tag join rejections so clients can distinguish them from operational booth errors.
     display_name = data.get("display_name", "Interpreter")
     role = data.get("role", INTERPRETER)
     # Check these before they are used: a non-string role breaks the role lookup, and a falsy
     # non-string language (null, 0, false) would be replaced by the booth's language below.
     for name in ("role", "language"):
         if name in data and not isinstance(data[name], str):
-            await ws.send_text(json.dumps({"type": "booth:error", "message": f"{name} must be a string."}))
+            await ws.send_text(
+                json.dumps(
+                    {"type": "booth:error", "request_type": "booth:join", "message": f"{name} must be a string."}
+                )
+            )
             return
     language = data.get("language") or session.language
     if not language:
         await ws.send_text(
-            json.dumps({"type": "booth:error", "message": "Language must be specified or configured for this booth."})
+            json.dumps(
+                {
+                    "type": "booth:error",
+                    "request_type": "booth:join",
+                    "message": "Language must be specified or configured for this booth.",
+                }
+            )
         )
         return
     channel_id = data.get("channel_id", f"{session.booth_id}-audio")
     participant_id = data.get("participant_id")
     if session.granted_role is None:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "No role assigned for this session."}))
+        await ws.send_text(
+            json.dumps(
+                {"type": "booth:error", "request_type": "booth:join", "message": "No role assigned for this session."}
+            )
+        )
         return
     if not can_perform_role(session.granted_role, role):
         await ws.send_text(
             json.dumps(
                 {
                     "type": "booth:error",
+                    "request_type": "booth:join",
                     "message": f"Your assigned role ({session.granted_role}) does not permit joining as {role}.",
                 }
             )
@@ -788,24 +802,32 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
         try:
             await booths.validate_booth_event(session.booth_id, client_event)
         except PermissionError as exc:
-            await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+            await ws.send_text(json.dumps({"type": "booth:error", "request_type": "booth:join", "message": str(exc)}))
             return
     # The booth ID names the room. A malformed one would create a booth with no
     # identity or MediaMTX path, so it is rejected whether or not room_id is sent.
     try:
         _, booth_room_id, _ = parse_booth_id(session.booth_id)
     except ValueError:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "Invalid booth_id format."}))
+        await ws.send_text(
+            json.dumps({"type": "booth:error", "request_type": "booth:join", "message": "Invalid booth_id format."})
+        )
         return
     room_id = data.get("room_id")
     # int() would turn 1.5, true or "1" into 1 (and fail on Infinity), so require a JSON integer.
     if room_id is not None and (isinstance(room_id, bool) or not isinstance(room_id, int)):
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "room_id must be an integer."}))
+        await ws.send_text(
+            json.dumps({"type": "booth:error", "request_type": "booth:join", "message": "room_id must be an integer."})
+        )
         return
     # A different room would give the booth another room's stream path if this
     # join is the one that creates it (#975).
     if room_id is not None and room_id != booth_room_id:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": "room_id does not match this booth."}))
+        await ws.send_text(
+            json.dumps(
+                {"type": "booth:error", "request_type": "booth:join", "message": "room_id does not match this booth."}
+            )
+        )
         return
     try:
         participant, state = await booths.join_participant(
@@ -824,7 +846,7 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
             connection_id=session.connection_id,
         )
     except (ValueError, PermissionError) as exc:
-        await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+        await ws.send_text(json.dumps({"type": "booth:error", "request_type": "booth:join", "message": str(exc)}))
         return
     for old_ws in manager.detach_participant(session.booth_id, participant.participant_id, keep=ws):
         track_task(asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED)))
@@ -844,12 +866,12 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     if role == INTERPRETER:
         await _wh_worker.enqueue_webhook(
             BOOTH_INTERPRETER_JOINED,
-            {
-                "booth_id": session.booth_id,
-                "participant_id": participant.participant_id,
-                "display_name": display_name,
-                "language": language,
-            },
+            booth_payload(
+                session.booth_id,
+                participant_id=participant.participant_id,
+                display_name=display_name,
+                language=language,
+            ),
         )
 
 

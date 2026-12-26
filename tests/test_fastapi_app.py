@@ -12,12 +12,15 @@ from unittest.mock import AsyncMock, patch
 # so use an unconditional assignment to guarantee a deterministic baseline.
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from fastapi.websockets import WebSocketDisconnect
 
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
+from portal.database import get_session
+from portal.models import Room
 
 client = TestClient(app)
 
@@ -601,7 +604,7 @@ def test_ws_join_rejects_room_id_not_matching_booth(booth_id, room_id):
         )
         msg = json.loads(ws.receive_text())
 
-    assert msg == {"type": "booth:error", "message": "room_id does not match this booth."}
+    assert msg == {"type": "booth:error", "request_type": "booth:join", "message": "room_id does not match this booth."}
     assert booths.get_booth_sync(booth_id) is None
 
 
@@ -621,7 +624,7 @@ def test_ws_join_rejects_malformed_booth_id(booth_id, extra):
         ws.send_text(json.dumps({"type": "booth:join", "display_name": "Ana", "language": "French", **extra}))
         msg = json.loads(ws.receive_text())
 
-    assert msg == {"type": "booth:error", "message": "Invalid booth_id format."}
+    assert msg == {"type": "booth:error", "request_type": "booth:join", "message": "Invalid booth_id format."}
     assert booths.get_booth_sync(booth_id) is None
 
 
@@ -686,7 +689,7 @@ def test_ws_join_rejects_invalid_fields(field, value, error):
         with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=_ws_auth()) as ws:
             ws.send_text(json.dumps({**join, field: value}))
             msg = json.loads(ws.receive_text())
-            assert msg == {"type": "booth:error", "message": error}
+            assert msg == {"type": "booth:error", "request_type": "booth:join", "message": error}
 
             ws.send_text(json.dumps(join))
             types = {json.loads(ws.receive_text())["type"], json.loads(ws.receive_text())["type"]}
@@ -2027,6 +2030,83 @@ def test_create_event_booth_duplicate_returns_existing():
     assert res.json()["booth_id"] == "duptest-1-fr"
 
 
+@pytest.mark.parametrize(
+    ("case", "room_fields", "expected_name"),
+    [
+        ("omitted", {}, "Main Plenary Hall"),
+        ("null", {"room_name": None}, "Main Plenary Hall"),
+        ("empty", {"room_name": ""}, "Main Plenary Hall"),
+        ("rename", {"room_name": "Renamed Hall"}, "Renamed Hall"),
+    ],
+)
+def test_create_event_booth_preserves_existing_room_name(case, room_fields, expected_name):
+    """An optional room name must not overwrite a saved name when omitted or empty."""
+    url = f"/api/events/room-name-{case}/booths"
+    first = client.post(url, json={"language_code": "en", "room_name": "Main Plenary Hall"})
+    assert first.status_code == 201, first.text
+    room_id = first.json()["room_id"]
+
+    second = client.post(url, json={"language_code": "fr", "room_id": room_id, **room_fields})
+    assert second.status_code == 201, second.text
+    assert second.json()["room_id"] == room_id
+    assert second.json()["language_code"] == "fr"
+
+    async def saved_name():
+        async with get_session() as session:
+            room = await session.get(Room, room_id)
+            assert room is not None
+            return room.display_name
+
+    assert anyio.run(saved_name) == expected_name
+
+
+@pytest.mark.parametrize(
+    ("case", "room_fields", "expected_name"),
+    [("implicit", {}, "Main Room"), ("explicit", {"room_id": 99}, "Room 99")],
+)
+def test_create_event_booth_keeps_new_room_default_name(case, room_fields, expected_name):
+    """New rooms still receive their usual fallback names."""
+    response = client.post(f"/api/events/new-room-{case}/booths", json={"language_code": "en", **room_fields})
+    assert response.status_code == 201, response.text
+    room_id = response.json()["room_id"]
+
+    async def saved_name():
+        async with get_session() as session:
+            room = await session.get(Room, room_id)
+            assert room is not None
+            return room.display_name
+
+    assert anyio.run(saved_name) == expected_name
+
+
+def test_create_event_booth_gives_each_room_it_adds_a_meeting_of_its_own():
+    """A room this endpoint adds is saved with its own meeting link (#1485)."""
+    import anyio
+    from sqlalchemy import select
+
+    from portal.database import get_session
+    from portal.models import Room
+    from portal.room_setup import default_jitsi_url
+
+    # The first call adds the event's only room; the second names a room id that does not exist, which adds another.
+    first = client.post("/api/events/meetings/booths", json={"language_code": "fr", "room_name": "主会场"})
+    second = client.post(
+        "/api/events/meetings/booths", json={"language_code": "fr", "room_id": 99, "room_name": "会议室"}
+    )
+    assert (first.status_code, second.status_code) == (201, 201)
+
+    async def saved_rooms():
+        async with get_session() as session:
+            rooms = (await session.scalars(select(Room).order_by(Room.id))).all()
+            return [(room.id, room.display_name, room.jitsi_url) for room in rooms]
+
+    rooms = anyio.run(saved_rooms)
+    assert [name for _, name, _ in rooms] == ["主会场", "会议室"]
+    assert [link for _, _, link in rooms] == [
+        default_jitsi_url("meetings", room_id, name) for room_id, name, _ in rooms
+    ]
+
+
 def test_create_event_booth_invalid_language_code():
     """Invalid language code returns 400."""
     res = client.post(
@@ -2107,11 +2187,13 @@ def test_interpreter_booth_by_identity_whip_whep_urls():
 
 def test_interpreter_booth_players_are_marked_as_staff_monitoring():
     """Listening usage leaves out interpreters hearing their booth or the floor (#1166)."""
+    from portal.config import settings
+
     res = client.get("/interpreter/fossasia/1/fr", cookies=_interpreter_cookie("fossasia", "fr"))
     assert res.status_code == 200, res.text
     content = res.content.decode()
-    assert "data-whep-url='http://localhost:8889/fossasia/1/fr/whep?monitor=1'" in content
-    assert "data-url='http://localhost:8889/fossasia/1/floor/whep?monitor=1'" in content
+    assert f"data-whep-url='{settings.mediamtx_whip_base}/fossasia/1/fr/whep?monitor=1'" in content
+    assert f"data-url='{settings.mediamtx_whip_base}/fossasia/1/floor/whep?monitor=1'" in content
     assert "/whep'" not in content, "an unmarked player URL"
 
 
