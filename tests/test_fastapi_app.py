@@ -3129,6 +3129,46 @@ def test_ws_tts_accepts_listener_cookie():
         pass  # Connection accepted
 
 
+def test_ws_tts_audio_zero_subscribes_to_text_only():
+    """``?audio=0`` (AI voice off) joins the feed without asking for speech (#1411)."""
+    import time
+
+    import anyio
+
+    from portal.database import Event, Room, get_session
+    from portal.websockets.manager import tts_manager
+
+    async def setup():
+        async with get_session() as session:
+            ev = Event(slug="ttstext", display_name="TTS text", listener_join_code="secret123")
+            session.add(ev)
+            await session.flush()
+            room = Room(display_name="r", event_id=ev.id, audio_delay_ms=0)
+            session.add(room)
+            await session.flush()
+            return room.id
+
+    room_id = anyio.run(setup)
+    booth = f"ttstext-{room_id}-floor"
+    headers = {"Origin": "http://testserver"}
+    cookies = {"listener_code_ttstext": "secret123"}
+
+    def wait_for(check):
+        deadline = time.monotonic() + 10  # returns as soon as the check passes; slow CI runners need the room
+        while not check() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return check()
+
+    with client.websocket_connect(f"/ws/tts/{room_id}/fr/{booth}?audio=0", cookies=cookies, headers=headers):
+        assert wait_for(lambda: tts_manager.has_listeners(room_id, "fr", booth))
+        assert not tts_manager.has_audio_listeners(room_id, "fr", booth)
+        with client.websocket_connect(f"/ws/tts/{room_id}/fr/{booth}", cookies=cookies, headers=headers):
+            assert wait_for(lambda: tts_manager.has_audio_listeners(room_id, "fr", booth))
+        assert wait_for(lambda: not tts_manager.has_audio_listeners(room_id, "fr", booth))
+        assert tts_manager.has_listeners(room_id, "fr", booth)
+    assert wait_for(lambda: not tts_manager.has_listeners(room_id, "fr", booth))
+
+
 def test_ws_tts_rejects_mismatched_origin_scheme():
     import anyio
     from fastapi.websockets import WebSocketDisconnect

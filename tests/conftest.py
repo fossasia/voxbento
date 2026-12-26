@@ -74,6 +74,14 @@ def anyio_backend(request):
 
 
 @pytest.fixture
+def room_has_voice(monkeypatch):
+    """The room has an AI voice for every language, as tests that fake speech synthesis assume (#1411)."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("portal.tts.worker.speaks", AsyncMock(return_value=True))
+
+
+@pytest.fixture
 def auto_csrf(monkeypatch):
     """Send a valid CSRF token with every state-changing request made through httpx.
 

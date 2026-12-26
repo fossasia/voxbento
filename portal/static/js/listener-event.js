@@ -343,6 +343,9 @@ var captionsRetryDelayMs = 1000;
 var ttsWs = null;
 var ttsRetryTimer = null;
 var ttsRetryDelayMs = 1000;
+// False while the feed is open for translated text only (AI voice off): the
+// portal then makes no speech for this listener and no audio is set up (#1411).
+var ttsWantsAudio = true;
 // The badge the AI voice shows while it is what the listener hears, so it can
 // come back after a reconnect. Null when the badge belongs to WebRTC.
 var ttsLiveStatus = null;
@@ -384,7 +387,7 @@ function showAudioPlayer(show) {
 }
 
 function ttsPlaybackBlocked() {
-  return ttsWs !== null && audioCtx !== null && audioCtx.state === "suspended";
+  return ttsWs !== null && ttsWantsAudio && audioCtx !== null && audioCtx.state === "suspended";
 }
 
 function updateTapToListen() {
@@ -499,26 +502,39 @@ function stopCurrentStream() {
   setStatus("Waiting for selection...", "waiting");
 }
 
-function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
+// wantsAudio false opens the feed for translated text only, so no speech is made
+// for this listener and no audio context or scheduler is created (#1411).
+function startTtsWs(roomId, langCode, boothId, audioDelayMs, wantsAudio) {
   speechDelivery.reset();
   stopTtsWs();
-  if (!audioCtx) {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    audioCtx.onstatechange = updateTapToListen;
-  }
-  if (audioCtx.state === "suspended") {
-    audioCtx.resume();
+  var wantedAudio = ttsWantsAudio;
+  ttsWantsAudio = wantsAudio !== false;
+  // Segments queued by the old feed may wait for speech the new feed is never sent (or skip speech it
+  // now wants), so turning AI voice on or off starts the queue over. Captions already shown stay.
+  if (ttsWantsAudio !== wantedAudio) {
+    resetSegmentQueue();
   }
 
-  // Create jitter-buffered audio scheduler for gapless playback
   if (audioScheduler) {
     audioScheduler.reset();
+    audioScheduler = null;
   }
-  audioScheduler = window.AudioScheduler.create(audioCtx, {
-    jitterBufferSec: 0.25,
-    comfortNoiseEnabled: false,
-    comfortNoiseLevelDb: -40,
-  });
+  if (ttsWantsAudio) {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      audioCtx.onstatechange = updateTapToListen;
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume();
+    }
+
+    // Create jitter-buffered audio scheduler for gapless playback
+    audioScheduler = window.AudioScheduler.create(audioCtx, {
+      jitterBufferSec: 0.25,
+      comfortNoiseEnabled: false,
+      comfortNoiseLevelDb: -40,
+    });
+  }
 
   ttsRetryDelayMs = 1000;
   openTtsWs(roomId, langCode, boothId);
@@ -537,7 +553,8 @@ function openTtsWs(roomId, langCode, boothId) {
     "/" +
     langCode +
     "/" +
-    boothId;
+    boothId +
+    (ttsWantsAudio ? "" : "?audio=0");
   var ws = new WebSocket(wsUrl);
   ttsWs = ws;
   ws.binaryType = "arraybuffer";
@@ -589,6 +606,8 @@ function openTtsWs(roomId, langCode, boothId) {
         }
 
         if (
+          ttsWantsAudio &&
+          audioCtx &&
           !frame.header.error &&
           frame.audioBytes &&
           frame.audioBytes.byteLength > 0
@@ -924,8 +943,9 @@ function pumpSegmentQueue() {
     }
   }
 
-  // 3. Play audio or timeout
+  // 3. Play audio or timeout. A text-only feed (?audio=0) is never sent speech, so it never waits for it.
   var isTtsActive =
+    ttsWantsAudio &&
     ttsSyncEnabled &&
     Boolean(translationLangSelect.value) &&
     mode !== "original";
@@ -1419,7 +1439,7 @@ function applyTtsOverlay() {
   var wantsTtsAudio = ttsSyncEnabled && Boolean(targetLangValue) && canSyncTts;
 
   if (wantsTranslationText || wantsTtsAudio) {
-    startTtsWs(roomId, targetLangValue, boothId, selectedAudioDelayMs);
+    startTtsWs(roomId, targetLangValue, boothId, selectedAudioDelayMs, wantsTtsAudio);
 
     if (wantsTtsAudio) {
       audioEl.muted = true;

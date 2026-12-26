@@ -924,9 +924,11 @@ async function run() {
     return scheduler;
   };
   choose(translationSelect, 'fr');
-  pageContext.resume = () => Promise.resolve();
   const feed = feedSockets().pop();
   const feedUrl = feed.url;
+  // AI voice is off here: the feed asks for text only and no audio is set up (#1411).
+  assert(feedUrl.endsWith('/ws/tts/1/fr/demo-1-floor?audio=0'), 'translated captions with AI voice off open a text-only feed, got ' + feedUrl);
+  assert(audioContexts === 0 && pageContext === null && schedulerCreates === 0, 'a text-only feed creates no audio context or scheduler');
   const contextsBefore = audioContexts;
   const schedulersBefore = schedulerCreates;
 
@@ -1019,13 +1021,24 @@ async function run() {
     choose(translationSelect, 'fr');
   }
 
-  // Autoplay is blocked: Tap to listen shows while the feed is up and goes once the server refuses it.
+  // A text-only feed plays nothing, so it never asks the listener to tap (#1411).
+  choose(translationSelect, 'fr');
+  assert(tapButton.hidden === true, 'a text-only feed does not ask the listener to tap');
+
+  // Autoplay is blocked: Tap to listen shows while the AI voice feed is up and goes once the server refuses it.
+  const tapVoiceToggle = document.getElementById('tts-sync-toggle');
+  tapVoiceToggle.checked = true;
+  tapVoiceToggle.dispatchEvent(new Event('change'));
+  assert(pageContext !== null && !feedSockets().pop().url.includes('audio=0'), 'turning the AI voice on opens a speech feed with audio');
+  pageContext.resume = () => Promise.resolve();
   pageContext.state = 'suspended';
   choose(translationSelect, 'fr');
   assert(tapButton.hidden === false, 'a feed waiting on a blocked audio context asks the listener to tap');
   feedSockets().pop().onclose({ code: 4003 });
   assert(tapButton.hidden === true, 'a refused feed no longer asks the listener to tap');
   pageContext.state = 'running';
+  tapVoiceToggle.checked = false;
+  tapVoiceToggle.dispatchEvent(new Event('change'));
   choose(translationSelect, 'fr');
 
   // Switching language closes the old feed ourselves; its late close event must not reopen it.
@@ -1054,8 +1067,12 @@ async function run() {
   choose(translationSelect, 'fr');
   assert(statusText() === 'Live (French TTS)', 'the AI voice shows as live, got "' + statusText() + '"');
   const voice = feedSockets().pop();
+  assert(voice.url.endsWith('/ws/tts/1/fr/demo-1-floor'), 'with the AI voice on the feed asks for speech, got ' + voice.url);
   voice.onopen();
   runTimers(500);
+  const voiceContexts = audioContexts;
+  const voiceSchedulers = schedulerCreates;
+  const voiceResets = schedulerResets;
   voice.onclose({ code: 1006 });
   assert(statusText() === 'Reconnecting...', 'a dropped AI voice feed shows Reconnecting, got "' + statusText() + '"');
   whepOpts.onState({ peerConnection: 'connected', ice: 'connected', audioActive: true });
@@ -1063,6 +1080,11 @@ async function run() {
   runTimers(1000);
   // The server accepts a throttled socket before refusing it: that must never show Live.
   const refused = feedSockets().pop();
+  assert(refused.url === voice.url, 'a dropped AI voice feed reopens the same speech feed, got ' + refused.url);
+  assert(
+    audioContexts === voiceContexts && schedulerCreates === voiceSchedulers && schedulerResets === voiceResets,
+    'reconnecting an AI voice feed keeps its audio context and the speech already scheduled on it',
+  );
   refused.onopen();
   assert(statusText() === 'Reconnecting...', 'a socket that just opened is not called live yet');
   refused.onclose({ code: 1008 });
@@ -1089,9 +1111,56 @@ async function run() {
   voiceToggle.checked = false;
   voiceToggle.dispatchEvent(new Event('change'));
   assert(statusText() === 'Live (WebRTC + Translation)', 'without the AI voice the badge is WebRTC with translation');
-  feedSockets().pop().onclose({ code: 1006 });
+  const textOnly = feedSockets().pop();
+  assert(textOnly.url.endsWith('?audio=0'), 'turning the AI voice off reopens the feed for text only (#1411), got ' + textOnly.url);
+  textOnly.onclose({ code: 1006 });
   assert(pendingTimers(1000) === 1, 'the translation-only feed still reconnects');
+  runTimers(1000);
+  assert(feedSockets().pop().url.endsWith('?audio=0'), 'a reconnected text-only feed still asks for text only');
   assert(statusText() === 'Live (WebRTC + Translation)', 'a translation-only feed drop leaves the WebRTC badge alone, got "' + statusText() + '"');
+
+  console.log('\n── Text-only feed with the AI voice on (#1411) ──');
+
+  // AI voice stays on and the page already has an audio context, but this language has no AI voice:
+  // the feed is text-only, so the server never sends it speech and the queue must not wait for any.
+  voiceToggle.checked = true;
+  voiceToggle.dispatchEvent(new Event('change'));
+  translationSelect.innerHTML = '<option value="de">German</option>';
+  translationSelect.children[0].dataset.voice = '0'; // the language has no AI voice
+  choose(translationSelect, 'de');
+  const noVoice = feedSockets().pop();
+  assert(noVoice.url.endsWith('/ws/tts/1/de/demo-1-floor?audio=0'), 'a language without AI voice opens a text-only feed, got ' + noVoice.url);
+  noVoice.onmessage({
+    data: bundleFrame({ segment_id: 'd1', seq: 1, caption: 'One', translation: 'Eins', error: null, audio_pending: true }),
+  });
+  noVoice.onmessage({
+    data: bundleFrame({ segment_id: 'd2', seq: 2, caption: 'Second line', translation: 'Zwei', error: null, audio_pending: false }),
+  });
+  // Segment 1 gets the usual reading time (2.5s), not the 65s wait for speech.
+  assert(pendingTimers(2500) === 1, 'a text-only feed gives a segment reading time instead of waiting for speech');
+  runTimers(2500);
+  assert(
+    historyBox.textContent.includes('Second line'),
+    'a text-only feed does not hold its queue for speech it will never be sent',
+  );
+
+  // A segment queued while AI voice was on waits for speech; turning the voice off starts the queue over,
+  // so the text-only feed does not hold its first segment behind speech it will never be sent.
+  translationSelect.innerHTML = '<option value="fr">French</option>';
+  choose(translationSelect, 'fr');
+  const speaking = feedSockets().pop();
+  assert(!speaking.url.includes('audio=0'), 'French with AI voice on opens a speech feed, got ' + speaking.url);
+  speaking.onmessage({
+    data: bundleFrame({ segment_id: 'f1', seq: 1, caption: 'Waiting for speech', translation: 'Attente', error: null, audio_pending: true }),
+  });
+  voiceToggle.checked = false;
+  voiceToggle.dispatchEvent(new Event('change'));
+  const reading = feedSockets().pop();
+  assert(reading.url.endsWith('?audio=0'), 'turning the AI voice off opens a text-only feed, got ' + reading.url);
+  reading.onmessage({
+    data: bundleFrame({ segment_id: 'f2', seq: 2, caption: 'Fresh start', translation: 'Nouveau départ', error: null, audio_pending: false }),
+  });
+  assert(historyBox.textContent.includes('Fresh start'), 'turning the AI voice off does not hold the new feed behind a segment waiting for speech');
 
   console.log('\n── Optional captions focus control ──');
   const focusButtonUrl = pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js'));

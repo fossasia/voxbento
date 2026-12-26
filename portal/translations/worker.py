@@ -167,15 +167,31 @@ def _inference_timeout(provider: str, model: str) -> float | None:
     return 60.0
 
 
-#: Who a translation is for: someone listening to it (speech or text), or only YouTube's caption track.
+#: Who a translation is for: someone who hears its speech, listeners who only read it
+#: (captions, overlays, AI voice off), or only YouTube's caption track. Only SPEECH makes speech (#1411).
+SPEECH = "speech"
 LISTENERS = "listeners"
 YOUTUBE_ONLY = "youtube"
+
+
+async def _speaks(room_id: int, lang_code: str, booth_id_str: str) -> bool:
+    """Whether the room has an AI voice for this language. A voice that cannot be loaded (a key that
+    does not decrypt, a database error) makes no speech but must not cost the segment its captions."""
+    from portal.tts.worker import speaks
+
+    try:
+        return await speaks(room_id, lang_code)
+    except Exception as e:
+        logger.warning(f"[{booth_id_str}] AI voice settings for {lang_code} could not be loaded: {e}")
+        return False
 
 
 def _audience(room_id: int, lang_code: str, booth_id_str: str, target_booth_id: str) -> str | None:
     """Who a translation into ``lang_code`` is for right now, or None when nobody takes it."""
     from portal.websockets.manager import listener_manager, tts_manager
 
+    if tts_manager.has_audio_listeners(room_id, lang_code, booth_id_str):
+        return SPEECH
     if tts_manager.has_listeners(room_id, lang_code, booth_id_str) or listener_manager.has_listeners(target_booth_id):
         return LISTENERS
     # A language posted to YouTube's caption track is translated even with no listeners. Only the
@@ -518,7 +534,7 @@ class TranslationWorker:
 
                 if use_batch:
                     batch_targets.append(
-                        _BatchTarget(lang.language_code, lang.language_name, target_booth_id, audience == LISTENERS)
+                        _BatchTarget(lang.language_code, lang.language_name, target_booth_id, audience == SPEECH)
                     )
                     continue
                 tasks.append(
@@ -539,7 +555,7 @@ class TranslationWorker:
                         seq,
                         target_booth_id,
                         job.source_booth_id,
-                        synthesize_audio=audience == LISTENERS,
+                        synthesize_audio=audience == SPEECH,
                         recheck_audience=True,
                         arrived_at=arrived_at,
                     )
@@ -647,7 +663,7 @@ class TranslationWorker:
                     # left while it waited, and then nothing runs or is sent for it (#1189).
                     audience = _audience(room.id, lang_code, booth_id_str, target_booth_id)
                     nobody_listens = audience is None
-                    synthesize_audio = audience == LISTENERS
+                    synthesize_audio = audience == SPEECH
                 if not downloading and not nobody_listens:
                     started = time.monotonic()
                     try:
@@ -750,6 +766,14 @@ class TranslationWorker:
             local_session.add(translation)
             await local_session.flush()
 
+        # Make speech only if someone still wants it (they may have left or turned AI voice off while
+        # the engine translated) and the room has a voice for this language, so a disabled voice sends
+        # no empty speech stage (#1411).
+        if synthesize_audio:
+            synthesize_audio = tts_manager.has_audio_listeners(room.id, lang_code, booth_id_str) and await _speaks(
+                room.id, lang_code, booth_id_str
+            )
+
         # Broadcast Stage 1 (Text Ready) immediately with empty audio
         await tts_manager.broadcast_bundle(
             room.id,
@@ -788,7 +812,8 @@ class TranslationWorker:
         # synthesis below does not hold back new segments.
         delivered()
 
-        if not synthesize_audio:
+        # The last audio listener may have left while the text was being sent (#1411).
+        if not synthesize_audio or not tts_manager.has_audio_listeners(room.id, lang_code, booth_id_str):
             return
 
         from portal.tts.worker import synthesize
@@ -810,9 +835,19 @@ class TranslationWorker:
             logger.error(f"[{booth_id_str}] TTS error for {lang_code}: {e}")
             error = "tts_error"
 
-        # Broadcast Stage 2 (Audio Ready)
+        # Broadcast Stage 2 (Audio Ready), only to subscribers that play speech: text-only
+        # subscribers already had this segment's text in Stage 1 (#1411).
         await tts_manager.broadcast_bundle(
-            room.id, lang_code, booth_id_str, audio_bytes, uuid_segment_id, seq, text, translated_text, error
+            room.id,
+            lang_code,
+            booth_id_str,
+            audio_bytes,
+            uuid_segment_id,
+            seq,
+            text,
+            translated_text,
+            error,
+            audio_only=True,
         )
 
     async def _translate_batch_and_broadcast(
@@ -912,7 +947,7 @@ class TranslationWorker:
                 start_lag = job.waited
                 # A listener may have left while this batch waited for the engine.
                 targets = [
-                    _BatchTarget(t.code, t.name, t.booth_id, audience == LISTENERS)
+                    _BatchTarget(t.code, t.name, t.booth_id, audience == SPEECH)
                     for t in targets
                     if (audience := _audience(resolved.room.id, t.code, booth_id_str, t.booth_id)) is not None
                 ]
