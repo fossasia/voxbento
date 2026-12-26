@@ -131,7 +131,25 @@ jobs:
         run: uv sync --all-groups
 
       - name: RTMPS auth, revoke, forwarding and destination-failure tests
-        run: uv run pytest tests/test_program_relay_media.py -v
+        shell: bash
+        run: |
+          RELAY_TEST_PORT_DIR=$(mktemp -d "$RUNNER_TEMP/relay-ports.XXXXXXXX")
+          export RELAY_TEST_PORT_DIR
+          # Keep the two slow recovery scenarios apart. The complement includes new tests.
+          stall_group='stops_consuming or extra_destination or obs_style'
+          run_media() {
+            .venv/bin/python -m pytest tests/test_program_relay_media.py -v --durations=7 \
+              --basetemp="$RUNNER_TEMP/media-$1" -p no:cacheprovider -k "$2"
+          }
+          run_media stall "$stall_group" &
+          stall_pid=$!
+          run_media other "not ($stall_group)" &
+          other_pid=$!
+
+          result=0
+          wait "$stall_pid" || result=1
+          wait "$other_pid" || result=1
+          exit "$result"
 
   # Builds the program-relay image and runs it with the production hardening from
   # docker-compose.relay.yml: TLS verification, CA bundle, forwarding and cleanup.
