@@ -1128,9 +1128,38 @@ async function run() {
   window.location.href = 'http://portal.test/listener/demo?translation=de&mode=translated&aloud=1&room=2&lang=floor';
   window.location.search = new URL(window.location.href).search;
   setAloud(false);
+  choose(translationSelect, '');
   await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href + '?reload=unknown-language');
   assert(translationSelect.value === '', 'a language the room does not offer is ignored');
   assert(aloudToggle.checked === false, 'without a translation language the voice is not turned on');
+
+  // A room with an uppercase code and a text-only language.
+  const originalListenerData = listenerData.textContent;
+  const textOnlyData = JSON.parse(originalListenerData);
+  textOnlyData.booths[2].translation_languages = [
+    { code: 'ES', name: 'Spanish', tts_enabled: true },
+    { code: 'pt', name: 'Portuguese', tts_enabled: false },
+  ];
+  listenerData.textContent = JSON.stringify(textOnlyData);
+  const reloadWith = async (search, tag) => {
+    choose(languageSelect, '');
+    choose(roomSelect, '');
+    setAloud(false);
+    window.location.href = 'http://portal.test/listener/demo' + search;
+    window.location.search = search;
+    await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href + '?reload=' + tag);
+  };
+  await reloadWith('?room=2&lang=floor&translation=es&mode=original', 'uppercase-code');
+  assert(translationSelect.value === 'ES', 'a language code is matched without case, got "' + translationSelect.value + '"');
+  assert(captionModeSelect.value === 'original', 'a reload restores the Original caption mode');
+  await reloadWith('?room=2&lang=floor&translation=pt&mode=translated&aloud=1', 'text-only');
+  assert(translationSelect.value === 'pt', 'a text-only language is restored');
+  assert(aloudToggle.checked === false, 'a text-only language does not turn the voice on');
+  assert(!linkParams().has('aloud'), 'a text-only language leaves the voice out of the link');
+  setAloud(true);
+  assert(!linkParams().has('aloud'), 'the voice is not saved for a text-only language');
+  setAloud(false);
+  listenerData.textContent = originalListenerData;
   window.location.search = '';
 
   console.log('\n── Optional captions focus control ──');

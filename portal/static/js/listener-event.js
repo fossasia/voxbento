@@ -1461,6 +1461,12 @@ function selectOption(select, matches) {
 
 var CAPTION_MODES = ["original", "translated", "stacked"];
 
+// Text-only translation languages can't be read aloud, so the voice choice only counts for the others.
+function selectedTranslationHasVoice() {
+  var opt = translationLangSelect.options[translationLangSelect.selectedIndex];
+  return Boolean(opt && opt.value && opt.dataset.voice !== "0");
+}
+
 function syncListenerLink() {
   var url = new URL(window.location.href);
   ["code", "room", "lang", "translation", "mode", "aloud"].forEach(function (key) {
@@ -1475,7 +1481,7 @@ function syncListenerLink() {
       if (translationLangSelect.value) {
         url.searchParams.set("translation", translationLangSelect.value);
         url.searchParams.set("mode", captionModeSelect.value);
-        if (ttsSyncToggle && ttsSyncToggle.checked) {
+        if (ttsSyncToggle && ttsSyncToggle.checked && selectedTranslationHasVoice()) {
           url.searchParams.set("aloud", "1");
         }
       }
@@ -1514,22 +1520,30 @@ function applyListenerLink() {
 }
 
 // Selecting the source fills in its translation languages, so these are restored after it.
-// Audio still starts only after Tap to listen.
+// Audio follows the same autoplay rules as choosing these by hand.
 function applyCaptionChoices(params) {
   var requestedTranslation = (params.get("translation") || "").toLowerCase();
   var translationSelected =
     Boolean(requestedTranslation) &&
     selectOption(translationLangSelect, function (opt) {
-      return opt.value === requestedTranslation;
+      return opt.value.toLowerCase() === requestedTranslation;
     });
   if (!translationSelected) return;
   var requestedMode = params.get("mode");
   if (CAPTION_MODES.indexOf(requestedMode) !== -1 && requestedMode !== captionModeSelect.value) {
     captionModeSelect.value = requestedMode;
     captionModeSelect.dispatchEvent(new Event("change"));
+    // The translation feed was opened for the default mode; Original captions don't need it.
+    applyTtsOverlay();
   }
   var ttsSyncGroup = document.getElementById("tts-sync-group");
-  if (params.get("aloud") === "1" && ttsSyncToggle && ttsSyncGroup && !ttsSyncGroup.hidden) {
+  if (
+    params.get("aloud") === "1" &&
+    ttsSyncToggle &&
+    ttsSyncGroup &&
+    !ttsSyncGroup.hidden &&
+    selectedTranslationHasVoice()
+  ) {
     ttsSyncToggle.checked = true;
     ttsSyncToggle.dispatchEvent(new Event("change"));
   }
