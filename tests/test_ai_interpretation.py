@@ -83,6 +83,31 @@ def test_exact_match_type_requires_word_boundaries():
     assert _term_matches(always, "nothing relevant here")
 
 
+@pytest.mark.parametrize(
+    ("term", "text", "expected"),
+    [
+        ("कम", "यह कम है", True),
+        ("कम", "पानी की कमी है", False),  # a vowel sign follows
+        ("কম", "দাম কম", True),
+        ("কম", "এখানে কমা দিন", False),
+        ("कम", "कमी नहीं, कम है", True),  # a later occurrence still counts
+        ("cafe", "cafe\u0301", False),  # a combining accent is part of the word
+    ],
+)
+def test_exact_match_type_treats_combining_marks_as_part_of_the_word(term, text, expected):
+    entry = AIVocabularyEntry(
+        event_id=1,
+        source_term=term,
+        target_language="de",
+        target_term=term,
+        case_sensitive=False,
+        match_type="exact",
+        priority=0,
+    )
+
+    assert _term_matches(entry, text) is expected
+
+
 def test_overlap_index_matches_the_pairwise_rule():
     import itertools
 
