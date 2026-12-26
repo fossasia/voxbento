@@ -24,8 +24,8 @@ from portal.booth_identity import (
     validate_language_code,
 )
 from portal.config import settings
+from portal.database import delete_booth, get_db_session
 from portal.database import delete_room as delete_db_room
-from portal.database import get_db_session
 from portal.globals import booths
 from portal.models import (
     DBBooth,
@@ -1239,18 +1239,16 @@ async def delete_booth_endpoint(
     if not booth:
         raise HTTPException(status_code=404, detail="Booth not found")
 
-    state = booths.get_booth_sync(make_booth_id(event_slug, target_room_id, language_code))
-    if state is not None and state.ingest_status == "connected":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail="Cannot delete booth while it has an active session running."
-        )
-
-    from portal.database import delete_booth
-
-    await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
-    await delete_booth(db, booth.id)
-    await db.commit()
-    await end_deleted_booths([(event_slug, target_room_id, language_code)])
+    booth_id = make_booth_id(event_slug, target_room_id, language_code)
+    with booths.reserve_idle_booth_for_deletion(booth_id) as reserved:
+        if not reserved:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="Cannot delete a live booth or one already being deleted."
+            )
+        await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
+        await delete_booth(db, booth.id)
+        await db.commit()
+        await end_deleted_booths([(event_slug, target_room_id, language_code)])
     return {"status": "deleted"}
 
 
