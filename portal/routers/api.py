@@ -32,7 +32,6 @@ from portal.booth_identity import (
     validate_language_code,
     validate_room_id,
 )
-from portal.booth_publish import stop_booth_publish, take_booth_publishers
 from portal.config import settings
 from portal.database import (
     create_invite_token,
@@ -60,6 +59,7 @@ from portal.utils import (
     verify_same_origin,
 )
 from portal.websockets.manager import broadcast_transcription
+from portal.websockets.revocation import end_deleted_booths
 
 logger = logging.getLogger(__name__)
 
@@ -423,8 +423,6 @@ async def delete_booth_by_language(
     """Delete a booth from an event."""
     requested_slug = event_slug
     event_slug, language_code = _validate_booth_path(event_slug, language_code, room_id)
-    booth_id = make_booth_id(event_slug, room_id, language_code)
-    room_db_id = room_id
     async with get_session() as session:
         event = await _get_live_event_for_path(session, requested_slug, event_slug)
         if not event:
@@ -451,11 +449,7 @@ async def delete_booth_by_language(
             except (StaleDataError, ObjectDeletedError):
                 pass
 
-    try:
-        await stop_transcription_worker(booth_id)
-    finally:
-        await booths.remove_booth(event_slug, room_db_id, language_code)
-        await stop_booth_publish(booth_id, take_booth_publishers(booth_id))
+    await end_deleted_booths([(event_slug, room_id, language_code)])
 
 
 @router.post("/events/{event_slug}/booths", status_code=status.HTTP_201_CREATED)
@@ -604,7 +598,6 @@ async def delete_event_booth(
     """Delete a booth provisioned via API."""
     requested_slug = event_slug
     event_slug, language_code = _validate_booth_path(event_slug, language_code)
-    booth_id = ""
     room_id = 0
     async with get_session() as session:
         # Find the event
@@ -630,7 +623,6 @@ async def delete_event_booth(
             require_booth_management=True,
         )
         room_id = room.id
-        booth_id = make_booth_id(event_slug, room.id, language_code)
 
         # Find the booth
         booth_query = await session.execute(
@@ -647,11 +639,7 @@ async def delete_event_booth(
             except (StaleDataError, ObjectDeletedError):
                 pass
 
-    try:
-        await stop_transcription_worker(booth_id)
-    finally:
-        await booths.remove_booth(event_slug, room_id, language_code)
-        await stop_booth_publish(booth_id, take_booth_publishers(booth_id))
+    await end_deleted_booths([(event_slug, room_id, language_code)])
 
 
 @router.get("/events/{event_slug}/booths")

@@ -1706,6 +1706,17 @@ async def test_stopping_captions_schedules_an_automatic_report(monkeypatch):
     from portal.meeting_analysis import auto
     from portal.transcription import worker as transcription_worker
 
+    class Stopped:
+        room_id = 7
+        language_code = "floor"
+        task = None
+
+        def stop(self):
+            pass
+
+        async def wait_until_stopped(self):
+            pass
+
     scheduled = []
     monkeypatch.setattr(auto, "schedule_auto_report", lambda *args: scheduled.append(args))
     booth_id = "summit-7-floor"
