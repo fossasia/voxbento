@@ -704,6 +704,13 @@ async function run() {
     'captions follow the new source after switching while scrolled up',
   );
 
+  console.log('\n── Right-to-left captions ──');
+
+  captionsSocket().onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', seq: 21, text: 'مرحبًا بكم!' }) });
+  const rtlLine = historyBox.children[historyBox.children.length - 1].querySelector('.caption-src-text');
+  assert(rtlLine.dir === 'auto', 'a caption line takes its direction from its text');
+  assert(rtlLine.querySelector('.lang-label').firstChild.tagName === 'BDI', 'the language label does not decide the direction of the line');
+
   console.log('\n── Captions placeholder (#987) ──');
 
   const waitingText = document.getElementById('waiting-text');
