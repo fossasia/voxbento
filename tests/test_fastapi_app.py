@@ -18,6 +18,7 @@ from fastapi.websockets import WebSocketDisconnect
 
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
+from portal.roles import ADMIN, INTERPRETER, ROOM_COORDINATOR
 
 client = TestClient(app)
 
@@ -1394,6 +1395,105 @@ def _ws_join(ws, display_name: str, role: str, language: str, channel_id: str) -
     assert joined["type"] == "booth:joined"
     assert state_msg["type"] == "booth:state"
     return joined["participant_id"], state_msg["state"]
+
+
+def test_ws_join_ignores_interpreter_client_role_and_controls():
+    """An interpreter cannot self-promote through the booth:join payload."""
+    booth = _ws_booth("role-claims-interpreter", "en", "English")
+    cookie = {
+        "session_token": create_participant_token(
+            booth_id=1,
+            role=INTERPRETER,
+            event_slug="role-claims-interpreter",
+            room_id=1,
+            language_code="en",
+        )
+    }
+    other_cookie = {
+        "session_token": create_participant_token(
+            booth_id=1,
+            role=INTERPRETER,
+            event_slug="role-claims-interpreter",
+            room_id=1,
+            language_code="en",
+        )
+    }
+
+    with (
+        client.websocket_connect(f"/ws/booth/{booth}", cookies=cookie) as ws,
+        client.websocket_connect(f"/ws/booth/{booth}", cookies=other_cookie) as other_ws,
+    ):
+        other_id, _ = _ws_join(other_ws, "Other interpreter", INTERPRETER, "English", f"{booth}-audio")
+        ws.receive_text()  # booth:state broadcast from the first interpreter joining
+
+        participant_id, state = _ws_join(ws, "Interpreter", ADMIN, "English", f"{booth}-audio")
+        participant = next(person for person in state["participants"] if person["participant_id"] == participant_id)
+        assert participant["role"] == INTERPRETER
+        assert participant["can_go_live"] is True
+        assert participant["can_set_active"] is False
+        other_ws.receive_text()  # booth:state broadcast from the second interpreter joining
+
+        ws.send_text(json.dumps({"type": "booth:set-active", "target_id": other_id}))
+        set_active_error = json.loads(ws.receive_text())
+        assert set_active_error["type"] == "booth:error"
+        assert "Only room coordinators" in set_active_error["message"]
+
+        ws.send_text(json.dumps({"type": "booth:set-broadcast-unlocked", "unlocked": True}))
+        broadcast_error = json.loads(ws.receive_text())
+        assert broadcast_error == {
+            "type": "booth:error",
+            "message": "Only Room Coordinators can manage broadcast lock.",
+        }
+
+        assert participant_id != other_id
+
+
+def test_ws_join_uses_coordinator_session_role_for_permissions():
+    """A coordinator retains coordinator permissions when the client claims interpreter."""
+    booth = _ws_booth("role-claims-coordinator", "en", "English")
+    coordinator_cookie = {
+        "session_token": create_participant_token(
+            booth_id=1,
+            role=ROOM_COORDINATOR,
+            event_slug="role-claims-coordinator",
+            room_id=1,
+            language_code="en",
+        )
+    }
+    interpreter_cookie = {
+        "session_token": create_participant_token(
+            booth_id=1,
+            role=INTERPRETER,
+            event_slug="role-claims-coordinator",
+            room_id=1,
+            language_code="en",
+        )
+    }
+
+    with (
+        client.websocket_connect(f"/ws/booth/{booth}", cookies=interpreter_cookie) as interpreter_ws,
+        client.websocket_connect(f"/ws/booth/{booth}", cookies=coordinator_cookie) as coordinator_ws,
+    ):
+        interpreter_id, _ = _ws_join(
+            interpreter_ws, "Interpreter", INTERPRETER, "English", f"{booth}-audio"
+        )
+        coordinator_ws.receive_text()  # booth:state broadcast from the interpreter joining
+
+        coordinator_id, state = _ws_join(
+            coordinator_ws, "Coordinator", INTERPRETER, "English", f"{booth}-audio"
+        )
+        interpreter_ws.receive_text()  # booth:state broadcast from the coordinator joining
+        participant = next(person for person in state["participants"] if person["participant_id"] == coordinator_id)
+        assert state["active_interpreter_id"] == interpreter_id
+        assert participant["role"] == ROOM_COORDINATOR
+        assert participant["can_go_live"] is True
+        assert participant["can_set_active"] is True
+
+        coordinator_ws.send_text(json.dumps({"type": "booth:set-broadcast-unlocked", "unlocked": True}))
+        assert json.loads(coordinator_ws.receive_text())["state"]["broadcast_unlocked"] is True
+
+        coordinator_ws.send_text(json.dumps({"type": "booth:set-active", "target_id": coordinator_id}))
+        assert json.loads(coordinator_ws.receive_text())["state"]["active_interpreter_id"] == coordinator_id
 
 
 @pytest.mark.parametrize(
