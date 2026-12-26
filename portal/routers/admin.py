@@ -705,9 +705,10 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
             raise HTTPException(status_code=404, detail="Event not found")
         allowed_room_ids = None
         principal = await resolve_request_principal(request, session)
+        # Authorization and the grid must cover the same rooms, including later pages.
+        rooms = await list_rooms_for_event(session, event.id, limit=None)
         if not is_admin and event.id not in principal["owned_event_ids"]:
             # Room coordinators see the rooms they coordinate (all of them when given for the whole event).
-            rooms = await list_rooms_for_event(session, event.id)
             allowed_room_ids = {r.id for r in rooms if coordinates_room(principal, r.id, event.id)}
             if not allowed_room_ids:
                 raise HTTPException(status_code=403, detail="Access denied. Event owner or Room coordinator required.")
@@ -759,7 +760,7 @@ async def mission_control_grid(request: Request, event_slug: str, user=Depends(r
                 "reports": _mission_control_reports(event, room.id, principal, is_admin),
                 "translation": room.floor_translation_enabled or room.id in translating_rooms,
             }
-            for room in await list_rooms_for_event(session, event.id)
+            for room in rooms
             if allowed_room_ids is None or room.id in allowed_room_ids
         ]
     return templates.TemplateResponse(

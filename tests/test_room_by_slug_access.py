@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
@@ -32,6 +32,7 @@ from portal.database import (
     set_event_membership,
     set_room_membership,
 )
+from portal.models import Room
 from portal.routers.admin import find_linked_rooms, internal_room_id
 
 SIGN_IN_REQUIRED = "Sign-in required."
@@ -178,6 +179,23 @@ async def test_organizer_of_another_event_learns_nothing(seed):
             assert [hop.status_code for hop in response.history] == ([307] if path.startswith("/admin/") else []), path
             for hop in response.history:
                 assert hop.headers["location"] == "/workspace/" + path.removeprefix("/admin/"), path
+
+
+@pytest.mark.anyio
+async def test_coordinator_can_follow_a_room_link_beyond_the_first_page(seed):
+    async with get_session() as session:
+        room = await session.get(Room, seed.room_id)
+        earlier = room.created_at - timedelta(days=1)
+        session.add_all(
+            Room(event_id=seed.event_id, display_name=f"Unassigned {i}", created_at=earlier) for i in range(100)
+        )
+
+    async with _client(seed.tokens["coordinator"]) as client:
+        result = await client.get(f"/workspace/events/by-slug/testcon/rooms/{seed.room_id}", follow_redirects=True)
+        assert result.status_code == 200
+        assert result.url.path == "/mission-control/testcon/"
+        assert "Main Hall" in result.text
+        assert "Unassigned" not in result.text
 
 
 @pytest.mark.anyio
