@@ -69,24 +69,8 @@ def _make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessio
 
 
 def _get_engine():
-    global _engine, _async_session_factory
     if _engine is None:
-        from portal.config import settings
-
-        _engine = create_async_engine(settings.database_url, echo=settings.debug)
-
-        if settings.database_url.startswith("sqlite"):
-            from sqlalchemy import event
-
-            @event.listens_for(_engine.sync_engine, "connect")
-            def set_sqlite_pragma(dbapi_connection, connection_record):
-                cursor = dbapi_connection.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute("PRAGMA busy_timeout=5000")
-                cursor.execute("PRAGMA journal_mode=WAL")
-                cursor.close()
-
-        _async_session_factory = _make_session_factory(_engine)
+        configure(settings.database_url, echo=settings.debug)
     return _engine
 
 
@@ -107,9 +91,8 @@ def configure(url: str, *, echo: bool = False) -> None:
     _engine = create_async_engine(url, echo=echo)
 
     if url.startswith("sqlite"):
-        from sqlalchemy import event
 
-        @event.listens_for(_engine.sync_engine, "connect")
+        @sa.event.listens_for(_engine.sync_engine, "connect")
         def set_sqlite_pragma(dbapi_connection, connection_record):
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
