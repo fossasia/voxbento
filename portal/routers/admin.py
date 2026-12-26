@@ -60,6 +60,7 @@ from portal.database import (
     close_hosting_request,
     count_active_admins,
     count_events,
+    count_rooms_for_event,
     count_users,
     create_api_key,
     create_auth_token,
@@ -137,7 +138,7 @@ from portal.models import (
     User,
     utc_now,
 )
-from portal.my_events import list_my_events
+from portal.my_events import as_utc, list_my_events
 from portal.notifications import (
     NOTIFICATIONS,
     default_logo_url,
@@ -668,10 +669,11 @@ async def mission_control_list(request: Request, user=Depends(require_user), pag
     is_admin, allowed_event_ids = await get_accessible_event_ids(request, user_id=int(user["sub"]))
     async with get_session() as session:
         limit = 20
-        offset = (page - 1) * limit
         total_events = await count_events(session, allowed_event_ids=allowed_event_ids)
+        total_pages = max(1, math.ceil(total_events / limit))
+        page = min(max(page, 1), total_pages)
+        offset = (page - 1) * limit
         accessible_events = await list_events(session, limit=limit, offset=offset, allowed_event_ids=allowed_event_ids)
-    total_pages = max(1, math.ceil(total_events / limit))
     return templates.TemplateResponse(
         request=request,
         name="mission_control/event_list.html",
@@ -828,9 +830,11 @@ async def admin_dashboard(request: Request, page: int = 1):
     user_id = int(user["sub"]) if user and user.get("sub") else None
     allowed_event_ids = await _management_event_ids(request, user_id)
     limit = 20
-    offset = (page - 1) * limit
     async with get_session() as session:
         total_events = await count_events(session, allowed_event_ids=allowed_event_ids)
+        total_pages = max(1, math.ceil(total_events / limit))
+        page = min(max(page, 1), total_pages)
+        offset = (page - 1) * limit
         events = await list_events(session, limit=limit, offset=offset, allowed_event_ids=allowed_event_ids)
         if not admin_flags.get("is_admin") and user:
             if len(events) == 1 and total_events == 1:
@@ -858,7 +862,6 @@ async def admin_dashboard(request: Request, page: int = 1):
                 }
             )
     mediamtx_ok = await _check_mediamtx()
-    total_pages = max(1, math.ceil(total_events / limit))
     return templates.TemplateResponse(
         request=request,
         name="admin/dashboard.html",
@@ -1036,19 +1039,42 @@ async def _room_summaries(session: AsyncSession, event: Event, rooms: Sequence[R
     return {room.id: summarize(room, await load_snapshot(session, room, catalog)) for room in rooms}
 
 
+def _paginate_bounds(total: int, page: int, limit: int = 20) -> tuple[int, int, int]:
+    total_pages = max(1, math.ceil(total / limit))
+    clamped_page = min(max(page, 1), total_pages)
+    return clamped_page, total_pages, (clamped_page - 1) * limit
+
+
 @router.get("/admin/events/{event_id}/setup/rooms", dependencies=[Depends(require_event_owner)])
-async def admin_setup_rooms(request: Request, event_id: int):
+async def admin_setup_rooms(request: Request, event_id: int, page: int = Query(1)):
+    requested_page = page
+    limit = 20
     admin_flags = await get_access_flags(request, event_id=event_id)
     async with get_session() as session:
         event = await get_event_by_id(session, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
-        rooms = await list_rooms_for_event(session, event_id)
+        total_rooms = await count_rooms_for_event(session, event_id)
+        page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+        rooms = await list_rooms_for_event(session, event_id, limit=limit, offset=offset)
+        if not rooms and offset > 0:
+            total_rooms = await count_rooms_for_event(session, event_id)
+            page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+            rooms = await list_rooms_for_event(session, event_id, limit=limit, offset=offset)
         summaries = await _room_summaries(session, event, rooms)
     return templates.TemplateResponse(
         request=request,
         name="admin/wizard_rooms.html",
-        context={"event": event, "rooms": rooms, "summaries": summaries, **admin_flags},
+        context={
+            "event": event,
+            "rooms": rooms,
+            "summaries": summaries,
+            "page": page,
+            "requested_page": requested_page,
+            "total_pages": total_pages,
+            "total_rooms": total_rooms,
+            **admin_flags,
+        },
     )
 
 
@@ -1237,7 +1263,16 @@ async def admin_room_setup_create(request: Request, event_id: int):
         room.jitsi_url = default_jitsi_url(event.slug, room.id, plan.display_name)
         await apply_plan(session, event, room, plan, catalog)
         room_id = room.id
-    target = f"events/{event_id}/setup/rooms" if from_setup else f"events/{event_id}/rooms/{room_id}/?created=1"
+        if from_setup:
+            limit = 20
+            total_rooms = await count_rooms_for_event(session, event_id)
+            _, total_pages, _ = _paginate_bounds(total_rooms, 1, limit)
+
+    target = (
+        f"events/{event_id}/setup/rooms?page={total_pages}"
+        if from_setup
+        else f"events/{event_id}/rooms/{room_id}/?created=1"
+    )
     return safe_redirect(url=management_url(request, target), status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -1589,15 +1624,25 @@ async def admin_delete_event(request: Request, event_id: int):
 
 
 @router.get("/admin/events/{event_id}/rooms/", dependencies=[Depends(require_owner_or_coordinator)])
-async def admin_room_list(request: Request, event_id: int, search: str | None = Query(None)):
+async def admin_room_list(
+    request: Request, event_id: int, page: int = Query(1), search: str | None = Query(None)
+):
+    requested_page = page
     search_q = (search or "").strip()
     search_val = search_q if search_q else None
+    limit = 20
     admin_flags = await get_access_flags(request, event_id=event_id)
     async with get_session() as session:
         event = await get_event_by_id(session, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found.")
-        rooms = await list_rooms_for_event(session, event_id, search=search_val)
+        total_rooms = await count_rooms_for_event(session, event_id, search=search_val)
+        page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+        rooms = await list_rooms_for_event(session, event_id, search=search_val, limit=limit, offset=offset)
+        if not rooms and offset > 0:
+            total_rooms = await count_rooms_for_event(session, event_id, search=search_val)
+            page, total_pages, offset = _paginate_bounds(total_rooms, page, limit)
+            rooms = await list_rooms_for_event(session, event_id, search=search_val, limit=limit, offset=offset)
         room_data = [{"room": room} for room in rooms]
         summaries = await _room_summaries(session, event, rooms)
     return templates.TemplateResponse(
@@ -1607,6 +1652,10 @@ async def admin_room_list(request: Request, event_id: int, search: str | None = 
             "event": event,
             "room_data": room_data,
             "summaries": summaries,
+            "page": page,
+            "requested_page": requested_page,
+            "total_pages": total_pages,
+            "total_rooms": total_rooms,
             "search": search_val or "",
             **admin_flags,
         },
@@ -1732,13 +1781,7 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
         db_booths = await list_booths_for_room(session, room_id)
         catalog = engine_catalog(event)
         snapshot = await load_snapshot(session, room, catalog)
-        vocabulary_entries = list(
-            await session.scalars(
-                select(AIVocabularyEntry)
-                .where(AIVocabularyEntry.event_id == event_id, AIVocabularyEntry.room_id == room_id)
-                .order_by(AIVocabularyEntry.priority.desc(), AIVocabularyEntry.source_term)
-            )
-        )
+        vocabulary_entries = await glossary_entries(session, event_id, room_id)
     booth_statuses = []
     for b in db_booths:
         bid = make_booth_id(event.slug, b.room_id, b.language_code)
@@ -1787,10 +1830,7 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "voice_language_names": [
                 room_language_name(code) for code, delivery in snapshot.plan.languages if delivery == AI_VOICE
             ],
-            "vocabulary_entries": vocabulary_entries,
-            "vocabulary_imported": request.query_params.get("vocab_imported"),
-            "vocabulary_warnings": request.query_params.get("vocab_warnings"),
-            "vocabulary_languages": request.query_params.get("vocab_languages"),
+            **glossary_context(request, vocabulary_entries),
             "memberships": memberships,
             **admin_flags,
         },
@@ -1834,13 +1874,29 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
             raise HTTPException(status_code=404, detail="Room not found.")
         booths = await list_booths_for_room(session, room_id)
         # A removed booth's transcript is kept (#1364); list its language so it can still be read.
-        stored_codes = await session.scalars(
-            select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+        stored_codes = set(
+            await session.scalars(
+                select(TranscriptSegment.language_code).where(TranscriptSegment.room_id == room_id).distinct()
+            )
         )
         booth_codes = {b.language_code for b in booths}
         removed_booth_languages = sorted(
             ((code, room_language_name(code)) for code in stored_codes if code not in booth_codes and code != "floor"),
             key=lambda item: item[1],
+        )
+        # The floor's translations are kept too when translation is turned off or a language is removed.
+        translation_codes = set(
+            await session.scalars(
+                select(TranscriptTranslation.language_code)
+                .join(TranscriptSegment)
+                .where(TranscriptSegment.room_id == room_id, TranscriptSegment.language_code == "floor")
+                .distinct()
+            )
+        )
+        if room.floor_transcription_enabled and room.floor_translation_enabled:
+            translation_codes.update(_enabled_codes(room.translation_languages))
+        floor_translations = sorted(
+            ((code, room_language_name(code)) for code in translation_codes), key=lambda item: item[1]
         )
     admin_flags = await get_access_flags(request, event_id=event_id, room_id=room_id)
     return templates.TemplateResponse(
@@ -1851,6 +1907,8 @@ async def admin_room_transcripts(request: Request, event_id: int, room_id: int):
             "room": room,
             "booths": booths,
             "removed_booth_languages": removed_booth_languages,
+            "has_floor_transcript": "floor" in stored_codes,
+            "floor_translations": floor_translations,
             **admin_flags,
         },
     )
@@ -2180,7 +2238,71 @@ async def admin_edit_room(request: Request, event_id: int, room_id: int):
     )
 
 
-def _vocabulary_result_url(event_id: int, room_id: int, imported: int, warnings: list[str], languages: set[str]) -> str:
+def glossary_scope(event_id: int, room_id: int | None):
+    """Edit only this glossary, never inherited terms or individual booth overrides."""
+    return (
+        AIVocabularyEntry.event_id == event_id,
+        AIVocabularyEntry.room_id == room_id,
+        AIVocabularyEntry.booth_id.is_(None),
+    )
+
+
+async def glossary_entries(session: AsyncSession, event_id: int, room_id: int | None) -> list[AIVocabularyEntry]:
+    return list(
+        await session.scalars(
+            select(AIVocabularyEntry)
+            .where(*glossary_scope(event_id, room_id))
+            .order_by(AIVocabularyEntry.priority.desc(), AIVocabularyEntry.source_term)
+        )
+    )
+
+
+async def check_glossary_scope(session: AsyncSession, event_id: int, room_id: int | None) -> None:
+    if room_id is None:
+        if await get_event_by_id(session, event_id) is None:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        return
+    try:
+        await validate_vocabulary_scope(session, event_id, room_id=room_id)
+    except VocabularyScopeError as exc:
+        raise HTTPException(status_code=404, detail="Room not found.") from exc
+
+
+def glossary_context(request: Request, entries: list[AIVocabularyEntry]) -> dict:
+    return {
+        "vocabulary_entries": entries,
+        "vocabulary_imported": request.query_params.get("vocab_imported"),
+        "vocabulary_warnings": request.query_params.get("vocab_warnings"),
+        "vocabulary_languages": request.query_params.get("vocab_languages"),
+    }
+
+
+@router.get("/admin/events/{event_id}/ai-vocabulary/", dependencies=[Depends(require_event_owner)])
+async def admin_event_vocabulary(request: Request, event_id: int):
+    async with get_session() as session:
+        event = await get_event_by_id(session, event_id)
+        if event is None:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        entries = await glossary_entries(session, event_id, None)
+    return templates.TemplateResponse(
+        request=request,
+        name="admin/event_vocabulary.html",
+        context={
+            "event": event,
+            **glossary_context(request, entries),
+            **await get_access_flags(request, event_id=event_id),
+        },
+    )
+
+
+def glossary_url(request: Request, event_id: int, room_id: int | None) -> str:
+    page = "ai-vocabulary" if room_id is None else f"rooms/{room_id}"
+    return management_url(request, f"events/{event_id}/{page}/")
+
+
+def _vocabulary_result_url(
+    request: Request, event_id: int, room_id: int | None, imported: int, warnings: list[str], languages: set[str]
+) -> str:
     query = urllib.parse.urlencode(
         {
             "vocab_imported": imported,
@@ -2188,21 +2310,29 @@ def _vocabulary_result_url(event_id: int, room_id: int, imported: int, warnings:
             "vocab_languages": ", ".join(sorted(languages)),
         }
     )
-    return f"/admin/events/{event_id}/rooms/{room_id}/?{query}"
+    return f"{glossary_url(request, event_id, room_id)}?{query}"
+
+
+@router.post(
+    "/admin/events/{event_id}/ai-vocabulary/upload",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_upload_event_vocabulary(request: Request, event_id: int):
+    return await admin_upload_ai_vocabulary(request, event_id, room_id=None)
 
 
 @router.post(
     "/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/upload",
     dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
 )
-async def admin_upload_ai_vocabulary(request: Request, event_id: int, room_id: int):
+async def admin_upload_ai_vocabulary(request: Request, event_id: int, room_id: int | None):
     form = await request.form()
     upload = form.get("vocabulary_file")
     if upload is None or not getattr(upload, "filename", ""):
         raise HTTPException(status_code=400, detail="Select a vocabulary CSV file.")
     if not upload.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Vocabulary uploads must be CSV files.")
-    content = await upload.read()
+    content = await upload.read(2_000_001)
     if len(content) > 2_000_000:
         raise HTTPException(status_code=413, detail="Vocabulary CSV files must be 2 MB or smaller.")
     try:
@@ -2215,29 +2345,12 @@ async def admin_upload_ai_vocabulary(request: Request, event_id: int, room_id: i
     imported = 0
     languages: set[str] = set()
     async with get_session() as session:
-        try:
-            await validate_vocabulary_scope(session, event_id, room_id=room_id)
-        except VocabularyScopeError as exc:
-            raise HTTPException(status_code=404, detail="Room not found.") from exc
-        existing_entries = list(
-            await session.scalars(
-                select(AIVocabularyEntry).where(
-                    AIVocabularyEntry.event_id == event_id,
-                    AIVocabularyEntry.room_id == room_id,
-                )
-            )
-        )
+        await check_glossary_scope(session, event_id, room_id)
+        accepted = VocabularyOverlapIndex()
         if replace_existing and parsed_entries:
-            await session.execute(
-                delete(AIVocabularyEntry).where(
-                    AIVocabularyEntry.event_id == event_id,
-                    AIVocabularyEntry.room_id == room_id,
-                )
-            )
-            accepted = VocabularyOverlapIndex()
+            await session.execute(delete(AIVocabularyEntry).where(*glossary_scope(event_id, room_id)))
         else:
-            accepted = VocabularyOverlapIndex()
-            for existing in existing_entries:
+            for existing in await glossary_entries(session, event_id, room_id):
                 accepted.add(existing)
 
         for entry in parsed_entries:
@@ -2265,58 +2378,60 @@ async def admin_upload_ai_vocabulary(request: Request, event_id: int, room_id: i
         await session.flush()
 
     return safe_redirect(
-        url=_vocabulary_result_url(event_id, room_id, imported, warnings, languages),
+        url=_vocabulary_result_url(request, event_id, room_id, imported, warnings, languages),
         status_code=status.HTTP_303_SEE_OTHER,
     )
+
+
+@router.get(
+    "/admin/events/{event_id}/ai-vocabulary/export",
+    dependencies=[Depends(require_event_owner)],
+)
+async def admin_export_event_vocabulary(event_id: int):
+    return await admin_export_ai_vocabulary(event_id, room_id=None)
 
 
 @router.get(
     "/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/export",
     dependencies=[Depends(require_owner_or_coordinator)],
 )
-async def admin_export_ai_vocabulary(event_id: int, room_id: int):
+async def admin_export_ai_vocabulary(event_id: int, room_id: int | None):
     async with get_session() as session:
-        try:
-            await validate_vocabulary_scope(session, event_id, room_id=room_id)
-        except VocabularyScopeError as exc:
-            raise HTTPException(status_code=404, detail="Room not found.") from exc
-        entries = list(
-            await session.scalars(
-                select(AIVocabularyEntry)
-                .where(AIVocabularyEntry.event_id == event_id, AIVocabularyEntry.room_id == room_id)
-                .order_by(AIVocabularyEntry.priority.desc(), AIVocabularyEntry.source_term)
-            )
-        )
+        await check_glossary_scope(session, event_id, room_id)
+        entries = await glossary_entries(session, event_id, room_id)
+    scope = f"event-{event_id}" if room_id is None else f"room-{room_id}"
     return Response(
-        serialize_vocabulary_csv(entries),
+        "\ufeff" + serialize_vocabulary_csv(entries),  # BOM so spreadsheet apps read UTF-8 terms correctly
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="room-{room_id}-ai-vocabulary.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{scope}-ai-vocabulary.csv"'},
     )
+
+
+@router.post(
+    "/admin/events/{event_id}/ai-vocabulary/delete",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_delete_event_vocabulary(request: Request, event_id: int):
+    return await admin_delete_ai_vocabulary(request, event_id, room_id=None)
 
 
 @router.post(
     "/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/delete",
     dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
 )
-async def admin_delete_ai_vocabulary(request: Request, event_id: int, room_id: int):
+async def admin_delete_ai_vocabulary(request: Request, event_id: int, room_id: int | None):
     form = await request.form()
     entry_id = form.get("entry_id", "").strip()
     async with get_session() as session:
-        try:
-            await validate_vocabulary_scope(session, event_id, room_id=room_id)
-        except VocabularyScopeError as exc:
-            raise HTTPException(status_code=404, detail="Room not found.") from exc
-        statement = delete(AIVocabularyEntry).where(
-            AIVocabularyEntry.event_id == event_id,
-            AIVocabularyEntry.room_id == room_id,
-        )
+        await check_glossary_scope(session, event_id, room_id)
+        statement = delete(AIVocabularyEntry).where(*glossary_scope(event_id, room_id))
         if entry_id != "all":
             try:
                 statement = statement.where(AIVocabularyEntry.id == int(entry_id))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Invalid vocabulary entry ID.") from exc
         await session.execute(statement)
-    return safe_redirect(url=f"/admin/events/{event_id}/rooms/{room_id}/", status_code=status.HTTP_303_SEE_OTHER)
+    return safe_redirect(url=glossary_url(request, event_id, room_id), status_code=status.HTTP_303_SEE_OTHER)
 
 
 @router.get("/api/admin/providers/translation/models", dependencies=[Depends(require_owner_or_coordinator)])
@@ -2359,7 +2474,7 @@ async def admin_list_api_keys(request: Request, event_id: int):
                 "id": k.id,
                 "name": k.name,
                 "preview": k.preview,
-                "created_at": k.created_at.isoformat(),
+                "created_at": as_utc(k.created_at).isoformat(),
                 "active": k.active,
             }
             for k in keys
@@ -4456,7 +4571,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             translations = result.scalars().all()
-            return [{"id": t.id, "text": t.text, "created_at": t.created_at.isoformat()} for t in translations]
+            return [{"id": t.id, "text": t.text, "created_at": as_utc(t.created_at).isoformat()} for t in translations]
         else:
             stmt = (
                 select(TranscriptSegment)
@@ -4465,7 +4580,7 @@ async def api_admin_get_transcripts(
             )
             result = await session.execute(stmt)
             segments = result.scalars().all()
-            return [{"id": s.id, "text": s.text, "created_at": s.created_at.isoformat()} for s in segments]
+            return [{"id": s.id, "text": s.text, "created_at": as_utc(s.created_at).isoformat()} for s in segments]
 
 
 @router.post(
