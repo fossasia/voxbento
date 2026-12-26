@@ -1192,9 +1192,10 @@ def test_ws_auth_required_with_token(monkeypatch):
     jwt_token = res.json()["access_token"]
 
     # WebSocket WITHOUT a token should be rejected (closed with code 4001).
-    with pytest.raises(Exception):
-        with client.websocket_connect(f"/ws/booth/{booth_id}") as ws:
-            ws.receive_text()
+    with client.websocket_connect(f"/ws/booth/{booth_id}") as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            _expect_refusal(ws)
+        assert exc_info.value.code == 4001
 
     # WebSocket WITH a valid JWT should be accepted.
     with client.websocket_connect(f"/ws/booth/{booth_id}?token={jwt_token}", cookies=_ws_auth()) as ws:
@@ -1983,12 +1984,12 @@ def test_whip_url_active_coordinator_passes():
 
 def test_whip_url_unknown_participant_returns_404():
     """Unknown participant_id returns 404."""
-    client.post("/api/events/whip-404/booths", json={"language_code": "en", "room_id": 1, "language": "English"})
+    _ws_booth("whip-404", "en", "English")
     res = client.get(
         "/api/events/whip-404/booths/en/whip-url",
         params={"participant_id": "nonexistent"},
     )
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
 
 
 def test_whip_url_missing_participant_id_returns_422():
@@ -2284,15 +2285,15 @@ def test_event_booth_state_returns_existing():
 def test_event_booth_state_404_for_missing():
     """Event-scoped state returns 404 when booth does not exist."""
     res = client.get("/api/events/nosuchevent/booths/en/state")
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
     assert "No booth" in res.json()["detail"]
 
 
 def test_event_booth_state_404_wrong_language():
     """Event-scoped state returns 404 when language not registered."""
-    client.post("/api/events/langtest/booths", json={"language_code": "fr", "language": "French"})
+    _ws_booth("langtest", "fr", "French")
     res = client.get("/api/events/langtest/booths/de/state")
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
 
 
 def test_event_booth_state_does_not_autocreate():
@@ -2501,10 +2502,10 @@ def test_cross_event_listing_isolation():
 
 def test_cross_event_state_isolation():
     """Event-scoped state endpoint must not leak booths across events."""
-    client.post("/api/events/eventx/booths", json={"language_code": "en", "room_id": 1, "language": "English"})
+    _ws_booth("eventx", "en", "English")
     # eventx-en exists, but asking eventy for 'en' must return 404
     res = client.get("/api/events/eventy/booths/en/state")
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
 
 
 def test_cross_event_mediamtx_path_isolation():
@@ -2739,7 +2740,7 @@ def test_404_html_page_renders_unified_template():
     """Unknown paths render the unified error template with no Tailwind CDN."""
     res = client.get("/no-such-page-xyz-123", headers={"accept": "text/html"})
 
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
     assert "Page Not Found" in res.text
     assert "cdn.tailwindcss.com" not in res.text
     assert "/static/css/error.css" in res.text
@@ -2829,7 +2830,7 @@ def test_embed_valid_token_unknown_language_returns_404():
 
     token = _embed_listener_token(event_slug="test-event")
     res = client.get(f"/embed/test-event/zz?token={token}")  # 'zz' not seeded
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
 
 
 def test_embed_valid_token_booth_offline_returns_200():
