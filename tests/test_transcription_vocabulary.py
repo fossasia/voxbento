@@ -588,19 +588,22 @@ async def test_caption_spelling_only_changes_whole_names_before_publication():
 
 
 @pytest.mark.anyio
-async def test_openai_retries_the_same_audio_without_a_refused_prompt(monkeypatch):
+async def test_openai_keeps_the_plain_caption_when_the_prompt_is_refused(monkeypatch):
     client = MagicMock()
     accepted = MagicMock(status_code=200)
     accepted.json.return_value = {"text": "Hello"}
-    client.post = AsyncMock(side_effect=[MagicMock(status_code=400), accepted])
+    refused = MagicMock(status_code=400)
+    refused.raise_for_status.side_effect = RuntimeError("400 Bad Request")
+    client.post = AsyncMock(side_effect=lambda *_, data, **__: refused if "prompt" in data else accepted)
     monkeypatch.setattr(openai, "get_http_client", lambda: client)
-    config = ProviderConfig("test", terms=("MediaMTX", "Eventyay"))
-    text = await openai.OpenAIProvider().process_chunk(bytes(3200), "en", "whisper-1", config)
+    config = ProviderConfig("test", prompt="Glossary: MediaMTX, Eventyay.", keyterms=("MediaMTX", "Eventyay"))
+    speech = (np.sin(np.arange(openai.OpenAIProvider.sample_rate) / 3) * 8000).astype(np.int16).tobytes()
+    text = await openai.OpenAIProvider().process_chunk(speech, "en", "whisper-1", config)
     assert text == "Hello"
-    first, retry = client.post.await_args_list
-    assert first.kwargs["data"]["prompt"] == "MediaMTX, Eventyay"
-    assert retry.kwargs["data"] == {"model": "whisper-1", "language": "en"}
-    assert first.kwargs["files"] == retry.kwargs["files"]
+    prompted, plain = sorted(client.post.await_args_list, key=lambda call: "prompt" not in call.kwargs["data"])
+    assert prompted.kwargs["data"]["prompt"] == "Glossary: MediaMTX, Eventyay."
+    assert plain.kwargs["data"] == {"model": "whisper-1", "language": "en"}
+    assert prompted.kwargs["files"] == plain.kwargs["files"]
 
 
 def test_caption_spelling_is_bounded_independently_of_prompt_and_keyterms():
