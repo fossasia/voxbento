@@ -1093,6 +1093,46 @@ async function run() {
   assert(pendingTimers(1000) === 1, 'the translation-only feed still reconnects');
   assert(statusText() === 'Live (WebRTC + Translation)', 'a translation-only feed drop leaves the WebRTC badge alone, got "' + statusText() + '"');
 
+  console.log('\n── Caption choices in the listener link (#1724) ──');
+  const linkParams = () => new URL(window.location.href).searchParams;
+  const aloudToggle = document.getElementById('tts-sync-toggle');
+  const setAloud = (on) => {
+    aloudToggle.checked = on;
+    aloudToggle.dispatchEvent(new Event('change'));
+  };
+  choose(roomSelect, '2');
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  choose(translationSelect, 'fr');
+  choose(captionModeSelect, 'translated');
+  setAloud(true);
+  assert(linkParams().get('translation') === 'fr', 'the translation language goes in the link, got ' + window.location.href);
+  assert(linkParams().get('mode') === 'translated', 'the caption mode goes in the link');
+  assert(linkParams().get('aloud') === '1', 'Read translation aloud goes in the link');
+  const savedLink = window.location.href;
+  setAloud(false);
+  assert(!linkParams().has('aloud'), 'turning the voice off takes it out of the link');
+  choose(translationSelect, '');
+  assert(!linkParams().has('translation') && !linkParams().has('mode'), 'original captions leave no caption choices in the link');
+
+  // A reload runs the page script again with the saved link in the address bar.
+  choose(languageSelect, '');
+  choose(roomSelect, '');
+  window.location.href = savedLink;
+  window.location.search = new URL(savedLink).search;
+  await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href + '?reload=1724');
+  assert(translationSelect.value === 'fr', 'a reload restores the translation language, got "' + translationSelect.value + '"');
+  assert(captionModeSelect.value === 'translated', 'a reload restores the caption mode, got "' + captionModeSelect.value + '"');
+  assert(aloudToggle.checked === true, 'a reload restores Read translation aloud');
+  assert(linkParams().get('aloud') === '1' && linkParams().get('translation') === 'fr', 'the link keeps the restored choices');
+
+  window.location.href = 'http://portal.test/listener/demo?translation=de&mode=translated&aloud=1&room=2&lang=floor';
+  window.location.search = new URL(window.location.href).search;
+  setAloud(false);
+  await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href + '?reload=unknown-language');
+  assert(translationSelect.value === '', 'a language the room does not offer is ignored');
+  assert(aloudToggle.checked === false, 'without a translation language the voice is not turned on');
+  window.location.search = '';
+
   console.log('\n── Optional captions focus control ──');
   const focusButtonUrl = pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js'));
   elementsById.delete('captions-focus-btn');
