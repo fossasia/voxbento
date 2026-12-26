@@ -251,9 +251,36 @@ jobs:
         run: uv sync --locked --dev
 
       - name: Run duration-balanced tests
-        run: >-
-          uv run --no-sync pytest tests/ -v --splits 6 --group ${{ matrix.group }}
-          --durations-path tests/.test_durations --durations=10
+        shell: bash
+        env:
+          SHARD: ${{ matrix.group }}
+          PYTHONHASHSEED: "0"  # Keep collection order stable for equal-duration tests.
+        run: |
+          # Separate working trees keep SQLite files and pytest caches private.
+          run_group() {
+            local group=$1
+            local dir="$RUNNER_TEMP/pytest-$group"
+            mkdir -p "$dir/tmp"
+            git checkout-index --all --prefix="$dir/"
+            cd "$dir"
+            TMPDIR="$dir/tmp" "$GITHUB_WORKSPACE/.venv/bin/python" -u -m pytest tests/ -v \
+              --splits 18 --group "$group" --splitting-algorithm least_duration \
+              --durations-path tests/.test_durations --durations=10 2>&1 |
+              awk -v group="$group" '{ print "[group " group "] " $0; fflush() }'
+          }
+
+          groups=("$SHARD" "$((SHARD + 6))" "$((SHARD + 12))")
+          pids=()
+          for group in "${groups[@]}"; do
+            run_group "$group" &
+            pids+=("$!")
+          done
+
+          result=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || result=1
+          done
+          exit "$result"
 
   static-and-load:
     runs-on: ubuntu-latest
