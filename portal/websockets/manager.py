@@ -443,7 +443,7 @@ class ConnectionManager:
                     return_exceptions=True,
                 )
 
-            asyncio.create_task(_close_stale_users(stale_user_sockets))
+            track_task(asyncio.create_task(_close_stale_users(stale_user_sockets), name="ws-close-stale-users"))
 
         if stale_token_sockets:
             for ws in stale_token_sockets:
@@ -458,7 +458,7 @@ class ConnectionManager:
                     return_exceptions=True,
                 )
 
-            asyncio.create_task(_close_stale_tokens(stale_token_sockets))
+            track_task(asyncio.create_task(_close_stale_tokens(stale_token_sockets), name="ws-close-stale-tokens"))
 
         if not valid_recipients:
             return
