@@ -310,7 +310,7 @@ async def get_event(
         "slug": event.slug,
         "display_name": event.display_name,
         "owner_id": owner_id,
-        "created_at": event.created_at.isoformat(),
+        "created_at": _format_timestamp(event.created_at),
     }
 
 
@@ -340,7 +340,7 @@ async def get_rooms(
         {
             "id": r.id,
             "display_name": r.display_name,
-            "created_at": r.created_at.isoformat(),
+            "created_at": _format_timestamp(r.created_at),
         }
         for r in rooms
     ]
@@ -1133,7 +1133,7 @@ async def list_booths(
             "id": b.id,
             "language_code": b.language_code,
             "whip_path": make_mediamtx_path(event.slug, target_room_id, b.language_code),
-            "created_at": b.created_at.isoformat(),
+            "created_at": _format_timestamp(b.created_at),
         }
         for b in booths_list
     ]
@@ -1170,7 +1170,7 @@ async def get_booth(
         "id": booth.id,
         "language_code": booth.language_code,
         "whip_path": make_mediamtx_path(event.slug, target_room_id, booth.language_code),
-        "created_at": booth.created_at.isoformat(),
+        "created_at": _format_timestamp(booth.created_at),
     }
 
 
@@ -1333,9 +1333,11 @@ async def get_transcription_status(
 
 
 def _format_timestamp(dt: datetime) -> str:
-    """Normalize naive datetimes to UTC before formatting as ISO 8601 string."""
+    """Normalize datetimes to UTC before formatting as ISO 8601 string."""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
     return dt.isoformat()
 
 
