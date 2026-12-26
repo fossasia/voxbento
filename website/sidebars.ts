@@ -28,10 +28,12 @@ const sidebars: SidebarsConfig = {
             'admin/hosting-access',
             'admin/invite-tokens',
             'admin/attendance',
+            'admin/usage',
             'admin/transcription',
             'admin/ai-interpretation',
             'admin/program-ingest',
             'admin/youtube',
+            'admin/eventyay',
             'admin/live-demo',
           ],
         },
@@ -73,7 +75,7 @@ const sidebars: SidebarsConfig = {
         {
           type: 'category',
           label: 'Overview',
-          items: ['api/overview', 'api/authentication'],
+          items: ['api/overview', 'api/authentication', 'api/webhooks'],
         },
         {
           type: 'category',

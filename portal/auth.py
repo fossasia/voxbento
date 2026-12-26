@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import secrets
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import NoReturn
@@ -81,6 +82,29 @@ PASSWORD_TOO_LONG_MESSAGE = (
     f"Password must be at most {PASSWORD_MAX_BYTES} bytes. "
     "Accented letters and other non-ASCII characters count as more than one byte."
 )
+
+
+DISPLAY_NAME_MAX = 200
+INVALID_DISPLAY_NAME = f"Enter a display name of up to {DISPLAY_NAME_MAX} characters, without control characters."
+
+
+def clean_display_name(raw) -> str | None:
+    """Collapse spaces and check the name. Returns None if it is empty, too long or has control characters."""
+    if not isinstance(raw, str):
+        return None
+    # Check the raw value: split() would turn controls such as \t, \x1c or \x85 into spaces before a later check sees them.
+    if any(unicodedata.category(ch) == "Cc" for ch in raw):
+        return None
+    name = " ".join(raw.split())
+    if not name or len(name) > DISPLAY_NAME_MAX:
+        return None
+    return name
+
+
+def display_name_left_blank(raw) -> bool:
+    """True when an optional name field was left empty. Only plain spaces count as empty, so a
+    value made of control characters (e.g. a lone tab) is still checked and refused."""
+    return raw is None or (isinstance(raw, str) and not raw.strip(" "))
 
 
 def password_too_long(password: str) -> bool:
@@ -1121,8 +1145,8 @@ def can_perform_role(granted_role: str | None, requested_role: str) -> bool:
 oauth2_bearer = HTTPBearer(auto_error=False)
 
 
-def require_oauth_scope(required_scope: str):
-    """Return a FastAPI dependency verifying the Bearer token has the required OAuth scope."""
+def require_oauth_scope(*required_scopes: str):
+    """Return a FastAPI dependency verifying the Bearer token has one of the required OAuth scopes."""
 
     async def dependency(
         request: Request,
@@ -1156,8 +1180,8 @@ def require_oauth_scope(required_scope: str):
         if oauth_token.is_expired:
             raise HTTPException(status_code=401, detail="Token expired")
 
-        if required_scope not in oauth_token.scopes:
-            raise HTTPException(status_code=403, detail=f"Token missing required scope: {required_scope}")
+        if not any(scope in oauth_token.scopes for scope in required_scopes):
+            raise HTTPException(status_code=403, detail=f"Token missing required scope: {' or '.join(required_scopes)}")
 
         # Optional: Update last_used_at
         # oauth_token.last_used_at = datetime.now(timezone.utc)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -24,7 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import sqlalchemy as sa
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import joinedload, selectinload
 
 from portal.config import settings
@@ -51,6 +52,7 @@ from portal.models import (
     utc_now,
 )
 from portal.roles import EVENT_OWNER
+from portal.webhooks.room_changes import ChangeTrackingSession
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,10 @@ logger = logging.getLogger(__name__)
 
 _engine = None
 _async_session_factory = None
+
+
+def _make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(engine, expire_on_commit=False, sync_session_class=ChangeTrackingSession)
 
 
 def _get_engine():
@@ -80,7 +86,7 @@ def _get_engine():
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.close()
 
-        _async_session_factory = async_sessionmaker(_engine, expire_on_commit=False)
+        _async_session_factory = _make_session_factory(_engine)
     return _engine
 
 
@@ -111,7 +117,7 @@ def configure(url: str, *, echo: bool = False) -> None:
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.close()
 
-    _async_session_factory = async_sessionmaker(_engine, expire_on_commit=False)
+    _async_session_factory = _make_session_factory(_engine)
 
 
 async def dispose() -> None:
@@ -295,8 +301,19 @@ async def get_room_by_id(session: AsyncSession, room_id: int) -> Room | None:
     return result.scalar_one_or_none()
 
 
-async def count_rooms_for_event(session: AsyncSession, event_id: int) -> int:
-    result = await session.execute(select(func.count(Room.id)).where(Room.event_id == event_id))
+def _room_search_clause(search: str | None):
+    if not search or not search.strip():
+        return None
+    escaped_search = search.strip().replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+    return Room.display_name.ilike(f"%{escaped_search}%", escape="\\")
+
+
+async def count_rooms_for_event(session: AsyncSession, event_id: int, *, search: str | None = None) -> int:
+    stmt = select(func.count(Room.id)).where(Room.event_id == event_id)
+    search_clause = _room_search_clause(search)
+    if search_clause is not None:
+        stmt = stmt.where(search_clause)
+    result = await session.execute(stmt)
     return result.scalar_one()
 
 
@@ -311,10 +328,10 @@ async def list_rooms_for_event(
     from sqlalchemy.orm import selectinload
 
     query = select(Room).options(selectinload(Room.translation_languages)).where(Room.event_id == event_id)
-    if search and search.strip():
-        escaped_search = search.strip().replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        query = query.where(Room.display_name.ilike(f"%{escaped_search}%", escape="\\"))
-    query = query.order_by(Room.created_at)
+    search_clause = _room_search_clause(search)
+    if search_clause is not None:
+        query = query.where(search_clause)
+    query = query.order_by(Room.created_at, Room.id)
     if limit is not None:
         query = query.limit(limit)
     if offset:
@@ -1135,29 +1152,72 @@ async def redeem_auth_token(session: AsyncSession, jti: str, expected_type: str)
 # Transcripts
 # ---------------------------------------------------------------------------
 
+_TRANSCRIPT_LANGUAGE_CODE_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
+
 
 async def save_transcript_segment(booth_id_str: str, text: str, room_id: int | None = None) -> int | None:
     """Save a finalized transcript segment to the database asynchronously and return its ID."""
     from sqlalchemy import select
 
-    from portal.models import DBBooth, Event
+    from portal.models import DBBooth, Event, Room
 
-    parts = booth_id_str.split("-")
-    if len(parts) < 3:
-        # Fallback for floor or invalid
-        language_code = parts[-1] if parts else "floor"
-        event_slug = "-".join(parts[:-1]) if len(parts) > 1 else ""
-        parsed_room_id = room_id
-    else:
-        language_code = parts[-1]
-        parsed_room_id = int(parts[-2])
-        event_slug = "-".join(parts[:-2])
+    if not isinstance(booth_id_str, str) or not booth_id_str.strip():
+        return None
+
+    booth_id_str = booth_id_str.strip().lower()
 
     try:
         async with get_session() as session:
+            parsed_room_id: int | None = None
+            event_slug: str | None = None
+            language_code: str | None = None
+
+            # 1. Check if this is a legacy floor identifier ({event_slug}-floor) matching an explicit room_id
+            if booth_id_str.endswith("-floor") and room_id is not None:
+                candidate_slug = booth_id_str[: -len("-floor")]
+                stmt_legacy = (
+                    select(Event.slug)
+                    .join(Room, Room.event_id == Event.id)
+                    .where(Room.id == room_id, Event.slug == candidate_slug)
+                )
+                matching_event_slug = await session.scalar(stmt_legacy)
+                if matching_event_slug is not None:
+                    parsed_room_id = room_id
+                    event_slug = matching_event_slug
+                    language_code = "floor"
+
+            # 2. Canonical format: {event_slug}-{room_id}-{language_code}
+            if parsed_room_id is None:
+                parts = booth_id_str.split("-")
+                for i in range(len(parts) - 2, 0, -1):
+                    cand_room_str = parts[i]
+                    if not (cand_room_str.isascii() and cand_room_str.isdigit()):
+                        continue
+
+                    try:
+                        candidate_room_id = int(cand_room_str)
+                    except (ValueError, TypeError):
+                        continue
+
+                    cand_event_slug = "-".join(parts[:i])
+                    cand_lang = "-".join(parts[i + 1 :])
+
+                    if candidate_room_id is not None and cand_event_slug:
+                        if cand_lang.isascii() and (
+                            cand_lang == "floor"
+                            or (_TRANSCRIPT_LANGUAGE_CODE_RE.match(cand_lang) and len(cand_lang) <= 10)
+                        ):
+                            parsed_room_id = candidate_room_id
+                            event_slug = cand_event_slug
+                            language_code = cand_lang
+                            break
+
+            if parsed_room_id is None or event_slug is None or language_code is None:
+                return None
+
             booth_id = None
             if language_code != "floor":
-                stmt = (
+                stmt_booth = (
                     select(DBBooth.id)
                     .join(Event)
                     .where(
@@ -1166,9 +1226,22 @@ async def save_transcript_segment(booth_id_str: str, text: str, room_id: int | N
                         DBBooth.language_code == language_code,
                     )
                 )
-                booth_id = await session.scalar(stmt)
+                booth_id = await session.scalar(stmt_booth)
+                if booth_id is None:
+                    return None
+            else:
+                stmt_room = (
+                    select(Room.id)
+                    .join(Event, Room.event_id == Event.id)
+                    .where(Room.id == parsed_room_id, Event.slug == event_slug)
+                )
+                valid_room = await session.scalar(stmt_room)
+                if valid_room is None:
+                    return None
 
-            segment = TranscriptSegment(room_id=room_id, booth_id=booth_id, language_code=language_code, text=text)
+            segment = TranscriptSegment(
+                room_id=parsed_room_id, booth_id=booth_id, language_code=language_code, text=text
+            )
             session.add(segment)
             await session.flush()
             return segment.id

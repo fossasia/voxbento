@@ -862,6 +862,243 @@ async def test_export_continuation_with_equal_timestamps(real_db):
     assert [s["text"] for s in p2_explicit["segments"]] == ["Segment 3 tied", "Segment 4"]
 
 
+async def _seed_minute_segments(db, count=4, *, translate_to=None):
+    """One booth with `count` segments a minute apart, optionally translated."""
+    event = await create_event(db, slug=EVENT_SLUG, display_name="Paged export")
+    room = await create_room(db, event_id=event.id, display_name="Hall")
+    await create_booth(db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    start = datetime(2026, 10, 24, 9, 0, tzinfo=timezone.utc)
+    segments = [
+        TranscriptSegment(
+            room_id=room.id, language_code="en", text=f"Segment {i}", created_at=start + timedelta(minutes=i)
+        )
+        for i in range(1, count + 1)
+    ]
+    db.add_all(segments)
+    await db.flush()
+    if translate_to:
+        db.add_all(
+            [
+                TranscriptTranslation(
+                    segment_id=segment.id,
+                    language_code=translate_to,
+                    text=f"Segmento {i}",
+                    created_at=segment.created_at,
+                )
+                for i, segment in enumerate(segments, start=1)
+            ]
+        )
+        await db.flush()
+    return room, start
+
+
+def _texts(page):
+    return [segment["text"] for segment in page["segments"]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("window", ["after", "start_time"])
+async def test_export_cursor_continues_when_the_time_filter_is_repeated(real_db, window):
+    """A client that keeps after/start_time while following next_cursor gets the next page (#1451)."""
+    room, start = await _seed_minute_segments(real_db)
+    query = {window: start, "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3", "Segment 4"]
+    assert p2["has_more"] is False
+    assert p2["next_cursor"] is None
+
+
+@pytest.mark.anyio
+async def test_export_translation_cursor_continues_when_the_time_filter_is_repeated(real_db):
+    room, start = await _seed_minute_segments(real_db, translate_to="es")
+    query = {"after": start, "target_lang": "es", "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segmento 1", "Segmento 2"]
+    assert _texts(p2) == ["Segmento 3", "Segmento 4"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_cursor_stays_inside_the_before_bound(real_db):
+    room, start = await _seed_minute_segments(real_db, count=5)
+    query = {"after": start, "before": start + timedelta(minutes=4), "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_ignores_a_cursor_from_before_the_window(real_db):
+    """A stale cursor cannot move the start of the window back before after/start_time."""
+    room, start = await _seed_minute_segments(real_db)
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=start + timedelta(minutes=2),
+        cursor=first["next_cursor"],
+        db=real_db,
+        token=object(),
+    )
+
+    assert _texts(page) == ["Segment 3", "Segment 4"]
+
+
+@pytest.mark.anyio
+async def test_export_cursor_continues_when_after_and_after_id_are_repeated(real_db):
+    """after, after_id and the cursor can all be sent together, and paging still moves forward."""
+    room, start = await _seed_minute_segments(real_db)
+    query = {"after": start, "after_id": 1, "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["Segment 1", "Segment 2"]
+    assert _texts(p2) == ["Segment 3", "Segment 4"]
+    assert p2["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_export_stale_cursor_keeps_after_and_after_id_in_effect(real_db):
+    """With a cursor from before the window, after and its after_id tie-break still decide the first row."""
+    room, start = await _seed_minute_segments(real_db)
+    every = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", db=real_db, token=object())
+    second = every["segments"][1]
+    first = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", limit=1, db=real_db, token=object())
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=start + timedelta(minutes=2),
+        after_id=second["id"],
+        cursor=first["next_cursor"],
+        db=real_db,
+        token=object(),
+    )
+
+    assert _texts(page) == ["Segment 3", "Segment 4"]
+
+
+async def _seed_tied_segments(db):
+    """s1 at t1; s2, s3 and s4 tied at t2; s5 at t3. Returns the room, the times and the segment ids."""
+    event = await create_event(db, slug=EVENT_SLUG, display_name="Tied export")
+    room = await create_room(db, event_id=event.id, display_name="Hall")
+    await create_booth(db, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+    t1, t2, t3 = (datetime(2026, 10, 24, 9, minute, tzinfo=timezone.utc) for minute in (1, 2, 3))
+    rows = [
+        TranscriptSegment(room_id=room.id, language_code="en", text=f"S{n}", created_at=at)
+        for n, at in enumerate((t1, t2, t2, t2, t3), start=1)
+    ]
+    db.add_all(rows)
+    await db.flush()
+    return room, (t1, t2, t3), [row.id for row in rows]
+
+
+@pytest.mark.anyio
+async def test_export_cursor_id_breaks_the_tie_when_after_is_repeated(real_db):
+    """A page that ends inside a group of tied rows continues inside that group (cursor id applied)."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+    query = {"after": t1 - timedelta(minutes=1), "limit": 2, "db": real_db, "token": object()}
+
+    p1 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", **query)
+    p2 = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=p1["next_cursor"], **query)
+
+    assert _texts(p1) == ["S1", "S2"]
+    assert _texts(p2) == ["S3", "S4"]
+
+
+@pytest.mark.anyio
+async def test_export_after_id_breaks_the_tie_at_the_start_of_the_window(real_db):
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", after=t2, after_id=ids[1], db=real_db, token=object()
+    )
+
+    assert _texts(page) == ["S3", "S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("window", ["after", "start_time"])
+@pytest.mark.parametrize("cursor_format", ["timestamp", "id-only"])
+async def test_export_cursor_at_exclusive_start_does_not_include_tied_rows(real_db, window, cursor_format):
+    room, (_, t2, _), ids = await _seed_tied_segments(real_db)
+    cursor = f"{t2.isoformat()}_{ids[1]}" if cursor_format == "timestamp" else str(ids[1])
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        cursor=cursor,
+        db=real_db,
+        token=object(),
+        **{window: t2},
+    )
+
+    assert _texts(page) == ["S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("after_row", "cursor_row"), [(2, 1), (1, 2)], ids=["cursor-behind", "cursor-ahead"])
+async def test_export_cursor_at_the_start_instant_keeps_the_stricter_tie_break(real_db, after_row, cursor_row):
+    """At the same instant as after, the later of after_id and the cursor id decides where the page starts."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG,
+        room.id,
+        "en",
+        after=t2,
+        after_id=ids[after_row],
+        cursor=f"{t2.isoformat()}_{ids[cursor_row]}",
+        db=real_db,
+        token=object(),
+    )
+
+    # Rows 1 and 2 (S2 and S3) are both at t2, so the stricter tie-break is S3 in both cases.
+    assert _texts(page) == ["S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "bad_id",
+    ["", "abc", "\u00b2", "\u2460", "0", "99999999999999999999", pytest.param("9" * 4301, id="4301-digits")],
+)
+async def test_export_ignores_a_cursor_whose_id_is_not_a_row_id(real_db, bad_id):
+    """A cursor without a usable row id is ignored instead of skipping rows or failing the request."""
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(
+        EVENT_SLUG, room.id, "en", after=t1, cursor=f"{t2.isoformat()}_{bad_id}", db=real_db, token=object()
+    )
+
+    assert _texts(page) == ["S2", "S3", "S4", "S5"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_cursor", ["\u00b2", "99999999999999999999"])
+async def test_export_ignores_an_id_only_cursor_that_is_not_a_row_id(real_db, bad_cursor):
+    room, (t1, t2, t3), ids = await _seed_tied_segments(real_db)
+
+    page = await api_v1.export_transcript(EVENT_SLUG, room.id, "en", cursor=bad_cursor, db=real_db, token=object())
+
+    assert _texts(page) == ["S1", "S2", "S3", "S4", "S5"]
+
+
 @pytest.mark.anyio
 async def test_export_vtt_and_srt_headers_when_truncated(event):
     """Verify WebVTT and SRT responses expose X-Has-More and X-Next-Cursor headers when limited."""
@@ -890,3 +1127,78 @@ async def test_export_vtt_and_srt_headers_when_truncated(event):
     assert res_srt.headers.get("X-Next-Cursor") == f"{t0.isoformat()}_1"
     assert "First cue" in res_srt.body.decode("utf-8")
     assert "Second cue" not in res_srt.body.decode("utf-8")
+
+
+def _cue_spans_ms(body: str) -> list[tuple[int, int]]:
+    """Return (start_ms, end_ms) for every "start --> end" line in a VTT or SRT body."""
+
+    def to_ms(stamp: str) -> int:
+        hms, ms = stamp.replace(",", ".").split(".")
+        h, m, sec = (int(x) for x in hms.split(":"))
+        return ((h * 60 + m) * 60 + sec) * 1000 + int(ms)
+
+    spans = []
+    for line in body.splitlines():
+        if " --> " in line:
+            start, end = line.split(" --> ")
+            spans.append((to_ms(start), to_ms(end)))
+    return spans
+
+
+@pytest.mark.parametrize("serialize", [api_v1._to_vtt, api_v1._to_srt])
+@pytest.mark.parametrize(
+    "offsets",
+    [
+        [0.0, 0.0004],  # next line starts less than 1 ms later: both ends round to 0 ms
+        [0.0004, 0.0009],  # sub-millisecond gap that straddles a rounding boundary
+        [0.0, 0.0],  # two lines with the same timestamp
+        [0.0, 0.0004, 0.0005, 7.0],  # a run of tiny gaps followed by a normal one
+    ],
+)
+def test_export_cues_always_end_after_they_start(serialize, offsets):
+    """Strict subtitle players drop a cue whose end is not after its start."""
+    origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    items = [
+        SimpleNamespace(created_at=origin + timedelta(seconds=offset), text=f"line {i}")
+        for i, offset in enumerate(offsets)
+    ]
+
+    spans = _cue_spans_ms(serialize(items, origin))
+
+    assert len(spans) == len(items)
+    assert all(end > start for start, end in spans), spans
+
+
+@pytest.mark.parametrize(
+    ("offsets", "expected"),
+    [
+        # 100 us apart: the earlier cue gets 1 ms, the next keeps its own start and the usual 5 s
+        ([0.0, 0.0001], ["00:00:00.000 --> 00:00:00.001", "00:00:00.000 --> 00:00:05.000"]),
+        # 600 us and 1400 us both round to 1 ms; only the earlier cue's end moves, and by 1 ms
+        (
+            [0.0, 0.0006, 0.0014],
+            [
+                "00:00:00.000 --> 00:00:00.001",
+                "00:00:00.001 --> 00:00:00.002",
+                "00:00:00.001 --> 00:00:05.001",
+            ],
+        ),
+        # identical timestamps already had a positive duration (5 s), and that stays as it was
+        ([0.0, 0.0], ["00:00:00.000 --> 00:00:05.000", "00:00:00.000 --> 00:00:05.000"]),
+        # segments 1 ms or more apart keep the existing timing
+        ([0.0, 2.0], ["00:00:00.000 --> 00:00:02.000", "00:00:02.000 --> 00:00:07.000"]),
+    ],
+)
+def test_export_cue_times_match_the_issue_examples(offsets, expected):
+    """Exact VTT and SRT cue times, so a change to the timing rules shows up in review."""
+    origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    items = [
+        SimpleNamespace(created_at=origin + timedelta(seconds=offset), text=f"line {i}")
+        for i, offset in enumerate(offsets)
+    ]
+
+    vtt = [line for line in api_v1._to_vtt(items, origin).splitlines() if "-->" in line]
+    srt = [line for line in api_v1._to_srt(items, origin).splitlines() if "-->" in line]
+
+    assert vtt == expected
+    assert srt == [line.replace(".", ",") for line in expected]

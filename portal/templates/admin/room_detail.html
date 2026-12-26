@@ -205,7 +205,7 @@
   <div data-audio-panel="desk">{% include 'admin/_program_sender.html' %}</div>
 </section>
 
-<section class="room-panel rs" id="room-panel-ai" role="tabpanel" aria-labelledby="room-tab-ai" data-room-panel="ai">
+<section class="room-panel room-panel--wide rs" id="room-panel-ai" role="tabpanel" aria-labelledby="room-tab-ai" data-room-panel="ai">
 {% if not summary.captions %}
   <div class="room-card room-empty">
     <h2>This room doesn't use captions or AI</h2>
@@ -250,6 +250,16 @@
           </select>
         </div>
       </details>
+      {% if not uses_ai %}
+      {# A room with captions but no AI language has no translator settings, so the glossary switch lives here (#1164). #}
+      <input type="hidden" name="floor_ai_vocabulary_toggle" value="1">
+      <label class="rs-toggle">
+        <span class="rs-toggle-text"><span class="rs-toggle-title">Use the glossary</span>
+          <span class="hint">Captions use glossary terms as spelling hints where supported. Other services apply glossary capitalization to recognized words. Changes apply when captions restart.</span>
+        </span>
+        <input type="checkbox" class="rs-switch" role="switch" name="floor_ai_vocabulary_enabled" id="floor_ai_vocabulary_enabled" {% if room.floor_ai_vocabulary_enabled %}checked{% endif %}>
+      </label>
+      {% endif %}
     </div>
 
     {% if uses_ai %}
@@ -295,7 +305,7 @@
         </div>
         <label class="rs-toggle">
           <span class="rs-toggle-text"><span class="rs-toggle-title">Use the glossary</span>
-            <span class="hint">Translate the terms below the way your glossary says.</span>
+            <span class="hint">Use the glossary for translations and AI voice. Captions use glossary terms as spelling hints where supported. Other services apply glossary capitalization to recognized words. Changes apply when captions restart.</span>
           </span>
           <input type="checkbox" class="rs-switch" role="switch" name="floor_ai_vocabulary_enabled" id="floor_ai_vocabulary_enabled" {% if room.floor_ai_vocabulary_enabled %}checked{% endif %}>
         </label>
@@ -344,81 +354,9 @@
     </div>
   </form>
 
-  {% if uses_ai %}
-  <section class="room-card ai-vocabulary-card" aria-labelledby="ai-vocabulary-heading">
-    <div class="room-card-head">
-      <div>
-        <h2 id="ai-vocabulary-heading">Glossary</h2>
-        <p class="room-card-sub">Names and terms the AI should always translate the same way, such as product names.</p>
-      </div>
-      <a class="btn btn-outline btn-sm" href="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/export">Download as CSV</a>
-    </div>
-
-    {% if vocabulary_imported is not none %}
-      <div class="alert alert-success ai-vocabulary-alert">
-        Added {{ vocabulary_imported }} term{% if vocabulary_imported != '1' %}s{% endif %}.
-        {% if vocabulary_languages %} Languages: {{ vocabulary_languages }}.{% endif %}
-      </div>
-    {% endif %}
-    {% if vocabulary_warnings %}
-      <div class="alert alert-warning ai-vocabulary-alert"><strong>Some rows were skipped:</strong> {{ vocabulary_warnings }}</div>
-    {% endif %}
-
-    <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/upload" enctype="multipart/form-data" class="room-upload">
-      <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
-      <div class="field-row">
-        <div class="field">
-          <label for="vocabulary_file">Glossary file (CSV)</label>
-          <input type="file" id="vocabulary_file" name="vocabulary_file" accept=".csv,text/csv" required>
-          <span class="hint">A spreadsheet saved as CSV with the columns source_term, target_language and target_term. Up to 2 MB.</span>
-        </div>
-        <div class="field">
-          <label for="import_mode">When uploading</label>
-          <select id="import_mode" name="import_mode">
-            <option value="append">Add to the current glossary</option>
-            <option value="replace">Replace the current glossary</option>
-          </select>
-        </div>
-      </div>
-      <div class="room-save-bar"><button type="submit" class="btn btn-primary">Upload</button></div>
-    </form>
-
-    {% if vocabulary_entries %}
-      <div class="ai-vocabulary-table-wrap">
-        <table class="data-table ai-vocabulary-table">
-          <thead>
-            <tr><th>Term</th><th>Language</th><th>Translate as</th><th>Match</th><th>Priority</th><th></th></tr>
-          </thead>
-          <tbody>
-            {% for entry in vocabulary_entries %}
-              <tr>
-                <td><strong>{{ entry.source_term }}</strong>{% if entry.description %}<small>{{ entry.description }}</small>{% endif %}</td>
-                <td><span class="badge">{{ entry.target_language }}</span></td>
-                <td>{{ entry.target_term }}</td>
-                <td>{{ entry.match_type }}{% if entry.case_sensitive %}, case-sensitive{% endif %}</td>
-                <td>{{ entry.priority }}</td>
-                <td>
-                  <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/delete">
-                    <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
-                    <input type="hidden" name="entry_id" value="{{ entry.id }}">
-                    <button type="submit" class="btn btn-sm btn-outline" title="Delete this glossary entry">Delete</button>
-                  </form>
-                </td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/ai-vocabulary/delete" class="ai-vocabulary-clear">
-        <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
-        <input type="hidden" name="entry_id" value="all">
-        <button type="submit" class="btn btn-sm btn-outline" title="Delete the entire glossary">Delete the whole glossary</button>
-      </form>
-    {% else %}
-      <p class="ai-vocabulary-empty">No glossary yet.</p>
-    {% endif %}
-  </section>
-  {% endif %}
+  {% set glossary_url = management_prefix ~ '/events/' ~ event.id ~ '/rooms/' ~ room.id ~ '/ai-vocabulary' %}
+  {% set glossary_scope = 'room' %}
+  {% include 'admin/_ai_vocabulary.html' %}
 {% endif %}
 </section>
 
