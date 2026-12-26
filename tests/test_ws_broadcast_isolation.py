@@ -119,8 +119,8 @@ def _room_size(bid: str) -> int:
     return len(manager._rooms.get(bid, set()))
 
 
-def _try_receive(ws, timeout: float) -> list:
-    """Collect messages for up to timeout seconds without hanging the test."""
+def _try_receive(ws, timeout: float, *, stop_on_type: str | None = None) -> list:
+    """Collect for the full timeout unless a requested message arrives."""
     got: list = []
     stop = threading.Event()
 
@@ -128,7 +128,10 @@ def _try_receive(ws, timeout: float) -> list:
         """Thread worker to collect incoming WebSocket messages until stopped."""
         try:
             while not stop.is_set():
-                got.append(ws.receive_text())
+                message = ws.receive_text()
+                got.append(message)
+                if stop_on_type is not None and json.loads(message).get("type") == stop_on_type:
+                    return
         except Exception:
             pass
 
@@ -161,7 +164,7 @@ def test_authorized_not_joined_still_receives_state():
     with client.websocket_connect(f"/ws/booth/{bid}", cookies=_admin_cookie()) as observer:
         with client.websocket_connect(f"/ws/booth/{bid}", cookies=_admin_cookie()) as actor:
             _join(actor, display_name="Actor")
-        got = _try_receive(observer, timeout=2.0)
+        got = _try_receive(observer, timeout=2.0, stop_on_type="booth:state")
         assert any(json.loads(m).get("type") == "booth:state" for m in got)
 
 
@@ -356,7 +359,7 @@ def test_legitimate_observer_roles_continue_receiving_broadcasts():
             with client.websocket_connect(f"/ws/booth/{bid}", cookies=_admin_cookie()) as actor:
                 _join(actor, display_name="Actor", language="English")
 
-            got = _try_receive(observer, timeout=2.0)
+            got = _try_receive(observer, timeout=2.0, stop_on_type="booth:state")
             assert any(json.loads(m).get("type") == "booth:state" for m in got)
 
 
