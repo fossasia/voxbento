@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -197,6 +199,7 @@ def _pick_next_interpreter(booth: Booth) -> str | None:
 class BoothRegistry:
     def __init__(self, attendance: AttendanceTracker | None = None) -> None:
         self._booths: dict[str, Booth] = {}
+        self._deleting: set[str] = set()
         self._lock = asyncio.Lock()
         # Told about every participant change, under the lock (#1215).
         self.attendance = attendance or AttendanceTracker()
@@ -627,6 +630,8 @@ class BoothRegistry:
         session.status_changed webhook event.
         """
         async with self._lock:
+            if unlocked and booth_id in self._deleting:
+                raise PermissionError("The booth is being deleted.")
             booth = self._get_or_create_booth(booth_id, language, channel_id)
             booth.broadcast_unlocked = unlocked
             # Locking the booth (Mission Control "Stop") forces every publisher
@@ -886,6 +891,8 @@ class BoothRegistry:
         connected: bool | None = None,
     ) -> dict:
         async with self._lock:
+            if booth_id in self._deleting and (mic_active is True or ingest_connected is True):
+                raise PermissionError("The booth is being deleted.")
             booth = self._get_or_create_booth(booth_id, language, channel_id)
             participant = booth.participants.get(participant_id)
             if participant is None:
@@ -953,6 +960,24 @@ class BoothRegistry:
         async with self._lock:
             booth = self._booths.get(booth_id)
             return booth.as_public_dict() if booth is not None else None
+
+    @contextmanager
+    def reserve_idle_booth_for_deletion(self, booth_id: str) -> Iterator[bool]:
+        """Check and block publishing without yielding to the event loop between those steps.
+
+        Keep the booth in memory until the database commits. A failed delete must leave
+        its chat and captions intact and allow Mission Control to unlock it again.
+        """
+        booth = self._booths.get(booth_id)
+        if booth_id in self._deleting or (booth is not None and booth.ingest_status == "connected"):
+            yield False
+            return
+        self._deleting.add(booth_id)
+        try:
+            self.lock_broadcast_sync(booth_id)
+            yield True
+        finally:
+            self._deleting.remove(booth_id)
 
     def lock_broadcast_sync(self, booth_id: str) -> None:
         """Stop the booth's broadcast at once, without awaiting the lock.
