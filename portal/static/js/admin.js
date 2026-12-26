@@ -103,8 +103,34 @@ document.addEventListener('DOMContentLoaded', () => {
   initCustomModal();
   initLocalModelDownloader();
   initAsyncSave();
+  initSubmitOnceForms();
   initRevealPanels();
 });
+
+function initSubmitOnceForms() {
+  document.querySelectorAll('form[data-submit-once]').forEach((form) => {
+    let submitting = false;
+    const submitButton = form.querySelector('button[type="submit"], input[type="submit"]');
+
+    form.addEventListener('submit', (event) => {
+      if (submitting) {
+        event.preventDefault();
+        return;
+      }
+
+      submitting = true;
+      if (submitButton) {
+        setTimeout(() => { submitButton.disabled = true; }, 0);
+      }
+    });
+
+    window.addEventListener('pageshow', (event) => {
+      if (!event.persisted) return;
+      submitting = false;
+      if (submitButton) submitButton.disabled = false;
+    });
+  });
+}
 
 // Buttons with data-reveal-target show a hidden panel (e.g. the reason form for
 // declining a hosting request); data-reveal-close hides it again.
