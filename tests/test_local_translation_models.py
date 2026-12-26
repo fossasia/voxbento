@@ -343,6 +343,19 @@ async def test_admin_page_offers_a_download_only_for_offered_models(people, monk
     assert ("Failed" in html) is (status == "error")
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(("url", "in_service"), [("", False), ("http://translator:8091", True)])
+async def test_admin_page_says_when_the_models_run_in_the_translator_service(people, monkeypatch, url, in_service):
+    monkeypatch.setattr(settings, "translator_base_url", url)
+    monkeypatch.setattr("portal.routers.translation_models.loaded_model_ids", lambda: [])
+    admin_cookie, _, _, _ = people
+    with patch("portal.routers.translation_models.get_download_progress", return_value={}):
+        async with _client(admin_cookie) as client:
+            html = (await client.get("/admin/translation-models/")).text
+    assert ("separate translator service" in html) is in_service
+    assert ("A model loads when a room first translates with it" in html) is not in_service
+
+
 # ── Room and booth settings ────────────────────────────────────────────────
 
 

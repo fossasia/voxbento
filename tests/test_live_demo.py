@@ -24,6 +24,7 @@ from portal.database import configure, create_event, create_room, create_user, d
 from portal.models import AIVocabularyEntry, LiveDemoSettings
 from portal.routers.demo import router as demo_router
 from portal.transcription.providers import local
+from portal.translations.providers.remote import RemoteTranslationEngine
 from portal.translations.vocabulary import VocabularyEntryInput
 from portal.tts.constants import SUPERTONIC_SUPPORTED_LANGS
 
@@ -785,6 +786,55 @@ async def test_warm_up_waits_for_a_download_an_admin_already_started(monkeypatch
     await live_demo.warm_up(DEMO)
     await admin_download
     assert done == ["downloaded"]
+
+
+@pytest.mark.anyio
+async def test_with_a_translator_service_warm_up_only_downloads_the_translation_model(monkeypatch):
+    """The service loads the model itself, so the portal must neither load it nor wait for it (#1205)."""
+    loads: list[str] = []
+    status = {}
+
+    def download(name):
+        loads.append(f"download:{name}")
+        status["status"] = "completed"
+
+    async def fake_synthesize(text, language):
+        loads.append("voice")
+        return b""
+
+    monkeypatch.setattr(settings, "translator_base_url", "http://translator:8091")
+    monkeypatch.setattr(live_demo, "get_whisper_model", lambda name: loads.append(f"whisper:{name}"))
+    monkeypatch.setattr(live_demo, "whisper_loaded", lambda name: f"whisper:{name}" in loads)
+    monkeypatch.setattr(live_demo.SupertonicTTSProvider, "engine_loaded", classmethod(lambda cls: "voice" in loads))
+    monkeypatch.setattr(live_demo, "_local_synthesize", fake_synthesize)
+    monkeypatch.setattr(live_demo, "get_download_progress", lambda name: status)
+    monkeypatch.setattr(live_demo, "trigger_download", download)
+    monkeypatch.setattr(live_demo, "get_model_and_tokenizer", lambda name: loads.append(f"load:{name}"))
+    monkeypatch.setattr(live_demo, "translator_loaded", lambda name: False)
+
+    assert not live_demo.models_ready(DEMO)
+    await live_demo.warm_up(DEMO)
+    once = ["whisper:base", f"download:{settings.live_demo_translation_model}", "voice"]
+    assert loads == once
+    assert live_demo.models_ready(DEMO)
+    await live_demo.warm_up(DEMO)
+    assert loads == once
+
+
+@pytest.mark.anyio
+async def test_with_a_translator_service_a_failed_download_still_refuses_the_visitor(monkeypatch):
+    monkeypatch.setattr(settings, "translator_base_url", "http://translator:8091")
+    monkeypatch.setattr(live_demo, "get_whisper_model", lambda name: None)
+    monkeypatch.setattr(live_demo, "get_download_progress", lambda name: {"status": "error"})
+    monkeypatch.setattr(live_demo, "trigger_download", lambda name: None)
+    with pytest.raises(RuntimeError, match="could not be downloaded"):
+        await live_demo.warm_up(DEMO)
+
+
+def test_the_demo_translates_through_the_translator_service_when_one_is_set(monkeypatch):
+    monkeypatch.setattr(settings, "translator_base_url", "http://translator:8091")
+    monkeypatch.setattr(live_demo, "_translator_instance", None)
+    assert isinstance(live_demo._translator(), RemoteTranslationEngine)
 
 
 # ── Admin page ────────────────────────────────────────────────────────────────
