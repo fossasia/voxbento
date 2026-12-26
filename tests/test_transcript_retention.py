@@ -66,6 +66,7 @@ async def french_booth():
         admin = User(email="keep-admin@example.com", display_name="Admin", is_admin=True, email_verified=True)
         s.add(admin)
         event = await create_event(s, slug="keepcon", display_name="KeepCon")
+        event.meeting_analysis_enabled = True
         room = await create_room(s, event_id=event.id, display_name="Main Hall")
         room.eventyay_room_id = "main-hall"
         booth = await create_booth(s, event_id=event.id, room_id=room.id, language_code="fr", language_name="French")
@@ -122,6 +123,7 @@ async def _assert_still_readable(ids: dict[str, int], cookie: dict[str, str]) ->
     async with _client() as c:
         source = await c.get(f"/api/admin/events/{ids['event']}/rooms/{ids['room']}/transcripts/fr", cookies=cookie)
         page = await c.get(f"{base}/transcripts/", cookies=cookie)
+        reports = await c.get(f"{base}/analysis/", cookies=cookie)
         export = await c.get(
             "/api/v1/events/keepcon/rooms/main-hall/booths/fr/transcripts/export",
             params={"target_lang": "en"},
@@ -129,6 +131,8 @@ async def _assert_still_readable(ids: dict[str, int], cookie: dict[str, str]) ->
         )
     assert [row["text"] for row in source.json()] == ["Bonjour, jour 1."]
     assert page.status_code == 200 and '<option value="fr">French (fr) — no current booth</option>' in page.text
+    assert reports.status_code == 200
+    assert re.search(r'<optgroup label="French booth — no current booth">\s*<option value="fr:\d+">', reports.text)
     assert export.status_code == 200, export.text
     assert [row["text"] for row in export.json()["segments"]] == ["Hello, day 1."]
 
