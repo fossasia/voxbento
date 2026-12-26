@@ -55,10 +55,10 @@ from portal.transcription.providers.local import get_model as get_whisper_model
 from portal.transcription.providers.local import is_model_loaded as whisper_loaded
 from portal.transcription.worker import PROVIDERS as SPEECH_PROVIDERS
 from portal.translations.constants import TranslationProviderEnum
-from portal.translations.engine import Language, TranslationContext
-from portal.translations.providers.local import LocalProvider as LocalTranslator
+from portal.translations.engine import Language, TranslationContext, TranslationEngine
 from portal.translations.providers.local import get_download_progress, get_model_and_tokenizer, trigger_download
 from portal.translations.providers.local import is_model_loaded as translator_loaded
+from portal.translations.providers.remote import check_service, local_engine
 from portal.translations.registry import NLLB_200_DISTILLED_600M
 from portal.translations.scheduler import StaleTranslationJob
 from portal.translations.vocabulary import (
@@ -866,14 +866,14 @@ async def _local_transcribe(audio: bytes, request: DemoRequest, state: BoothTran
     return "" if text and is_prompt_echo(text, hints) else text
 
 
-_translator_instance: LocalTranslator | None = None
+_translator_instance: TranslationEngine | None = None
 
 
-def _translator() -> LocalTranslator:
+def _translator() -> TranslationEngine:
     # Built on first use: its constructor starts the model eviction loop, which needs a running loop.
     global _translator_instance
     if _translator_instance is None:
-        _translator_instance = LocalTranslator()
+        _translator_instance = local_engine()
     return _translator_instance
 
 
@@ -1015,6 +1015,14 @@ def _local_models(demo: DemoSettings) -> tuple[str | None, str | None, bool]:
     return demo.whisper_model, settings.live_demo_translation_model, demo.voice
 
 
+def translation_model_ready(model: str) -> bool:
+    """Whether the demo can translate with ``model``: loaded here, or downloaded for the translator
+    service, which loads it itself (#1205)."""
+    if settings.translator_base_url:
+        return get_download_progress(model).get("status") == "completed"
+    return translator_loaded(model)
+
+
 def models_ready(demo: DemoSettings) -> bool:
     """Whether every built-in model the demo needs is in memory now (hosted ones need none).
 
@@ -1023,7 +1031,7 @@ def models_ready(demo: DemoSettings) -> bool:
     whisper, nllb, voice = _local_models(demo)
     return (
         (whisper is None or whisper_loaded(whisper))
-        and (nllb is None or translator_loaded(nllb))
+        and (nllb is None or translation_model_ready(nllb))
         and (not voice or SupertonicTTSProvider.engine_loaded())
     )
 
@@ -1037,6 +1045,9 @@ async def warm_up(demo: DemoSettings) -> None:
 
     Otherwise the first sentence would wait for a download mid-run.
     """
+    if settings.translator_base_url and _local_models(demo)[1]:
+        # A downloaded model is no use while the service is down: refuse now, not with blank translations.
+        await check_service()
     if models_ready(demo):
         return
     async with _warm_lock:
@@ -1051,7 +1062,10 @@ async def warm_up(demo: DemoSettings) -> None:
                 await asyncio.to_thread(trigger_download, nllb)
             while get_download_progress(nllb).get("status") == "downloading":
                 await asyncio.sleep(_DOWNLOAD_POLL_SECONDS)
-            await asyncio.to_thread(get_model_and_tokenizer, nllb)
+            if not settings.translator_base_url:
+                await asyncio.to_thread(get_model_and_tokenizer, nllb)
+            elif not translation_model_ready(nllb):
+                raise RuntimeError("The demo's translation model could not be downloaded")
         if voice:
             # A short synthesis loads the engine and the English voice style.
             await _local_synthesize("Hello.", "en")
@@ -1296,8 +1310,10 @@ class LiveDemoSession:
         heard = [target for target in self.request.targets if target.code == listen]
         others = [target for target in self.request.targets if target.code != listen]
         for target in heard + others:
-            translated = (await self._run_translate(text, [target]))[target.code]
-            await self._send({"type": "translation", "id": caption_id, "lang": target.code, "text": translated})
+            translations = await self._run_translate(text, [target])
+            translated = translations[target.code] if translations is not None else ""
+            message = {"type": "translation", "id": caption_id, "lang": target.code, "text": translated}
+            await self._send(message if translations is not None else {**message, "failed": True})
             if target.code == listen and translated and self.engines.synthesize is not None:
                 audio = await self._run_synthesize(translated, listen)
                 # Skip it if the visitor switched language while it was being made.
@@ -1307,13 +1323,14 @@ class LiveDemoSession:
                         audio,
                     )
 
-    async def _run_translate(self, text: str, targets: Sequence[DemoLanguage]) -> dict[str, str]:
+    async def _run_translate(self, text: str, targets: Sequence[DemoLanguage]) -> dict[str, str] | None:
+        """The translations by language code, or None when the call failed."""
         empty = {target.code: "" for target in targets}
         try:
             return {**empty, **await self.engines.translate(text, self.request, targets)}
-        except Exception:  # a failed translation shows as blank rows; captions carry on
+        except Exception:  # the page says that translation failed; captions carry on
             logger.exception("[LiveDemo] Translation failed")
-            return empty
+            return None
 
     async def _run_synthesize(self, text: str, language: str) -> bytes:
         try:

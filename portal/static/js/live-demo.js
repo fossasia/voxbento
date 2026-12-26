@@ -586,6 +586,7 @@ function onMessage(r, raw) {
       }
       break;
     case 'translation':
+      if (msg.failed) setStatus('Translation is not working right now. Captions continue.');
       if (msg.text && msg.id >= (r.shown[msg.lang] || 0)) {
         r.shown[msg.lang] = msg.id;
         // A late translation of an earlier caption stays dimmed until the current one's arrives.
