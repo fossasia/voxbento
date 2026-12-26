@@ -5,6 +5,8 @@ import logging
 import time
 from collections.abc import AsyncIterator
 
+from sqlalchemy import event as sa_event
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 
 from portal import usage
@@ -13,6 +15,7 @@ from portal.database import get_session
 from portal.models import Event, Room, RoomTranslationLanguage
 from portal.tts.providers import supertonic
 from portal.tts.providers.base import TTSProviderEnum, get_tts_provider
+from portal.webhooks.room_changes import ChangeTrackingSession
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +23,17 @@ _config_cache: dict[int, tuple[float, dict | None]] = {}
 # Every provider produces 16-bit mono PCM at 24 kHz (see portal.tts.providers.base).
 PCM_BYTES_PER_SECOND = 24000 * 2
 _CONFIG_TTL_SECONDS = 300.0
+
+
+# Counts invalidations, so a load that one overtakes reads again instead of using what it read before.
+_generation = 0
+_STALE = "tts_stale_rooms"
+# What _load_config reads: an edit to anything else keeps the cached settings.
+_VOICE_FIELDS = {
+    Event: ("encrypted_deepgram_api_key", "encrypted_elevenlabs_api_key", "deleted_at"),
+    Room: ("event_id", "floor_tts_enabled", "floor_translation_enabled", "floor_tts_provider", "floor_tts_voice"),
+    RoomTranslationLanguage: ("room_id", "language_code", "enabled", "tts_enabled"),
+}
 
 
 async def warm_up_local_voice() -> None:
@@ -59,9 +73,46 @@ async def warm_up_local_voice() -> None:
         logger.warning("[TTS] Supertonic warm-up failed; the first segment will load it", exc_info=True)
 
 
-def invalidate_config(room_id: int) -> None:
-    """Forget a room's cached voice settings so the next synthesis reads the saved ones."""
-    _config_cache.pop(room_id, None)
+def invalidate_config(room_id: int | None = None) -> None:
+    """Forget a room's cached voice settings, or every room's, so the next synthesis reads the saved ones."""
+    global _generation
+    _generation += 1
+    if room_id is None:
+        _config_cache.clear()
+    else:
+        _config_cache.pop(room_id, None)
+
+
+@sa_event.listens_for(ChangeTrackingSession, "after_flush")
+def _note_voice_changes(session: ChangeTrackingSession, _flush_context) -> None:
+    for obj in (*session.new, *session.dirty, *session.deleted):
+        fields = _VOICE_FIELDS.get(type(obj))
+        if fields is None:
+            continue
+        if obj in session.dirty and not any(sa_inspect(obj).attrs[f].history.has_changes() for f in fields):
+            continue
+        if isinstance(obj, Event):
+            room_id = None  # its keys and deletion affect all of its rooms
+        else:
+            room_id = obj.id if isinstance(obj, Room) else obj.room_id
+        session.info.setdefault(_STALE, set()).add(room_id)
+
+
+@sa_event.listens_for(ChangeTrackingSession, "after_commit")
+def _forget_changed_rooms(session: ChangeTrackingSession) -> None:
+    # After the commit, not before: an earlier reload would cache the old values again.
+    # Releasing a savepoint also lands here, but other sessions cannot see the change yet.
+    if session.in_nested_transaction():
+        return
+    for room_id in session.info.pop(_STALE, ()):
+        invalidate_config(room_id)
+
+
+@sa_event.listens_for(ChangeTrackingSession, "after_rollback")
+def _drop_rolled_back_rooms(session: ChangeTrackingSession) -> None:
+    # A rolled-back savepoint keeps the list: the outer transaction may still commit its own changes.
+    if not session.in_nested_transaction():
+        session.info.pop(_STALE, None)
 
 
 async def _load_config_cached(room_id: int) -> dict | None:
@@ -69,7 +120,10 @@ async def _load_config_cached(room_id: int) -> dict | None:
     entry = _config_cache.get(room_id)
     if entry is not None and entry[0] > now:
         return entry[1]
-    cfg = await _load_config(room_id)
+    generation = None
+    while generation != _generation:
+        generation = _generation
+        cfg = await _load_config(room_id)
     _config_cache[room_id] = (now + _CONFIG_TTL_SECONDS, cfg)
     return cfg
 
@@ -85,26 +139,32 @@ async def _load_config(room_id: int) -> dict | None:
         if not room or not room.floor_tts_enabled or not room.floor_translation_enabled:
             return None
 
-        event = await session.scalar(select(Event).where(Event.id == room.event_id))
+        event = await session.scalar(select(Event).where(Event.id == room.event_id, Event.deleted_at.is_(None)))
         if not event:
             return None
 
         tts_provider_name = room.floor_tts_provider or TTSProviderEnum.DEEPGRAM.value
         tts_voice = room.floor_tts_voice or ""
 
-        dg_api_key = None
-        if tts_provider_name == TTSProviderEnum.DEEPGRAM.value:
-            dg_api_key = decrypt_val(event.encrypted_deepgram_api_key) if event.encrypted_deepgram_api_key else None
-            if not dg_api_key:
-                logger.error("[TTS] Deepgram API key not found for Event %s", event.id)
-                return None
+        try:
+            dg_api_key = None
+            if tts_provider_name == TTSProviderEnum.DEEPGRAM.value:
+                dg_api_key = decrypt_val(event.encrypted_deepgram_api_key) if event.encrypted_deepgram_api_key else None
+                if not dg_api_key:
+                    logger.error("[TTS] Deepgram API key not found for Event %s", event.id)
+                    return None
 
-        el_api_key = None
-        if tts_provider_name == TTSProviderEnum.ELEVENLABS.value:
-            el_api_key = decrypt_val(event.encrypted_elevenlabs_api_key) if event.encrypted_elevenlabs_api_key else None
-            if not el_api_key:
-                logger.error("[TTS] ElevenLabs API key not found for Event %s", event.id)
-                return None
+            el_api_key = None
+            if tts_provider_name == TTSProviderEnum.ELEVENLABS.value:
+                el_api_key = (
+                    decrypt_val(event.encrypted_elevenlabs_api_key) if event.encrypted_elevenlabs_api_key else None
+                )
+                if not el_api_key:
+                    logger.error("[TTS] ElevenLabs API key not found for Event %s", event.id)
+                    return None
+        except ValueError:
+            logger.error("[TTS] API key for Event %s cannot be decrypted", event.id)
+            return None
 
         try:
             tts_provider = get_tts_provider(
