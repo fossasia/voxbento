@@ -144,6 +144,83 @@
     </div>
   </div>
 
+  <!-- Website Widget -->
+  <div class="section-card">
+    <div class="section-header">
+      <h2>Website Widget</h2>
+      {% if is_event_owner %}
+      <a href="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/#widget" class="btn btn-sm btn-outline">Room widget settings</a>
+      {% endif %}
+    </div>
+    {% if widget_key %}
+    <p class="muted">Copy this snippet to embed the <strong>{{ booth.language_name }}</strong> booth directly into any website.</p>
+    <div id="booth-widget-builder"
+         data-widget-base-url="{{ booth_widget_url }}"
+         data-widget-key="{{ widget_key }}"
+         data-widget-script-url="{{ widget_script_url }}">
+      <div class="field-row">
+        <div class="field">
+          <label for="booth-widget-format">Widget type</label>
+          <select id="booth-widget-format" data-widget-format>
+            <option value="iframe">Inline player (&lt;iframe&gt;)</option>
+            <option value="floating">Floating corner button (&lt;script&gt;)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="booth-widget-theme">Theme</label>
+          <select id="booth-widget-theme" data-widget-theme>
+            <option value="light" selected>Light (VoxBento default)</option>
+            <option value="dark">Dark</option>
+          </select>
+        </div>
+        {% if enabled_translation_language_codes %}
+        <div class="field">
+          <label for="booth-widget-target-lang">Caption language</label>
+          <select id="booth-widget-target-lang" data-widget-target-lang>
+            <option value="">{{ booth.language_name }} (original)</option>
+            {% for code in enabled_translation_language_codes %}
+            <option value="{{ code }}">{{ code }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% endif %}
+      </div>
+      <div class="field-row">
+        <label><input type="checkbox" checked data-widget-captions /> Show live captions</label>
+      </div>
+      <div class="field-row" data-widget-floating-opts hidden>
+        <div class="field">
+          <label for="booth-widget-position">Corner position</label>
+          <select id="booth-widget-position" data-widget-position>
+            <option value="bottom-right">Bottom right</option>
+            <option value="bottom-left">Bottom left</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="booth-widget-label">Button label</label>
+          <input type="text" id="booth-widget-label" value="{{ booth.language_name }} Audio" data-widget-label />
+        </div>
+      </div>
+      <div class="field">
+        <label for="booth-widget-code">Embed code</label>
+        <textarea id="booth-widget-code" rows="6" readonly data-widget-code onclick="this.select()"></textarea>
+        <div class="room-save-bar">
+          <button type="button" class="btn btn-primary btn-copy" data-copy-target="booth-widget-code" data-copy-toast="Widget code copied to clipboard.">Copy widget code</button>
+        </div>
+      </div>
+    </div>
+    {% else %}
+    <p class="muted">Website embedding is disabled for {{ room.display_name }}.{% if is_event_owner %} Enable it to copy a website widget snippet for this booth.{% endif %}</p>
+    {% if is_event_owner %}
+    <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/widget/enable">
+      <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
+      <input type="hidden" name="booth_id" value="{{ booth.id }}" />
+      <button type="submit" class="btn btn-primary btn-sm">Enable website widget</button>
+    </form>
+    {% endif %}
+    {% endif %}
+  </div>
+
   <!-- Participant Roster -->
   <div class="section-card">
     <div class="section-header">
@@ -362,6 +439,8 @@
     "selected_codes": {{ enabled_translation_language_codes | tojson }}
   }
 </script>
+{% endif %}
+{% if is_event_owner or widget_key %}
 <script type="module" src="{{ url_for('static', path='js/booth-detail.js') }}?v={{ asset_version }}"></script>
 {% endif %}
 
