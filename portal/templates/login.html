@@ -18,6 +18,10 @@
     <div class="alert alert-error">{{ error }}</div>
     {% endif %}
 
+    {% if password_notice %}
+    <div class='alert alert-success' role='status'>{{ password_notice }} Please sign in again.</div>
+    {% endif %}
+
     <div id="alert-container" class="alert alert-error hidden"></div>
     <div id="success-container" class="alert alert-success hidden"></div>
     <div id="waiting-container" class="alert alert-success login-waiting hidden" role="status">

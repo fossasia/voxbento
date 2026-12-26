@@ -41,7 +41,7 @@ async def setup_db():
 
 
 def client():
-    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=SAME_ORIGIN)
 
 
 async def make_user(*, password: str | None = "old-password", **kwargs) -> tuple[int, dict[str, str]]:
@@ -280,9 +280,12 @@ async def test_setting_a_first_password_and_removing_it():
         short = await http.post("/api/auth/set-password", json={"password": "short"}, cookies=cookies)
         too_long = await http.post("/api/auth/set-password", json={"password": "a" * 80}, cookies=cookies)
         first = await http.post("/api/auth/set-password", json={"password": "first-password"}, cookies=cookies)
+        login = await http.post("/login", data={"email": "priya@example.org", "password": "first-password"})
+        assert login.status_code == 303
+        cookies = dict(login.cookies)
         bad_remove = await http.post("/api/auth/remove-password", json={"password": "wrong"}, cookies=cookies)
         removed = await http.post("/api/auth/remove-password", json={"password": "first-password"}, cookies=cookies)
-        page = await http.get("/account?success=password_removed", cookies=cookies)
+        page = await http.get("/account?success=password_removed", cookies=cookies, follow_redirects=False)
     assert short.status_code == 400
     assert too_long.status_code == 400
     assert too_long.json()["detail"].startswith("Password must be at most 72 bytes.")
@@ -291,7 +294,8 @@ async def test_setting_a_first_password_and_removing_it():
     assert removed.status_code == 200
     async with get_session() as session:
         assert (await get_user_by_id(session, user_id)).password_hash is None
-    assert "Your password was removed." in page.text
+    assert page.status_code == 303
+    assert page.headers["location"] == "/login?next=/account"
 
 
 @pytest.mark.anyio
