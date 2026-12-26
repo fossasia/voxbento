@@ -22,7 +22,8 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict, deque
-from collections.abc import Hashable
+from collections.abc import AsyncIterator, Hashable
+from contextlib import asynccontextmanager
 
 #: Calls one channel may have running at once.
 PER_CHANNEL = 2
@@ -75,6 +76,10 @@ class TranslationJob:
         self._arrived_at = time.monotonic() if arrived_at is None else arrived_at
 
     @property
+    def scheduler(self) -> TranslationScheduler:
+        return self._scheduler
+
+    @property
     def waited(self) -> float:
         """Seconds since the job's segment arrived."""
         return time.monotonic() - self._arrived_at
@@ -89,6 +94,16 @@ class TranslationJob:
     async def __aexit__(self, *exc_info: object) -> None:
         self._release_slot()
 
+    @asynccontextmanager
+    async def slot(self, *, wait_timeout: float | None = None) -> AsyncIterator[TranslationJob]:
+        """Bound waiting for a slot separately from the time spent running the engine."""
+        async with asyncio.timeout(wait_timeout):
+            await self.__aenter__()
+        try:
+            yield self
+        finally:
+            self._release_slot()
+
     def keep_slot_until(self, call: asyncio.Future) -> None:
         """Keep the engine slot until ``call`` ends, even after the job itself has moved on.
 
@@ -96,6 +111,22 @@ class TranslationJob:
         """
         if self._state == "running" and not call.done():
             self._busy_until = call
+
+    def hand_over(self, *, arrived_at: float | None = None) -> TranslationJob:
+        """A new job for the same segment that takes over this job's place in its channel.
+
+        For a retry on the same engine: the segment keeps the admission it already holds instead of
+        asking for a second one, which a full channel would refuse. This job gives back its slot (once
+        any call it left running ends) and is closed. ``arrived_at`` starts the new job's lag budget;
+        by default it keeps this job's.
+        """
+        if not self._admitted:
+            raise RuntimeError("only an admitted translation job can be handed over")
+        self._release_slot()
+        self._admitted = False
+        return TranslationJob(
+            self._scheduler, self._room, self._channel, self._arrived_at if arrived_at is None else arrived_at
+        )
 
     def close(self) -> None:
         """Leave the channel, giving back the engine slot too if the job still holds it."""
