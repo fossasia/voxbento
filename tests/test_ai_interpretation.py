@@ -110,6 +110,29 @@ def test_csv_parser_stays_linear_and_caps_row_count():
     assert any("Stopped after" in warning for warning in warnings)
 
 
+@pytest.mark.parametrize("priority", ["9223372036854775808", "-9223372036854775809", "99999999999999999999"])
+def test_csv_parser_skips_priority_no_database_could_hold(priority):
+    entries, warnings = parse_vocabulary_csv(
+        f"source_term,target_language,target_term,priority\nBeta,de,Beta,{priority}\nAlpha,de,Alpha,1\n"
+    )
+
+    assert [entry.source_term for entry in entries] == ["Alpha"]
+    assert warnings == ["Row 2: priority must be between -2147483648 and 2147483647"]
+
+
+@pytest.mark.parametrize(
+    ("priority", "expected"),
+    [("2147483648", 2147483647), ("-2147483649", -2147483648), ("9223372036854775807", 2147483647)],
+)
+def test_csv_parser_limits_priority_from_an_older_sqlite_export(priority, expected):
+    entries, warnings = parse_vocabulary_csv(
+        f"source_term,target_language,target_term,priority\nBeta,de,Beta,{priority}\n"
+    )
+
+    assert [entry.priority for entry in entries] == [expected]
+    assert warnings == []
+
+
 def test_export_neutralizes_spreadsheet_formula_values():
     # Import rejects these, but a record could reach the table by another route.
     entries = [

@@ -20,6 +20,12 @@ REQUIRED_COLUMNS = {"source_term", "target_language", "target_term"}
 MAX_ROWS = 5000
 SUPPORTED_MATCH_TYPES = {"exact", "phrase"}
 HIGH_PRIORITY_THRESHOLD = 90
+# The ``priority`` column is a 32-bit SQL integer. SQLite does not enforce that and can
+# hold 64-bit values, so older exports may contain them.
+MIN_PRIORITY = -(2**31)
+MAX_PRIORITY = 2**31 - 1
+_SQLITE_MIN_INT = -(2**63)
+_SQLITE_MAX_INT = 2**63 - 1
 _RESOLVER_YIELD_EVERY = 500
 _TRUE_VALUES = {"true", "yes", "1"}
 _FALSE_VALUES = {"false", "no", "0", ""}
@@ -152,6 +158,10 @@ def validate_vocabulary_entry(row: dict[str, str], row_number: int) -> Vocabular
             priority = int((row.get("priority") or "0").strip())
         except ValueError as exc:
             raise VocabularyRowError("priority must be an integer") from exc
+        if not _SQLITE_MIN_INT <= priority <= _SQLITE_MAX_INT:
+            raise VocabularyRowError(f"priority must be between {MIN_PRIORITY} and {MAX_PRIORITY}")
+        # Lower or raise a value an older export may hold, so re-importing keeps the entry.
+        priority = max(MIN_PRIORITY, min(priority, MAX_PRIORITY))
         return VocabularyEntryInput(
             source_term=source_term,
             target_language=target_language,
