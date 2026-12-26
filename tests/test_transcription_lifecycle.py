@@ -1,19 +1,24 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
 import signal
 import sys
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from portal.config import settings
 from portal.meeting_analysis import auto
+from portal.transcription import process as transcription_process
 from portal.transcription import worker as transcription_worker
 from portal.transcription.process import FfmpegProcess
 from portal.transcription.providers.base import ProviderConfig
 from portal.transcription.providers.local import LocalProvider
+from portal.transcription.vocabulary import SpeechVocabulary
 from portal.transcription.worker import (
     State,
     TranscriptionWorkerSession,
@@ -42,7 +47,6 @@ async def clean_registry():
 
 @pytest.fixture
 def mock_provider():
-    # Specced as local Whisper: the worker checks the provider's type before reading the glossary.
     provider = MagicMock(spec=LocalProvider)
     provider.run_stream = AsyncMock()
     return provider
@@ -89,6 +93,35 @@ def mock_ffmpeg_subprocess():
         yield
     finally:
         FfmpegProcess.__aenter__ = old_cmd
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("log_level", [logging.DEBUG, logging.WARNING], ids=["debug", "quiet"])
+async def test_ffmpeg_stderr_drains_through_invalid_utf8_and_progress(caplog, monkeypatch, log_level):
+    booth_id = "ffmpeg-stderr-encoding"
+    progress_writes: list[str] = []
+
+    class RecordingProgress(dict[str, float]):
+        def __setitem__(self, key: str, value: float) -> None:
+            progress_writes.append(key)
+            super().__setitem__(key, value)
+
+    monkeypatch.setattr(transcription_process, "audio_progress", RecordingProgress())
+
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"title: Test\xfftitle\nout_time_us=1000\nwarning: \xfe\nout_time_us=2000\n")
+    stderr.feed_eof()
+    ffmpeg = FfmpegProcess("rtsp://example.test/floor", "16000", booth_id)
+    ffmpeg.process = SimpleNamespace(stderr=stderr)
+
+    with caplog.at_level(log_level, logger="portal.transcription.process"):
+        await asyncio.wait_for(ffmpeg._log_stderr(), timeout=1)
+
+    assert progress_writes == [booth_id, booth_id]
+    assert stderr.at_eof()
+    if log_level == logging.DEBUG:
+        assert "title: Test\ufffdtitle" in caplog.text
+        assert "out_time_us=2000" in caplog.text
 
 
 @pytest.mark.anyio
@@ -321,10 +354,10 @@ async def test_glossary_terms_are_looked_up_once_and_reach_every_retry(mock_prov
         raise RuntimeError("force a retry")
 
     mock_providers["local"].run_stream = mock_run_stream
-    lookup = AsyncMock(return_value=("MediaMTX", "Eventyay"))
+    lookup = AsyncMock(return_value=SpeechVocabulary(("MediaMTX", "Eventyay"), ("MediaMTX", "Eventyay")))
     original = ProviderConfig(api_key=None)
 
-    with patch("portal.transcription.worker.load_vocabulary_terms", lookup):
+    with patch("portal.transcription.worker.load_speech_vocabulary", lookup):
         await start_transcription_worker("evt", "fr", booth_id, None, "local", "base", original, room_id=5)
         # The worker waits one second between retries: wait for the second call, not a fixed time.
         await asyncio.wait_for(retried.wait(), PROVIDER_WAIT)
@@ -345,7 +378,7 @@ async def test_without_glossary_terms_the_provider_gets_the_callers_config(mock_
     mock_providers["local"].run_stream = streaming_provider(seen_configs, called)
     original = ProviderConfig(api_key="key")
 
-    with patch("portal.transcription.worker.load_vocabulary_terms", AsyncMock(return_value=())):
+    with patch("portal.transcription.worker.load_speech_vocabulary", AsyncMock(return_value=SpeechVocabulary())):
         await start_transcription_worker("evt", "fr", booth_id, None, "local", "base", original, room_id=5)
         await asyncio.wait_for(called.wait(), PROVIDER_WAIT)
         await stop_transcription_worker(booth_id)
@@ -355,23 +388,23 @@ async def test_without_glossary_terms_the_provider_gets_the_callers_config(mock_
 
 
 @pytest.mark.anyio
-async def test_providers_other_than_local_skip_the_glossary_lookup(mock_providers):
-    """Only local Whisper reads the terms, so the others must not wait for the database (#1164)."""
-    booth_id = "test_booth_cloud_no_glossary"
+@pytest.mark.parametrize("provider", ["openai", "nvidia", "atlascloud", "deepgram", "elevenlabs"])
+async def test_cloud_providers_get_the_scoped_vocabulary(mock_providers, provider):
+    booth_id = "test_booth_cloud_glossary"
     seen_configs = []
     called = asyncio.Event()
-    mock_providers["openai"].run_stream = streaming_provider(seen_configs, called)
-    lookup = AsyncMock(return_value=("MediaMTX",))
+    mock_providers[provider] = MagicMock(run_stream=streaming_provider(seen_configs, called))
+    lookup = AsyncMock(return_value=SpeechVocabulary(("MediaMTX",), ("MediaMTX",), ("MediaMTX",)))
     original = ProviderConfig(api_key="key")
 
-    with patch("portal.transcription.worker.load_vocabulary_terms", lookup):
-        await start_transcription_worker("evt", "fr", booth_id, None, "openai", "base", original, room_id=5)
+    with patch("portal.transcription.worker.load_speech_vocabulary", lookup):
+        await start_transcription_worker("evt", "fr", booth_id, None, provider, "base", original, room_id=5)
         await asyncio.wait_for(called.wait(), PROVIDER_WAIT)
         await stop_transcription_worker(booth_id)
 
-    lookup.assert_not_awaited()
-    assert seen_configs == [original]
-    assert seen_configs[0] is original
+    lookup.assert_awaited_once_with("evt", 5, "fr")
+    assert seen_configs[0].vocabulary.spellings == ("MediaMTX",)
+    assert original.vocabulary is None
 
 
 @pytest.mark.anyio
@@ -404,9 +437,9 @@ async def test_an_unknown_provider_name_falls_back_to_whisper_with_the_glossary(
     seen_configs = []
     called = asyncio.Event()
     mock_providers["local"].run_stream = streaming_provider(seen_configs, called)
-    lookup = AsyncMock(return_value=("MediaMTX",))
+    lookup = AsyncMock(return_value=SpeechVocabulary(("MediaMTX",), ("MediaMTX",), ("MediaMTX",)))
 
-    with patch("portal.transcription.worker.load_vocabulary_terms", lookup):
+    with patch("portal.transcription.worker.load_speech_vocabulary", lookup):
         await start_transcription_worker(
             "evt", "fr", booth_id, None, "retired-provider", "base", ProviderConfig(api_key=None), room_id=5
         )
@@ -420,13 +453,13 @@ async def test_an_unknown_provider_name_falls_back_to_whisper_with_the_glossary(
 @pytest.mark.anyio
 async def test_a_session_stopped_before_it_runs_skips_the_glossary_lookup(mock_providers):
     """stop() before the loop starts cannot cancel it, so the loop must not wait on the database (#1164)."""
-    lookup = AsyncMock(return_value=("MediaMTX",))
+    lookup = AsyncMock(return_value=SpeechVocabulary(("MediaMTX",), ("MediaMTX",), ("MediaMTX",)))
     session = TranscriptionWorkerSession(
         "evt", "fr", "test_booth_stopped_early", None, "local", "base", ProviderConfig(api_key=None), room_id=5
     )
     session.stop()
 
-    with patch("portal.transcription.worker.load_vocabulary_terms", lookup):
+    with patch("portal.transcription.worker.load_speech_vocabulary", lookup):
         await asyncio.wait_for(session._run_loop(), PROVIDER_WAIT)
 
     lookup.assert_not_awaited()
