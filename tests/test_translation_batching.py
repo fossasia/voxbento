@@ -15,6 +15,7 @@ from portal.database import configure, dispose, get_session, init_db
 from portal.models import AIVocabularyEntry, DBBooth, Event, Room
 from portal.translations import worker as worker_module
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine
+from portal.translations.metrics import LAGGING, STALE, TranslationMetrics
 from portal.translations.providers import local
 from portal.translations.providers.local import LocalProvider
 from portal.translations.scheduler import TranslationScheduler
@@ -251,6 +252,8 @@ async def test_batch_cancellation_holds_slot_until_native_work_ends(worker_env, 
 
 async def test_full_segment_queue_drops_each_target_as_stale_without_calling_engine(worker_env, monkeypatch):
     worker, job, engine, bundle, _ = worker_env
+    metrics = TranslationMetrics()
+    monkeypatch.setattr(worker_module, "translation_metrics", metrics)
     scheduler = TranslationScheduler(1, queue_limit=1)
     blocker = scheduler.admit(job.room.id, "source:batch")
     monkeypatch.setitem(worker_module.SCHEDULERS, ("local", NLLB), scheduler)
@@ -259,6 +262,8 @@ async def test_full_segment_queue_drops_each_target_as_stale_without_calling_eng
         assert not engine.calls
         assert [call.args[1] for call in bundle.await_args_list if call.args[-1] == "stale"] == ["fr", "de"]
         assert not [call for call in bundle.await_args_list if call.args[-1] == "pipeline_failed"]
+        assert [outcome.kind for outcome in metrics.recent()] == [STALE, STALE]
+        assert metrics.room(job.room.id, 4.0).state == LAGGING
     finally:
         blocker.close()
     assert scheduler.idle()
