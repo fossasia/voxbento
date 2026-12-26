@@ -390,10 +390,36 @@ async def unilimit_rate_limit_exceeded_handler(request: Request, exc: RateLimitE
     )
 
 
+@app.exception_handler(OverflowError)
+async def overflow_error_handler(request: Request, exc: OverflowError):
+    """A path-parameter integer too large for a database column → 404.
+
+    SQLite raises ``OverflowError`` directly; PostgreSQL raises
+    ``sqlalchemy.exc.DataError`` (handled separately below).  Either way the
+    requested resource cannot exist, so 404 is the right answer.
+    """
+    detail = "Not Found"
+    is_api = "/api/" in request.url.path or request.url.path.startswith("/api")
+    if "text/html" in request.headers.get("accept", "") and not is_api:
+        return templates.TemplateResponse(
+            request, "404.html", {"request": request, "detail": detail}, status_code=404
+        )
+    return JSONResponse({"detail": detail}, status_code=404)
+
+
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
     import logging
     import traceback
+
+    # PostgreSQL wraps out-of-range integers in sqlalchemy.exc.DataError.
+    # Route it to the same 404 as the SQLite OverflowError above.
+    from sqlalchemy.exc import DataError
+
+    if isinstance(exc, DataError):
+        orig = str(getattr(exc, "orig", "")).lower()
+        if "out of range" in orig or "integer" in orig or "numeric" in orig:
+            return await overflow_error_handler(request, OverflowError(str(exc)))
 
     traceback.print_exc()
 
