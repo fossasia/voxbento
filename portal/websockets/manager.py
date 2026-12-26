@@ -33,6 +33,7 @@ from portal.globals import booths
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
+from portal.webhooks.payloads import booth_payload
 
 
 def utc_now() -> datetime:
@@ -735,11 +736,8 @@ async def broadcast_transcription(booth_id: str, payload: str | dict):
         # Legacy support and error handling
         text = payload
         if text.startswith("[Server overloaded") or text.startswith("[Transcription provider failed"):
+            # Captions failing does not stop the interpreter's audio: ingest_status stays as it is.
             await manager.broadcast(booth_id, {"type": "booth:error", "message": text})
-            booth = booths.get_booth_sync(booth_id)
-            if booth:
-                booth.ingest_status = "overloaded"
-                await broadcast_booth_state(booth_id, booth.as_public_dict())
         else:
             msg = {"type": "caption", "status": "final", "text": text}
             await listener_manager.broadcast(booth_id, msg)
@@ -844,12 +842,12 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     if role == INTERPRETER:
         await _wh_worker.enqueue_webhook(
             BOOTH_INTERPRETER_JOINED,
-            {
-                "booth_id": session.booth_id,
-                "participant_id": participant.participant_id,
-                "display_name": display_name,
-                "language": language,
-            },
+            booth_payload(
+                session.booth_id,
+                participant_id=participant.participant_id,
+                display_name=display_name,
+                language=language,
+            ),
         )
 
 

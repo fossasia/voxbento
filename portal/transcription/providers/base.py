@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from portal.database import get_session
 from portal.models import Event
 from portal.transcription.constants import ProviderEnum
+from portal.transcription.vocabulary import SpeechVocabulary
 from portal.translations.vocabulary import speech_keyterms
 
 logger = logging.getLogger(__name__)
@@ -58,10 +59,15 @@ def get_api_key(event: Event, provider: ProviderEnum) -> str | None:
 @dataclass
 class ProviderConfig:
     api_key: str | None
+    # The event glossary's source terms, most important first, for providers that can bias recognition
+    # (#1164). Filled once when the worker starts; empty means no biasing.
+    terms: tuple[str, ...] = ()
     #: Text local Whisper reads as preceding speech, e.g. glossary terms to spell as written.
     prompt: str | None = None
     #: Glossary terms for the recogniser to listen for. Empty: the room's glossary is looked up as before.
     keyterms: tuple[str, ...] = ()
+
+    vocabulary: SpeechVocabulary | None = None
 
     def get_key(self) -> str | None:
         return self.api_key
@@ -102,7 +108,7 @@ class TranscriptionProvider:
     ) -> None:
         from portal.transcription.aggregator import CaptionAggregator
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         chunk_size_bytes = self.sample_rate * 2 * 3  # 3 seconds
         queue = asyncio.Queue(maxsize=2)
         booth_state = BoothTranscriptionState(booth_id=booth_id)

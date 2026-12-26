@@ -42,11 +42,17 @@ its numbers are not measurements of a real model's translation speed.
 
 ## AI Vocabulary & Glossary CSV
 
-Event owners manage custom glossaries to enforce accurate translation of brand names, product terms, and technical acronyms. (The AI interpretation vocabulary card is displayed to event owners; room coordinators without event ownership do not have card access).
+Event owners and Admins can manage glossaries for names, product terms and technical acronyms.
 
 ### Uploading a Glossary
 
-On the room page's **AI settings** tab, use the **Glossary** card. Upload a UTF-8 CSV file (up to 2 MB) to append terms to the existing glossary or replace it entirely.
+Open an event in the workspace or Admin panel and select **Event glossary**. Upload a UTF-8 CSV file up to 2 MB. All current and future rooms and booths inherit the event terms automatically when **Use the glossary** is on in their room.
+
+For a room-specific translation, open the room’s **AI settings → Room glossary** and upload a CSV there. For the same term and language, a room entry overrides the event entry and a booth entry overrides both. Removing an override lets the inherited term apply again.
+
+You can append terms, replace the selected glossary, download it as CSV, delete one entry or clear it. These actions affect only the glossary you opened. For example, replacing the event glossary keeps every room and booth override.
+
+In rooms with captions only, find **Use the glossary** under **Captions**. For names that should stay the same in every language, use `all` for `target_language` and repeat the name in `target_term`. Restart captions to pick up glossary changes (see [Glossary in Speech Recognition](#glossary-in-speech-recognition)).
 
 #### CSV Format
 
@@ -88,13 +94,21 @@ To prevent token bloating and latency spikes during live simultaneous interpreta
 
 This keeps real-time prompts compact, minimizing LLM inference latency.
 
+## Glossary in Speech Recognition
+
+With **Use the glossary** on, floor captions use source terms from the event and room. Booth captions also use that booth’s terms. Restart captions after editing the glossary. If the lookup fails or takes longer than two seconds, captions continue without it.
+
+- Built-in Whisper and OpenAI’s chunk-based models receive up to 400 characters of hints. Whisper also trims whole terms to fit its token limit.
+- Deepgram and ElevenLabs receive keyterms within their own limits. Put difficult names first by giving them high priority.
+- All services, including OpenAI realtime, NVIDIA and AtlasCloud, can restore capitalization on whole matches. For example, `voxbento` becomes `VoxBento` when the glossary lists that name. This step skips lowercase-only names and matches that overlap a case-sensitive term in any applicable language and uses up to 100 names within 2,000 characters. If more than 1,000 distinct case-sensitive terms apply, captions keep their original capitalization and recognition hints still work. Capitalization correction cannot recover a name the service heard as a different word.
+
 ## Provider Compatibility
 
 - **OpenAI / OpenRouter / Groq**: Shared system and user messages with contextual instructions.
 - **Anthropic**: Persona, style, and glossary terms supplied through the top-level `system` prompt parameter.
 - **Google Gemini**: Applied via `systemInstruction`.
 - **Self-hosted LLM**: Same messages as OpenAI, sent to the operator's own OpenAI-compatible server (see below).
-- **LibreTranslate**: A small machine-translation server (Argos Translate under the hood). Like NLLB it takes no persona, style or glossary (those are stored but not applied), but it runs outside the portal process and supports CUDA, so it scales further than NLLB when the operator has one running.
+- **LibreTranslate**: VoxBento protects glossary terms with the same placeholders as the built-in models. LibreTranslate runs outside the portal process and supports CUDA. Persona and style settings do not apply.
 - **Built-in models (NLLB, MADLAD-400)**: Sequence-to-sequence models take no system prompt, so persona and style are stored but not applied. Glossary terms are applied by term protection: each whole-word match, even for `phrase` entries, is swapped for a numbered placeholder before translation and replaced with its target term afterwards. In Chinese, Japanese, Thai and other scripts written without spaces, a term is replaced wherever it appears, even inside a longer word: `ブース` (booth) also matches the start of `ブースター` (booster), and the fallback cannot detect the wrong translation that results. Whole-word matching prevents this in other scripts (`AI` is never replaced inside `said`), so keep glossary terms for these scripts specific. If the model drops or mangles a placeholder, the segment is translated again without the glossary, so listeners never see a placeholder. Segments that already contain bracketed numbers, such as `[1]`, are translated without the glossary.
 
 ## Built-in Translation Models
@@ -114,6 +128,23 @@ Its models are large, so the operator decides which ones events may use, and onl
 Rooms never download a model themselves. A room can use a model that is already on the server: downloaded on this page, already in the Hugging Face cache, or a folder on the server. Otherwise it translates nothing and the server log says the model is not downloaded. This includes the default model on a new server.
 
 Rooms and booths can only pick a listed model: the room forms fall back to the first listed model, and the booth form and the API v1 room update reject any other. If you take a model off the list, rooms and booths that use it translate nothing until they are saved again, which moves them to a listed model. Turning translation off always works.
+
+### Translation Health
+
+The **Translation health** section at the bottom of the same page shows how translation is doing across all events over the last 5 minutes. Reload the page to update it.
+
+- **Engines now**: for each translation engine in use (a built-in model, the self-hosted server, or one event's hosted service), how many calls are running out of how many it may run at once, and how many segments are waiting for it.
+- **By model**: segments translated, failed and dropped as stale, with the median (p50) and slow (p95) start lag and inference time. Start lag is the time from when a segment arrived until the engine started on it; a segment that cannot start within `TRANSLATION_MAX_LAG_SECONDS` of arriving is dropped as stale so the language catches up with the speaker.
+- **Built-in models in memory**: which built-in models are loaded now and roughly how much memory they take. A model nobody uses for an hour is unloaded.
+
+The section keeps at most the latest 100,000 segments. On a server busy enough to pass that within 5 minutes, this page and the Mission Control status say so and count only those.
+
+Mission Control shows a **Translation** status for each room that translates, with the counts beside it. Over the last 5 minutes, checked in this order:
+
+- **Idle**: no segment was translated, failed or dropped.
+- **Failing**: at least 2 segments failed, and failures are at least half of all segments.
+- **Lagging**: at least one segment was dropped as stale, or, when `TRANSLATION_MAX_LAG_SECONDS` is greater than 0, the slow (p95) start lag is at least half of it.
+- **Healthy**: anything else, including a single failure.
 
 ## Self-hosted Translation Server
 
@@ -172,7 +203,7 @@ A single request on CPU can look fast; it is several rooms and languages at once
 
 [LibreTranslate](https://libretranslate.com) is a small self-hosted machine-translation server that runs on Argos Translate. It's a simpler alternative to the built-in NLLB model when the operator wants translation off the portal process, and it takes CUDA on machines that have a GPU.
 
-Like NLLB it takes no persona, style or glossary — those fields are stored on the room but not sent. Use it for straight translation; use the self-hosted LLM or a cloud service when you need the room's glossary applied.
+When the room’s glossary is enabled, VoxBento replaces matches from the event, room and source booth with numbered placeholders before sending the text to LibreTranslate. It inserts the target terms when the translation comes back. If a placeholder is missing, damaged or duplicated, VoxBento retries once with the original text. LibreTranslate receives no glossary list, persona or style instructions.
 
 The server URL is set only in the server environment. Event owners pick **LibreTranslate** as the service in room setup, the room's **AI settings** tab, or the booth's **Translations** tab. There is only one engine, so there is no model to pick.
 

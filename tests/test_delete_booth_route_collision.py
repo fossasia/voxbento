@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import anyio
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from fastapi_app import app
+from portal import program_ingest
 from portal.auth import create_user_token
 from portal.config import settings
 from portal.database import (
@@ -20,6 +23,28 @@ from portal.database import (
 from portal.models import DBBooth, Event, Room
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def mock_mediamtx(monkeypatch):
+    """Isolate route tests from the live MediaMTX service."""
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path.startswith("/v3/paths/get/")
+        return httpx.Response(404)
+
+    media_client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
+
+    monkeypatch.setattr(
+        program_ingest,
+        "get_http_client",
+        lambda: media_client,
+    )
+
+    yield
+
+    anyio.run(media_client.aclose)
 
 
 def _setup_database():
