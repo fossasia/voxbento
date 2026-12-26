@@ -145,7 +145,6 @@ async def lifespan(app: FastAPI):
         rate_limit_cleanup_task,
         meeting_task,
         attendance_task,
-        usage_task,
         listening_task,
     ]
     if ingest_task:
@@ -157,6 +156,9 @@ async def lifespan(app: FastAPI):
     for task in tasks_to_cancel:
         task.cancel()
     await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+    # The sampler may still have been draining into the meter during cancellation.
+    usage_task.cancel()
+    await asyncio.gather(usage_task, return_exceptions=True)
     # The coordinator is gone; stop its caption senders so no posting task outlives the app.
     await youtube_caption_sync.shutdown()
 

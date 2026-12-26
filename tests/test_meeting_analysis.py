@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 from datetime import timedelta
+from html import unescape
+from uuid import uuid4
 
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.dml import Update
 
 import portal.globals as pg
 from fastapi_app import app
@@ -21,12 +27,14 @@ from portal.database import (
     create_event,
     create_room,
     create_user,
+    delete_booth,
     dispose,
     get_session,
     init_db,
     set_room_membership,
 )
-from portal.meeting_analysis import worker
+from portal.meeting_analysis import auto, worker
+from portal.meeting_analysis.channels import list_channels
 from portal.meeting_analysis.constants import MAX_POINTS, MAX_SECTIONS, model_for
 from portal.meeting_analysis.export import report_markdown
 from portal.meeting_analysis.prompts import (
@@ -37,7 +45,7 @@ from portal.meeting_analysis.prompts import (
 )
 from portal.meeting_analysis.providers import Completion, get_provider
 from portal.meeting_analysis.schema import AnalysisError, parse_analysis
-from portal.models import Event, MeetingReport, Room, TranscriptSegment, utc_now
+from portal.models import DBBooth, Event, MeetingReport, Room, TranscriptSegment, TranscriptTranslation, User, utc_now
 from portal.roles import ROOM_COORDINATOR
 from portal.routers import meeting_analysis as analysis_router
 
@@ -65,35 +73,145 @@ SECTIONS_JSON = json.dumps(
 )
 
 
+async def _seed_world(suffix=""):
+    async with get_session() as session:
+        admin = await create_user(session, email=f"admin{suffix}@example.com", display_name="Admin")
+        admin.is_admin = True
+        coordinator = await create_user(session, email=f"coord{suffix}@example.com", display_name="Coord")
+        event = await create_event(session, slug=f"summit{suffix}", display_name="Summit")
+        room = await create_room(session, event_id=event.id, display_name="Main Hall")
+        room.floor_language_code = "en"
+        await create_booth(
+            session,
+            event_id=event.id,
+            room_id=room.id,
+            language_code="es",
+            language_name="Spanish",
+        )
+        await set_room_membership(
+            session,
+            user_id=coordinator.id,
+            room_id=room.id,
+            role=ROOM_COORDINATOR,
+        )
+        start = utc_now() - timedelta(minutes=5)
+        for offset, text in (
+            (0, "Welcome to the summit."),
+            (75, "We will ship captions for the keynote."),
+        ):
+            session.add(
+                TranscriptSegment(
+                    room_id=room.id,
+                    language_code="floor",
+                    text=text,
+                    created_at=start + timedelta(seconds=offset),
+                )
+            )
+
+        return {
+            "event": event.id,
+            "room": room.id,
+            "user_ids": (admin.id, coordinator.id),
+            "admin": {"user_token": create_user_token(user_id=admin.id, email=admin.email, is_admin=True)},
+            "coordinator": {"user_token": create_user_token(user_id=coordinator.id, email=coordinator.email)},
+        }
+
+
 @pytest.fixture
 async def world():
     configure("sqlite+aiosqlite://")
-    await init_db()
-    async with get_session() as s:
-        admin = await create_user(s, email="admin@example.com", display_name="Admin")
-        admin.is_admin = True
-        coordinator = await create_user(s, email="coord@example.com", display_name="Coord")
-        event = await create_event(s, slug="summit", display_name="Summit")
-        room = await create_room(s, event_id=event.id, display_name="Main Hall")
-        room.floor_language_code = "en"
-        await create_booth(s, event_id=event.id, room_id=room.id, language_code="es", language_name="Spanish")
-        await set_room_membership(s, user_id=coordinator.id, room_id=room.id, role=ROOM_COORDINATOR)
-        start = utc_now() - timedelta(minutes=5)
-        for offset, text in ((0, "Welcome to the summit."), (75, "We will ship captions for the keynote.")):
-            s.add(
-                TranscriptSegment(
-                    room_id=room.id, language_code="floor", text=text, created_at=start + timedelta(seconds=offset)
-                )
-            )
-        ids = {"event": event.id, "room": room.id}
-        ids["admin"] = {"user_token": create_user_token(user_id=admin.id, email=admin.email, is_admin=True)}
-        ids["coordinator"] = {"user_token": create_user_token(user_id=coordinator.id, email=coordinator.email)}
-    yield ids
-    await dispose()
+    try:
+        await init_db()
+        yield await _seed_world()
+    finally:
+        await dispose()
+
+
+@pytest.fixture
+async def postgres_world():
+    database_url = os.environ.get("MEETING_REPORT_TEST_DB", "")
+    if not database_url.startswith("postgresql+asyncpg://"):
+        pytest.skip("Requires a dedicated PostgreSQL test database")
+
+    configure(database_url)
+    try:
+        await init_db()
+        data = await _seed_world(suffix=f"-{uuid4().hex[:12]}")
+        try:
+            yield data
+        finally:
+            async with get_session() as session:
+                await session.execute(delete(Event).where(Event.id == data["event"]))
+                await session.execute(delete(User).where(User.id.in_(data["user_ids"])))
+    finally:
+        await dispose()
 
 
 def _client():
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+@pytest.mark.anyio
+async def test_postgres_only_one_worker_claims_report(postgres_world, monkeypatch):
+    report_id = await _report(postgres_world)
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+
+    first_read_started = asyncio.Event()
+    second_attempted_claim = asyncio.Event()
+    release_first_read = asyncio.Event()
+    read_count = 0
+    second_worker = None
+
+    original_report_lines = worker.report_lines
+    original_scalar = AsyncSession.scalar
+
+    async def pause_first_read(session, report, *, covered_only=False):
+        nonlocal read_count
+        read_count += 1
+        if read_count == 1:
+            first_read_started.set()
+            await release_first_read.wait()
+        else:
+            # With the old code, the second worker can reach this read.
+            second_attempted_claim.set()
+        return await original_report_lines(session, report, covered_only=covered_only)
+
+    async def observe_claim(session, statement, *args, **kwargs):
+        if asyncio.current_task() is second_worker and isinstance(statement, Update):
+            second_attempted_claim.set()
+        return await original_scalar(session, statement, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "report_lines", pause_first_read)
+    monkeypatch.setattr(AsyncSession, "scalar", observe_claim)
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(worker.run_analysis(report_id))
+        await asyncio.wait_for(first_read_started.wait(), timeout=10)
+
+        second_worker = tasks.create_task(worker.run_analysis(report_id))
+        await asyncio.wait_for(second_attempted_claim.wait(), timeout=10)
+        release_first_read.set()
+
+    assert read_count == 1
+    assert len(fake.calls) == 1
+
+    report = await _load(report_id)
+    assert report.status == "done"
+
+    async with get_session() as session:
+        expected_keys = (
+            await session.scalars(
+                select(TranscriptSegment.row_key)
+                .where(
+                    TranscriptSegment.room_id == postgres_world["room"],
+                    TranscriptSegment.language_code == "floor",
+                )
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
+            )
+        ).all()
+
+    assert report.transcript_row_ids == list(expected_keys)
 
 
 async def _enable(world, **fields):
@@ -339,6 +457,157 @@ async def test_report_is_written_from_the_room_transcript(world, monkeypatch):
     assert "[01:15] We will ship captions for the keynote." in sent["user"]
     assert "Write every value in English." in sent["system"]
     assert sent["api_key"] is None
+
+
+@pytest.mark.anyio
+async def test_spoken_report_excludes_late_transcript_row(world, monkeypatch):
+    expected = [
+        "Welcome to the summit.",
+        "We will ship captions for the keynote.",
+    ]
+    fake = FakeProvider()
+    original_complete = fake.complete
+
+    async def complete_with_late_row(**kwargs):
+        # The worker has already built the prompt when it calls the provider.
+        async with get_session() as session:
+            first = await session.scalar(
+                select(TranscriptSegment)
+                .where(
+                    TranscriptSegment.room_id == world["room"],
+                    TranscriptSegment.language_code == "floor",
+                )
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
+                .limit(1)
+            )
+            assert first is not None
+            session.add(
+                TranscriptSegment(
+                    room_id=world["room"],
+                    language_code="floor",
+                    text="Late row probe.",
+                    created_at=first.created_at + timedelta(seconds=30),
+                )
+            )
+        return await original_complete(**kwargs)
+
+    monkeypatch.setattr(fake, "complete", complete_with_late_row)
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+
+    report_id = await _report(world)
+    await worker.run_analysis(report_id)
+    assert (await _load(report_id)).status == "done"
+
+    prompt = fake.calls[0]["user"]
+    transcript = prompt.split("<transcript>\n", 1)[1].split("\n</transcript>", 1)[0]
+    provider_lines = [line.split("] ", 1)[1] for line in transcript.splitlines()]
+    assert provider_lines == expected
+
+    async with _client() as client:
+        client.cookies.update(world["admin"])
+        page = await client.get(f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/{report_id}/")
+
+    assert page.status_code == 200
+    panel = page.text.split('id="report-panel-transcript"', 1)[1].split("</section>", 1)[0]
+    tab_lines = [
+        unescape(text)
+        for text in re.findall(
+            r'<span class="analysis-time">[^<]*</span><span>(.*?)</span>',
+            panel,
+        )
+    ]
+    assert tab_lines == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("translated", [False, True], ids=["spoken", "translated"])
+async def test_postgres_report_excludes_uncommitted_row(postgres_world, monkeypatch, translated):
+    world = postgres_world
+
+    late_text = "Late row probe."
+
+    fake = FakeProvider()
+    original_complete = fake.complete
+
+    async with get_session() as session:
+        first, last = (
+            await session.scalars(
+                select(TranscriptSegment)
+                .where(
+                    TranscriptSegment.room_id == world["room"],
+                    TranscriptSegment.language_code == "floor",
+                )
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
+            )
+        ).all()
+
+        middle = TranscriptSegment(
+            room_id=world["room"],
+            language_code="floor",
+            text="Middle source line." if translated else late_text,
+            created_at=first.created_at + timedelta(seconds=30),
+        )
+        if translated:
+            session.add(middle)
+            await session.flush()
+            session.add(TranscriptTranslation(segment_id=first.id, language_code="fr", text="Première phrase."))
+
+    if translated:
+        report_id = await _report(world, transcript_language="fr", language_code="fr")
+        expected = ["Première phrase.", "Dernière phrase."]
+    else:
+        report_id = await _report(world)
+        expected = [first.text, last.text, "Final spoken line."]
+
+    async with get_session() as writer:
+        if translated:
+            late_row = TranscriptTranslation(segment_id=middle.id, language_code="fr", text=late_text)
+        else:
+            late_row = middle
+        writer.add(late_row)
+        await writer.flush()  # INSERT ran. The worker still cannot see this row.
+
+        # Commit a later row first so the pending row also has a lower ID.
+        async with get_session() as session:
+            if translated:
+                session.add(TranscriptTranslation(segment_id=last.id, language_code="fr", text=expected[-1]))
+            else:
+                session.add(
+                    TranscriptSegment(
+                        room_id=world["room"],
+                        language_code="floor",
+                        text=expected[-1],
+                        created_at=last.created_at + timedelta(seconds=30),
+                    )
+                )
+
+        async def complete_after_commit(**kwargs):
+            assert late_text not in kwargs["user"]
+            await writer.commit()
+            return await original_complete(**kwargs)
+
+        monkeypatch.setattr(fake, "complete", complete_after_commit)
+        monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+        await worker.run_analysis(report_id)
+
+    assert (await _load(report_id)).status == "done"
+
+    prompt = fake.calls[0]["user"].split("<transcript>\n", 1)[1].split("\n</transcript>", 1)[0]
+    provider_lines = [line.split("] ", 1)[1] for line in prompt.splitlines()]
+    assert provider_lines == expected
+
+    async with _client() as client:
+        page = await client.get(
+            f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/{report_id}/",
+            cookies=world["admin"],
+        )
+
+    assert page.status_code == 200
+    panel = page.text.split('id="report-panel-transcript"', 1)[1].split("</section>", 1)[0]
+    tab_lines = [
+        unescape(text) for text in re.findall(r'<span class="analysis-time">[^<]*</span><span>(.*?)</span>', panel)
+    ]
+    assert tab_lines == expected
 
 
 @pytest.mark.anyio
@@ -1327,6 +1596,68 @@ async def test_an_automatic_report_covers_the_latest_session_once(world, monkeyp
     assert await auto.create_auto_report(world["room"], "floor") is not None, "the session went on, so it is due again"
 
 
+async def remove_booth_with_a_transcript(world) -> None:
+    """Record one line in the Spanish booth, then remove the booth."""
+    async with get_session() as s:
+        booth = await s.scalar(select(DBBooth).where(DBBooth.room_id == world["room"], DBBooth.language_code == "es"))
+        s.add(
+            TranscriptSegment(
+                room_id=world["room"],
+                booth_id=booth.id,
+                language_code="es",
+                text="Reservamos la sala.",
+                created_at=utc_now(),
+            )
+        )
+        await s.flush()
+        assert await delete_booth(s, booth.id)
+
+
+@pytest.mark.anyio
+async def test_a_removed_booths_transcript_can_still_be_reported_on(world, monkeypatch):
+    await _enable(world)
+    await remove_booth_with_a_transcript(world)
+    started: list[int] = []
+    monkeypatch.setattr(analysis_router, "start_analysis", started.append)
+    url = f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/"
+    async with _client() as c:
+        page = await c.get(url, cookies=world["admin"])
+        offered = re.search(
+            r'<optgroup label="Spanish booth — no current booth">\s*<option value="(es:\d+)">', page.text
+        )
+        assert offered, "the removed booth's session can be picked"
+        created = await c.post(url, data={"session": offered[1]}, headers=ORIGIN, cookies=world["admin"])
+    assert created.headers["location"].endswith("/analysis/")
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+    await worker.run_analysis(started[0])
+    report = await _load(started[0])
+    assert (report.status, report.channel_label, report.language_code) == ("done", "Spanish booth", "es")
+    assert "Reservamos la sala." in fake.calls[0]["user"]
+
+
+@pytest.mark.anyio
+async def test_a_booth_recorded_under_another_event_is_not_offered_as_removed(world):
+    async with get_session() as s:
+        other = await create_event(s, slug="other", display_name="Other")
+        booth = await create_booth(
+            s, event_id=other.id, room_id=world["room"], language_code="de", language_name="German"
+        )
+        s.add(TranscriptSegment(room_id=world["room"], booth_id=booth.id, language_code="de", text="Hallo."))
+        await s.flush()
+        channels = await list_channels(s, await s.get(Room, world["room"]))
+    assert [channel.id for channel in channels] == ["floor"]
+
+
+@pytest.mark.anyio
+async def test_a_booth_removed_after_its_captions_stop_still_gets_its_automatic_report(world, monkeypatch):
+    await _auto_on(world, monkeypatch, min_lines=1)
+    await remove_booth_with_a_transcript(world)
+    report_id = await auto.create_auto_report(world["room"], "es")
+    assert report_id is not None
+    assert (await _load(report_id)).channel_label == "Spanish booth"
+
+
 @pytest.mark.anyio
 async def test_a_report_left_by_a_server_restart_does_not_block_the_automatic_one(world, monkeypatch):
     from portal.meeting_analysis import auto
@@ -1529,3 +1860,100 @@ async def test_event_owners_reach_reports_from_mission_control_in_their_workspac
         listing = await c.get(reports["url"], cookies=cookies)
     assert reports["url"] == f"/workspace/events/{world['event']}/rooms/{world['room']}/analysis/"
     assert listing.status_code == 200 and "Meeting reports" in listing.text
+
+
+@pytest.mark.anyio
+async def test_spoken_report_excludes_reused_sqlite_row_id(world, monkeypatch):
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+    report_id = await _report(world)
+    await worker.run_analysis(report_id)
+    assert (await _load(report_id)).status == "done"
+
+    async with get_session() as session:
+        last = await session.scalar(
+            select(TranscriptSegment)
+            .where(
+                TranscriptSegment.room_id == world["room"],
+                TranscriptSegment.language_code == "floor",
+            )
+            .order_by(TranscriptSegment.id.desc())
+            .limit(1)
+        )
+        assert last is not None
+        deleted_id = last.id
+        created_at = last.created_at
+        await session.delete(last)
+
+    async with get_session() as session:
+        replacement = TranscriptSegment(
+            room_id=world["room"],
+            language_code="floor",
+            text="Replacement row probe.",
+            created_at=created_at,
+        )
+        session.add(replacement)
+        await session.flush()
+        assert replacement.id == deleted_id
+
+    async with _client() as client:
+        client.cookies.update(world["admin"])
+        page = await client.get(f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/{report_id}/")
+
+    assert page.status_code == 200
+    panel = page.text.split('id="report-panel-transcript"', 1)[1].split("</section>", 1)[0]
+    tab_lines = [
+        unescape(text) for text in re.findall(r'<span class="analysis-time">[^<]*</span><span>(.*?)</span>', panel)
+    ]
+    assert tab_lines == ["Welcome to the summit."]
+
+
+@pytest.mark.anyio
+async def test_translated_report_excludes_reused_sqlite_row_id(world, monkeypatch):
+    async with get_session() as session:
+        first, last = (
+            await session.scalars(
+                select(TranscriptSegment)
+                .where(
+                    TranscriptSegment.room_id == world["room"],
+                    TranscriptSegment.language_code == "floor",
+                )
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
+            )
+        ).all()
+        session.add(TranscriptTranslation(segment_id=first.id, language_code="fr", text="Bonjour."))
+        last_translation = TranscriptTranslation(segment_id=last.id, language_code="fr", text="Au revoir.")
+        session.add(last_translation)
+        await session.flush()
+        deleted_id = last_translation.id
+        deleted_key = last_translation.row_key
+        segment_id = last.id
+
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+    report_id = await _report(world, transcript_language="fr", language_code="fr")
+    await worker.run_analysis(report_id)
+    assert (await _load(report_id)).status == "done"
+
+    async with get_session() as session:
+        translation = await session.get(TranscriptTranslation, deleted_id)
+        assert translation is not None
+        await session.delete(translation)
+
+    async with get_session() as session:
+        replacement = TranscriptTranslation(segment_id=segment_id, language_code="fr", text="Replacement translation.")
+        session.add(replacement)
+        await session.flush()
+        assert replacement.id == deleted_id
+        assert replacement.row_key != deleted_key
+
+    async with _client() as client:
+        client.cookies.update(world["admin"])
+        page = await client.get(f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/{report_id}/")
+
+    assert page.status_code == 200
+    panel = page.text.split('id="report-panel-transcript"', 1)[1].split("</section>", 1)[0]
+    tab_lines = [
+        unescape(text) for text in re.findall(r'<span class="analysis-time">[^<]*</span><span>(.*?)</span>', panel)
+    ]
+    assert tab_lines == ["Bonjour."]
