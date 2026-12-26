@@ -25,7 +25,7 @@ from portal.booth_identity import (
 )
 from portal.config import settings
 from portal.database import delete_room as delete_db_room
-from portal.database import get_db_session
+from portal.database import get_db_session, register_attendance_discard
 from portal.globals import booths
 from portal.models import (
     DBBooth,
@@ -547,7 +547,8 @@ async def delete_event(
         status_code=status.HTTP_204_NO_CONTENT,
     )
     db.add(audit)
-    # Commit first, so a failed delete leaves the booths running.
+    register_attendance_discard(db.sync_session, event_slug)
+    # Commit first, so a failed delete leaves the booths running and pending attendance intact.
     await db.commit()
     await end_deleted_booths((event_slug, room_id, code) for room_id, code in event_booth_keys)
     return None
