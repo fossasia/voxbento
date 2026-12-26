@@ -333,6 +333,98 @@ console.log('\n=== AudioScheduler Tests ===\n');
   assertApprox(timings[4].endTime, 2.6, 0.01, 'Total scheduled end time is correct');
 })();
 
+// Test 8: Custom destination node receives scheduled sources
+(function () {
+  console.log('\nTest 8: Custom destination node receives scheduled sources');
+  const ctx = new MockAudioContext();
+  ctx._currentTime = 0.0;
+  const customDest = { label: 'masterGain' };
+  const connectedTo = [];
+  ctx.createBufferSource = function () {
+    return {
+      buffer: null,
+      loop: false,
+      connect: function (dest) { connectedTo.push(dest); },
+      start: function () {},
+      stop: function () {},
+      onended: null,
+    };
+  };
+
+  const scheduler = createAudioScheduler(ctx, {
+    jitterBufferSec: 0.1,
+    comfortNoiseEnabled: false,
+    destination: customDest,
+  });
+
+  const buf = ctx.createBuffer(1, 12000, 24000);
+  buf.duration = 0.5;
+  scheduler.scheduleBuffer(buf);
+
+  assert(connectedTo.length === 1 && connectedTo[0] === customDest, 'BufferSource connects to custom destination');
+})();
+
+// Test 9: Comfort noise connects to custom destination and reset() stops active sources
+(function () {
+  console.log('\nTest 9: Comfort noise routing to custom destination and reset()');
+  const ctx = new MockAudioContext();
+  ctx._currentTime = 0.0;
+  const customDest = { label: 'masterGain' };
+  const gainConnections = [];
+  const origCreateGain = ctx.createGain.bind(ctx);
+  ctx.createGain = function () {
+    const g = origCreateGain();
+    g.connect = function (dest) { gainConnections.push(dest); };
+    return g;
+  };
+  let stoppedCount = 0;
+  const scheduledSources = [];
+  ctx.createBufferSource = function () {
+    const src = {
+      buffer: null,
+      loop: false,
+      connect: function () {},
+      start: function () {},
+      stop: function () { stoppedCount++; },
+      onended: null,
+    };
+    scheduledSources.push(src);
+    return src;
+  };
+
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  let idleCb = null;
+  global.setTimeout = function (fn) { idleCb = fn; return 1; };
+  global.clearTimeout = function () {};
+
+  try {
+    const scheduler = createAudioScheduler(ctx, {
+      jitterBufferSec: 0.1,
+      comfortNoiseEnabled: true,
+      destination: customDest,
+    });
+
+    const buf = ctx.createBuffer(1, 12000, 24000);
+    buf.duration = 0.5;
+    scheduler.scheduleBuffer(buf);
+
+    assert(typeof idleCb === 'function', 'Schedules idle check timer for comfort noise');
+    ctx._currentTime = 1.0;
+    idleCb();
+    assert(gainConnections.includes(customDest), 'Comfort noise GainNode connects to custom destination');
+
+    // Schedule another buffer and verify reset() stops it
+    scheduler.scheduleBuffer(buf);
+    const beforeStop = stoppedCount;
+    scheduler.reset();
+    assert(stoppedCount > beforeStop, 'reset() stops active scheduled sources');
+  } finally {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+  }
+})();
+
 // ── Summary ──────────────────────────────────────────────────────────────
 
 console.log('\n=== Results: ' + passed + ' passed, ' + failed + ' failed ===\n');
