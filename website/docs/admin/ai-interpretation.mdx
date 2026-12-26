@@ -199,6 +199,10 @@ Measured on an Apple M5 with Ollama 0.40.15, through VoxBento's own request path
 
 A single request on CPU can look fast; it is several rooms and languages at once that push CPU-only setups past the limit.
 
+### Recommended Translation Models
+
+For translation-specialised models, see [Self-Hosted Translation LLMs](/configuration/self-hosted-translation-llms). That guide covers deploying **Hy-MT2** (1.8B on CPU, 7B on GPU) and **EuroLLM** with step-by-step setup, expected latency, a glossary check, and tested results showing how well Hy-MT2 1.8B follows the room's glossary and style.
+
 ## LibreTranslate
 
 [LibreTranslate](https://libretranslate.com) is a small self-hosted machine-translation server that runs on Argos Translate. It's a simpler alternative to the built-in NLLB model when the operator wants translation off the portal process, and it takes CUDA on machines that have a GPU.
