@@ -30,7 +30,7 @@ def test_wrapped_caption_actions_stay_right_aligned():
 
 def test_caption_label_gap_follows_the_line_direction():
     label = _declarations(".caption-history-block .lang-label")
-    assert "margin-inline-end" in label
+    assert label.get("margin-inline-end") == "0.5rem"
     assert "margin-right" not in label
 
 
