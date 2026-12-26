@@ -266,7 +266,7 @@ something live, written by `portal/booth_recovery.py` shortly after the in-memor
 | `language`, `channel_id`, `room_id` | | Booth identity used to rebuild the registry entry |
 | `broadcast_unlocked` | Boolean | Mission Control's Go Live switch |
 | `active_participant_id` | String(64) nullable | Active interpreter, restored as a disconnected placeholder |
-| `active_session_key` | String(100) nullable | `booth_session_key` of the active interpreter; only that session may reclaim the slot |
+| `active_session_key` | String(100) nullable | `booth_session_key` of the active interpreter; only that session may reclaim the slot, naming the participant or rejoining without an ID (reloaded tab) |
 | `active_display_name`, `active_role`, `active_user_id`, `active_invite_public_id` | | Placeholder details (attendance) |
 | `active_mic_active`, `active_ingest_connected` | Boolean | So listeners keep seeing the booth live while the interpreter reconnects |
 | `updated_at` | DateTime(tz) | Refreshed every 60 s for live booths; rows older than `BOOTH_STATE_MAX_AGE_SECONDS` are not restored |
