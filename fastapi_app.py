@@ -29,6 +29,7 @@ from portal.auth import (
 from portal.config import settings
 from portal.exceptions import RedirectRequired
 from portal.globals import asset_version_context
+from portal.log_setup import configure_logging
 from portal.rate_limit import auth_rate_limiter, login_limiter, token_rate_limiter
 from portal.routers.admin import router as admin_router
 from portal.routers.api import router as api_router
@@ -55,6 +56,9 @@ from portal.workspace_routing import WorkspaceRoutingMiddleware
 "FastAPI entry point — sole backend for the Voxbento.\n\nStart with:\n    uvicorn fastapi_app:app --host 0.0.0.0 --port 8000 --reload\n"
 
 _BASE_DIR = Path(__file__).resolve().parent
+
+# Before anything logs: otherwise portal INFO messages are dropped (#1703).
+configure_logging(settings.log_level)
 
 templates = Jinja2Templates(
     directory=str(_BASE_DIR / "portal" / "templates"), context_processors=[asset_version_context]
