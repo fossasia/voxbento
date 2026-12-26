@@ -10,7 +10,8 @@ from sqlalchemy import select
 from portal import usage
 from portal.crypto import decrypt_val
 from portal.database import get_session
-from portal.models import Event, Room
+from portal.models import Event, Room, RoomTranslationLanguage
+from portal.tts.providers import supertonic
 from portal.tts.providers.base import TTSProviderEnum, get_tts_provider
 
 logger = logging.getLogger(__name__)
@@ -25,32 +26,37 @@ async def warm_up_local_voice() -> None:
     """Build the built-in Supertonic voice at startup when a room speaks with it (#1698).
 
     Otherwise the first segment after a restart builds it inside its speech timeout. Loading the model
-    takes seconds, so that segment's speech times out. Skipped when the model is not on disk yet (a fresh
-    install must not start a download on boot) and when no room uses it (no model in memory for nothing).
+    takes seconds, so that segment's speech times out. Skipped when the model is not on disk yet (the
+    warm-up never starts a download) and when no room can speak with it (no model in memory for nothing).
     A failure only logs: the first segment then builds the engine as before.
     """
-    from portal.tts.providers.supertonic import SupertonicTTSProvider, model_downloaded
-
+    engine = supertonic.SupertonicTTSProvider
     try:
-        if SupertonicTTSProvider.engine_loaded() or not await asyncio.to_thread(model_downloaded):
+        if engine.engine_loaded() or not await asyncio.to_thread(supertonic.model_downloaded):
             return
         async with get_session() as session:
             room_id = await session.scalar(
                 select(Room.id)
+                .join(Event, Event.id == Room.event_id)
                 .where(
+                    Event.deleted_at.is_(None),
                     Room.floor_translation_enabled.is_(True),
                     Room.floor_tts_enabled.is_(True),
                     Room.floor_tts_provider == TTSProviderEnum.SUPERTONIC.value,
+                    # Languages set to AI text are never spoken (see _load_config).
+                    Room.translation_languages.any(
+                        RoomTranslationLanguage.enabled.is_(True) & RoomTranslationLanguage.tts_enabled.is_(True)
+                    ),
                 )
                 .limit(1)
             )
         if room_id is None:
             return
         started = time.monotonic()
-        await asyncio.to_thread(SupertonicTTSProvider._get_engine)
+        await asyncio.to_thread(engine._get_engine)
         logger.info("[TTS] Supertonic engine warmed up in %.1fs", time.monotonic() - started)
-    except Exception as e:
-        logger.warning("[TTS] Supertonic warm-up failed; the first segment will load it: %s", e)
+    except Exception:
+        logger.warning("[TTS] Supertonic warm-up failed; the first segment will load it", exc_info=True)
 
 
 def invalidate_config(room_id: int) -> None:
