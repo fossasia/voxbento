@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import logging
 import secrets
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.auth import is_cookie_secure, require_user
@@ -19,6 +23,7 @@ from portal.globals import asset_version_context
 from portal.models import DeveloperAccount, OAuthAuditLog, OAuthClient, WebhookSubscription
 from portal.notifications import queue_notification
 from portal.user_menu import resolve_user_menu, user_menu_context
+from portal.utils import verify_same_origin
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +100,28 @@ def parse_redirect_uris(raw: str) -> tuple[str, ...]:
     return uris
 
 
+_FLASH_COOKIE_TTL_SECONDS = 60
+_FLASH_COOKIE_PREFIX = "dev_flash_secret_"
+
+
+def _is_valid_flash_cookie_name(name: str) -> bool:
+    if not name.startswith(_FLASH_COOKIE_PREFIX):
+        return False
+    handle = name[len(_FLASH_COOKIE_PREFIX) :]
+    return 0 < len(handle) <= 32 and all(ch.isalnum() or ch in "-_" for ch in handle)
+
+
+def _secret_fingerprint(secret_hash: str | None) -> str:
+    """Return a short non-sensitive fingerprint of a stored secret hash for concurrency checks."""
+    return hashlib.sha256(f"secret-fp:{secret_hash or ''}".encode()).hexdigest()[:16]
+
+
+def _get_flash_fernet() -> Fernet:
+    """Derive a Fernet key from settings.effective_jwt_secret for short-lived flash cookies."""
+    key = base64.urlsafe_b64encode(hashlib.sha256(settings.effective_jwt_secret.encode("utf-8")).digest())
+    return Fernet(key)
+
+
 async def render_dashboard(
     request: Request,
     user: dict,
@@ -105,17 +132,23 @@ async def render_dashboard(
     form_error: str | None = None,
     new_client: OAuthClient | None = None,
     new_secret: str | None = None,
+    is_rotation: bool = False,
+    clients: list[OAuthClient] | None = None,
 ) -> Response:
-    clients = []
     webhooks = []
     if account and account.status == "approved":
-        client_result = await db.execute(select(OAuthClient).where(OAuthClient.developer_account_id == account.id))
-        clients = client_result.scalars().all()
+        if clients is None:
+            client_result = await db.execute(select(OAuthClient).where(OAuthClient.developer_account_id == account.id))
+            clients = client_result.scalars().all()
 
         webhook_result = await db.execute(
             select(WebhookSubscription).where(WebhookSubscription.developer_account_id == account.id)
         )
         webhooks = webhook_result.scalars().all()
+    elif clients is None:
+        clients = []
+
+    secret_fingerprints = {c.client_id: _secret_fingerprint(c.client_secret_hash) for c in clients}
 
     return templates.TemplateResponse(
         request=request,
@@ -125,8 +158,10 @@ async def render_dashboard(
             "account": account,
             "clients": clients,
             "webhooks": webhooks,
+            "secret_fingerprints": secret_fingerprints,
             "new_client": new_client,
             "new_secret": new_secret,
+            "is_rotation": is_rotation,
             "form_error": form_error,
             "csrf_token": csrf_token,
         },
@@ -137,6 +172,7 @@ async def render_dashboard(
 @router.get("/developer", include_in_schema=False)
 async def developer_dashboard(
     request: Request,
+    rotated: str | None = None,
     user: dict = Depends(require_user),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -149,11 +185,101 @@ async def developer_dashboard(
         csrf_token = secrets.token_hex(32)
         should_set_cookie = True
 
-    response = await render_dashboard(request, user, db, account, csrf_token)
+    flash_cookie_names = [name for name in request.cookies if _is_valid_flash_cookie_name(name)]
+    cookies_to_delete: list[str] = []
+    valid_entries: dict[str, dict[str, object]] = {}
+    now = time.time()
+    user_id = int(user["sub"])
+    if flash_cookie_names:
+        fernet = _get_flash_fernet()
+        for cookie_name in flash_cookie_names:
+            raw_cookie = request.cookies.get(cookie_name)
+            if not raw_cookie:
+                continue
+            try:
+                payload_bytes = fernet.decrypt(raw_cookie.encode("utf-8"), ttl=_FLASH_COOKIE_TTL_SECONDS)
+                parsed = json.loads(payload_bytes.decode("utf-8"))
+            except (InvalidToken, ValueError, json.JSONDecodeError):
+                logger.debug("Failed to decrypt %s cookie", cookie_name)
+                cookies_to_delete.append(cookie_name)
+                continue
+            if not isinstance(parsed, dict) or parsed.get("user_id") != user_id:
+                cookies_to_delete.append(cookie_name)
+                continue
+            cid = parsed.get("client_id")
+            secret_val = parsed.get("secret")
+            issued_at = parsed.get("issued_at")
+            if (
+                not isinstance(cid, str)
+                or not isinstance(secret_val, str)
+                or not isinstance(issued_at, (int, float))
+                or now - issued_at > _FLASH_COOKIE_TTL_SECONDS
+            ):
+                cookies_to_delete.append(cookie_name)
+                continue
+            valid_entries[cookie_name] = {
+                "client_id": cid,
+                "secret": secret_val,
+                "issued_at": float(issued_at),
+            }
+
+    clients: list[OAuthClient] | None = None
+    new_client = None
+    new_secret = None
+    is_rotation = False
+    if valid_entries and account and account.status == "approved":
+        client_result = await db.execute(select(OAuthClient).where(OAuthClient.developer_account_id == account.id))
+        clients = client_result.scalars().all()
+        clients_by_id = {c.client_id: c for c in clients}
+
+        matching_entries: dict[str, dict[str, object]] = {}
+        for cookie_name, entry in valid_entries.items():
+            client_obj = clients_by_id.get(str(entry["client_id"]))
+            if client_obj is None:
+                cookies_to_delete.append(cookie_name)
+                continue
+            cand_hash = hashlib.sha256(str(entry["secret"]).encode()).hexdigest()
+            if not secrets.compare_digest(cand_hash, client_obj.client_secret_hash or ""):
+                cookies_to_delete.append(cookie_name)
+                continue
+            matching_entries[cookie_name] = entry
+
+        selected_name: str | None = None
+        if rotated is not None:
+            candidate_name = f"{_FLASH_COOKIE_PREFIX}{rotated}"
+            if candidate_name in matching_entries:
+                selected_name = candidate_name
+        elif matching_entries:
+            selected_name = max(matching_entries, key=lambda n: float(matching_entries[n]["issued_at"]))
+
+        if selected_name is not None:
+            selected = matching_entries[selected_name]
+            new_client = clients_by_id[str(selected["client_id"])]
+            new_secret = str(selected["secret"])
+            is_rotation = True
+            cookies_to_delete.append(selected_name)
+    elif valid_entries:
+        cookies_to_delete.extend(valid_entries.keys())
+
+    response = await render_dashboard(
+        request,
+        user,
+        db,
+        account,
+        csrf_token,
+        new_client=new_client,
+        new_secret=new_secret,
+        is_rotation=is_rotation,
+        clients=clients,
+    )
     if should_set_cookie:
         response.set_cookie(
             "dashboard_csrf", csrf_token, httponly=True, secure=is_cookie_secure(request), samesite="lax"
         )
+    if flash_cookie_names or new_secret:
+        for cookie_name in dict.fromkeys(cookies_to_delete):
+            response.delete_cookie(cookie_name, path="/developer")
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -192,7 +318,10 @@ async def apply_for_developer(
         db,
         "developer_account",
         str(user["email"]),
-        {"message": "We received your developer account request.", "login_url": f"{settings.public_base_url.rstrip('/')}/developer"},
+        {
+            "message": "We received your developer account request.",
+            "login_url": f"{settings.public_base_url.rstrip('/')}/developer",
+        },
         idempotency_key=f"developer-account:{account.id}:received",
     )
 
@@ -245,6 +374,100 @@ async def create_oauth_client(
     await db.flush()
 
     return await render_dashboard(request, user, db, account, dashboard_csrf, new_client=client, new_secret=raw_secret)
+
+
+@router.post("/api/developer/clients/{client_id}/rotate-secret")
+async def rotate_oauth_client_secret(
+    client_id: str,
+    request: Request,
+    csrf_token: str = Form(...),
+    expected_secret_fingerprint: str | None = Form(None),
+    dashboard_csrf: str | None = Cookie(None),
+    user: dict = Depends(require_user),
+    db: AsyncSession = Depends(get_db_session),
+):
+    if not verify_same_origin(request):
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected")
+    if not dashboard_csrf or not secrets.compare_digest(csrf_token, dashboard_csrf):
+        raise HTTPException(status_code=403, detail="Invalid CSRF token")
+
+    result = await db.execute(select(DeveloperAccount).where(DeveloperAccount.user_id == int(user["sub"])))
+    account = result.scalars().first()
+
+    if not account or account.status != "approved":
+        return RedirectResponse(url="/developer", status_code=status.HTTP_303_SEE_OTHER)
+
+    client_result = await db.execute(
+        select(OAuthClient).where(OAuthClient.client_id == client_id, OAuthClient.developer_account_id == account.id)
+    )
+    client = client_result.scalars().first()
+    if not client:
+        raise HTTPException(status_code=404, detail="OAuth client not found")
+
+    if not client.is_confidential:
+        raise HTTPException(status_code=400, detail="Public clients do not have a client secret")
+
+    if expected_secret_fingerprint is not None and not secrets.compare_digest(
+        expected_secret_fingerprint, _secret_fingerprint(client.client_secret_hash)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Client secret rotation conflict. The secret was modified concurrently. Please refresh the page and try again.",
+        )
+
+    expected_old_hash = client.client_secret_hash
+    raw_secret = f"secret_{secrets.token_urlsafe(32)}"
+    new_secret_hash = hashlib.sha256(raw_secret.encode()).hexdigest()
+
+    # Optimistic concurrency / CAS update to prevent overlapping rotations from overwriting newer secret
+    update_result = await db.execute(
+        update(OAuthClient)
+        .where(
+            OAuthClient.id == client.id,
+            OAuthClient.client_secret_hash == expected_old_hash,
+        )
+        .values(client_secret_hash=new_secret_hash)
+    )
+    if update_result.rowcount != 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Client secret rotation conflict. The secret was modified concurrently. Please refresh the page and try again.",
+        )
+
+    audit = OAuthAuditLog(
+        client_id=client.id,
+        action="client.secret_rotated",
+        request_path=f"/api/developer/clients/{client_id}/rotate-secret",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+    db.add(audit)
+    await db.commit()
+
+    # Post-Redirect-Get: isolate each rotation's one-time secret in its own handle-scoped cookie
+    # so concurrent rotations from the same browser never overwrite each other.
+    handle = secrets.token_urlsafe(12)
+    flash_payload = json.dumps(
+        {
+            "user_id": int(user["sub"]),
+            "client_id": client.client_id,
+            "secret": raw_secret,
+            "issued_at": time.time(),
+        }
+    )
+    encrypted_flash = _get_flash_fernet().encrypt(flash_payload.encode("utf-8")).decode("utf-8")
+
+    response = RedirectResponse(url=f"/developer?rotated={handle}", status_code=status.HTTP_303_SEE_OTHER)
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        f"{_FLASH_COOKIE_PREFIX}{handle}",
+        encrypted_flash,
+        max_age=_FLASH_COOKIE_TTL_SECONDS,
+        httponly=True,
+        secure=is_cookie_secure(request),
+        samesite="lax",
+        path="/developer",
+    )
+    return response
 
 
 @router.post("/api/developer/clients/{client_id}/delete")
