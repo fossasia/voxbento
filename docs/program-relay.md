@@ -294,7 +294,7 @@ The portal reconciler (every 2 s) converges the relay service on the desired set
 relay wanted ⇔ relay mode on, floor owned by program ingest, valid credential, live
 H.264+AAC feed, destination configured. It restarts relays on destination change, stops
 relays for rooms that no longer qualify, and stops orphans left by a portal restart.
-The relay service retries a failed push with back-off (1 s → 30 s) while it is wanted.
+The relay service retries a failed push with equal-jitter exponential back-off while it is wanted. With the default 1 s base, retry delays grow through 0.5–1 s, 1–2 s, 2–4 s, 4–8 s, and 8–16 s, then cap at 15–30 s.
 If the relay service is unreachable, relay health shows *Needs attention*; ingest and
 captions continue.
 

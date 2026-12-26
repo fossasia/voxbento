@@ -721,8 +721,8 @@ async def test_translation_provider_exception_degrades_gracefully(db_data, mock_
 
 
 @pytest.mark.anyio
-async def test_translate_and_broadcast_queue_full_drops_and_broadcasts_failure(db_data, mock_broadcast):
-    """When the language queue depth reaches 15, drop segment and broadcast pipeline_failed."""
+async def test_translate_and_broadcast_queue_full_drops_the_segment_as_stale(db_data, mock_broadcast):
+    """When the language queue depth reaches 15, drop the segment as stale so the language catches up."""
     from portal.translations import worker as worker_module
 
     worker = TranslationWorker(mock_broadcast)
@@ -755,7 +755,7 @@ async def test_translate_and_broadcast_queue_full_drops_and_broadcasts_failure(d
         args = mock_bundle.call_args.args
         assert args[1] == "fr"
         assert args[5] == 10  # seq
-        assert args[8] == "pipeline_failed"  # error status
+        assert args[8] == "stale"
         assert scheduler.admitted(db_data["room"].id, queue_key) == 15  # not incremented
     finally:
         for job in held:

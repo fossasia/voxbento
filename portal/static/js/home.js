@@ -111,32 +111,60 @@ document.addEventListener("DOMContentLoaded", () => {
   const iconOpen = document.getElementById("menu-icon-open");
   const iconClose = document.getElementById("menu-icon-close");
 
-  function closeMobileMenu() {
+  function setMobileMenuOpen(isOpen) {
     if (!menuBtn || !mobileMenu) return;
 
-    menuBtn.setAttribute("aria-expanded", "false");
-    mobileMenu.classList.add("hidden");
-    iconOpen?.classList.remove("hidden");
-    iconClose?.classList.add("hidden");
+    menuBtn.setAttribute("aria-expanded", String(isOpen));
+    menuBtn.setAttribute(
+      "aria-label",
+      isOpen ? "Close navigation menu" : "Open navigation menu"
+    );
+
+    mobileMenu.classList.toggle("hidden", !isOpen);
+    iconOpen?.classList.toggle("hidden", isOpen);
+    iconClose?.classList.toggle("hidden", !isOpen);
+  }
+
+  function closeMobileMenu() {
+    setMobileMenuOpen(false);
   }
 
   function toggleMobileMenu() {
     if (!menuBtn || !mobileMenu) return;
 
-    const isExpanded = menuBtn.getAttribute("aria-expanded") === "true";
-    menuBtn.setAttribute("aria-expanded", String(!isExpanded));
-    mobileMenu.classList.toggle("hidden");
-    iconOpen?.classList.toggle("hidden");
-    iconClose?.classList.toggle("hidden");
+    const isExpanded =
+      menuBtn.getAttribute("aria-expanded") === "true";
+
+    setMobileMenuOpen(!isExpanded);
   }
 
   menuBtn?.addEventListener("click", toggleMobileMenu);
+
+  document.addEventListener("keydown", (event) => {
+    if (
+      event.key === "Escape" &&
+      !event.defaultPrevented &&
+      menuBtn?.getAttribute("aria-expanded") === "true"
+    ) {
+      closeMobileMenu();
+      menuBtn.focus();
+    }
+  });
+
   document.querySelectorAll(".mobile-nav-link").forEach((link) => {
     link.addEventListener("click", closeMobileMenu);
   });
 
-  document.getElementById("mobile-request-demo-btn")?.addEventListener("click", () => {
-    closeMobileMenu();
+  document.querySelectorAll("[data-demo-modal-open]").forEach((trigger) => {
+    trigger.addEventListener("click", closeMobileMenu);
+  });
+
+  const desktopViewport = window.matchMedia("(min-width: 768px)");
+
+  desktopViewport.addEventListener("change", (event) => {
+    if (event.matches) {
+      closeMobileMenu();
+    }
   });
 
 });

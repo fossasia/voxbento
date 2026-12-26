@@ -11,10 +11,15 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
+import pkgutil
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi.routing import APIRoute
 
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
@@ -25,7 +30,8 @@ import pytest
 from sqlalchemy import Update, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from portal.auth import create_user_token, decode_token, hash_password
+import portal.routers
+from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token, hash_password
 from portal.database import (
     configure,
     dispose,
@@ -412,6 +418,45 @@ async def test_admin_mutation_routes_require_csrf():
 
     assert checked > 60, "The route inventory looks empty; the check would pass without checking anything."
     assert not missing, "Mutation routes missing route-level CSRF dependency:\n" + "\n".join(missing)
+
+
+@pytest.mark.anyio
+async def test_management_routes_turn_away_signed_out_visitors():
+    """No management route answers a signed-out visitor with anything but 401/403 or a sign-in redirect (#1476)."""
+    management_prefixes = ("/admin", "/api/admin", "/workspace", "/api/workspace", "/mission-control")
+    # A valid CSRF token for the signed-out session and a same-origin Origin header, so a passing CSRF
+    # or origin check can't hide a missing sign-in check.
+    csrf_token = generate_admin_csrf_token("anonymous")
+    checked = 0
+    answered = []
+
+    async with _raw_client() as client:
+        client.cookies.set(ADMIN_CSRF_COOKIE, csrf_token)
+        for module_info in pkgutil.iter_modules(portal.routers.__path__):
+            router = getattr(importlib.import_module(f"portal.routers.{module_info.name}"), "router", None)
+            for route in getattr(router, "routes", []):
+                if not isinstance(route, APIRoute):
+                    continue
+                if not any(
+                    route.path == prefix or route.path.startswith(f"{prefix}/") for prefix in management_prefixes
+                ):
+                    continue
+                url = re.sub(r"\{[^}]+\}", "1", route.path)
+                for method in sorted((route.methods or set()) - {"HEAD", "OPTIONS"}):
+                    response = await client.request(
+                        method,
+                        url,
+                        headers={"accept": "application/json", "Origin": "http://test", "X-CSRF-Token": csrf_token},
+                        follow_redirects=False,
+                    )
+                    checked += 1
+                    location = urlsplit(response.headers.get("location", ""))
+                    if response.status_code in (401, 403) or (response.is_redirect and location.path == "/login"):
+                        continue
+                    answered.append(f"{method} {route.path} -> {response.status_code} {location.geturl()}")
+
+    assert checked > 100, "The route inventory looks empty; the check would pass without checking anything."
+    assert not answered, "Management routes answered a signed-out visitor:\n" + "\n".join(answered)
 
 
 @pytest.mark.anyio
@@ -1919,6 +1964,121 @@ class TestRoomCRUD:
             assert updated.floor_tts_enabled is True
             assert updated.floor_tts_provider == "supertonic"
             assert updated.floor_tts_voice == "F1"
+
+    @pytest.mark.anyio
+    async def test_event_glossary_workspace_access_and_csrf(self, room_scope_events):
+        scope = room_scope_events
+        page = f"/workspace/events/{scope['event_a']}/ai-vocabulary"
+        other = f"/workspace/events/{scope['event_b']}/ai-vocabulary"
+        owner = scope["owner_cookie"]
+        async with _raw_client() as http:
+            for action in ("upload", "delete"):
+                assert (await http.post(f"{page}/{action}", cookies=owner)).status_code == 403
+        async with _client() as http:
+            dashboard = await http.get(f"/workspace/events/{scope['event_a']}/", cookies=owner)
+            assert f"href='{page}/'" in dashboard.text
+            for url, cookie in ((other, owner), (page, scope["coordinator_cookie"])):
+                for action in ("", "export"):
+                    assert (await http.get(f"{url}/{action}", cookies=cookie)).status_code == 403
+                for action in ("upload", "delete"):
+                    assert (await http.post(f"{url}/{action}", cookies=cookie)).status_code == 403
+            result = await http.post(
+                f"{page}/upload",
+                cookies=owner,
+                files={"vocabulary_file": ("terms.csv", "source_term,target_language,target_term\nWebRTC,all,WebRTC\n")},
+            )
+            assert result.status_code == 303
+            assert result.headers["location"].startswith(f"{page}/?")
+            html = (await http.get(result.headers["location"], cookies=owner)).text
+            assert f'action="{page}/delete"' in html and "WebRTC" in html
+            assert "WebRTC" in (await http.get(f"{page}/export", cookies=owner)).text
+            result = await http.post(f"{page}/delete", cookies=owner, data={"entry_id": "all"})
+            assert result.status_code == 303 and result.headers["location"] == f"{page}/"
+
+    @pytest.mark.anyio
+    async def test_event_and_room_glossaries_edit_only_their_own_rows(self, admin_cookie, seed_event):
+        from portal.database import create_event
+        from portal.models import AIVocabularyEntry
+
+        event, room, booth = seed_event
+        event_page = f"/admin/events/{event.id}/ai-vocabulary"
+        room_page = f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary"
+        async with get_session() as session:
+            other = await create_event(session, slug="other", display_name="Other")
+            for event_id, room_id, booth_id, term in (
+                (other.id, None, None, "OtherEvent"),
+                (event.id, room.id, booth.id, "BoothOnly"),
+                (event.id, None, booth.id, "IndependentBooth"),
+                (event.id, room.id, None, "RoomOnly"),
+            ):
+                session.add(
+                    AIVocabularyEntry(
+                        event_id=event_id, room_id=room_id, booth_id=booth_id, source_term=term, target_term=term
+                    )
+                )
+
+        async with _client() as http:
+
+            async def upload(url, rows, mode="append"):
+                csv = "source_term,target_language,target_term\n" + rows
+                result = await http.post(
+                    url,
+                    cookies=admin_cookie,
+                    data={"import_mode": mode},
+                    files={"vocabulary_file": ("terms.csv", csv, "text/csv")},
+                )
+                assert result.status_code == 303
+                return (await http.get(result.headers["location"], cookies=admin_cookie)).text
+
+            html = await upload(f"{event_page}/upload?room_id={room.id}", "RoomOnly,all,Shared\nEventOnly,de,Event\n")
+            assert "Added 2 terms" in html
+            assert f'action="{event_page}/upload"' in html
+            assert "EventOnly" in html and "BoothOnly" not in html and "OtherEvent" not in html
+            html = await upload(f"{event_page}/upload", "EventOnly,de,Duplicate\nNewTerm,en,New\n")
+            assert "Added 1 term" in html and "Existing duplicate" in html
+            exported = await http.get(f"{event_page}/export?room_id={room.id}", cookies=admin_cookie)
+            assert f"event-{event.id}-ai-vocabulary.csv" in exported.headers["content-disposition"]
+            assert "NewTerm" in exported.text and "EventOnly" in exported.text
+            assert "BoothOnly" not in exported.text and "IndependentBooth" not in exported.text
+            assert "OtherEvent" not in exported.text
+            room_export = await http.get(f"{room_page}/export", cookies=admin_cookie)
+            assert "RoomOnly" in room_export.text and "BoothOnly" not in room_export.text
+            assert "EventOnly" not in room_export.text
+            async with get_session() as session:
+                ids = dict(
+                    (
+                        await session.execute(
+                            select(AIVocabularyEntry.source_term, AIVocabularyEntry.id).where(
+                                AIVocabularyEntry.room_id.is_(None)
+                            )
+                        )
+                    ).all()
+                )
+            for page, entry in ((event_page, "OtherEvent"), (room_page, "EventOnly"), (event_page, "NewTerm")):
+                result = await http.post(f"{page}/delete", cookies=admin_cookie, data={"entry_id": ids[entry]})
+                assert result.status_code == 303
+            html = (await http.get(f"{event_page}/", cookies=admin_cookie)).text
+            assert "EventOnly" in html and "NewTerm" not in html
+            html = await upload(f"{event_page}/upload", "BadTerm,de,\n", "replace")
+            assert "EventOnly" in html and "Some rows were skipped" in html
+            html = await upload(f"{event_page}/upload", "Replacement,de,Test\n", "replace")
+            assert "Replacement" in html and "EventOnly" not in html
+            assert "RoomOnly" in (await http.get(f"{room_page}/export", cookies=admin_cookie)).text
+            await upload(f"{room_page}/upload", "Replacement,de,Local\n", "replace")
+            result = await http.post(
+                f"{event_page}/delete?room_id={room.id}", cookies=admin_cookie, data={"entry_id": "all"}
+            )
+            assert result.status_code == 303
+            assert "Local" in (await http.get(f"{room_page}/export", cookies=admin_cookie)).text
+            result = await http.post(f"{room_page}/delete", cookies=admin_cookie, data={"entry_id": "all"})
+            assert result.status_code == 303
+
+        async with get_session() as session:
+            assert set(await session.scalars(select(AIVocabularyEntry.source_term))) == {
+                "OtherEvent",
+                "BoothOnly",
+                "IndependentBooth",
+            }
 
     @pytest.mark.anyio
     async def test_room_vocabulary_upload_preview_and_export(self, admin_cookie, seed_event):

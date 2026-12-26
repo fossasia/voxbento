@@ -594,10 +594,10 @@ class TranslationWorker:
         job = scheduler_for(provider, model, event.id).admit(room.id, queue_key, arrived_at=arrived_at)
 
         if job is None:
-            logger.warning(f"[{booth_id_str}] Queue full for {lang_code}. Dropping segment {seq}.")
-            translation_metrics.record(provider, model, room.id, FAILED)
+            logger.warning("[%s] Queue full for %s. Dropping segment %s as stale.", booth_id_str, lang_code, seq)
+            translation_metrics.record(provider, model, room.id, STALE)
             await tts_manager.broadcast_bundle(
-                room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "pipeline_failed"
+                room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "stale"
             )
             return
 
@@ -829,7 +829,9 @@ class TranslationWorker:
     ) -> None:
         from portal.websockets.manager import tts_manager
 
-        async def notify_target(target: _BatchTarget, *, downloading: bool = False) -> None:
+        async def notify_target(
+            target: _BatchTarget, *, downloading: bool = False, error: str = "pipeline_failed"
+        ) -> None:
             try:
                 async with asyncio.timeout(BATCH_DELIVERY_TIMEOUT):
                     if downloading:
@@ -846,7 +848,7 @@ class TranslationWorker:
                             seq,
                             text,
                             "",
-                            "pipeline_failed",
+                            error,
                         )
             except Exception as exc:
                 logger.warning("Batch status notification failed for %s (%s)", target.code, type(exc).__name__)
@@ -873,9 +875,10 @@ class TranslationWorker:
             resolved.room.id, f"{booth_id_str}:batch", arrived_at=arrived_at
         )
         if job is None:
+            logger.warning("[%s] Queue full for a batched segment %s. Dropping it as stale.", booth_id_str, seq)
             for target in targets:
-                record(target.code, FAILED)
-            await asyncio.gather(*(notify_target(target) for target in targets))
+                record(target.code, STALE)
+            await asyncio.gather(*(notify_target(target, error="stale") for target in targets))
             return
         try:
             vocabulary = {}
