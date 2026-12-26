@@ -423,6 +423,9 @@ async def admin_live_demo(
     row = await db.get(LiveDemoSettings, 1)
     if form is None:
         values.update({name: getattr(row, name) if row else default for name, default in live_demo_ai.DEFAULTS.items()})
+    ready = live_demo.models_ready(demo)
+    loading = live_demo.models_loading()
+    warm_error = "" if ready or loading else live_demo.warm_up_error()
     return templates.TemplateResponse(
         request,
         "admin/live_demo.html",
@@ -432,8 +435,8 @@ async def admin_live_demo(
             "whisper_models": live_demo.WHISPER_MODELS,
             "limits": live_demo.SETTING_LIMITS,
             "active_sessions": live_demo.active_sessions(),
-            "models_ready": live_demo.models_ready(demo),
-            "models_loading": live_demo.models_loading(),
+            "models_ready": ready,
+            "models_loading": loading,
             "voice_installed": live_demo.voice_installed(),
             "glossary_count": len(demo.glossary),
             "speech_choices": live_demo_ai.SPEECH_CHOICES,
@@ -444,7 +447,7 @@ async def admin_live_demo(
                 for service in ("speech", "translation", "voice")
             },
             "minutes_used_today": round(live_demo.minutes_used_today(), 1),
-            "error": error,
+            "error": error or warm_error,
         },
         status_code=status.HTTP_400_BAD_REQUEST if error else status.HTTP_200_OK,
     )
@@ -518,6 +521,7 @@ async def admin_live_demo_save(
         )
     except live_demo.DemoSettingsError as exc:
         return await admin_live_demo(request, db, error=str(exc), form=form)
+    live_demo.clear_warm_up_error()
     return safe_redirect(url="/admin/live-demo/?saved=1", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -527,7 +531,12 @@ async def admin_live_demo_warm_up(request: Request, db: AsyncSession = Depends(g
     if not verify_same_origin(request):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid request origin.")
     demo = await live_demo.load_settings(db)
+    live_demo.clear_warm_up_error()
     if not live_demo.models_ready(demo):
+        try:
+            live_demo.check_warm_up_budget(demo)
+        except live_demo.ModelMemoryBudgetError as exc:
+            return await admin_live_demo(request, db, error=str(exc))
         # track_task logs a failed load.
         track_task(asyncio.create_task(live_demo.warm_up(demo), name="live-demo-warm-up"))
     return safe_redirect(url="/admin/live-demo/?loading=1", status_code=status.HTTP_303_SEE_OTHER)

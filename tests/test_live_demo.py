@@ -914,6 +914,31 @@ async def test_admin_can_load_the_models_ahead_of_visitors(admin_http, monkeypat
     await asyncio.wait_for(warmed.wait(), 1)
 
 
+@pytest.mark.anyio
+async def test_admin_warm_up_reports_budget_refusal_instead_of_loading_banner(admin_http, monkeypatch):
+    http, tokens = admin_http
+    http.cookies.set("user_token", tokens["admin"])
+    monkeypatch.setattr(live_demo, "models_ready", lambda demo: False)
+    monkeypatch.setattr(settings, "local_translation_memory_mb", 300)
+
+    try:
+        response = await http.post("/admin/live-demo/warm-up")
+        assert response.status_code == 400
+        assert "600 MB" in response.text
+        assert "300 MB" in response.text
+        assert "Loading the models in the background" not in response.text
+
+        monkeypatch.setattr(
+            live_demo, "_warm_error", "Not enough memory to load nllb-200-distilled-600M (about 600 MB)"
+        )
+        reloaded = await http.get("/admin/live-demo/?loading=1")
+        assert reloaded.status_code == 200
+        assert "Not enough memory to load nllb-200-distilled-600M (about 600 MB)" in reloaded.text
+        assert "Loading the models in the background" not in reloaded.text
+    finally:
+        live_demo.clear_warm_up_error()
+
+
 def room(**changes) -> live_demo_ai.DemoAI:
     base = live_demo_ai.DemoAI(
         speech_provider="deepgram",

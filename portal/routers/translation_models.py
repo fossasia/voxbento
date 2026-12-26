@@ -105,6 +105,7 @@ async def translation_models_page(request: Request):
             "model_stats": translation_metrics.by_model(),
             "loaded_models": loaded,
             "loaded_ram_mb": sum(row.approx_ram_mb or 0 for row in loaded),
+            "memory_budget_mb": settings.local_translation_memory_mb or None,
             "window_minutes": round(translation_metrics.window / 60),
             "metrics_complete": translation_metrics.complete,
             "max_outcomes": translation_metrics.max_outcomes,
