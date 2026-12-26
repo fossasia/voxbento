@@ -1145,8 +1145,8 @@ def can_perform_role(granted_role: str | None, requested_role: str) -> bool:
 oauth2_bearer = HTTPBearer(auto_error=False)
 
 
-def require_oauth_scope(required_scope: str):
-    """Return a FastAPI dependency verifying the Bearer token has the required OAuth scope."""
+def require_oauth_scope(*required_scopes: str):
+    """Return a FastAPI dependency verifying the Bearer token has one of the required OAuth scopes."""
 
     async def dependency(
         request: Request,
@@ -1180,8 +1180,8 @@ def require_oauth_scope(required_scope: str):
         if oauth_token.is_expired:
             raise HTTPException(status_code=401, detail="Token expired")
 
-        if required_scope not in oauth_token.scopes:
-            raise HTTPException(status_code=403, detail=f"Token missing required scope: {required_scope}")
+        if not any(scope in oauth_token.scopes for scope in required_scopes):
+            raise HTTPException(status_code=403, detail=f"Token missing required scope: {' or '.join(required_scopes)}")
 
         # Optional: Update last_used_at
         # oauth_token.last_used_at = datetime.now(timezone.utc)
