@@ -132,6 +132,24 @@ async def test_active_interpreter_ticket_publishes_once(booth):
 
 
 @pytest.mark.anyio
+async def test_active_interpreter_ticket_is_single_use_under_concurrency(booth):
+    """Concurrent WHIP attempts with one ticket create only the winning publisher record."""
+    client, (active, _) = booth
+    reply = await request_ticket(active)
+    session_ids = (str(uuid4()), str(uuid4()))
+
+    statuses = await asyncio.gather(
+        *(publish(client, token=reply["ticket"], id=session_id) for session_id in session_ids)
+    )
+
+    assert sorted(statuses) == [204, 401]
+    [winner_id] = [session_id for session_id, status in zip(session_ids, statuses, strict=True) if status == 204]
+    assert booths.get_booth_sync(BOOTH_ID).active_interpreter_id == active
+    publishers = booth_publish._publishers.get(BOOTH_ID, {})
+    assert set(publishers) == {winner_id}
+
+
+@pytest.mark.anyio
 async def test_backup_interpreter_and_unjoined_socket_get_no_ticket(booth):
     """Only the active interpreter can obtain a ticket."""
     _, (_, backup) = booth
