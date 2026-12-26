@@ -45,14 +45,11 @@ assert(full.next() === RECONNECT_INITIAL_DELAY_MS, 'a successful connection rese
 const half = createBackoff({ random: () => 0 })
 assert(half.next() === RECONNECT_INITIAL_DELAY_MS / 2, 'jitter never goes below half the step')
 const jittered = createBackoff()
-for (let i = 0; i < 50; i++) {
-  const d = jittered.next()
-  if (d < RECONNECT_INITIAL_DELAY_MS / 2 || d > RECONNECT_MAX_DELAY_MS) {
-    assert(false, `jittered delay ${d} out of range`)
-    break
-  }
-}
-assert(true, 'jittered delays stay in range')
+const samples = Array.from({ length: 50 }, () => jittered.next())
+assert(samples.every((delay, i) => {
+  const step = Math.min(RECONNECT_INITIAL_DELAY_MS * 2 ** i, RECONNECT_MAX_DELAY_MS)
+  return Number.isFinite(delay) && delay >= step / 2 && delay <= step
+}), 'each jittered delay stays between half and all of its retry step')
 
 console.log(`\n${passed} passed, ${failed} failed`)
 if (failed) process.exit(1)
