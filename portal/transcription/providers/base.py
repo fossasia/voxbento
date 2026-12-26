@@ -109,7 +109,6 @@ class TranscriptionProvider:
     ) -> None:
         from portal.transcription.aggregator import CaptionAggregator
 
-        
         aggregator = CaptionAggregator(
             broadcast_callback,
             room_id=room_id,

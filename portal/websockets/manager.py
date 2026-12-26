@@ -608,6 +608,10 @@ class ListenerConnectionManager:
 
 logger = logging.getLogger(__name__)
 TTS_STREAM_SEND_SECONDS = 5.0
+# Legacy clients receive one complete PCM bundle. Give large bundles their own
+# transfer budget instead of applying the much shorter per-frame streaming deadline.
+TTS_LEGACY_AUDIO_SEND_SECONDS = 30.0
+TTS_LEGACY_AUDIO_LARGE_BYTES = 64 * 1024
 TTS_CLOSE_SECONDS = 2.0
 
 
@@ -714,6 +718,10 @@ class TTSConnectionManager:
                 await asyncio.wait_for(ws.close(code=code), timeout=TTS_CLOSE_SECONDS)
             except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
                 pass
+            except Exception:
+                # Registry removal is authoritative; a broken close handshake must
+                # not fail delivery to the remaining listeners.
+                logger.debug("Could not close failed TTS listener", exc_info=True)
 
         async def deliver(ws: WebSocket, authorize: Callable[[], Awaitable[None]] | None) -> None:
             nonlocal check_failed
@@ -734,9 +742,15 @@ class TTSConnectionManager:
                 await ws.send_bytes(frame)
 
             try:
-                # Bound authorization and delivery for every TTS socket. A stalled
-                # legacy listener must not hold segment finality or worker admission.
-                async with asyncio.timeout(TTS_STREAM_SEND_SECONDS):
+                # Small/control frames and chunked streaming frames must be bounded
+                # tightly so a stalled subscriber cannot hold segment finality or
+                # worker admission. Legacy clients receive one atomic PCM bundle;
+                # large bundles need a separate transfer budget or healthy clients
+                # can be disconnected merely because the payload takes longer to write.
+                timeout = TTS_STREAM_SEND_SECONDS
+                if streaming_only is False and len(audio_bytes) >= TTS_LEGACY_AUDIO_LARGE_BYTES:
+                    timeout = max(timeout, TTS_LEGACY_AUDIO_SEND_SECONDS)
+                async with asyncio.timeout(timeout):
                     await write()
             except asyncio.CancelledError:
                 # A cancelled ASGI write has unknown wire state. Never reuse the

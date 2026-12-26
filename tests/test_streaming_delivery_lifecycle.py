@@ -503,7 +503,7 @@ async def test_stalled_legacy_delivery_retains_channel_admission_without_holding
 
         # Only the 14 deliberate test reservations should remain.
         assert scheduler.admitted(1, "floor:fr") == 14
-        
+
         for reservation in reservations:
             reservation.close()
         assert scheduler.idle()
@@ -647,3 +647,21 @@ async def test_stalled_legacy_listener_does_not_block_later_segments(
     ]
 
     assert [header["seq"] for header in terminals] == [1, 2]
+
+
+async def test_stalled_large_legacy_bundle_releases_listener_even_if_close_fails(setup, monkeypatch):
+    monkeypatch.setattr(manager_module, "TTS_STREAM_SEND_SECONDS", 0.01)
+    monkeypatch.setattr(manager_module, "TTS_LEGACY_AUDIO_SEND_SECONDS", 0.05)
+    stalled, healthy = Socket("legacy_final"), Socket()
+    stalled.close = AsyncMock(side_effect=ValueError("failed close handshake"))
+    setup.add(stalled, 1, "fr", "floor")
+    setup.add(healthy, 1, "fr", "floor")
+
+    audio = bytes(manager_module.TTS_LEGACY_AUDIO_LARGE_BYTES)
+    await asyncio.wait_for(setup.broadcast_bundle(1, "fr", "floor", audio, "s1", 1, streaming_only=False), 1)
+    assert stalled.entered.is_set() and stalled.active == 0
+    stalled.close.assert_awaited_once_with(code=1011)
+    assert [ws for ws, *_ in setup.subscriptions()] == [healthy]
+
+    await asyncio.wait_for(setup.broadcast_bundle(1, "fr", "floor", b"\x01\x00", "s2", 2, streaming_only=False), 1)
+    assert [(header["seq"], data) for header, data in healthy.frames] == [(1, audio), (2, b"\x01\x00")]

@@ -114,11 +114,11 @@ class DeepgramProvider(TranscriptionProvider):
         booth_id: str,
         room_id: int | None = None,
     ) -> None:
-          aggregator = CaptionAggregator(
-              broadcast_callback, 
-              room_id=room_id,
-              vocabulary=config.vocabulary,
-          )
+        aggregator = CaptionAggregator(
+            broadcast_callback,
+            room_id=room_id,
+            vocabulary=config.vocabulary,
+        )
         try:
             api_key = config.get_key()
             if not api_key:
@@ -127,8 +127,8 @@ class DeepgramProvider(TranscriptionProvider):
 
             if config.vocabulary is not None:
                 keyterms = fit_speech_terms(config.vocabulary.keyterms)
-              else:
-                 keyterms = list(config.keyterms) or await load_keyterms(room_id)
+            else:
+                keyterms = list(config.keyterms) or await load_keyterms(room_id)
             if keyterms:
                 logger.info("[%s] Deepgram %s listening for %d glossary terms", booth_id, model_variant, len(keyterms))
             url = build_listen_url(model_variant, language_code, keyterms)

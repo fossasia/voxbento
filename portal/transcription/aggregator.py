@@ -23,8 +23,8 @@ from portal.models import DBBooth, Event, Room
 from portal.tasks import track_task
 from portal.transcription.stable_prefix import StablePrefixBuffer, recognition_units
 from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
-from portal.translations.rolling_context import MAX_CONTEXT_CHARS, MAX_LOOKAHEAD_CHARS, SourceWindow, source_window
 from portal.transcription.vocabulary import CaptionSpelling, SpeechVocabulary
+from portal.translations.rolling_context import MAX_CONTEXT_CHARS, MAX_LOOKAHEAD_CHARS, SourceWindow, source_window
 
 logger = logging.getLogger(__name__)
 

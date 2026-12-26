@@ -94,7 +94,7 @@ class OpenAIProvider(TranscriptionProvider):
         from portal.transcription.aggregator import CaptionAggregator
 
         aggregator = CaptionAggregator(
-            broadcast_callback, 
+            broadcast_callback,
             room_id=room_id,
             vocabulary=config.vocabulary,
         )
