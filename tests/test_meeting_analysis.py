@@ -27,12 +27,14 @@ from portal.database import (
     create_event,
     create_room,
     create_user,
+    delete_booth,
     dispose,
     get_session,
     init_db,
     set_room_membership,
 )
-from portal.meeting_analysis import worker
+from portal.meeting_analysis import auto, worker
+from portal.meeting_analysis.channels import list_channels
 from portal.meeting_analysis.constants import MAX_POINTS, MAX_SECTIONS, model_for
 from portal.meeting_analysis.export import report_markdown
 from portal.meeting_analysis.prompts import (
@@ -43,7 +45,7 @@ from portal.meeting_analysis.prompts import (
 )
 from portal.meeting_analysis.providers import Completion, get_provider
 from portal.meeting_analysis.schema import AnalysisError, parse_analysis
-from portal.models import Event, MeetingReport, Room, TranscriptSegment, TranscriptTranslation, User, utc_now
+from portal.models import DBBooth, Event, MeetingReport, Room, TranscriptSegment, TranscriptTranslation, User, utc_now
 from portal.roles import ROOM_COORDINATOR
 from portal.routers import meeting_analysis as analysis_router
 
@@ -1701,6 +1703,68 @@ async def test_an_automatic_report_covers_the_latest_session_once(world, monkeyp
             )
         )
     assert await auto.create_auto_report(world["room"], "floor") is not None, "the session went on, so it is due again"
+
+
+async def remove_booth_with_a_transcript(world) -> None:
+    """Record one line in the Spanish booth, then remove the booth."""
+    async with get_session() as s:
+        booth = await s.scalar(select(DBBooth).where(DBBooth.room_id == world["room"], DBBooth.language_code == "es"))
+        s.add(
+            TranscriptSegment(
+                room_id=world["room"],
+                booth_id=booth.id,
+                language_code="es",
+                text="Reservamos la sala.",
+                created_at=utc_now(),
+            )
+        )
+        await s.flush()
+        assert await delete_booth(s, booth.id)
+
+
+@pytest.mark.anyio
+async def test_a_removed_booths_transcript_can_still_be_reported_on(world, monkeypatch):
+    await _enable(world)
+    await remove_booth_with_a_transcript(world)
+    started: list[int] = []
+    monkeypatch.setattr(analysis_router, "start_analysis", started.append)
+    url = f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/"
+    async with _client() as c:
+        page = await c.get(url, cookies=world["admin"])
+        offered = re.search(
+            r'<optgroup label="Spanish booth — no current booth">\s*<option value="(es:\d+)">', page.text
+        )
+        assert offered, "the removed booth's session can be picked"
+        created = await c.post(url, data={"session": offered[1]}, headers=ORIGIN, cookies=world["admin"])
+    assert created.headers["location"].endswith("/analysis/")
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+    await worker.run_analysis(started[0])
+    report = await _load(started[0])
+    assert (report.status, report.channel_label, report.language_code) == ("done", "Spanish booth", "es")
+    assert "Reservamos la sala." in fake.calls[0]["user"]
+
+
+@pytest.mark.anyio
+async def test_a_booth_recorded_under_another_event_is_not_offered_as_removed(world):
+    async with get_session() as s:
+        other = await create_event(s, slug="other", display_name="Other")
+        booth = await create_booth(
+            s, event_id=other.id, room_id=world["room"], language_code="de", language_name="German"
+        )
+        s.add(TranscriptSegment(room_id=world["room"], booth_id=booth.id, language_code="de", text="Hallo."))
+        await s.flush()
+        channels = await list_channels(s, await s.get(Room, world["room"]))
+    assert [channel.id for channel in channels] == ["floor"]
+
+
+@pytest.mark.anyio
+async def test_a_booth_removed_after_its_captions_stop_still_gets_its_automatic_report(world, monkeypatch):
+    await _auto_on(world, monkeypatch, min_lines=1)
+    await remove_booth_with_a_transcript(world)
+    report_id = await auto.create_auto_report(world["room"], "es")
+    assert report_id is not None
+    assert (await _load(report_id)).channel_label == "Spanish booth"
 
 
 @pytest.mark.anyio
