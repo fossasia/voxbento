@@ -177,7 +177,7 @@ class TranscriptionProvider:
                     booth_state.consecutive_drops = 0
 
                     if text:
-                        logger.debug(f"[{booth_id}] Transcribed: {text}")
+                        logger.debug("[%s] Transcribed %d characters", booth_id, len(text))
                         await aggregator.handle_chunk(booth_id, text)
                     else:
                         await aggregator.handle_clear(booth_id)

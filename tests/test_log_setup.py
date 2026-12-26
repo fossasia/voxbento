@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -11,21 +15,33 @@ from pydantic import ValidationError
 from portal.config import Settings
 from portal.log_setup import configure_logging
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 @pytest.fixture
-def fresh_logging(monkeypatch):
-    """No handlers on the root logger, and the portal logger's level put back after the test."""
+def configure(monkeypatch):
+    """Call configure_logging on a root logger with no handlers; levels are put back afterwards.
+
+    pytest adds its own capture handlers to the root logger when a test starts, so the handlers
+    are cleared right before the call, not in the fixture setup.
+    """
     root = logging.getLogger()
     portal = logging.getLogger("portal")
-    level = portal.level
-    monkeypatch.setattr(root, "handlers", [])
-    yield root
+    levels = root.level, portal.level
+
+    def run(level, *, existing=None):
+        monkeypatch.setattr(root, "handlers", list(existing or []))
+        configure_logging(level)
+        return root
+
+    yield run
     # setLevel, not a plain attribute restore, so the loggers' cached levels are cleared too.
-    portal.setLevel(level)
+    root.setLevel(levels[0])
+    portal.setLevel(levels[1])
 
 
-def test_portal_messages_show_at_info_and_libraries_stay_quiet(fresh_logging, capsys):
-    configure_logging("INFO")
+def test_portal_messages_show_at_info_and_libraries_stay_quiet(configure, capsys):
+    configure("INFO")
     logging.getLogger("portal.meeting_source").info("meeting_agent action=connect room_id=%s", 1)
     logging.getLogger("httpx").info("HTTP Request: GET https://api.example.com/v1/listen?keyterm=x")
     logging.getLogger("faster_whisper").info("Processing audio with duration 00:03.000")
@@ -37,14 +53,14 @@ def test_portal_messages_show_at_info_and_libraries_stay_quiet(fresh_logging, ca
     assert "Processing audio" not in err
 
 
-def test_warnings_from_libraries_still_show_with_a_level(fresh_logging, capsys):
-    configure_logging("INFO")
+def test_warnings_from_libraries_still_show_with_a_level(configure, capsys):
+    configure("INFO")
     logging.getLogger("httpx").warning("connection reset")
     assert " WARNING httpx: connection reset" in capsys.readouterr().err
 
 
-def test_the_level_can_be_raised(fresh_logging, capsys):
-    configure_logging("WARNING")
+def test_the_level_can_be_raised(configure, capsys):
+    configure("WARNING")
     logging.getLogger("portal.tts.worker").info("hidden")
     logging.getLogger("portal.tts.worker").warning("shown")
     err = capsys.readouterr().err
@@ -52,20 +68,28 @@ def test_the_level_can_be_raised(fresh_logging, capsys):
     assert "WARNING portal.tts.worker: shown" in err
 
 
-def test_configuring_twice_adds_one_handler(fresh_logging):
-    configure_logging("INFO")
+def test_configuring_twice_prints_each_message_once(configure, capsys):
+    root = configure("INFO")
     configure_logging("DEBUG")
-    # pytest adds its own capture handlers during a test, so count only ours.
-    assert sum(getattr(h, "_voxbento", False) for h in fresh_logging.handlers) == 1
+    logging.getLogger("portal.api").debug("once only")
+    assert capsys.readouterr().err.count("once only") == 1
+    assert len(root.handlers) == 1
+
+
+def test_a_root_level_set_to_info_before_startup_is_put_back_to_warning(configure, capsys):
+    logging.getLogger().setLevel(logging.INFO)
+    configure("INFO")
+    logging.getLogger("httpx").info("HTTP Request: GET https://api.example.com/v1/listen?keyterm=x")
+    assert "HTTP Request" not in capsys.readouterr().err
+
+
+def test_logging_the_host_already_set_up_is_kept(configure):
+    host = logging.NullHandler()
+    logging.getLogger().setLevel(logging.ERROR)
+    root = configure("DEBUG", existing=[host])
+    assert root.handlers == [host]
+    assert root.level == logging.ERROR
     assert logging.getLogger("portal").level == logging.DEBUG
-
-
-def test_the_root_level_is_left_alone(fresh_logging):
-    """Libraries keep logging exactly as before: their INFO records are not even created."""
-    before = fresh_logging.level
-    configure_logging("DEBUG")
-    assert fresh_logging.level == before
-    assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
 
 
 @pytest.mark.parametrize(("given", "expected"), [("info", "INFO"), (" debug ", "DEBUG"), ("WARNING", "WARNING")])
@@ -78,8 +102,13 @@ def test_a_misspelt_log_level_is_refused():
         Settings(log_level="verbose")
 
 
-def test_the_app_configures_logging_when_imported():
-    import fastapi_app  # noqa: F401
-
-    assert logging.getLogger("portal.meeting_source").isEnabledFor(logging.INFO)
-    assert any(getattr(h, "_voxbento", False) for h in logging.getLogger().handlers)
+def test_the_app_prints_portal_info_by_default(tmp_path):
+    """Import the app in a fresh process, away from any local .env or LOG_LEVEL."""
+    env = {k: v for k, v in os.environ.items() if k != "LOG_LEVEL"}
+    env["PYTHONPATH"] = str(ROOT)
+    code = "import logging, fastapi_app; logging.getLogger('portal.meeting_source').info('hello 1703')"
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"^\S+ \S+ INFO portal\.meeting_source: hello 1703$", result.stderr, re.M)
