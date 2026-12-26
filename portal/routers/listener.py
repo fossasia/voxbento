@@ -76,10 +76,13 @@ def has_floor_audio_source(room: Room) -> bool:
         return False
     if room.program_ingest_mode == RTMPS_MODE and not settings.rtmps_ingest_enabled:
         return False
+    # Expired credentials and a disabled relay block new publishes. The reconciler keeps
+    # the existing session until the sender leaves, unless ingest itself is switched off.
+    if room.program_session_id:
+        return True
     if room.program_ingest_mode == RELAY_MODE and not settings.program_relay_enabled:
         return False
-    # Expiry prevents a new publish. The reconciler clears the session when the existing sender leaves.
-    return bool(room.program_session_id) or has_valid_credential(room)
+    return has_valid_credential(room)
 
 
 async def has_listener_access(

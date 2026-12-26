@@ -348,6 +348,18 @@ class TestListenerFloorAudio:
         )
 
     @pytest.mark.anyio
+    async def test_disabling_relay_preserves_connected_floor_audio(self, seed_event, monkeypatch):
+        monkeypatch.setattr(settings, "program_relay_enabled", False)
+        names = await _floor_names(
+            seed_event,
+            floor_source="program_ingest",
+            floor_transcription_enabled=False,
+            program_ingest_mode=RELAY_MODE,
+            program_session_id="connected-encoder",
+        )
+        assert names == ["Floor Audio (Original)"]
+
+    @pytest.mark.anyio
     async def test_floor_audio_offers_no_translation_without_captions(self, seed_event):
         """Floor translations are made from floor captions, so a captions-off room must not offer them."""
         entries = await _floor_entries(
