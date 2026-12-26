@@ -512,8 +512,8 @@ async def create_event_booth(
                 session.add(room)
                 await session.flush()
                 room.jitsi_url = default_jitsi_url(event.slug, room.id, room.display_name)
-            elif room.display_name != display_name:
-                room.display_name = display_name
+            elif body.room_name and room.display_name != body.room_name:
+                room.display_name = body.room_name
                 await session.flush()
 
         await _verify_event_access(
@@ -719,6 +719,8 @@ async def event_booth_state(
     try:
         slug = validate_event_slug(event_slug)
         code = validate_booth_language_code(language_code)
+        if room_id is not None:
+            validate_room_id(room_id)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if room_id is None:

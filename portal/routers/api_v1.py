@@ -6,7 +6,7 @@ import logging
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
@@ -23,9 +23,10 @@ from portal.booth_identity import (
     validate_booth_language_code,
     validate_language_code,
 )
+from portal.booth_publish import has_recorded_publisher
 from portal.config import settings
+from portal.database import delete_booth, get_db_session
 from portal.database import delete_room as delete_db_room
-from portal.database import get_db_session
 from portal.globals import booths
 from portal.models import (
     DBBooth,
@@ -44,7 +45,8 @@ from portal.models import (
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
-from portal.room_setup import default_jitsi_url
+from portal.room_setup import default_jitsi_url, language_name
+from portal.routers.oauth import is_trusted_client
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
@@ -120,6 +122,52 @@ async def _get_event_for_request(db: AsyncSession, event_slug: str, *, write_loc
     return result.scalars().first()
 
 
+async def _event_for_token(
+    db: AsyncSession, token: OAuthToken, event: Event, *, lock_event: bool = False, write_lock: bool = False
+) -> Event:
+    """The event the token was issued for, optionally locked; 404 for any other or deleted event."""
+    if lock_event:
+        event = await _lock_event_for_request(db, event, write_lock=write_lock)
+
+    if event is None or event.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    if token.event_id != event.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    return event
+
+
+async def _scope_unless_whole_event(db: AsyncSession, token: OAuthToken, event: Event) -> dict[str, set[int]] | None:
+    """None if the token may act on the whole event (trusted client, Admin, Event owner), else the user's roles.
+
+    Raises 403 for an inactive user.
+    """
+    from portal.models import User
+
+    user = await db.get(User, token.user_id)
+
+    # Account state is security-critical, so read it from the User row rather
+    # than trusting the token: admin_toggle_user_active deactivates a user
+    # without revoking their OAuth tokens, so an unexpired token outlives the
+    # account unless we re-check here, ahead of every bypass below.
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive")
+
+    # Trusted clients manage their own RBAC
+    client = await db.get(OAuthClient, token.client_id)
+    if client and is_trusted_client(client) and client.status == "active":
+        return None
+
+    # Check if user is Admin
+    if getattr(user, "is_admin", False):
+        return None
+
+    scope = await load_membership_scope(db, token.user_id)
+    if event.id in scope["owned_event_ids"]:
+        return None
+    return scope
+
+
 async def _verify_token_rbac(
     db: AsyncSession,
     token: OAuthToken,
@@ -141,14 +189,7 @@ async def _verify_token_rbac(
     Event owners may do (#757); Room coordinators pass only for live-session and read actions.
     write_lock=True serializes the request against concurrent event deletion.
     """
-    if lock_event:
-        event = await _lock_event_for_request(db, event, write_lock=write_lock)
-
-    if event is None or event.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
-
-    if token.event_id != event.id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    event = await _event_for_token(db, token, event, lock_event=lock_event, write_lock=write_lock)
 
     resolved_room: Room | None = None
     if room_id is not None:
@@ -174,28 +215,8 @@ async def _verify_token_rbac(
         if not resolved_room:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
 
-    from portal.models import User
-
-    user = await db.get(User, token.user_id)
-
-    # Account state is security-critical, so read it from the User row rather
-    # than trusting the token: admin_toggle_user_active deactivates a user
-    # without revoking their OAuth tokens, so an unexpired token outlives the
-    # account unless we re-check here, ahead of every bypass below.
-    if not user or not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is inactive")
-
-    # Confidential clients manage their own RBAC
-    client = await db.get(OAuthClient, token.client_id)
-    if client and client.is_confidential and client.status == "active":
-        return resolved_room
-
-    # Check if user is Admin
-    if getattr(user, "is_admin", False):
-        return resolved_room
-
-    scope = await load_membership_scope(db, token.user_id)
-    if event.id in scope["owned_event_ids"]:
+    scope = await _scope_unless_whole_event(db, token, event)
+    if scope is None:
         return resolved_room
 
     # Room coordinators may be given per event, room or booth (#757); the room was checked above.
@@ -290,7 +311,7 @@ async def get_event(
         "slug": event.slug,
         "display_name": event.display_name,
         "owner_id": owner_id,
-        "created_at": event.created_at.isoformat(),
+        "created_at": _format_timestamp(event.created_at),
     }
 
 
@@ -298,23 +319,29 @@ async def get_event(
 async def get_rooms(
     event_slug: str,
     db: AsyncSession = Depends(get_db_session),
-    token: OAuthToken = Depends(require_oauth_scope("events:read")),
+    token: OAuthToken = Depends(require_oauth_scope("events:read", "rooms:read")),
 ):
     result = await db.execute(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
     event = result.scalars().first()
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    await _verify_token_rbac(db, token, event, lock_event=True)
+    event = await _event_for_token(db, token, event, lock_event=True)
+    scope = await _scope_unless_whole_event(db, token, event)
+    if scope is not None and event.id not in scope["coordinated_event_ids"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User lost RBAC access to this resource")
 
     room_result = await db.execute(select(Room).where(Room.event_id == event.id))
     rooms = room_result.scalars().all()
+    if scope is not None:
+        # A Room coordinator's app lists only the rooms they coordinate (#757).
+        rooms = [r for r in rooms if coordinates_room(scope, r.id, event.id)]
 
     return [
         {
             "id": r.id,
             "display_name": r.display_name,
-            "created_at": r.created_at.isoformat(),
+            "created_at": _format_timestamp(r.created_at),
         }
         for r in rooms
     ]
@@ -529,9 +556,15 @@ async def delete_event(
 
 class RoomUpsert(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
+    room_id: int | None = Field(
+        None, description="Link this room, made in VoxBento and not linked yet, instead of creating a new one."
+    )
     description: str | None = Field(None, max_length=1000)
     enabled: bool | None = None
     target_languages: list[str] | None = None
+    interpreter_only_languages: list[str] | None = Field(
+        None, description="Booth languages to keep without AI captions when saving a room returned by GET."
+    )
     enable_transcription: bool | None = None
     transcription_provider: ProviderEnum | None = Field(None)
     transcription_model: str | None = Field(None, max_length=40)
@@ -554,7 +587,7 @@ class RoomUpsert(BaseModel):
             return None
         return v
 
-    @field_validator("target_languages")
+    @field_validator("target_languages", "interpreter_only_languages")
     @classmethod
     def check_language_codes(cls, codes: list[str] | None) -> list[str] | None:
         if codes is None:
@@ -696,12 +729,14 @@ async def _check_translation_languages(db: AsyncSession, payload_dict: dict, roo
         return current if value is None else value
 
     targets = payload_dict.get("target_languages")
+    # A stale GET must never switch off a translation someone enabled in the meantime.
+    interpreter_only = set(payload_dict.get("interpreter_only_languages") or ()) - set(saved_targets)
     proposed = (
         after("enable_translation", before[0]),
         payload_dict["translation_provider"] if "translation_provider" in payload_dict else before[1],
         payload_dict["translation_model"] if "translation_model" in payload_dict else before[2],
         payload_dict["source_language"] if "source_language" in payload_dict else before[3],
-        before[4] if targets is None else sorted(set(targets)),
+        before[4] if targets is None else sorted(set(targets) - interpreter_only),
     )
     if not proposed[0] or (room is not None and proposed == before):
         return
@@ -729,6 +764,15 @@ async def _create_or_update_base_room(
         select(Room).where(Room.event_id == event.id, Room.eventyay_room_id == eventyay_room_id)
     )
     room = room_res.scalars().first()
+    if room is None and payload_dict.get("room_id") is not None:
+        room = await db.scalar(
+            select(Room).where(
+                Room.id == payload_dict["room_id"], Room.event_id == event.id, Room.eventyay_room_id.is_(None)
+            )
+        )
+        if room is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No unlinked room with this ID")
+        room.eventyay_room_id = eventyay_room_id
 
     _check_server_translation(payload_dict, room)
     _check_libretranslate(payload_dict, room)
@@ -822,24 +866,34 @@ async def _create_missing_languages_and_booths(
     existing_booths: dict[str, DBBooth],
     existing_langs: dict[str, RoomTranslationLanguage],
     token: OAuthToken,
+    *,
+    restore_disabled_targets: bool,
+    interpreter_only: set[str],
 ) -> None:
-    """Create missing translation languages and booths inside savepoints."""
+    """Restore explicitly requested targets and create missing languages and booths."""
     from sqlalchemy.exc import IntegrityError
 
-    # Create Missing Booths & Languages
-    for code in requested_langs:
+    # A booth can exist without an AI caption target.
+    for code in requested_langs - interpreter_only:
         if code not in existing_langs:
             try:
                 async with db.begin_nested():
-                    db.add(RoomTranslationLanguage(room_id=room.id, language_code=code, language_name=code))
+                    db.add(
+                        RoomTranslationLanguage(room_id=room.id, language_code=code, language_name=language_name(code))
+                    )
                     await db.flush()
             except IntegrityError:
                 pass
+        elif restore_disabled_targets and not existing_langs[code].enabled:
+            existing_langs[code].enabled = True
 
+    for code in requested_langs:
         if code not in existing_booths:
             try:
                 async with db.begin_nested():
-                    new_booth = DBBooth(room_id=room.id, language_code=code, event_id=event.id, language_name=code)
+                    new_booth = DBBooth(
+                        room_id=room.id, language_code=code, event_id=event.id, language_name=language_name(code)
+                    )
                     db.add(new_booth)
                     db.add(
                         OAuthAuditLog(
@@ -862,6 +916,9 @@ async def _sync_target_languages_and_booths(
     eventyay_room_id: str,
     requested_langs: set[str],
     token: OAuthToken,
+    *,
+    restore_disabled_targets: bool,
+    interpreter_only: set[str],
 ) -> list[str]:
     """Reconcile requested target languages with the room's persisted booths and translation languages.
 
@@ -877,12 +934,21 @@ async def _sync_target_languages_and_booths(
         db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
     )
     await _create_missing_languages_and_booths(
-        db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
+        db,
+        event,
+        room,
+        eventyay_room_id,
+        requested_langs,
+        existing_booths,
+        existing_langs,
+        token,
+        restore_disabled_targets=restore_disabled_targets,
+        interpreter_only=interpreter_only,
     )
     return removed_codes
 
 
-async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int) -> list[dict[str, str]]:
+async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int) -> list[dict[str, str | bool]]:
     """Build the canonical booth response list with WHEP and WHIP URLs."""
     from portal.booth_identity import make_mediamtx_path
     from portal.config import settings
@@ -895,12 +961,62 @@ async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int
         for b in final_booths:
             whip_path = make_mediamtx_path(event_slug, room_id, b.language_code)
             whep_url = f"{settings.mediamtx_whip_base}/{whip_path}/whep"
-            returned_booths.append({"language": b.language_code, "whip_path": whip_path, "whep_url": whep_url})
+            state = booths.get_booth_sync(make_booth_id(event_slug, room_id, b.language_code))
+            is_live = state is not None and state.ingest_status == "connected"
+            returned_booths.append(
+                {"language": b.language_code, "whip_path": whip_path, "whep_url": whep_url, "is_live": is_live}
+            )
     except Exception:
         logger.exception("Error generating canonical WHEP URLs")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error")
 
     return returned_booths
+
+
+@router.get("/events/{event_slug}/rooms/{eventyay_room_id}")
+async def get_room(
+    event_slug: str,
+    eventyay_room_id: str,
+    db: AsyncSession = Depends(get_db_session),
+    token: OAuthToken = Depends(require_oauth_scope("rooms:read", "rooms:write")),
+):
+    """Return a room with the settings ``PUT`` accepts, so an app can see what was changed here.
+
+    ``is_live`` says whether listeners get an interpreter or captions right now.
+    """
+    event = await db.scalar(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
+    if not event:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    room = await _verify_token_rbac(db, token, event, eventyay_room_id, lock_event=True)
+    # The check above also accepts the internal ID, which can be another room's eventyay ID.
+    if room.eventyay_room_id != eventyay_room_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+
+    booth_codes = (await db.scalars(select(DBBooth.language_code).where(DBBooth.room_id == room.id))).all()
+    translation_codes = await db.scalars(
+        select(RoomTranslationLanguage.language_code).where(
+            RoomTranslationLanguage.room_id == room.id, RoomTranslationLanguage.enabled.is_(True)
+        )
+    )
+    enabled_codes = set(translation_codes)
+    returned_booths = await _build_booths_response(db, event.slug, room.id)
+    captioned = (make_booth_id(event.slug, room.id, code) for code in (*booth_codes, "floor"))
+    return {
+        "room_id": room.id,
+        "eventyay_room_id": room.eventyay_room_id,
+        "name": room.display_name,
+        "target_languages": sorted({*booth_codes, *enabled_codes}),
+        "interpreter_only_languages": sorted(set(booth_codes) - enabled_codes),
+        "enable_transcription": room.floor_transcription_enabled,
+        "transcription_provider": room.floor_transcription_provider,
+        "transcription_model": room.floor_transcription_model,
+        "source_language": room.floor_language_code,
+        "enable_translation": room.floor_translation_enabled,
+        "translation_provider": room.floor_translation_provider,
+        "translation_model": room.floor_translation_model,
+        "is_live": any(b["is_live"] for b in returned_booths) or any(bid in active_workers for bid in captioned),
+        "booths": returned_booths,
+    }
 
 
 @router.put("/events/{event_slug}/rooms/{eventyay_room_id}")
@@ -911,7 +1027,11 @@ async def upsert_room(
     db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("rooms:write")),
 ):
-    """Create or update a room after validating its resulting translation configuration."""
+    """Create or update a room after validating its resulting translation configuration.
+
+    With enable_translation set to true, target_languages explicitly restores captions.
+    Echo interpreter_only_languages from GET to preserve booths without AI captions.
+    """
     event = await _get_event_for_request(db, event_slug, write_lock=True)
     if not event:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
@@ -919,13 +1039,21 @@ async def upsert_room(
     await _verify_token_rbac(db, token, event, manage=True, lock_event=True, write_lock=True)
 
     payload_dict = payload.model_dump(exclude_unset=True)
+    restore_disabled_targets = payload_dict.get("enable_translation") is True
     room, action, status_code_ret = await _create_or_update_base_room(db, event, eventyay_room_id, payload_dict)
 
     removed_codes: list[str] = []
     if "target_languages" in payload_dict and payload_dict["target_languages"] is not None:
         requested_langs = set(payload_dict["target_languages"])
         removed_codes = await _sync_target_languages_and_booths(
-            db, event, room, eventyay_room_id, requested_langs, token
+            db,
+            event,
+            room,
+            eventyay_room_id,
+            requested_langs,
+            token,
+            restore_disabled_targets=restore_disabled_targets,
+            interpreter_only=set(payload.interpreter_only_languages or ()),
         )
 
     # Audit Logging
@@ -1043,7 +1171,7 @@ async def list_booths(
             "id": b.id,
             "language_code": b.language_code,
             "whip_path": make_mediamtx_path(event.slug, target_room_id, b.language_code),
-            "created_at": b.created_at.isoformat(),
+            "created_at": _format_timestamp(b.created_at),
         }
         for b in booths_list
     ]
@@ -1080,7 +1208,7 @@ async def get_booth(
         "id": booth.id,
         "language_code": booth.language_code,
         "whip_path": make_mediamtx_path(event.slug, target_room_id, booth.language_code),
-        "created_at": booth.created_at.isoformat(),
+        "created_at": _format_timestamp(booth.created_at),
     }
 
 
@@ -1110,7 +1238,12 @@ async def create_booth(
     if result.scalars().first():
         raise HTTPException(status_code=409, detail="Booth already exists")
 
-    booth = DBBooth(room_id=target_room_id, language_code=language_code, event_id=event.id, language_name=language_code)
+    booth = DBBooth(
+        room_id=target_room_id,
+        language_code=language_code,
+        event_id=event.id,
+        language_name=language_name(language_code),
+    )
     db.add(booth)
     await db.flush()
 
@@ -1118,7 +1251,12 @@ async def create_booth(
     return {"status": "success", "booth_id": booth.id, "whip_path": whip_path}
 
 
-@router.delete("/events/{event_slug}/rooms/{room_id}/booths/{language_code}")
+@router.delete(
+    "/events/{event_slug}/rooms/{room_id}/booths/{language_code}",
+    responses={
+        409: {"description": "Connected ingest, an active or unverified WHIP publisher, or deletion in progress."}
+    },
+)
 async def delete_booth_endpoint(
     event_slug: str,
     room_id: int | str,
@@ -1126,7 +1264,11 @@ async def delete_booth_endpoint(
     db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("booths:write")),
 ):
-    """Delete a language booth from a room and revoke active connections."""
+    """Delete an idle booth and revoke its connections.
+
+    Connected ingest or a recorded WHIP session prevents deletion until publishing ends.
+    An open microphone alone does not establish that audio is being published.
+    """
     event = await _get_event_for_request(db, event_slug, write_lock=True)
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -1144,12 +1286,21 @@ async def delete_booth_endpoint(
     if not booth:
         raise HTTPException(status_code=404, detail="Booth not found")
 
-    from portal.database import delete_booth
-
-    await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
-    await delete_booth(db, booth.id)
-    await db.commit()
-    await end_deleted_booths([(event_slug, target_room_id, language_code)])
+    booth_id = make_booth_id(event_slug, target_room_id, language_code)
+    if await has_recorded_publisher(booth_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Cannot confirm the booth has stopped publishing."
+        )
+    # No await between checking the publisher records and blocking new ticket redemptions.
+    with booths.reserve_idle_booth_for_deletion(booth_id) as reserved:
+        if not reserved:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="Cannot delete a live booth or one already being deleted."
+            )
+        await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
+        await delete_booth(db, booth.id)
+        await db.commit()
+        await end_deleted_booths([(event_slug, target_room_id, language_code)])
     return {"status": "deleted"}
 
 
@@ -1238,9 +1389,11 @@ async def get_transcription_status(
 
 
 def _format_timestamp(dt: datetime) -> str:
-    """Normalize naive datetimes to UTC before formatting as ISO 8601 string."""
+    """Normalize datetimes to UTC before formatting as ISO 8601 string."""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
     return dt.isoformat()
 
 
@@ -1315,7 +1468,32 @@ def _sanitize_srt_text(text: str) -> str:
     return re.sub(r"(\r?\n\s*){2,}", "\n", text.strip())
 
 
-def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
+class _TimedText(Protocol):
+    """The two fields a transcript row needs to become a subtitle cue."""
+
+    created_at: datetime
+    text: str
+
+
+def _cue_times(items: list[_TimedText], number: int, origin_utc: datetime, sep: str) -> tuple[str, str]:
+    """Return the formatted start and end of cue ``number`` (1-based).
+
+    A cue ends when the next line starts, or after 5 s. Both ends are rounded to whole
+    milliseconds first, and the end is kept at least 1 ms after the start: a gap under
+    1 ms would otherwise round to ``start == end``, which strict subtitle players drop.
+    """
+    start_sec = max(0.0, (_to_utc(items[number - 1].created_at) - origin_utc).total_seconds())
+    end_sec = start_sec + 5.0
+    if number < len(items):
+        next_start_sec = (_to_utc(items[number].created_at) - origin_utc).total_seconds()
+        if next_start_sec > start_sec:
+            end_sec = min(end_sec, next_start_sec)
+    start_ms = round(start_sec * 1000)
+    end_ms = max(round(end_sec * 1000), start_ms + 1)
+    return _format_playback_time(start_ms / 1000, sep), _format_playback_time(end_ms / 1000, sep)
+
+
+def _to_vtt(items: list[_TimedText], origin: datetime | None = None) -> str:
     """Serialize transcript items to WebVTT format using playback elapsed offsets."""
     if not items:
         return "WEBVTT\n\n"
@@ -1324,22 +1502,13 @@ def _to_vtt(items: list[Any], origin: datetime | None = None) -> str:
     origin_utc = _to_utc(origin)
     lines = ["WEBVTT", ""]
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=".")
-        end = _format_playback_time(end_sec, sep=".")
+        start, end = _cue_times(items, i, origin_utc, sep=".")
         cue_text = _sanitize_vtt_text(item.text)
         lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)
 
 
-def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
+def _to_srt(items: list[_TimedText], origin: datetime | None = None) -> str:
     """Serialize transcript items to SubRip (SRT) format using playback elapsed offsets."""
     if not items:
         return ""
@@ -1348,16 +1517,7 @@ def _to_srt(items: list[Any], origin: datetime | None = None) -> str:
     origin_utc = _to_utc(origin)
     lines: list[str] = []
     for i, item in enumerate(items, 1):
-        item_dt = _to_utc(item.created_at)
-        start_sec = max(0.0, (item_dt - origin_utc).total_seconds())
-        if i < len(items):
-            next_dt = _to_utc(items[i].created_at)
-            next_start_sec = max(start_sec, (next_dt - origin_utc).total_seconds())
-            end_sec = min(start_sec + 5.0, next_start_sec) if next_start_sec > start_sec else start_sec + 5.0
-        else:
-            end_sec = start_sec + 5.0
-        start = _format_playback_time(start_sec, sep=",")
-        end = _format_playback_time(end_sec, sep=",")
+        start, end = _cue_times(items, i, origin_utc, sep=",")
         cue_text = _sanitize_srt_text(item.text)
         lines.extend([str(i), f"{start} --> {end}", cue_text, ""])
     return "\n".join(lines)

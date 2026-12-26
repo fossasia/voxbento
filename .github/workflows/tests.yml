@@ -131,7 +131,25 @@ jobs:
         run: uv sync --all-groups
 
       - name: RTMPS auth, revoke, forwarding and destination-failure tests
-        run: uv run pytest tests/test_program_relay_media.py -v
+        shell: bash
+        run: |
+          RELAY_TEST_PORT_DIR=$(mktemp -d "$RUNNER_TEMP/relay-ports.XXXXXXXX")
+          export RELAY_TEST_PORT_DIR
+          # Keep the two slow recovery scenarios apart. The complement includes new tests.
+          stall_group='stops_consuming or extra_destination or obs_style'
+          run_media() {
+            .venv/bin/python -m pytest tests/test_program_relay_media.py -v --durations=7 \
+              --basetemp="$RUNNER_TEMP/media-$1" -p no:cacheprovider -k "$2"
+          }
+          run_media stall "$stall_group" &
+          stall_pid=$!
+          run_media other "not ($stall_group)" &
+          other_pid=$!
+
+          result=0
+          wait "$stall_pid" || result=1
+          wait "$other_pid" || result=1
+          exit "$result"
 
   # Builds the program-relay image and runs it with the production hardening from
   # docker-compose.relay.yml: TLS verification, CA bundle, forwarding and cleanup.
@@ -251,9 +269,36 @@ jobs:
         run: uv sync --locked --dev
 
       - name: Run duration-balanced tests
-        run: >-
-          uv run --no-sync pytest tests/ -v --splits 6 --group ${{ matrix.group }}
-          --durations-path tests/.test_durations --durations=10
+        shell: bash
+        env:
+          SHARD: ${{ matrix.group }}
+          PYTHONHASHSEED: "0"  # Keep collection order stable for equal-duration tests.
+        run: |
+          # Separate working trees keep SQLite files and pytest caches private.
+          run_group() {
+            local group=$1
+            local dir="$RUNNER_TEMP/pytest-$group"
+            mkdir -p "$dir/tmp"
+            git checkout-index --all --prefix="$dir/"
+            cd "$dir"
+            TMPDIR="$dir/tmp" "$GITHUB_WORKSPACE/.venv/bin/python" -u -m pytest tests/ -v \
+              --splits 18 --group "$group" --splitting-algorithm least_duration \
+              --durations-path tests/.test_durations --durations=10 2>&1 |
+              awk -v group="$group" '{ print "[group " group "] " $0; fflush() }'
+          }
+
+          groups=("$SHARD" "$((SHARD + 6))" "$((SHARD + 12))")
+          pids=()
+          for group in "${groups[@]}"; do
+            run_group "$group" &
+            pids+=("$!")
+          done
+
+          result=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || result=1
+          done
+          exit "$result"
 
   static-and-load:
     runs-on: ubuntu-latest
@@ -326,6 +371,7 @@ jobs:
           node tests/test_booth_socket.mjs
           node tests/test_mission_control.mjs
           node tests/test_room_ai.mjs
+          node tests/test_room_transcripts.mjs
           node tests/test_lang_picker.mjs
           node tests/test_tabs.mjs
           node tests/test_translation_fit.mjs
@@ -461,11 +507,27 @@ jobs:
 
       # ── Build all images ────────────────────────────────────
       - name: Pull service images while building the application images
-        run: |
-          docker compose pull --ignore-buildable &
-          pull_pid=$!
-          docker compose build
-          wait "$pull_pid"
+        # A JavaScript action provides BuildKit's GHA runtime credentials
+        # without exporting them to the remaining smoke-test steps.
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const bake = ['buildx', 'bake', '-f', 'docker-compose.yml', '--load'];
+            const warmCache = context.eventName === 'push' &&
+              ['refs/heads/dev', 'refs/heads/main'].includes(context.ref);
+            for (const service of ['portal', 'floor-bot']) {
+              const cache = `type=gha,scope=smoke-${service}`;
+              bake.push('--set', `${service}.cache-from=${cache}`);
+              // Reuse the deploy workflow's layers while the smoke cache warms.
+              bake.push('--set', `${service}.cache-from+=type=gha,scope=${service}`);
+              if (warmCache) {
+                bake.push('--set', `${service}.cache-to=${cache},mode=min,ignore-error=true`);
+              }
+            }
+            await Promise.all([
+              exec.exec('docker', ['compose', 'pull', '--ignore-buildable']),
+              exec.exec('docker', bake),
+            ]);
 
       # ── Start the full stack ────────────────────────────────
       - name: Start all services

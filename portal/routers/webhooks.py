@@ -50,7 +50,8 @@ class WebhookResponse(BaseModel):
     secret_key: str | None = None
 
 
-_DEV_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+# host.docker.internal is how a container reaches an app that runs on the developer's machine.
+_DEV_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 _NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV4_COMPATIBLE_PREFIX = ipaddress.IPv6Network("::/96")
 
@@ -71,7 +72,7 @@ async def validate_ssrf(url: str) -> list[str] | None:
 
     Delivery must connect to one of the returned IPs rather than resolving the
     name again, otherwise a DNS answer that changes after this check (rebinding)
-    reaches internal services. Returns None for the development localhost bypass.
+    reaches internal services. Returns None for this machine in development.
     """
     try:
         parsed = httpx.URL(url)
