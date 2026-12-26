@@ -20,7 +20,9 @@ from portal.auth import WSAuthError, can_perform_role
 from portal.booth_identity import booth_id_to_mediamtx_path, parse_booth_id
 from portal.booth_publish import (
     TICKET_TTL_SECS,
+    Publisher,
     end_publishers,
+    has_pending_publishers,
     issue_ticket,
     stop_booth_publish,
     take_booth_publishers,
@@ -1114,6 +1116,32 @@ async def _handle_initiate_handoff(ws: WebSocket, session: Session, _data: dict)
     await broadcast_booth_state(session.booth_id, state)
 
 
+_HANDOFF_KICK_RETRY_DELAYS = (0.5, 2.0, 5.0, 15.0, 30.0)
+
+
+def _schedule_handoff_kick_retry(booth_id: str, replaced: list[Publisher]) -> None:
+    """Retry failed MediaMTX kicks after handoff acceptance with capped backoff until cleared."""
+    if not replaced or not has_pending_publishers(booth_id, replaced):
+        return
+
+    async def retry() -> None:
+        attempt = 0
+        while True:
+            delay = _HANDOFF_KICK_RETRY_DELAYS[min(attempt, len(_HANDOFF_KICK_RETRY_DELAYS) - 1)]
+            attempt += 1
+            await asyncio.sleep(delay)
+            booth = booths.get_booth_sync(booth_id)
+            active_id = booth.active_interpreter_id if booth else None
+            to_kick = take_replaced_publishers(booth_id, active_id)
+            if not to_kick:
+                return
+            await end_publishers(to_kick)
+            if not has_pending_publishers(booth_id, to_kick):
+                return
+
+    track_task(asyncio.create_task(retry(), name=f"handoff-kick-retry-{booth_id}"))
+
+
 async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -> None:
     if not session.participant_id:
         await ws.send_text(json.dumps({"type": "booth:error", "message": "Join the booth first."}))
@@ -1125,7 +1153,21 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
     except (ValueError, PermissionError) as exc:
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
-    await broadcast_booth_state(session.booth_id, state)
+    # End the audio of whoever was taken off air, even if their socket is down.
+    replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
+    await end_publishers(replaced)
+    _schedule_handoff_kick_retry(session.booth_id, replaced)
+    # Refresh the current booth snapshot after awaiting MediaMTX: if the booth was
+    # deleted or any transition (e.g. Stop/lock or reassignment) completed meanwhile,
+    # its newer state was already broadcast, so do not overwrite it with a stale one.
+    current_state = await booths.get_booth(session.booth_id)
+    if (
+        current_state is None
+        or current_state.get("active_interpreter_id") != state.get("active_interpreter_id")
+        or current_state.get("broadcast_unlocked") != state.get("broadcast_unlocked")
+    ):
+        return
+    await broadcast_booth_state(session.booth_id, current_state)
 
 
 async def _handle_cancel_handoff(ws: WebSocket, session: Session, _data: dict) -> None:
