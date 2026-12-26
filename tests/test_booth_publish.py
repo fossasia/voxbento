@@ -327,7 +327,9 @@ async def test_restored_slot_needs_a_granted_role_and_the_same_session(booth):
         session_key="user:1",
     )
     await _handle_join(ws, no_role, {"role": "interpreter", "display_name": "Active"})
-    assert ws.sent == [{"type": "booth:error", "message": "No role assigned for this session."}]
+    assert ws.sent == [
+        {"type": "booth:error", "request_type": "booth:join", "message": "No role assigned for this session."}
+    ]
 
     stranger = Session(
         booth_id=BOOTH_ID,
