@@ -92,7 +92,10 @@ and trusted clients (`OAUTH_TRUSTED_CLIENT_IDS`) retain their management access.
 
 `GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires `rooms:read`
 or `rooms:write` and returns the room with the settings `PUT` accepts.
-`target_languages` also lists languages that have captions but no booth. `PUT` with
+`target_languages` includes both booth and caption languages. Send
+`interpreter_only_languages` back with a saved room to keep booths without AI
+captions. A `PUT` with `enable_translation: true` and `target_languages` restores
+disabled targets in place except for those interpreter-only languages. `PUT` with
 `room_id` links a room made in the portal that has no eventyay ID yet.
 
 Saving a change to a room, its booths or its caption languages, or deleting an
