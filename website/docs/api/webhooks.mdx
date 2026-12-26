@@ -1,0 +1,61 @@
+---
+title: "Webhooks: Follow Changes in VoxBento"
+sidebarTitle: "Webhooks"
+description: "Subscribe your app to VoxBento webhooks to learn about room, language, broadcast and caption changes as they happen, and check the signature of each request."
+---
+
+A webhook tells your app about a change in VoxBento, so you don't have to ask for it. The eventyay plugin uses webhooks to keep rooms and languages the same on both sides.
+
+## Subscribe
+
+Send a `POST` to `/api/v1/webhooks` with an OAuth access token that has the `webhooks:manage` scope:
+
+```json
+{
+  "target_url": "https://example.com/voxbento/webhook/",
+  "event_types": ["room.updated", "room.deleted", "session.status_changed"]
+}
+```
+
+The response holds the `secret_key` that signs every request to you. Sending the same `target_url` again updates that subscription and turns it on again if VoxBento had switched it off. `GET /api/v1/webhooks/events` lists the event types your server supports.
+
+## Event types
+
+| Event type | Sent when |
+| --- | --- |
+| `room.created` | A room is added to the event |
+| `room.updated` | A room's name, languages or caption settings change |
+| `room.deleted` | A room is deleted |
+| `event.deleted` | The event is deleted |
+| `connection.revoked` | An Event owner disconnects your app from the event. Your tokens for it no longer work |
+| `session.status_changed` | A coordinator starts or stops a booth's broadcast |
+| `booth.transcription.started`, `booth.transcription.stopped` | Captions of a booth start or stop |
+| `booth.live.started`, `booth.live.stopped` | Listeners start or stop hearing an interpreter in a booth |
+| `booth.interpreter.joined`, `booth.interpreter.left` | An interpreter joins or leaves a booth |
+
+The `room.*`, `event.deleted` and `connection.revoked` types go only to apps that are connected to the event. They are saved together with the change, so a change that fails is never announced.
+
+## Payload
+
+```json
+{
+  "delivery_id": 42,
+  "event_type": "room.updated",
+  "payload_version": "1",
+  "data": {
+    "event_slug": "summit-2026",
+    "room_id": 7,
+    "eventyay_room_id": "118",
+    "name": "Main Hall",
+    "occurred_at": "2026-12-21T20:15:30+00:00"
+  }
+}
+```
+
+A delivery can arrive twice or after a newer one. Treat a `room.updated` as a hint and read the current state from `GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}`. It returns the same settings that `PUT` accepts, and `is_live` for the room and each booth. `eventyay_room_id` is `null` for a room that was made in VoxBento; send a `PUT` with your own ID in the path and `"room_id": 7` in the body to link it.
+
+## Check the signature
+
+Each request has the header `X-VoxBento-Signature: t=<timestamp>,v1=<signature>`. The signature is the HMAC-SHA256 of `<timestamp>.<request body>` with your `secret_key`. Compare it in constant time and refuse old timestamps.
+
+Answer with a `2xx` status within five seconds and do slow work afterwards. VoxBento tries a failed delivery again, and switches a subscription off after several deliveries in a row have failed for good.

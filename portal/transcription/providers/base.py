@@ -15,6 +15,7 @@ from portal.config import settings
 from portal.database import get_session
 from portal.models import Event
 from portal.transcription.constants import ProviderEnum
+from portal.transcription.vocabulary import SpeechVocabulary
 from portal.translations.vocabulary import speech_keyterms
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,8 @@ class ProviderConfig:
     #: Glossary terms for the recogniser to listen for. Empty: the room's glossary is looked up as before.
     keyterms: tuple[str, ...] = ()
 
+    vocabulary: SpeechVocabulary | None = None
+
     def get_key(self) -> str | None:
         return self.api_key
 
@@ -106,9 +109,15 @@ class TranscriptionProvider:
     ) -> None:
         from portal.transcription.aggregator import CaptionAggregator
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        
+        aggregator = CaptionAggregator(
+            broadcast_callback,
+            room_id=room_id,
+            vocabulary=config.vocabulary,
+        )
         chunk_seconds = min(3.0, settings.streaming_caption_max_seconds) if aggregator.streaming else 3.0
         chunk_size_bytes = int(self.sample_rate * chunk_seconds) * 2
+
         queue = asyncio.Queue(maxsize=2)
         booth_state = BoothTranscriptionState(booth_id=booth_id)
 

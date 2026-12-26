@@ -24,6 +24,7 @@ from portal.tasks import track_task
 from portal.transcription.stable_prefix import StablePrefixBuffer, recognition_units
 from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
 from portal.translations.rolling_context import MAX_CONTEXT_CHARS, MAX_LOOKAHEAD_CHARS, SourceWindow, source_window
+from portal.transcription.vocabulary import CaptionSpelling, SpeechVocabulary
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +147,8 @@ class RunningTranscript:
 
 
 class CaptionAggregator:
-    def __init__(self, broadcast_callback, room_id: int | None = None):
+    def __init__(self, broadcast_callback, room_id: int | None = None, vocabulary: SpeechVocabulary | None = None):
+        self.spelling = CaptionSpelling(vocabulary)
         logger.info(f"CaptionAggregator initialized with room_id={room_id}")
         self.broadcast_callback = broadcast_callback
         self.room_id = room_id
@@ -346,7 +348,7 @@ class CaptionAggregator:
             {
                 "type": "caption",
                 "status": "partial",
-                "text": state.current_utterance,
+                "text": self.spelling.correct(state.current_utterance),
                 "segment_id": state.segment_id,
                 **await self.partial_timing(booth_id),
             },
@@ -387,14 +389,8 @@ class CaptionAggregator:
         state = self._get_state(booth_id)
         preview = f"{state.current_utterance} {text.strip()}".strip()
         await self.broadcast_callback(
-            booth_id,
-            {
-                "type": "caption",
-                "status": "partial",
-                "text": preview,
-                "segment_id": state.segment_id,
-                **await self.partial_timing(booth_id),
-            },
+            booth_id, {"type": "caption", "status": "partial", "text": self.spelling.correct(preview),
+                       "segment_id": state.segment_id, **await self.partial_timing(booth_id)}
         )
 
     @caption_handler
@@ -467,7 +463,7 @@ class CaptionAggregator:
                 {
                     "type": "caption",
                     "status": "partial",
-                    "text": state.current_utterance,
+                    "text": self.spelling.correct(state.current_utterance),
                     "segment_id": state.segment_id,
                     **await self.partial_timing(booth_id),
                 },
@@ -515,7 +511,7 @@ class CaptionAggregator:
         if self._closed:
             return
         state = self._get_state(booth_id)
-        final_text = text.strip() or state.current_utterance
+        final_text = self.spelling.correct(text.strip() or state.current_utterance)
 
         if not final_text:
             return

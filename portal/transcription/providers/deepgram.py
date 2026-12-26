@@ -15,7 +15,7 @@ from portal.transcription.providers.base import (
     TranscriptionProvider,
     load_glossary_terms,
 )
-from portal.translations.vocabulary import MAX_KEYTERM_TOKENS, MAX_KEYTERMS, estimated_keyterm_tokens
+from portal.translations.vocabulary import MAX_KEYTERM_TOKENS, MAX_KEYTERMS, estimated_keyterm_tokens, fit_speech_terms
 
 logger = logging.getLogger(__name__)
 
@@ -114,14 +114,21 @@ class DeepgramProvider(TranscriptionProvider):
         booth_id: str,
         room_id: int | None = None,
     ) -> None:
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+          aggregator = CaptionAggregator(
+              broadcast_callback, 
+              room_id=room_id,
+              vocabulary=config.vocabulary,
+          )
         try:
             api_key = config.get_key()
             if not api_key:
                 logger.error("[%s] Deepgram API key missing", booth_id)
                 return
 
-            keyterms = list(config.keyterms) or await load_keyterms(room_id)
+            if config.vocabulary is not None:
+                keyterms = fit_speech_terms(config.vocabulary.keyterms)
+              else:
+                 keyterms = list(config.keyterms) or await load_keyterms(room_id)
             if keyterms:
                 logger.info("[%s] Deepgram %s listening for %d glossary terms", booth_id, model_variant, len(keyterms))
             url = build_listen_url(model_variant, language_code, keyterms)

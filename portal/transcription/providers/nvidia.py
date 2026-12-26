@@ -77,7 +77,7 @@ class NVIDIAProvider(TranscriptionProvider):
             enable_automatic_punctuation=True,
         )
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
 
         try:
             streaming_config = rc.StreamingRecognitionConfig(config=config_rc, interim_results=True)
