@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import TypedDict
 from unittest.mock import AsyncMock
 
 import anyio
@@ -28,8 +29,24 @@ from portal.auth import (
     resolve_ws_auth,
 )
 from portal.config import settings
-from portal.database import configure, create_user, dispose, get_session, init_db
+from portal.database import (
+    configure,
+    create_booth,
+    create_event,
+    create_room,
+    create_user,
+    dispose,
+    get_session,
+    init_db,
+    set_event_membership,
+)
+from portal.globals import booths
 from portal.roles import EVENT_OWNER, INTERPRETER
+
+
+class AccountCookie(TypedDict):
+    user_token: str
+
 
 client = TestClient(app)
 
@@ -243,6 +260,64 @@ def test_a_cookie_for_its_own_booth_is_accepted(monkeypatch, access_token):
 
     with client.websocket_connect(f"/ws/booth/{BOOTH}", cookies={"session_token": _participant()}) as ws:
         assert _join(ws)["type"] == "booth:joined"
+
+
+def test_session_cookie_join_and_publish_ticket_do_not_need_the_legacy_token_exchange(monkeypatch):
+    """The API token 401 is separate from scoped booth session auth and live gating."""
+    event_slug = "session-flow"
+    booth_id = f"{event_slug}-1-en"
+    monkeypatch.setattr(settings, "booth_access_token", "configured-legacy-secret")
+
+    async def make_account_cookie() -> AccountCookie:
+        async with get_session() as session:
+            user = await create_user(
+                session, email="session-flow@example.com", display_name="Interpreter", email_verified=True
+            )
+            event = await create_event(session, slug=event_slug, display_name="Session Flow")
+            room = await create_room(session, event_id=event.id, display_name="Main Room")
+            await create_booth(session, event_id=event.id, room_id=room.id, language_code="en", language_name="English")
+            await set_event_membership(session, user_id=user.id, event_id=event.id, role=INTERPRETER)
+            return {"user_token": create_user_token(user_id=user.id, email=user.email)}
+
+    try:
+        account_cookie = anyio.run(make_account_cookie)
+        response = client.post("/api/auth/token", json={"token": ""})
+        assert response.status_code == 401
+        page = client.get(f"/interpreter/{event_slug}/1/en", cookies=account_cookie)
+        assert page.status_code == 200
+        assert "data-granted-role='interpreter'" in page.text
+
+        with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=account_cookie) as ws:
+            joined = _join(ws)
+            assert joined["type"] == "booth:joined"
+            assert json.loads(ws.receive_text())["type"] == "booth:state"
+
+            ws.send_text(json.dumps({"type": "booth:request-publish-ticket"}))
+            locked = json.loads(ws.receive_text())
+            assert locked["type"] == "booth:publish-ticket"
+            assert locked["error"] == "Broadcast is stopped by Mission Control."
+
+            booth = booths.get_booth_sync(booth_id)
+            assert booth is not None
+            booth.broadcast_unlocked = True
+            ws.send_text(json.dumps({"type": "booth:request-publish-ticket"}))
+            issued = json.loads(ws.receive_text())
+            assert issued["type"] == "booth:publish-ticket"
+            assert issued.get("ticket")
+    finally:
+        anyio.run(booths.remove_booth, event_slug, 1, "en")
+
+
+def test_join_errors_identify_the_request_without_marking_operational_errors():
+    with client.websocket_connect(f"/ws/booth/{BOOTH}", cookies={"user_token": _account_cookie()["user_token"]}) as ws:
+        ws.send_text("{")
+        unrelated = json.loads(ws.receive_text())
+        assert unrelated["type"] == "booth:error"
+        assert "request_type" not in unrelated
+
+        rejected = _join(ws)
+        assert rejected["type"] == "booth:error"
+        assert rejected["request_type"] == "booth:join"
 
 
 def test_an_anonymous_socket_is_unchanged_when_no_access_token_is_configured():
