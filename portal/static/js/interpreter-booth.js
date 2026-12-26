@@ -1259,69 +1259,6 @@ async function doWhipIngest(peerConnection) {
   await peerConnection.setRemoteDescription({ type: 'answer', sdp: answerSdp })
 }
 
-async function startLiveIngest() {
-  if (!state.joined || !state.participantId) {
-    showError('Join the booth before going live.')
-    return
-  }
-  if (!state.ingestReachable) {
-    showError('Ingest backend is unavailable. Check server configuration.')
-    return
-  }
-  const isActive = state.activeInterpreterId === state.participantId
-  if (!isActive) {
-    showError('Only the active interpreter can go live.')
-    return
-  }
-  try {
-    await ensureMicStream()
-    if (state.micStream) {
-      state.micStream.getAudioTracks().forEach((t) => { t.enabled = !state.micMuted })
-    }
-    if (state.peerConnection) {
-      state.peerConnection.close()
-      state.peerConnection = null
-    }
-    const peerConnection = new RTCPeerConnection({ iceServers: [] })
-    state.peerConnection = peerConnection
-    state.micStream.getAudioTracks().forEach((track) => {
-      peerConnection.addTrack(track, state.micStream)
-    })
-    peerConnection.addEventListener('connectionstatechange', () => {
-      if (peerConnection.connectionState === 'failed' || peerConnection.connectionState === 'disconnected') {
-        setBadge(elements.ingestStatus, 'Ingest reconnecting', 'warning')
-      }
-      if (peerConnection.connectionState === 'connected') {
-        setBadge(elements.ingestStatus, 'Ingest connected', 'success')
-      }
-    })
-
-    const offer = await peerConnection.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false })
-    await peerConnection.setLocalDescription(offer)
-    await waitForIceGathering(peerConnection)
-
-    if (state.whipBase) {
-      await doWhipIngest(peerConnection)
-    } else {
-      throw new Error('MEDIAMTX_WHIP_BASE is not configured. Set it in your .env and restart the server.')
-    }
-
-    state.ingestConnected = true
-    
-    await startTranscription()
-    wsSend({
-      type: 'booth:update-state',
-      mic_active: currentMicActive(),
-      ingest_connected: true,
-    })
-    showError('')
-  } catch (error) {
-    showError(`Unable to start ingest: ${error.message}`)
-    await stopLiveIngest()
-  }
-  renderMicControls()
-}
-
 async function startTranscription() {
   try {
     const response = await fetch(`/api/events/${portal.dataset.eventSlug}/rooms/${portal.dataset.roomId}/booths/${portal.dataset.languageCode}/transcription/start`, { method: 'POST', headers: authHeaders() })
@@ -1492,9 +1429,6 @@ function renderRoleControls() {
 }
 
 function renderParticipants() {
-  const currentParticipant = state.participants.find((p) => p.participant_id === state.participantId)
-  const isActiveInterpreter = state.activeInterpreterId === state.participantId
-  const canReassign = Boolean(currentParticipant?.can_set_active) || isActiveInterpreter
   const activeParticipant = state.participants.find((p) => p.participant_id === state.activeInterpreterId)
   setBadge(
     elements.activeIndicator,
@@ -1509,8 +1443,6 @@ function renderParticipants() {
     if (participant.participant_id === state.activeInterpreterId) {
       tile.classList.add('active')
     }
-    const canActivateSelf = participant.participant_id === state.participantId
-    const canActivate = participant.can_go_live && (canReassign || canActivateSelf)
     const isThisActive = participant.participant_id === state.activeInterpreterId
 
     const top = document.createElement('div')

@@ -350,7 +350,6 @@ var ttsLiveStatus = null;
 // WebRTC updates don't replace it with a Live the listener can't hear.
 var ttsStatusHeld = false;
 var audioCtx = null;
-var nextStartTime = 0;
 var currentAudioDelayMs = 0;
 var currentRoomId = null;
 var currentSourceType = null;
