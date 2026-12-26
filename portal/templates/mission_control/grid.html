@@ -34,6 +34,29 @@
   </form>
 </dialog>
 
+<dialog class="ul-dialog mc-notice-dialog" id="mc-notice-dialog" aria-labelledby="mc-notice-title">
+  <form id="mc-notice-form">
+    <h2 class="ul-dialog-title" id="mc-notice-title">Send live notice</h2>
+    <p class="ul-dialog-text" id="mc-notice-target-desc"></p>
+    <div class="mc-notice-presets" role="group" aria-label="Quick notice templates">
+      <button type="button" class="btn btn-sm btn-outline mc-notice-preset" data-notice-preset="Starting in 2 minutes.">Starting in 2 min</button>
+      <button type="button" class="btn btn-sm btn-outline mc-notice-preset" data-notice-preset="Speaker changing language — switch monitor to Relay.">Switch to Relay</button>
+      <button type="button" class="btn btn-sm btn-outline mc-notice-preset" data-notice-preset="Floor audio recovering — please stand by.">Floor recovering</button>
+      <button type="button" class="btn btn-sm btn-outline mc-notice-preset" data-notice-preset="Session ending in 2 minutes.">Ending in 2 min</button>
+    </div>
+    <div class="mc-notice-field">
+      <label class="mc-booth-label" for="mc-notice-input">Message</label>
+      <textarea id="mc-notice-input" class="mc-notice-textarea" rows="3" maxlength="240" required placeholder="Short notice shown at the top of the interpreter booth…"></textarea>
+      <span id="mc-notice-count" class="mc-muted mc-notice-count">0 / 240</span>
+    </div>
+    <div class="ul-dialog-actions">
+      <button type="button" id="mc-notice-clear-btn" class="btn btn-outline" hidden>Clear active notice</button>
+      <button type="button" id="mc-notice-cancel-btn" class="btn btn-outline">Cancel</button>
+      <button type="submit" id="mc-notice-send-btn" class="btn btn-primary">Send notice</button>
+    </div>
+  </form>
+</dialog>
+
 <script src="{{ url_for('static', path='js/whep-listener.js') }}?v={{ js_version }}"></script>
 <script type="module" src="{{ url_for('static', path='js/mission-control.js') }}?v={{ js_version }}"></script>
 {% endblock %}
