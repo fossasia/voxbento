@@ -648,6 +648,14 @@ async def test_creating_requires_same_origin(admin_cookie, event_room):
 @pytest.mark.anyio
 async def test_wizard_returns_to_the_rooms_step(admin_cookie, event_room):
     event, _ = event_room
+    async with get_session() as session:
+        for i in range(20):
+            await create_room(
+                session,
+                event_id=event.id,
+                display_name=f"Existing Hall {i}",
+            )
+
     data = {
         "from": "setup",
         "display_name": "Hall F",
@@ -664,9 +672,9 @@ async def test_wizard_returns_to_the_rooms_step(admin_cookie, event_room):
             cookies=admin_cookie,
             follow_redirects=False,
         )
-        rooms_step = await c.get(f"/admin/events/{event.id}/setup/rooms", cookies=admin_cookie)
+        rooms_step = await c.get(f"/admin/events/{event.id}/setup/rooms?page=2", cookies=admin_cookie)
     assert "Rooms &amp; languages" in form.text and 'name="from" value="setup"' in form.text
-    assert resp.headers["location"].endswith(f"/events/{event.id}/setup/rooms")
+    assert resp.headers["location"].endswith(f"/events/{event.id}/setup/rooms?page=2")
     assert "Hall F" in rooms_step.text and "Spanish" in rooms_step.text
 
 

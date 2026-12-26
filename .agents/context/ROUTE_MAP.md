@@ -171,6 +171,10 @@ with `?error=invalid_role&role=…` and the page explains why.
 | GET/POST | `/admin/events/{event_id}/setup/booths` | — | Legacy GET redirects to Rooms & languages; legacy POST still creates a booth in this event and redirects there |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/` | `admin/room_detail.html` | Room + booths |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/edit` | — | Updates jitsi_url + relay_booth_id |
+| GET | `/admin/events/{event_id}/ai-vocabulary/` | `admin/event_vocabulary.html` | Event owner or Admin, also under `/workspace`. Lists only event terms |
+| POST | `/admin/events/{event_id}/ai-vocabulary/upload` | — | Owner or Admin + CSRF. Append or replace event terms from CSV |
+| GET | `/admin/events/{event_id}/ai-vocabulary/export` | — | Owner or Admin. Export event terms as CSV |
+| POST | `/admin/events/{event_id}/ai-vocabulary/delete` | — | Owner or Admin + CSRF. Delete one or all event terms, retaining room and booth entries |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/upload` | — | Upload CSV glossary entries for room AI interpretation |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/export` | — | Export room AI interpretation glossary as CSV |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/delete` | — | Delete specific entry or clear all room glossary entries |
