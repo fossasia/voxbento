@@ -15,9 +15,15 @@ from portal.booth_identity import (
     validate_event_slug,
     validate_instance,
 )
-from portal.roles import Role, can_go_live, can_set_active, role_label
+from portal.roles import INTERPRETER, Role, can_go_live, can_set_active, role_label
 from portal.tasks import track_task
-from portal.webhooks.events import SESSION_STATUS_CHANGED
+from portal.webhooks.events import (
+    BOOTH_INTERPRETER_LEFT,
+    BOOTH_LIVE_STARTED,
+    BOOTH_LIVE_STOPPED,
+    SESSION_STATUS_CHANGED,
+)
+from portal.webhooks.payloads import booth_payload
 
 # Booth roles come from portal.roles, the one place roles are defined (#757).
 ParticipantRole = Role
@@ -197,11 +203,32 @@ class BoothRegistry:
         # Booths whose live record may have changed since portal.booth_recovery last saved it.
         self._dirty: set[str] = set()
         self._dirty_event = asyncio.Event()
+        # Booths that webhooks last reported as live.
+        self._reported_live: set[str] = set()
 
     def _changed(self, booth: Booth) -> None:
         """Record a change to *booth*'s participants or live state. Caller holds the lock."""
         self.attendance.observe(booth)
         self._mark_dirty(booth.booth_id)
+        self._report_live(booth)
+
+    def _report_live(self, booth: Booth) -> None:
+        """Send a webhook when listeners start or stop hearing an interpreter in *booth*."""
+        is_live = booth.ingest_status == "connected"
+        if is_live == (booth.booth_id in self._reported_live):
+            return
+        if is_live:
+            self._reported_live.add(booth.booth_id)
+        else:
+            self._reported_live.discard(booth.booth_id)
+        self._send_webhook(BOOTH_LIVE_STARTED if is_live else BOOTH_LIVE_STOPPED, booth_payload(booth.booth_id))
+
+    @staticmethod
+    def _send_webhook(event_type: str, payload: dict) -> None:
+        """Queue a webhook in the background. A caller that holds the lock must not wait for the database."""
+        import portal.webhooks.worker as _wh
+
+        track_task(asyncio.create_task(_wh.enqueue_webhook(event_type, payload)))
 
     def _mark_dirty(self, booth_id: str) -> None:
         self._dirty.add(booth_id)
@@ -268,6 +295,8 @@ class BoothRegistry:
                     booth.active_interpreter_id = participant_id
                     placeholders.append((booth.booth_id, participant_id))
                 booth.refresh_ingest_status()
+                if booth.ingest_status == "connected":
+                    self._reported_live.add(booth.booth_id)
                 self.attendance.observe(booth)
                 # Saved again so the recovery heartbeat keeps these rows current.
                 self._mark_dirty(booth.booth_id)
@@ -574,6 +603,11 @@ class BoothRegistry:
             # The booth is no longer live if the participant who left was the one publishing.
             if participant.ingest_connected:
                 booth.refresh_ingest_status()
+            if participant.role == INTERPRETER:
+                self._send_webhook(
+                    BOOTH_INTERPRETER_LEFT,
+                    booth_payload(booth.booth_id, participant_id=participant_id, display_name=participant.display_name),
+                )
         if not booth.participants:
             booth.ingest_status = "disconnected"
             booth.handoff_state = "idle"
@@ -608,16 +642,7 @@ class BoothRegistry:
                 booth.ingest_status = "disconnected"
             self._changed(booth)
 
-            # Enqueue webhook in background
-            import asyncio
-
-            import portal.webhooks.worker as _wh
-
-            track_task(
-                asyncio.create_task(
-                    _wh.enqueue_webhook(SESSION_STATUS_CHANGED, {"booth_id": booth_id, "is_active": unlocked})
-                )
-            )
+            self._send_webhook(SESSION_STATUS_CHANGED, booth_payload(booth_id, is_active=unlocked))
 
             return booth.as_public_dict()
 
