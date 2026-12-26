@@ -373,6 +373,24 @@ async def test_room_sync_keeps_spanish_disabled_without_both_fields(payload, exp
 
 
 @pytest.mark.anyio
+async def test_room_sync_restores_captions_after_a_booth_only_update():
+    url, room_id, spanish_id = await _room_with_disabled_spanish(tts_enabled=True)
+    async with _client() as c:
+        partial = await c.put(url, json={"target_languages": ["es"]}, headers=_auth())
+        assert partial.status_code == 200, partial.text
+        assert await _languages_and_booths(room_id) == (["es"], ["es"])
+        async with database.get_session() as s:
+            assert not (await s.get(models.RoomTranslationLanguage, spanish_id)).enabled
+
+        explicit = await c.put(url, json={"enable_translation": True, "target_languages": ["es"]}, headers=_auth())
+        assert explicit.status_code == 200, explicit.text
+        async with database.get_session() as s:
+            spanish = await s.get(models.RoomTranslationLanguage, spanish_id)
+            assert spanish.enabled and spanish.tts_enabled
+        assert await _languages_and_booths(room_id) == (["es"], ["es"])
+
+
+@pytest.mark.anyio
 async def test_room_round_trip_keeps_interpreter_only_language_disabled():
     """GET includes booth languages even when their AI captions have been turned off."""
     url, room_id, spanish_id = await _room_with_disabled_spanish(translation_enabled=True)
@@ -388,6 +406,7 @@ async def test_room_round_trip_keeps_interpreter_only_language_disabled():
         assert result.status_code == 200
         payload = result.json()
         assert payload["target_languages"] == ["es", "fr"]
+        assert payload["interpreter_only_languages"] == ["es"]
         assert payload["enable_translation"] is True
         response = await c.put(url, json={**payload, "name": "Main Hall"}, headers=_auth())
         assert response.status_code == 200, response.text
@@ -397,6 +416,22 @@ async def test_room_round_trip_keeps_interpreter_only_language_disabled():
         assert room.display_name == "Main Hall"
         assert not (await s.get(models.RoomTranslationLanguage, spanish_id)).enabled
         assert [lang.language_code for lang in room.translation_languages if lang.enabled] == ["fr"]
+
+
+@pytest.mark.anyio
+async def test_interpreter_only_booth_needs_no_model_support_until_captions_are_requested():
+    url, room_id, _ = await _room_with_disabled_spanish(translation_enabled=True)
+    async with _client() as c:
+        payload = {"enable_translation": True, "target_languages": ["br"], "interpreter_only_languages": ["br"]}
+        response = await c.put(url, json=payload, headers=_auth())
+        assert response.status_code == 200, response.text
+        assert await _languages_and_booths(room_id) == ([], ["br"])
+        saved = (await c.get(url, headers=_auth())).json()
+        assert saved["interpreter_only_languages"] == ["br"]
+        assert (await c.put(url, json=saved, headers=_auth())).status_code == 200
+        response = await c.put(url, json={**payload, "interpreter_only_languages": []}, headers=_auth())
+        assert response.status_code == 422
+        assert await _languages_and_booths(room_id) == ([], ["br"])
 
 
 @pytest.mark.anyio

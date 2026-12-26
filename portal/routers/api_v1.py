@@ -562,6 +562,9 @@ class RoomUpsert(BaseModel):
     description: str | None = Field(None, max_length=1000)
     enabled: bool | None = None
     target_languages: list[str] | None = None
+    interpreter_only_languages: list[str] | None = Field(
+        None, description="Booth languages to keep without AI captions when saving a room returned by GET."
+    )
     enable_transcription: bool | None = None
     transcription_provider: ProviderEnum | None = Field(None)
     transcription_model: str | None = Field(None, max_length=40)
@@ -584,7 +587,7 @@ class RoomUpsert(BaseModel):
             return None
         return v
 
-    @field_validator("target_languages")
+    @field_validator("target_languages", "interpreter_only_languages")
     @classmethod
     def check_language_codes(cls, codes: list[str] | None) -> list[str] | None:
         if codes is None:
@@ -726,12 +729,14 @@ async def _check_translation_languages(db: AsyncSession, payload_dict: dict, roo
         return current if value is None else value
 
     targets = payload_dict.get("target_languages")
+    # A stale GET must never switch off a translation someone enabled in the meantime.
+    interpreter_only = set(payload_dict.get("interpreter_only_languages") or ()) - set(saved_targets)
     proposed = (
         after("enable_translation", before[0]),
         payload_dict["translation_provider"] if "translation_provider" in payload_dict else before[1],
         payload_dict["translation_model"] if "translation_model" in payload_dict else before[2],
         payload_dict["source_language"] if "source_language" in payload_dict else before[3],
-        before[4] if targets is None else sorted(set(targets)),
+        before[4] if targets is None else sorted(set(targets) - interpreter_only),
     )
     if not proposed[0] or (room is not None and proposed == before):
         return
@@ -863,11 +868,13 @@ async def _create_missing_languages_and_booths(
     token: OAuthToken,
     *,
     restore_disabled_targets: bool,
+    interpreter_only: set[str],
 ) -> None:
     """Restore explicitly requested targets and create missing languages and booths."""
     from sqlalchemy.exc import IntegrityError
 
-    for code in requested_langs:
+    # A booth can exist without an AI caption target.
+    for code in requested_langs - interpreter_only:
         if code not in existing_langs:
             try:
                 async with db.begin_nested():
@@ -877,11 +884,10 @@ async def _create_missing_languages_and_booths(
                     await db.flush()
             except IntegrityError:
                 pass
-        elif restore_disabled_targets and code not in existing_booths and not existing_langs[code].enabled:
-            # GET includes interpreter-only booths in target_languages. Saving that list again
-            # must preserve their disabled captions. Restore a removed target when adding it back.
+        elif restore_disabled_targets and not existing_langs[code].enabled:
             existing_langs[code].enabled = True
 
+    for code in requested_langs:
         if code not in existing_booths:
             try:
                 async with db.begin_nested():
@@ -912,6 +918,7 @@ async def _sync_target_languages_and_booths(
     token: OAuthToken,
     *,
     restore_disabled_targets: bool,
+    interpreter_only: set[str],
 ) -> list[str]:
     """Reconcile requested target languages with the room's persisted booths and translation languages.
 
@@ -936,6 +943,7 @@ async def _sync_target_languages_and_booths(
         existing_langs,
         token,
         restore_disabled_targets=restore_disabled_targets,
+        interpreter_only=interpreter_only,
     )
     return removed_codes
 
@@ -990,13 +998,15 @@ async def get_room(
             RoomTranslationLanguage.room_id == room.id, RoomTranslationLanguage.enabled.is_(True)
         )
     )
+    enabled_codes = set(translation_codes)
     returned_booths = await _build_booths_response(db, event.slug, room.id)
     captioned = (make_booth_id(event.slug, room.id, code) for code in (*booth_codes, "floor"))
     return {
         "room_id": room.id,
         "eventyay_room_id": room.eventyay_room_id,
         "name": room.display_name,
-        "target_languages": sorted({*booth_codes, *translation_codes}),
+        "target_languages": sorted({*booth_codes, *enabled_codes}),
+        "interpreter_only_languages": sorted(set(booth_codes) - enabled_codes),
         "enable_transcription": room.floor_transcription_enabled,
         "transcription_provider": room.floor_transcription_provider,
         "transcription_model": room.floor_transcription_model,
@@ -1017,7 +1027,11 @@ async def upsert_room(
     db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("rooms:write")),
 ):
-    """Create or update a room after validating its resulting translation configuration."""
+    """Create or update a room after validating its resulting translation configuration.
+
+    With enable_translation set to true, target_languages explicitly restores captions.
+    Echo interpreter_only_languages from GET to preserve booths without AI captions.
+    """
     event = await _get_event_for_request(db, event_slug, write_lock=True)
     if not event:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
@@ -1032,7 +1046,14 @@ async def upsert_room(
     if "target_languages" in payload_dict and payload_dict["target_languages"] is not None:
         requested_langs = set(payload_dict["target_languages"])
         removed_codes = await _sync_target_languages_and_booths(
-            db, event, room, eventyay_room_id, requested_langs, token, restore_disabled_targets=restore_disabled_targets
+            db,
+            event,
+            room,
+            eventyay_room_id,
+            requested_langs,
+            token,
+            restore_disabled_targets=restore_disabled_targets,
+            interpreter_only=set(payload.interpreter_only_languages or ()),
         )
 
     # Audit Logging
