@@ -445,4 +445,3 @@ def test_permanent_spawn_errors_remain_terminal(relay_service, error_number):
     )
     assert attempts == 1
     assert relay.reason == "FFmpeg is not available in the relay service."
-
