@@ -196,6 +196,18 @@ def _pick_next_interpreter(booth: Booth) -> str | None:
     return None
 
 
+def _disconnected_of_session(booth: Booth, joined_by: str) -> Participant | None:
+    """The record kept for *joined_by* after its socket dropped or the portal restarted, if any.
+
+    Matched on the session key the server derived from the caller's token, never on a
+    client-supplied ID. The active interpreter's record is preferred. A record whose
+    socket is connected is never taken.
+    """
+    records = [p for p in booth.participants.values() if not p.connected and p.joined_by == joined_by]
+    records.sort(key=lambda p: p.participant_id != booth.active_interpreter_id)
+    return records[0] if records else None
+
+
 class BoothRegistry:
     def __init__(self, attendance: AttendanceTracker | None = None) -> None:
         self._booths: dict[str, Booth] = {}
@@ -419,8 +431,9 @@ class BoothRegistry:
         An ID already present in the booth is taken back, with its active slot and
         live flags, when ``reclaim`` says the caller's own socket holds it or when
         the same session (``joined_by``) joined it: a reconnect after a network
-        drop or a portal restart. Anyone else naming it gets a fresh ID instead of
-        taking over that record, e.g. the active interpreter's.
+        drop or a portal restart. A join naming no usable ID (a reloaded tab) takes
+        back the disconnected record of its own session. Anyone else naming an ID
+        gets a fresh one instead of taking over that record, e.g. the active interpreter's.
         ``joined_by`` records the session that joined, for checks made outside the
         socket; ``connection_id`` names the socket that now holds the record.
         """
@@ -441,12 +454,17 @@ class BoothRegistry:
             existing = booth.participants.get(participant_id) if participant_id else None
             if existing is not None:
                 same_session = joined_by is not None and existing.joined_by == joined_by
-                if reclaim or same_session:
-                    self._reclaim(booth, existing, display_name, role, language, channel_id, connection_id,
-                                  user_id=user_id, invite_public_id=invite_public_id)
-                    self._changed(booth)
-                    return existing, booth.as_public_dict()
-                participant_id = None
+                if not (reclaim or same_session):
+                    existing = None
+                    participant_id = None
+            if existing is None and joined_by is not None:
+                # A reloaded tab has no participant ID to name: it is still the same person.
+                existing = _disconnected_of_session(booth, joined_by)
+            if existing is not None:
+                self._reclaim(booth, existing, display_name, role, language, channel_id, connection_id,
+                              user_id=user_id, invite_public_id=invite_public_id)
+                self._changed(booth)
+                return existing, booth.as_public_dict()
             participant = Participant(
                 participant_id=participant_id or uuid4().hex,
                 display_name=display_name.strip() or "Interpreter",
