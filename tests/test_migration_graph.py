@@ -99,9 +99,18 @@ def test_file_numbers_match_revisions():
     mismatched = [
         (name, revision)
         for name, revision, _ in _migrations()
-        if not (match := re.match(r"(\d{3})_", name)) or match.group(1) != revision
+        if not (match := re.match(r"(\d{3}|[0-9a-f]{12})_", name)) or match.group(1) != revision
     ]
-    assert not mismatched, f"File names must start with their revision (NNN_...): {mismatched}"
+    assert not mismatched, (
+        f"File names must start with their revision (NNN_... or 12-char hex): {mismatched}"
+    )
+
+
+def test_alembic_config_uses_12_char_hex_revision_ids():
+    from alembic.config import Config
+
+    cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+    assert cfg.get_main_option("revision_id_length") == "12"
 
 
 def test_parents_exist():
