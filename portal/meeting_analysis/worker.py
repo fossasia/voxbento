@@ -93,31 +93,67 @@ class ReportLine:
     """One transcript line a report reads: the spoken text, or its translation for a report from one."""
 
     id: int
+    row_key: str
     text: str
     created_at: datetime
     spoken: str
 
 
-async def report_lines(session: AsyncSession, report: MeetingReport, *, covered_only: bool = False) -> list[ReportLine]:
-    order = (TranscriptSegment.created_at, TranscriptSegment.id)
-    conditions = session_filter(report, covered_only=covered_only)
+async def report_lines(
+    session: AsyncSession,
+    report: MeetingReport,
+    *,
+    covered_only: bool = False,
+) -> list[ReportLine]:
+    saved_keys = report.transcript_row_ids if covered_only else None
+    if saved_keys == []:
+        return []
+    if saved_keys and any(not isinstance(key, str) for key in saved_keys):
+        saved_keys = None
+
     if report.transcript_language:
-        # A line that was never translated (no listeners for that language then) is left out.
-        rows = await session.execute(
+        row_key = TranscriptTranslation.row_key
+        query = (
             select(
-                TranscriptSegment.id, TranscriptTranslation.text, TranscriptSegment.created_at, TranscriptSegment.text
+                TranscriptSegment.id,
+                row_key,
+                TranscriptTranslation.text,
+                TranscriptSegment.created_at,
+                TranscriptSegment.text,
             )
-            .join(TranscriptTranslation, TranscriptTranslation.segment_id == TranscriptSegment.id)
-            .where(*conditions, TranscriptTranslation.language_code == report.transcript_language)
-            .order_by(*order)
+            .join(
+                TranscriptTranslation,
+                TranscriptTranslation.segment_id == TranscriptSegment.id,
+            )
+            .where(TranscriptTranslation.language_code == report.transcript_language)
         )
     else:
-        rows = await session.execute(
-            select(TranscriptSegment.id, TranscriptSegment.text, TranscriptSegment.created_at, TranscriptSegment.text)
-            .where(*conditions)
-            .order_by(*order)
+        row_key = TranscriptSegment.row_key
+        query = select(
+            TranscriptSegment.id,
+            row_key,
+            TranscriptSegment.text,
+            TranscriptSegment.created_at,
+            TranscriptSegment.text,
         )
-    return [ReportLine(*row) for row in rows]
+
+    if saved_keys is None:
+        rows = await session.execute(
+            query.where(*session_filter(report, covered_only=covered_only)).order_by(
+                TranscriptSegment.created_at, TranscriptSegment.id
+            )
+        )
+        return [ReportLine(*row) for row in rows]
+
+    rows = await session.execute(
+        query.where(
+            TranscriptSegment.room_id == report.room_id,
+            TranscriptSegment.language_code == report.channel_id,
+            row_key.in_(saved_keys),
+        )
+    )
+    by_key = {line.row_key: line for line in (ReportLine(*row) for row in rows)}
+    return [by_key[key] for key in saved_keys if key in by_key]
 
 
 async def _glossary(session: AsyncSession, report: MeetingReport, room: Room, spoken: str) -> tuple[str, ...]:
@@ -137,8 +173,16 @@ async def _glossary(session: AsyncSession, report: MeetingReport, room: Room, sp
 
 async def _prepare(report_id: int) -> _Job | None:
     async with get_session() as session:
-        report = await session.get(MeetingReport, report_id)
-        if report is None or report.status != STATUS_PENDING:
+        report = await session.scalar(
+            update(MeetingReport)
+            .where(
+                MeetingReport.id == report_id,
+                MeetingReport.status == STATUS_PENDING,
+            )
+            .values(status=STATUS_RUNNING)
+            .returning(MeetingReport)
+        )
+        if report is None:
             return None
         event = await session.get(Event, report.event_id)
         room = await session.get(Room, report.room_id)
@@ -167,7 +211,12 @@ async def _prepare(report_id: int) -> _Job | None:
                 report.error = "The event has no API key for the chosen AI service. Add it on the API keys page."
                 return None
         transcript, truncated = build_transcript(lines)
-        covered = lines[: len(transcript.splitlines())] or lines[:1]
+        covered = lines[: len(transcript.splitlines())]
+        transcript_row_keys: list[str] = []
+        for line in covered:
+            if line.row_key is None:
+                raise AnalysisError("A transcript line is missing its row key.")
+            transcript_row_keys.append(line.row_key)
         context = {
             "event_name": event.display_name,
             "room_name": room.display_name,
@@ -184,11 +233,12 @@ async def _prepare(report_id: int) -> _Job | None:
                 build_analysis_messages(**context, transcript=chunk, part=(number, len(chunks)))
                 for number, chunk in enumerate(chunks, start=1)
             ]
-        report.status = STATUS_RUNNING
+
         report.segment_count = len(lines)
         report.last_segment_id = segments[-1].id
-        report.covered_until = covered[-1].created_at
+        report.covered_until = covered[-1].created_at if covered else None
         report.truncated = truncated
+        report.transcript_row_ids = transcript_row_keys
         return _Job(report.provider, report.model, api_key, context, parts, truncated)
 
 

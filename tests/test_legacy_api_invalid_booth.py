@@ -45,6 +45,7 @@ def test_invalid_booth_coordinates_are_a_bad_request(method, path, slug, lang, m
         ("post", "/api/events/pycon/rooms/-1/booths/en/transcription/start"),
         ("post", "/api/events/pycon/rooms/-1/booths/en/transcription/stop"),
         ("get", "/api/events/pycon/booths/en/whip-url?participant_id=p1&room_id=-1"),
+        ("get", "/api/events/pycon/booths/en/state?room_id=-1"),
     ],
 )
 def test_negative_room_id_is_a_bad_request(method, path):

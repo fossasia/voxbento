@@ -149,8 +149,8 @@ active user who currently owns it, which lets a client retry an event it created
 Creating a new event checks
 the grant's original event and holds its mutation lock through the request, so a
 removed public-client organizer, a deactivated account, or a deleted authorizing
-event cannot bootstrap new ownership. Active Admins and trusted confidential
-clients retain their existing access rules.
+event cannot bootstrap new ownership. Active Admins and trusted clients
+(`OAUTH_TRUSTED_CLIENT_IDS`) retain their existing access rules.
 
 API v1 room deletion uses the shared database cleanup, which clears relay
 relationships before deleting booths and their room. This also supports a room
@@ -318,6 +318,8 @@ streaming software, or a sound-desk computer) and shows only that source's panel
 person has a role in, combining event, room and booth memberships into one card
 per event: "Event owner", "Room coordinator · Room 1", "Interpreter · Grand Hall ·
 Chinese", each with a button to where they work. Deleted events are hidden.
+People land here after signing in (Admins land on `/admin/`), unless they were
+opening a specific page. Someone with no events yet can request hosting access here.
 
 ## Account page
 
