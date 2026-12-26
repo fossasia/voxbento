@@ -16,6 +16,7 @@ os.environ["BOOTH_ACCESS_TOKEN"] = ""
 import anyio
 import pytest
 
+import portal.rate_limit
 from portal.auth import (
     create_user_token,
     decode_token,
@@ -24,6 +25,7 @@ from portal.auth import (
     verify_password,
 )
 from portal.database import create_auth_token, get_session, get_user_by_id
+from portal.routers.auth import EMAIL_REQUESTS_PER_IP
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -625,7 +627,7 @@ class TestUserLogin:
                 follow_redirects=False,
             )
         assert resp.status_code == 303
-        assert resp.headers["location"] == "/account"
+        assert resp.headers["location"] == "/workspace/"
         assert "user_token" in resp.headers.get("set-cookie", "")
 
     @pytest.mark.anyio
@@ -805,6 +807,30 @@ class TestUserLogin:
             assert limited_resp.status_code == 429
             assert b"Too many attempts. Try again later." in limited_resp.content
 
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("path", ["/api/auth/magic-link", "/api/auth/forgot-password"])
+    async def test_email_sending_routes_are_limited_per_ip(self, setup_db, monkeypatch, path):
+        """Rotating the email must not get around the limit on routes that send mail."""
+        monkeypatch.setattr(portal.rate_limit, "_rates", {})
+        async with _client() as c:
+            for i in range(EMAIL_REQUESTS_PER_IP):
+                resp = await c.post(path, json={"email": f"rotating-{i}@example.com"})
+                assert resp.status_code == 200
+
+            limited = await c.post(path, json={"email": "one-more@example.com"})
+        assert limited.status_code == 429
+        assert limited.headers["Retry-After"] == "600"
+
+    @pytest.mark.anyio
+    async def test_email_sending_ip_limit_is_per_route(self, setup_db, monkeypatch):
+        """Using up the magic link budget does not block password reset requests."""
+        monkeypatch.setattr(portal.rate_limit, "_rates", {})
+        async with _client() as c:
+            for i in range(EMAIL_REQUESTS_PER_IP):
+                await c.post("/api/auth/magic-link", json={"email": f"rotating-{i}@example.com"})
+            assert (await c.post("/api/auth/magic-link", json={"email": "x@example.com"})).status_code == 429
+            assert (await c.post("/api/auth/forgot-password", json={"email": "x@example.com"})).status_code == 200
+
 
 class TestEmailVerification:
     @pytest.mark.anyio
@@ -955,7 +981,7 @@ class TestPasswordReset:
                 follow_redirects=False,
             )
             assert resp_post.status_code == 303
-            assert resp_post.headers["location"] == "/account"
+            assert resp_post.headers["location"] == "/workspace/"
 
             # Verify token is now marked as used
             async with get_session() as s:
@@ -1010,7 +1036,7 @@ class TestPasswordReset:
                 follow_redirects=False,
             )
             assert resp_retry.status_code == 303
-            assert resp_retry.headers["location"] == "/account"
+            assert resp_retry.headers["location"] == "/workspace/"
 
             # 4. Token is now marked used
             async with get_session() as s:
@@ -1110,7 +1136,7 @@ class TestAccountPage:
         async with _client() as c:
             resp = await c.get("/account", follow_redirects=False)
         assert resp.status_code == 303
-        assert resp.headers["location"] == "/login"
+        assert resp.headers["location"] == "/login?next=/account"
 
     @pytest.mark.anyio
     async def test_account_shows_user_info(self, setup_db):
@@ -1545,7 +1571,7 @@ class TestMagicLinkAuthentication:
             async with _client() as opener_client:
                 open_res = await opener_client.get(f"/auth/magic/{magic_token}", follow_redirects=False)
                 assert open_res.status_code == 303
-                assert "/account?auth_sync=1" in open_res.headers.get("location", "")
+                assert "/workspace/?auth_sync=1" in open_res.headers.get("location", "")
                 assert "user_token" in opener_client.cookies
                 assert "auth_sync" in opener_client.cookies
 

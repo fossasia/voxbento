@@ -458,9 +458,50 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .pagination {
   margin-top: 20px;
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
-  gap: 10px;
+  gap: 8px;
   align-items: center;
+}
+.pagination-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.125rem;
+  height: 2.125rem;
+  padding: 0;
+}
+.pagination-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 6px;
+}
+.pagination-total {
+  font-size: 0.875rem;
+  color: var(--color-text-secondary);
+}
+.pagination-input {
+  width: 2.75rem;
+  height: 2.125rem;
+  padding: 0 6px;
+  font-size: 0.875rem;
+  text-align: center;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface, #fff);
+  color: var(--color-text);
+  -moz-appearance: textfield;
+}
+.pagination-input::-webkit-inner-spin-button,
+.pagination-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.pagination-input:focus {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 2px var(--color-primary-subtle);
 }
 .btn-disabled {
   opacity: 0.5;
@@ -1081,11 +1122,13 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .ai-vocabulary-toggle { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .ai-vocabulary-card { margin-bottom: 2rem; }
 .ai-vocabulary-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.ai-vocabulary-header > .btn { flex-shrink: 0; }
+.ai-vocabulary-header .room-card-sub:last-child { margin-bottom: 0; }
 .ai-vocabulary-header h3 { margin: 0 0 4px; }
 .ai-vocabulary-upload { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(180px, 240px) auto; gap: 16px; align-items: end; padding: 16px; border: 1px dashed var(--color-border-strong); border-radius: 10px; background: var(--color-surface-2); }
 .ai-vocabulary-upload .form-group { margin-bottom: 0; }
 .ai-vocabulary-file input { display: block; margin-top: 8px; max-width: 100%; }
-.ai-vocabulary-alert { margin-bottom: 12px; }
+.ai-vocabulary-alert { margin-bottom: 12px; overflow-wrap: anywhere; }
 .ai-vocabulary-table-wrap { overflow-x: auto; margin-top: 18px; }
 .ai-vocabulary-table { min-width: 720px; }
 .ai-vocabulary-table td small { display: block; color: var(--color-text-secondary); margin-top: 3px; }
@@ -1489,6 +1532,8 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .me-empty-icon svg { width: 24px; height: 24px; }
 .me-empty-title { margin: 8px 0 6px; font-size: 1.25rem; font-weight: 700; color: var(--color-text); }
 .me-empty-text { margin: 0 auto; max-width: 440px; font-size: 0.9375rem; line-height: 1.6; color: var(--color-text-secondary); }
+.me-empty-next { margin-top: 20px; }
+.me-empty-action { margin-top: 16px; }
 
 @media (max-width: 1024px) {
   .me-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1697,6 +1742,9 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .tm-link-cell { display: flex; gap: 8px; align-items: center; min-width: 280px; }
 .tm-link-input { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface-2); font: inherit; font-size: 0.8125rem; color: var(--color-text-secondary); }
 .tm-revoke { color: #b42318; border-color: #f0a29a; }
+.tm-health-title { margin: 0; padding: 18px 24px 10px; font-size: 0.9375rem; font-weight: 700; color: var(--color-text); }
+.tm-health-empty { margin: 0; padding: 0 24px 16px; color: var(--color-text-secondary); font-size: 0.9375rem; }
+.tm-loaded { margin: 0; padding: 0 24px 8px 44px; display: grid; gap: 4px; }
 
 /* Links to the Team page from event, room and booth pages */
 .tm-pointer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 16px 20px; margin: 24px 0; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 12px; }

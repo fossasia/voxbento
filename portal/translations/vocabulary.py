@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import pycountry
-from sqlalchemy import case, or_, select
+from sqlalchemy import ColumnElement, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.models import AIVocabularyEntry, DBBooth, Room
@@ -250,6 +250,15 @@ def _cuts_word(edge: str, neighbour: str) -> bool:
     return _in_word(neighbour) and not any(_in_scripts(char, _UNSPACED_SCRIPTS) for char in (edge, neighbour))
 
 
+def has_term_boundaries(text: str, start: int, end: int) -> bool:
+    """Check a nonempty span without splitting words or detaching a combining mark."""
+    if start > 0 and _cuts_word(text[start], text[start - 1]):
+        return False
+    return end == len(text) or (
+        not unicodedata.category(text[end]).startswith("M") and not _cuts_word(text[end - 1], text[end])
+    )
+
+
 def _keeps_case(entry: VocabularyEntryInput | AIVocabularyEntry) -> bool:
     # "Keep as is" entries (npm -> npm) and case-sensitive ones are written exactly as the glossary says.
     return entry.case_sensitive or entry.target_term.casefold() == entry.source_term.casefold()
@@ -306,14 +315,8 @@ def find_term_spans(entry: VocabularyEntryInput | AIVocabularyEntry, text: str) 
         # the term did not match; that occurrence is translated as usual.
         if start not in offsets or end not in offsets:
             continue
-        if start > 0 and _cuts_word(folded[start], folded[start - 1]):
-            continue
-        # A combining mark after the match belongs to its last letter, whatever the script.
-        if end < len(folded) and (
-            unicodedata.category(folded[end]).startswith("M") or _cuts_word(folded[end - 1], folded[end])
-        ):
-            continue
-        spans.append((offsets[start], offsets[end]))
+        if has_term_boundaries(folded, start, end):
+            spans.append((offsets[start], offsets[end]))
     return spans
 
 
@@ -380,15 +383,8 @@ def restore_terms(translated: str, segment: ProtectedSegment) -> str | None:
     return _SPACED_PLACEHOLDER.sub(target_term, translated)
 
 
-async def resolve_vocabulary_entries(
-    session: AsyncSession,
-    event_id: int,
-    room_id: int | None,
-    booth_id: int | None,
-    target_language: str,
-    transcript_text: str,
-    max_entries: int = 80,
-) -> list[AIVocabularyEntry]:
+def vocabulary_scope_filter(room_id: int | None, booth_id: int | None) -> ColumnElement[bool]:
+    """The event-wide, room and booth scopes that apply to one booth (or to the floor when booth_id is None)."""
     # Each scope is matched exactly: an entry pinned to one booth must not be
     # selected for its siblings just because they share a room.
     scope_filters = [
@@ -404,11 +400,32 @@ async def resolve_vocabulary_entries(
                 AIVocabularyEntry.room_id.is_(None) | (AIVocabularyEntry.room_id == room_id)
             )
         scope_filters.append(booth_filter)
+    return or_(*scope_filters)
+
+
+def vocabulary_scope_rank(entry: AIVocabularyEntry, room_id: int | None, booth_id: int | None) -> int:
+    """2 for a booth-pinned entry, 1 for a room entry, 0 for an event-wide one."""
+    if booth_id is not None and entry.booth_id == booth_id:
+        return 2
+    if room_id is not None and entry.booth_id is None and entry.room_id == room_id:
+        return 1
+    return 0
+
+
+async def resolve_vocabulary_entries(
+    session: AsyncSession,
+    event_id: int,
+    room_id: int | None,
+    booth_id: int | None,
+    target_language: str,
+    transcript_text: str,
+    max_entries: int = 80,
+) -> list[AIVocabularyEntry]:
     stream = await session.stream_scalars(
         select(AIVocabularyEntry).where(
             AIVocabularyEntry.event_id == event_id,
             AIVocabularyEntry.target_language.in_(("all", target_language)),
-            or_(*scope_filters),
+            vocabulary_scope_filter(room_id, booth_id),
         )
     )
     candidates: list[AIVocabularyEntry] = []
@@ -421,11 +438,7 @@ async def resolve_vocabulary_entries(
             await asyncio.sleep(0)
 
     def scope_rank(entry: AIVocabularyEntry) -> int:
-        if booth_id is not None and entry.booth_id == booth_id:
-            return 2
-        if room_id is not None and entry.booth_id is None and entry.room_id == room_id:
-            return 1
-        return 0
+        return vocabulary_scope_rank(entry, room_id, booth_id)
 
     # "all" and target-specific rows compete for the same source term; scope then
     # priority decides which translation wins, before any cap is applied.

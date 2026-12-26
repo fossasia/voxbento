@@ -107,7 +107,8 @@ async def env(monkeypatch):
         if any(marker in request.url.path for marker in media_failures):
             return httpx.Response(500)
         if "/paths/list" in request.url.path:
-            return httpx.Response(200, json={"items": list(media.values())})
+            items = list(media.values())
+            return httpx.Response(200, json={"pageCount": 1 if items else 0, "itemCount": len(items), "items": items})
         if "/paths/get/" in request.url.path:
             name = request.url.path.split("/paths/get/")[1]
             return httpx.Response(200, json=media[name]) if name in media else httpx.Response(404)
