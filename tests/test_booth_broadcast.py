@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -309,3 +310,43 @@ async def test_transcription_failure_leaves_a_live_booth_connected(monkeypatch):
 
     assert sent == [{"type": "booth:error", "message": "[Transcription provider failed. Check logs.]"}]
     assert booth.ingest_status == "connected"
+
+
+class _StalledWebSocket(MockWebSocket):
+    async def send_text(self, data):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.anyio
+async def test_a_stalled_socket_does_not_hold_up_healthy_peers_in_the_booth(monkeypatch):
+    monkeypatch.setattr(manager_module, "SEND_TIMEOUT_SECONDS", 0.05)
+    mgr = ConnectionManager()
+    healthy, stalled = MockWebSocket(), _StalledWebSocket()
+    mgr.add(stalled, _session("slow-1-en"))
+    mgr.add(healthy, _session("slow-1-en"))
+
+    await asyncio.wait_for(mgr.broadcast("slow-1-en", {"type": "booth:state", "n": 1}), timeout=5)
+    await asyncio.wait_for(mgr.broadcast("slow-1-en", {"type": "booth:state", "n": 2}), timeout=5)
+    await asyncio.sleep(0.05)  # lets the background close run
+
+    assert [json.loads(m)["n"] for m in healthy.sent_messages] == [1, 2]
+    assert stalled.closed_with == (manager_module.WS_CLOSE_TOO_SLOW, manager_module.REASON_TOO_SLOW)
+    assert mgr.get_session(stalled) is None
+    assert mgr.get_session(healthy) is not None
+
+
+@pytest.mark.anyio
+async def test_a_stalled_listener_does_not_hold_up_other_listeners(monkeypatch):
+    monkeypatch.setattr(manager_module, "SEND_TIMEOUT_SECONDS", 0.05)
+    listeners = manager_module.ListenerConnectionManager()
+    healthy, stalled = MockWebSocket(), _StalledWebSocket()
+    listeners.add(stalled, "slow-1-en")
+    listeners.add(healthy, "slow-1-en")
+
+    await asyncio.wait_for(listeners.broadcast("slow-1-en", {"type": "caption", "text": "hi"}), timeout=5)
+    await asyncio.sleep(0.05)
+
+    assert len(healthy.sent_messages) == 1
+    assert stalled.closed_with is not None
+    assert listeners.has_listeners("slow-1-en")
+    assert stalled not in listeners._rooms["slow-1-en"]
