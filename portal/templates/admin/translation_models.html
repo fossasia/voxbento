@@ -123,7 +123,9 @@
   {% endif %}
 
   <h3 class="tm-health-title">Built-in models in memory</h3>
-  {% if loaded_models %}
+  {% if translator_service %}
+  <p class="tm-health-empty">Built-in models run in the separate translator service, so the ones it has in memory are not listed here.</p>
+  {% elif loaded_models %}
   <ul class="tm-loaded">
     {% for row in loaded_models %}
     <li><code>{{ row.id }}</code> {{ '~%d MB' % row.approx_ram_mb if row.approx_ram_mb else 'size unknown' }}</li>

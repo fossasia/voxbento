@@ -21,8 +21,8 @@ from portal.translations.providers.anthropic import AnthropicProvider
 from portal.translations.providers.base import ProviderEngine
 from portal.translations.providers.gemini import GeminiProvider
 from portal.translations.providers.libretranslate import LibreTranslateProvider
-from portal.translations.providers.local import LocalProvider
 from portal.translations.providers.openai import OpenAIProvider
+from portal.translations.providers.remote import local_engine
 from portal.translations.registry import get_translation_model
 from portal.translations.scheduler import StaleTranslationJob, TranslationJob, TranslationScheduler
 from portal.translations.vocabulary import VocabularyEntryInput, resolve_vocabulary_entries
@@ -62,7 +62,7 @@ ENGINES: dict[str, TranslationEngine] = {
         EngineKind.LLM_API,
         max_concurrency=_api_concurrency,
     ),
-    TranslationProviderEnum.LOCAL.value: LocalProvider(),
+    TranslationProviderEnum.LOCAL.value: local_engine(),
 }
 for p in OPENAI_COMPATIBLE_ENDPOINTS.keys():
     ENGINES[p] = ProviderEngine(p, openai_provider, EngineKind.OPENAI_COMPATIBLE_LLM, max_concurrency=_api_concurrency)
@@ -100,9 +100,7 @@ def reset_worker_state(prefix: str | None = None) -> None:
         SCHEDULERS.clear()
     else:
         for key in [
-            k
-            for k in SCHEDULERS
-            if (k[0].startswith(prefix) if isinstance(k, tuple) else str(k).startswith(prefix))
+            k for k in SCHEDULERS if (k[0].startswith(prefix) if isinstance(k, tuple) else str(k).startswith(prefix))
         ]:
             del SCHEDULERS[key]
 

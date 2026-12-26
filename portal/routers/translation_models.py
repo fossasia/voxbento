@@ -103,6 +103,7 @@ async def translation_models_page(request: Request):
             "models": model_rows(),
             "engines": engine_rows(),
             "model_stats": translation_metrics.by_model(),
+            "translator_service": bool(settings.translator_base_url),
             "loaded_models": loaded,
             "loaded_ram_mb": sum(row.approx_ram_mb or 0 for row in loaded),
             "window_minutes": round(translation_metrics.window / 60),

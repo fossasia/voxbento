@@ -1,0 +1,40 @@
+# Opt-in translator service (#1205): the built-in translation models run in their own container
+# instead of the portal process.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.translator.yml up -d --build
+#
+# To make every `docker compose` command and the deploy workflow include it, add this file to
+# COMPOSE_FILE in .env, e.g. COMPOSE_FILE=docker-compose.yml:docker-compose.translator.yml
+# Rollback: remove it there and run `docker compose up -d --remove-orphans`.
+services:
+  portal:
+    environment:
+      TRANSLATOR_BASE_URL: "http://translator:8091"
+      # No value: passed on from the shell or .env, and left unset when it is in neither. Listed for
+      # both services so they always agree on the offered models.
+      LOCAL_TRANSLATION_MODELS:
+      LIVE_DEMO_TRANSLATION_MODEL:
+
+  # No published ports: the service has no authentication, so only this Compose network reaches it.
+  translator:
+    image: ${VOXBENTO_REGISTRY:-ghcr.io/fossasia}/voxbento-portal:${VOXBENTO_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Only the model settings: the service needs none of the portal's secrets.
+    environment:
+      LOCAL_TRANSLATION_MODELS:
+      LIVE_DEMO_TRANSLATION_MODEL:
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      # Models an Admin downloads in the portal. Read-only: the service never downloads one.
+      - supertonic-cache:/root/.cache:ro
+    # Not `uv run`, which writes to its own cache in the read-only volume.
+    command: ["/app/.venv/bin/uvicorn", "portal.translations.service:app", "--host", "0.0.0.0", "--port", "8091"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8091/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

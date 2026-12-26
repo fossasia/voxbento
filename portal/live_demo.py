@@ -55,10 +55,10 @@ from portal.transcription.providers.local import get_model as get_whisper_model
 from portal.transcription.providers.local import is_model_loaded as whisper_loaded
 from portal.transcription.worker import PROVIDERS as SPEECH_PROVIDERS
 from portal.translations.constants import TranslationProviderEnum
-from portal.translations.engine import Language, TranslationContext
-from portal.translations.providers.local import LocalProvider as LocalTranslator
+from portal.translations.engine import Language, TranslationContext, TranslationEngine
 from portal.translations.providers.local import get_download_progress, get_model_and_tokenizer, trigger_download
 from portal.translations.providers.local import is_model_loaded as translator_loaded
+from portal.translations.providers.remote import local_engine
 from portal.translations.registry import NLLB_200_DISTILLED_600M
 from portal.translations.scheduler import StaleTranslationJob
 from portal.translations.vocabulary import (
@@ -866,14 +866,14 @@ async def _local_transcribe(audio: bytes, request: DemoRequest, state: BoothTran
     return "" if text and is_prompt_echo(text, hints) else text
 
 
-_translator_instance: LocalTranslator | None = None
+_translator_instance: TranslationEngine | None = None
 
 
-def _translator() -> LocalTranslator:
+def _translator() -> TranslationEngine:
     # Built on first use: its constructor starts the model eviction loop, which needs a running loop.
     global _translator_instance
     if _translator_instance is None:
-        _translator_instance = LocalTranslator()
+        _translator_instance = local_engine()
     return _translator_instance
 
 
@@ -1015,6 +1015,14 @@ def _local_models(demo: DemoSettings) -> tuple[str | None, str | None, bool]:
     return demo.whisper_model, settings.live_demo_translation_model, demo.voice
 
 
+def translation_model_ready(model: str) -> bool:
+    """Whether the demo can translate with ``model``: loaded here, or downloaded for the translator
+    service, which loads it itself (#1205)."""
+    if settings.translator_base_url:
+        return get_download_progress(model).get("status") == "completed"
+    return translator_loaded(model)
+
+
 def models_ready(demo: DemoSettings) -> bool:
     """Whether every built-in model the demo needs is in memory now (hosted ones need none).
 
@@ -1023,7 +1031,7 @@ def models_ready(demo: DemoSettings) -> bool:
     whisper, nllb, voice = _local_models(demo)
     return (
         (whisper is None or whisper_loaded(whisper))
-        and (nllb is None or translator_loaded(nllb))
+        and (nllb is None or translation_model_ready(nllb))
         and (not voice or SupertonicTTSProvider.engine_loaded())
     )
 
@@ -1051,7 +1059,10 @@ async def warm_up(demo: DemoSettings) -> None:
                 await asyncio.to_thread(trigger_download, nllb)
             while get_download_progress(nllb).get("status") == "downloading":
                 await asyncio.sleep(_DOWNLOAD_POLL_SECONDS)
-            await asyncio.to_thread(get_model_and_tokenizer, nllb)
+            if not settings.translator_base_url:
+                await asyncio.to_thread(get_model_and_tokenizer, nllb)
+            elif not translation_model_ready(nllb):
+                raise RuntimeError("The demo's translation model could not be downloaded")
         if voice:
             # A short synthesis loads the engine and the English voice style.
             await _local_synthesize("Hello.", "en")

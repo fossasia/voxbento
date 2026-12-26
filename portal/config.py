@@ -56,7 +56,9 @@ class Settings(BaseSettings):
     program_ingest_max_rooms: int = 10
     program_ingest_disconnect_grace_secs: float = 15.0
     program_ingest_stall_secs: float = 30.0
-    program_sender_session_ttl_secs: int = 150  # Browser sender publish window; long enough to negotiate, short enough to expire.
+    program_sender_session_ttl_secs: int = (
+        150  # Browser sender publish window; long enough to negotiate, short enough to expire.
+    )
     # RTMPS ingest with YouTube relay (#749). Off unless the operator deploys docker-compose.relay.yml.
     program_relay_enabled: bool = False
     # RTMPS contribution ingest without relaying (VoxBento as an extra destination).
@@ -209,9 +211,7 @@ class Settings(BaseSettings):
             raise RuntimeError("Set both YOUTUBE_OAUTH_CLIENT_ID and YOUTUBE_OAUTH_CLIENT_SECRET, or neither.")
         # Every outgoing email is encrypted at rest in the outbox, so sign-in links,
         # invitations and password resets cannot be sent without this key.
-        encryption_keys = [
-            key.strip() for key in (self.api_key_encryption_key or "").split(",") if key.strip()
-        ]
+        encryption_keys = [key.strip() for key in (self.api_key_encryption_key or "").split(",") if key.strip()]
         weak_encryption_keys = {"change-this-encryption-key-in-production", "your-secure-32-char-key-here"}
         if not encryption_keys or any(key in weak_encryption_keys or len(key) < 32 for key in encryption_keys):
             raise RuntimeError(
@@ -247,6 +247,9 @@ class Settings(BaseSettings):
     # Built-in translation models this server offers to events (#1191), comma-separated; the
     # first is the default. Models are large, so only the operator chooses what may be downloaded.
     local_translation_models: str = "nllb-200-distilled-600M"
+    # Runs the built-in models in a separate translator service (docker-compose.translator.yml)
+    # instead of the portal process (#1205). Empty = in the portal.
+    translator_base_url: str = ""
 
     # Supertonic synthesis quality/speed trade-off. Fewer diffusion steps =
     # faster (lower real-time factor) at a small quality cost. 4 keeps CPU
@@ -380,6 +383,23 @@ class Settings(BaseSettings):
     def libretranslate_enabled(self) -> bool:
         """LibreTranslate is offered only when the operator has set its base URL."""
         return bool(self.libretranslate_base_url)
+
+    @field_validator("translator_base_url")
+    @classmethod
+    def validate_translator_base_url(cls, value: str) -> str:
+        """Accept only a plain http(s) base URL; the engine appends the path."""
+        value = value.strip().rstrip("/")
+        if not value:
+            return ""
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("translator_base_url must be an http(s) URL such as http://translator:8091")
+        # Reading the port raises ValueError for one that isn't a number in 0-65535.
+        if parsed.port == 0:
+            raise ValueError("translator_base_url port must be between 1 and 65535")
+        if parsed.username or parsed.password or "?" in value or "#" in value:
+            raise ValueError("translator_base_url must not include credentials, a query string or a fragment")
+        return value
 
     @field_validator("local_translation_models")
     @classmethod
