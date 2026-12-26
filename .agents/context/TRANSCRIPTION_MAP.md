@@ -154,7 +154,14 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 - `consecutive_drops >= 3` → sends `[Server overloaded…]` error.
 - Processor task calls `provider.process_chunk(chunk, …)` → text → `CaptionAggregator.handle_chunk(booth_id, text)`.
 
-**`LocalProvider`** extends this with a 1-second overlap buffer (appends last 32000 bytes of previous chunk) and runs inference in `asyncio.to_thread`.
+**`LocalProvider.run_stream`** uses a per-stream Silero VAD and runs Whisper in `asyncio.to_thread`.
+It commits after 416 ms of silence. For continuous speech it prefers a 192 ms gap after 3.07 s
+and forces a cut at 4.10 s. English retains a 160 ms gap after 2.30 s and a 3.07 s ceiling.
+Chinese and Spanish use a 256 ms gap after 3.58 s and a 5.12 s ceiling for more context.
+A forced cut carries up to one second of audio forward
+and holds back the right edge for the next decode, including at EOF. Clean boundaries reset overlap.
+The four-slot queue prioritizes commits. Early previews are best effort, at most once per
+eight seconds of audio per stream. Direct `process_chunk` callers still manage their own chunking.
 
 ---
 
