@@ -146,7 +146,11 @@ class ConnectionManager:
         for room_sockets in list(self._rooms.values()):
             for ws in list(room_sockets):
                 session = self._sessions.get(id(ws))
-                if session is not None and session.invite_token_id is not None and str(session.invite_token_id) == str(token_id):
+                if (
+                    session is not None
+                    and session.invite_token_id is not None
+                    and str(session.invite_token_id) == str(token_id)
+                ):
                     if booth_id is None or session.booth_id == booth_id:
                         session.granted_role = None
                         session.revoked = True
@@ -603,11 +607,18 @@ class ListenerConnectionManager:
 
 
 logger = logging.getLogger(__name__)
+TTS_STREAM_SEND_SECONDS = 5.0
+# Legacy clients receive one complete PCM bundle. Give large bundles their own
+# transfer budget instead of applying the much shorter per-frame streaming deadline.
+TTS_LEGACY_AUDIO_SEND_SECONDS = 30.0
+TTS_LEGACY_AUDIO_LARGE_BYTES = 64 * 1024
+TTS_CLOSE_SECONDS = 2.0
 
 
 class TTSConnectionManager:
     def __init__(self, reauthorize_seconds: float = 5.0, max_concurrent_authorizations: int = 4) -> None:
         self._rooms: dict[str, set[WebSocket]] = {}
+        self._streaming_clients: set[WebSocket] = set()
         self._authorizers: dict[WebSocket, Callable[[], Awaitable[None]]] = {}
         # Rechecking on every bundle would cost one DB read per subscriber per segment, so a
         # subscriber is rechecked at most once per window, the same staleness the booth channel allows.
@@ -629,14 +640,18 @@ class TTSConnectionManager:
         booth_id: str,
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
+        streaming: bool = False,
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         self._rooms.setdefault(key, set()).add(ws)
+        if streaming:
+            self._streaming_clients.add(ws)
         self._subscribed[ws] = (room_id, language_code, booth_id, datetime.now(tz=timezone.utc))
         if authorize is not None:
             self._authorizers[ws] = authorize
 
     def remove(self, ws: WebSocket, room_id: int, language_code: str, booth_id: str) -> None:
+        self._streaming_clients.discard(ws)
         self._authorizers.pop(ws, None)
         self._authorized_at.pop(ws, None)
         self._subscribed.pop(ws, None)
@@ -666,6 +681,10 @@ class TTSConnectionManager:
         translation: str = "",
         error: str | None = None,
         audio_pending: bool | None = None,
+        *,
+        audio_chunk_index: int | None = None,
+        audio_final: bool | None = None,
+        streaming_only: bool | None = None,
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         from portal.transcription.timing import timing_metadata
@@ -679,16 +698,35 @@ class TTSConnectionManager:
             "audio_pending": (not audio_bytes and error is None) if audio_pending is None else audio_pending,
             **timing_metadata(),
         }
+        if audio_chunk_index is not None:
+            header["audio_chunk_index"] = audio_chunk_index
+            header["audio_final"] = bool(audio_final)
         header_bytes = json.dumps(header).encode("utf-8")
         # Frame: [1-byte version][4-byte length L][L-bytes header][audio_bytes]
         frame = struct.pack(">BI", 1, len(header_bytes)) + header_bytes + audio_bytes
 
-        sockets = [(ws, self._authorizers.get(ws)) for ws in list(self._rooms.get(key, set()))]
+        sockets = [
+            (ws, self._authorizers.get(ws))
+            for ws in list(self._rooms.get(key, set()))
+            if streaming_only is None or (ws in self._streaming_clients) == streaming_only
+        ]
         check_failed = False
+
+        async def close(ws: WebSocket, code: int) -> None:
+            self.remove(ws, room_id, language_code, booth_id)
+            try:
+                await asyncio.wait_for(ws.close(code=code), timeout=TTS_CLOSE_SECONDS)
+            except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+                pass
+            except Exception:
+                # Registry removal is authoritative; a broken close handshake must
+                # not fail delivery to the remaining listeners.
+                logger.debug("Could not close failed TTS listener", exc_info=True)
 
         async def deliver(ws: WebSocket, authorize: Callable[[], Awaitable[None]] | None) -> None:
             nonlocal check_failed
-            try:
+
+            async def write() -> None:
                 if ws not in self._rooms.get(key, set()):
                     return
                 if authorize is not None:
@@ -702,16 +740,34 @@ class TTSConnectionManager:
                 if ws not in self._rooms.get(key, set()):
                     return
                 await ws.send_bytes(frame)
+
+            try:
+                # Small/control frames and chunked streaming frames must be bounded
+                # tightly so a stalled subscriber cannot hold segment finality or
+                # worker admission. Legacy clients receive one atomic PCM bundle;
+                # large bundles need a separate transfer budget or healthy clients
+                # can be disconnected merely because the payload takes longer to write.
+                timeout = TTS_STREAM_SEND_SECONDS
+                if streaming_only is False and len(audio_bytes) >= TTS_LEGACY_AUDIO_LARGE_BYTES:
+                    timeout = max(timeout, TTS_LEGACY_AUDIO_SEND_SECONDS)
+                async with asyncio.timeout(timeout):
+                    await write()
+            except asyncio.CancelledError:
+                # A cancelled ASGI write has unknown wire state. Never reuse the
+                # socket for a later frame and leave a listener waiting for finality.
+                await close(ws, 1011)
+                raise
             except WSAuthError:
-                self.remove(ws, room_id, language_code, booth_id)
-                try:
-                    await asyncio.wait_for(ws.close(code=WS_CLOSE_REVOKED), timeout=2.0)
-                except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
-                    pass
+                await close(ws, WS_CLOSE_REVOKED)
             except SQLAlchemyError:
                 # Withhold this bundle but keep the socket, as the booth channel does: a database
                 # blip must not disconnect the whole audience. The next bundle rechecks.
                 check_failed = True
+                if streaming_only is True and (audio_final is True or error is not None):
+                    # There is no later frame guaranteed to resolve a withheld terminal.
+                    await close(ws, 1011)
+            except TimeoutError:
+                await close(ws, 1011)
             except Exception:
                 self.remove(ws, room_id, language_code, booth_id)
 

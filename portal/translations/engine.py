@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -94,6 +94,8 @@ class TranslationContext:
     #: Glossary entries by target language code. Entries carry the term in one target
     #: language, so each target has its own list. Read-only once the context is built.
     vocabulary: Mapping[str, Sequence[GlossaryEntry]] = field(default_factory=dict)
+    previous_source: str = ""
+    source_lookahead: str = ""
 
     def __post_init__(self) -> None:
         # A read-only copy, lists included, so neither the engine nor the caller's own
@@ -163,6 +165,27 @@ class TranslationEngine(ABC):
                 f"{type(self).__name__}.translate_batch returned the wrong shape for 1 text and 1 target"
             )
         return rows[0][0]
+
+    async def translate_stream(
+        self,
+        source: Language,
+        target: Language,
+        text: str,
+        context: TranslationContext,
+        *,
+        model: str,
+        api_key: str | None = None,
+    ) -> AsyncIterator[str]:
+        """Emit append-only translation deltas; non-streaming engines emit one result.
+
+        A consumer may have spoken earlier deltas already, so engines must never revise
+        them or restart a failed request after emitting text.
+        """
+        translated = await self.translate_text(source, target, text, context, model=model, api_key=api_key)
+        if translated is None:
+            raise TranslationEngineError("Translation engine returned no result")
+        if translated:
+            yield translated
 
 
 async def translate_each(

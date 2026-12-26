@@ -145,14 +145,26 @@ def test_a_context_cannot_be_changed_once_built():
 def test_a_context_can_be_pickled_copied_and_turned_into_a_dict():
     """A remote backend may serialise the context, so the read-only view must not block it."""
     entry = glossary_entry("booth", "fr", "cabine")
-    context = TranslationContext(persona="Formal", style="Concise", vocabulary={"fr": [entry]})
+    context = TranslationContext(
+        persona="Formal",
+        style="Concise",
+        vocabulary={"fr": [entry]},
+        previous_source="previous",
+        source_lookahead="next",
+    )
 
     assert pickle.loads(pickle.dumps(context)) == context
     copied = copy.deepcopy(context)
     assert copied == context
     with pytest.raises(TypeError):
         copied.vocabulary["de"] = ()
-    assert dataclasses.asdict(context) == {"persona": "Formal", "style": "Concise", "vocabulary": {"fr": (entry,)}}
+    assert dataclasses.asdict(context) == {
+        "persona": "Formal",
+        "style": "Concise",
+        "vocabulary": {"fr": (entry,)},
+        "previous_source": "previous",
+        "source_lookahead": "next",
+    }
 
 
 # --- translate_each ------------------------------------------------------------------------
