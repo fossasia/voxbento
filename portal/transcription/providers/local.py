@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
+from portal.transcription.aggregator import CaptionAggregator
 from portal.transcription.providers.base import BoothTranscriptionState, ProviderConfig, TranscriptionProvider
 
 logger = logging.getLogger(__name__)
@@ -362,11 +363,19 @@ _active_inferences = 0
 _inference_counter_lock = threading.Lock()
 
 
-def _change_active_inferences(delta: int) -> int:
+def _run_counted_inference(decode: Callable[[], str], *, interim: bool) -> str:
+    """Count live workers, independent of the lifetime of the awaiting coroutine."""
     global _active_inferences
+    # A cancelled queued job never enters this function and never reserves capacity.
     with _inference_counter_lock:
-        _active_inferences = max(0, _active_inferences + delta)
-        return _active_inferences
+        if interim and _active_inferences:
+            return ""
+        _active_inferences += 1
+    try:
+        return decode()
+    finally:
+        with _inference_counter_lock:
+            _active_inferences -= 1
 
 
 def _get_active_inferences() -> int:
@@ -698,10 +707,11 @@ class LocalProvider(TranscriptionProvider):
         booth_id: str,
         room_id: int | None = None,
     ) -> None:
-        from portal.transcription.aggregator import CaptionAggregator
-
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
-        commit_queue: asyncio.Queue[SpeechSegment | None] = asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
+        commit_queue: asyncio.Queue[SpeechSegment] = asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
+        # End of input must survive queue eviction and overload draining.
+        reader_done = asyncio.Event()
+        read_error: Exception | None = None
         work_available = asyncio.Event()
         pending_interim: SpeechSegment | None = None
         booth_state = BoothTranscriptionState(booth_id=booth_id)
@@ -729,15 +739,24 @@ class LocalProvider(TranscriptionProvider):
                 and booth_state.inference_latency_avg_ms <= INTERIM_MAX_AVG_LATENCY_MS
             )
 
+        async def finish_turn() -> None:
+            nonlocal has_active_interim
+            booth_state.overlap_buffer = b""
+            overlap_state.reset()
+            clear_preview = has_active_interim
+            has_active_interim = False
+            await aggregator.handle_clear(booth_id, broadcast_if_empty=clear_preview)
+
         async def audio_reader_task() -> None:
-            nonlocal dropped_since_last, pending_interim
+            nonlocal dropped_since_last, pending_interim, read_error
             while True:
                 try:
                     raw = await process.stdout.read(STREAM_READ_BYTES)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.error("[%s] Local Whisper reader error: %s", booth_id, exc)
+                    # Raising here would cancel the consumer before it drains valid audio.
+                    read_error = exc
                     break
 
                 if not raw:
@@ -746,7 +765,7 @@ class LocalProvider(TranscriptionProvider):
                 for segment in segmenter.push(raw):
                     if segment.is_interim:
                         # Best-effort live preview kept outside commit_queue so it can never
-                        # displace or delay a commit segment.
+                        # displace a commit. An already running preview still has to finish.
                         if _allow_interim():
                             pending_interim = segment
                             work_available.set()
@@ -777,7 +796,7 @@ class LocalProvider(TranscriptionProvider):
             for segment in segmenter.flush():
                 await commit_queue.put(segment)
                 work_available.set()
-            await commit_queue.put(None)
+            reader_done.set()
             work_available.set()
 
         async def inference_task() -> None:
@@ -787,6 +806,8 @@ class LocalProvider(TranscriptionProvider):
                 # Strict commit-first scheduling: always drain commit_queue before touching pending_interim.
                 if not commit_queue.empty():
                     segment = commit_queue.get_nowait()
+                elif reader_done.is_set():
+                    break
                 elif pending_interim is not None:
                     segment = pending_interim
                     pending_interim = None
@@ -796,15 +817,11 @@ class LocalProvider(TranscriptionProvider):
                         await work_available.wait()
                     continue
 
-                if segment is None:
-                    break
-
                 if segment.is_interim:
                     # Drop stale preview if a commit arrived or another booth just entered inference.
                     if not commit_queue.empty() or _get_active_inferences() > 0:
                         continue
                     inference_busy = True
-                    _change_active_inferences(1)
                     try:
                         preview = await self.process_chunk(
                             segment.audio,
@@ -816,16 +833,13 @@ class LocalProvider(TranscriptionProvider):
                             pre_segmented=True,
                             overlap_state=overlap_state,
                         )
-                        # Do not emit an outdated preview if a commit queued while we decoded.
-                        if preview and commit_queue.empty():
-                            await aggregator.handle_interim(booth_id, preview)
-                            has_active_interim = True
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
+                    except (OSError, RuntimeError, ValueError) as exc:
                         logger.debug("[%s] Interim preview skipped after error: %s", booth_id, exc)
+                    else:
+                        if preview and commit_queue.empty() and not reader_done.is_set():
+                            has_active_interim = True
+                            await aggregator.handle_interim(booth_id, preview)
                     finally:
-                        _change_active_inferences(-1)
                         inference_busy = False
                     continue
 
@@ -837,33 +851,30 @@ class LocalProvider(TranscriptionProvider):
                         except asyncio.QueueEmpty:
                             break
                     pending_interim = None
-                    has_active_interim = False
-                    booth_state.overlap_buffer = b""
-                    overlap_state.reset()
-                    await broadcast_callback(booth_id, "[Server overloaded - transcription temporarily paused]")
-                    await asyncio.sleep(10)
+                    dropped_since_last = False
                     booth_state.consecutive_drops = 0
                     consecutive_errors = 0
-                    dropped_since_last = False
+                    await finish_turn()
+                    await broadcast_callback(booth_id, "[Server overloaded - transcription temporarily paused]")
+                    try:
+                        await asyncio.wait_for(reader_done.wait(), timeout=10)
+                    except TimeoutError:
+                        pass
                     continue
 
                 if dropped_since_last:
-                    # A queued segment was skipped; do not prepend stale pre-gap audio.
-                    booth_state.overlap_buffer = b""
-                    overlap_state.reset()
+                    # A gap can include a lost pause. Never merge text across missing audio.
                     dropped_since_last = False
+                    await finish_turn()
 
                 if not segment.audio:
-                    booth_state.overlap_buffer = b""
-                    overlap_state.reset()
                     if segment.is_natural_pause:
-                        await aggregator.handle_clear(booth_id, broadcast_if_empty=has_active_interim)
-                        has_active_interim = False
+                        await finish_turn()
                     continue
 
+                booth_state.consecutive_drops = 0
                 t0 = time.monotonic()
                 inference_busy = True
-                _change_active_inferences(1)
                 try:
                     trim_right = 0.0 if segment.is_clean_boundary else FORCED_CUT_EDGE_GUARD_SECONDS
                     overlap_len_before = len(booth_state.overlap_buffer)
@@ -878,6 +889,18 @@ class LocalProvider(TranscriptionProvider):
                         trim_right_edge_seconds=trim_right,
                         overlap_state=overlap_state,
                     )
+                except Exception as exc:
+                    # A failed decode is an audio gap. Settle only text already accepted,
+                    # including when this was the last pause before EOF.
+                    await finish_turn()
+                    if not isinstance(exc, (OSError, RuntimeError, ValueError)):
+                        raise
+                    consecutive_errors += 1
+                    logger.error("[%s] Provider error (%d/3): %s", booth_id, consecutive_errors, exc)
+                    if consecutive_errors >= 3:
+                        await broadcast_callback(booth_id, "[Transcription provider failed. Check logs.]")
+                        break
+                else:
                     if segment.is_clean_boundary:
                         booth_state.overlap_buffer = b""
                         overlap_state.reset()
@@ -915,12 +938,11 @@ class LocalProvider(TranscriptionProvider):
                             overlap_state.emitted_tail_units = None
 
                     consecutive_errors = 0
-                    booth_state.consecutive_drops = 0
 
                     if text:
                         logger.debug("[%s] Transcribed: %s", booth_id, text)
-                        await aggregator.handle_chunk(booth_id, text)
                         has_active_interim = False
+                        await aggregator.handle_chunk(booth_id, text)
                     elif has_active_interim:
                         # Formal commit returned empty after an earlier preview was shown:
                         # restore settled partial text or clear the stale preview on screen.
@@ -932,16 +954,7 @@ class LocalProvider(TranscriptionProvider):
                         has_active_interim = False
                     if segment.is_natural_pause:
                         await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    consecutive_errors += 1
-                    logger.error("[%s] Provider error (%d/3): %s", booth_id, consecutive_errors, exc)
-                    if consecutive_errors >= 3:
-                        await broadcast_callback(booth_id, "[Transcription provider failed. Check logs.]")
-                        break
                 finally:
-                    _change_active_inferences(-1)
                     inference_busy = False
                     latency = (time.monotonic() - t0) * 1000.0
                     if booth_state.inference_latency_avg_ms == 0:
@@ -965,11 +978,20 @@ class LocalProvider(TranscriptionProvider):
                         raise exc
             if reader in done and not inference.done():
                 await inference
+            if read_error is not None:
+                raise read_error
         finally:
             for task in (reader, inference):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(reader, inference, return_exceptions=True)
+            if has_active_interim:
+                # A disconnected client must not block teardown or mask cancellation.
+                try:
+                    async with asyncio.timeout(1):
+                        await finish_turn()
+                except (OSError, RuntimeError):
+                    logger.debug("[%s] Cannot clear stopped preview", booth_id, exc_info=True)
 
     async def process_chunk(
         self,
@@ -1016,7 +1038,7 @@ class LocalProvider(TranscriptionProvider):
             extra_kwargs["trim_right_edge_seconds"] = trim_right_edge_seconds
         if overlap_state is not None:
             extra_kwargs["overlap_state"] = overlap_state
-        return await asyncio.to_thread(
+        decode = functools.partial(
             self._run_inference,
             audio_data,
             language_code,
@@ -1027,6 +1049,7 @@ class LocalProvider(TranscriptionProvider):
             terms=config.terms,
             **extra_kwargs,
         )
+        return await asyncio.to_thread(_run_counted_inference, decode, interim=interim)
 
     def _run_inference(
         self,
@@ -1120,50 +1143,40 @@ class LocalProvider(TranscriptionProvider):
                     seg_nsp > NO_SPEECH_THRESHOLD and seg_lp < LOG_PROB_THRESHOLD
                 ) or seg_cr > COMPRESSION_RATIO_THRESHOLD:
                     continue
+            kept = []
+            consumed_tail = 0
             if not getattr(segment, "words", None):
-                # Fallback if words aren't available
+                # Without word times there is no safe way to trim individual words.
                 new_words = [segment.text]
-            elif use_verified_overlap:
-                # Forced-cut streaming overlap: never drop words solely by time cutoff (which can
-                # delete short distinct words like "not" or "no" when DTW shifts left). Filter only
-                # by right_cutoff and strip confirmed same-utterance duplicates instead.
-                kept = [word for word in segment.words if right_cutoff is None or word.end <= right_cutoff]
+            else:
+                # A verified overlap must never discard a distinct word by time alone.
+                kept = [
+                    word
+                    for word in segment.words
+                    if (use_verified_overlap or word.end > overlap_seconds)
+                    and (right_cutoff is None or word.end <= right_cutoff)
+                ]
                 if remaining_tail_units and kept:
                     new_words, consumed_tail = _deduplicate_overlap_words(
                         remaining_tail_units, kept, overlap_state.overlap_audio_seconds
                     )
-                    if new_words:
-                        remaining_tail_units = []
-                    elif consumed_tail > 0:
-                        remaining_tail_units = remaining_tail_units[consumed_tail:]
                 else:
                     new_words = [word.word for word in kept]
-                if kept:
-                    last_word_end = float(kept[-1].end)
-                    for word in kept:
-                        raw_start = getattr(word, "start", None)
-                        w_end = float(word.end)
-                        w_start = float(raw_start) if raw_start is not None else w_end
-                        emitted_words.append((word.word, w_start, w_end))
-            else:
-                # Legacy/direct process_chunk path without _StreamOverlapState: skip words inside
-                # the overlap by its real length (none for the first chunk).
-                kept = [
-                    word
-                    for word in segment.words
-                    if word.end > overlap_seconds and (right_cutoff is None or word.end <= right_cutoff)
-                ]
-                new_words = [word.word for word in kept]
-                if kept:
-                    last_word_end = float(kept[-1].end)
-                    for word in kept:
-                        raw_start = getattr(word, "start", None)
-                        w_end = float(word.end)
-                        w_start = float(raw_start) if raw_start is not None else w_end
-                        emitted_words.append((word.word, w_start, w_end))
-            # Judged on what is left after the overlap: an earlier word must not hide an echo.
+
+            # An echo must neither consume prior matches nor seed the next overlap.
             if prompt and _is_prompt_echo("".join(new_words), seg_nsp, prompt):
                 continue
+            if new_words:
+                remaining_tail_units = []
+            elif consumed_tail:
+                remaining_tail_units = remaining_tail_units[consumed_tail:]
+            if kept and new_words:
+                # Dedupe removes a prefix and can shorten the first surviving token.
+                for word, text in zip(kept[-len(new_words) :], new_words, strict=True):
+                    last_word_end = float(word.end)
+                    raw_start = getattr(word, "start", None)
+                    start = float(raw_start) if raw_start is not None else last_word_end
+                    emitted_words.append((text, start, last_word_end))
             valid_words.extend(new_words)
 
         if overlap_state is not None and not interim:

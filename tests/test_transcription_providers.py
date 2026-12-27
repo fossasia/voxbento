@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse, urlsplit
@@ -1304,7 +1305,7 @@ def test_acoustic_segmenter_enforces_soft_and_hard_caps_on_continuous_speech() -
     from portal.transcription.providers.local import VAD_FRAME_BYTES, AcousticSegmenter
 
     # Case 1: soft cap (20 frames) + 4-frame micro-pause -> clean boundary split, then 6 more silence frames -> pause sentinel
-    probs_soft = [0.9] * 22 + [0.05] * 4 + [0.05] * 6
+    probs_soft = [0.9] * 10 + [0.05] * 4 + [0.9] * 8 + [0.05] * 4 + [0.05] * 6
     seg_soft = AcousticSegmenter(
         vad_fn=_make_vad_sequence(probs_soft),
         soft_max_speech_frames=20,
@@ -1313,8 +1314,10 @@ def test_acoustic_segmenter_enforces_soft_and_hard_caps_on_continuous_speech() -
         silence_end_frames=10,
         interim_first_frames=0,
     )
-    out_soft = seg_soft.push(b"\x01" * (len(probs_soft) * VAD_FRAME_BYTES))
+    assert seg_soft.push(b"\x01" * (14 * VAD_FRAME_BYTES)) == []
+    out_soft = seg_soft.push(b"\x01" * ((len(probs_soft) - 14) * VAD_FRAME_BYTES))
     assert len(out_soft) == 2
+    assert len(out_soft[0].audio) == 26 * VAD_FRAME_BYTES
     assert out_soft[0].is_natural_pause is False
     assert out_soft[0].is_clean_boundary is True
     assert out_soft[1].audio == b"" and out_soft[1].is_natural_pause is True
@@ -1520,6 +1523,9 @@ async def test_local_run_stream_hard_cut_followed_by_silence_or_eof_preserves_fi
     )
     calls = 0
 
+    speech = np.arange(cap * 512, dtype=np.int16)
+    expected_tail = speech[-16000:].astype(np.float32) / 32768.0
+
     class TailGuardModel:
         def transcribe(self, audio, **kwargs):
             nonlocal calls
@@ -1537,6 +1543,8 @@ async def test_local_run_stream_hard_cut_followed_by_silence_or_eof_preserves_fi
                 ], None
             # Second call receives the 1.0 s overlap + silence tail; "jobs" is inside skip_seconds,
             # while "worldwide." extends past it and must be emitted exactly once.
+            np.testing.assert_array_equal(audio[:16000], expected_tail)
+            assert audio.size > 16000 and not audio[16000:].any()
             return [
                 _Segment(
                     _Word(" new", 0.30),
@@ -1552,7 +1560,7 @@ async def test_local_run_stream_hard_cut_followed_by_silence_or_eof_preserves_fi
             captions.append(msg)
 
     pipe = AudioPipe()
-    pipe.write(b"\x00" * (len(probs) * VAD_FRAME_BYTES))
+    pipe.write(speech.tobytes() + bytes((len(probs) - cap) * VAD_FRAME_BYTES))
     pipe.close()
 
     with (
@@ -1874,16 +1882,30 @@ async def test_local_run_stream_prioritizes_commits_over_pending_interims_and_bo
         if isinstance(msg, dict):
             captions.append(msg)
 
-    # Write entire utterance + pause at once so commit supersedes pending interim immediately.
+    # The reader queues a preview then supersedes it with a commit before yielding.
+    # Hold EOF back so clearing pending work at shutdown cannot make the test pass.
     pipe = AudioPipe()
     pipe.write(b"\x00" * (len(probs) * VAD_FRAME_BYTES))
-    pipe.close()
 
     with (
         patch.object(local_mod, "AcousticSegmenter", return_value=seg),
         patch.object(local_mod, "get_model", return_value=LoopOnceModel()),
     ):
-        await LocalProvider().run_stream(pipe, "en", "tiny", ProviderConfig(None), broadcast, "b")
+        committed = asyncio.Event()
+
+        async def on_message(booth_id, msg):
+            await broadcast(booth_id, msg)
+            if msg["status"] == "final":
+                committed.set()
+
+        task = asyncio.create_task(
+            LocalProvider().run_stream(pipe, "en", "tiny", ProviderConfig(None), on_message, "b")
+        )
+        try:
+            await asyncio.wait_for(committed.wait(), 2)
+        finally:
+            pipe.close()
+            await asyncio.wait_for(task, 2)
 
     assert _finals(captions) == ["Clean bounded recovery."]
     # Commit ran directly (interim superseded) with temperature=0.0 then single 0.2 retry.
@@ -2265,3 +2287,347 @@ def test_clipped_or_extended_stem_needs_two_timed_matches(previous: str, prefix:
     assert strip(tail, words, 1.0) == [" now"]
     words[2].start, words[2].end = 0.75, 0.92
     assert strip(tail, words, 1.0) == [word.word for word in words]
+
+
+def test_local_real_vad_batch_matches_sequential_frames() -> None:
+    frames = np.random.default_rng(7).integers(-3000, 3000, 1024, dtype=np.int16).tobytes()
+    batch = local_provider.SileroStreamVAD()(frames)
+    vad = local_provider.SileroStreamVAD()
+    split = local_provider.VAD_FRAME_BYTES
+    sequential = vad(frames[:split]) + vad(frames[split:])
+    assert len(batch) == 2
+    assert batch == pytest.approx(sequential, abs=1e-6)
+
+
+def scripted_segments(*batches):
+    return SimpleNamespace(push=MagicMock(side_effect=batches), flush=lambda: [])
+
+
+@pytest.mark.anyio
+async def test_local_failed_pause_finalizes_only_settled_text() -> None:
+    probs = [0.9] * 103 + [0.01] * 13
+    pipe = AudioPipe()
+    pipe.write(bytes(len(probs) * local_provider.VAD_FRAME_BYTES))
+    pipe.close()
+    provider = LocalProvider()
+    cb = AsyncMock()
+    with (
+        patch.object(local_provider, "SileroStreamVAD", return_value=_make_vad_sequence(probs)),
+        patch.object(provider, "process_chunk", side_effect=["Do not", RuntimeError("lost tail")]) as decode,
+    ):
+        await provider.run_stream(pipe, "en", "base", ProviderConfig(None), cb, "b")
+    assert decode.await_count == 2
+    assert [(c.args[1]["status"], c.args[1]["text"]) for c in cb.await_args_list] == [
+        ("partial", "Do not"),
+        ("final", "Do not"),
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_local_reader_drains_commits_before_exit(failure: bool) -> None:
+    error = OSError("broken pipe")
+    pipe = AudioPipe()
+    pipe.stdout.read = AsyncMock(side_effect=[bytes(20 * local_provider.VAD_FRAME_BYTES), error if failure else b""])
+    cb = AsyncMock()
+
+    async def decode(*args, **kwargs):
+        await asyncio.sleep(0)
+        return "verified"
+
+    with (
+        patch.object(local_provider, "SileroStreamVAD", return_value=_make_vad_sequence([0.9] * 7 + [0.01] * 13)),
+        patch.object(LocalProvider, "process_chunk", decode),
+    ):
+        run = LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), cb, "b")
+        if failure:
+            with pytest.raises(OSError) as raised:
+                await run
+            assert raised.value is error
+        else:
+            await run
+    assert _finals([c.args[1] for c in cb.await_args_list]) == ["verified"]
+
+
+@pytest.mark.anyio
+async def test_local_echo_cannot_erase_later_confident_word() -> None:
+    pipe = AudioPipe()
+    pipe.write(bytes(110 * local_provider.VAD_FRAME_BYTES))
+    pipe.close()
+    cb = AsyncMock()
+    model = MagicMock()
+
+    def utterance(start, prob):
+        word = SimpleNamespace(word="Bento", start=start, end=start + 0.2)
+        return [SimpleNamespace(words=[word], no_speech_prob=prob)], None
+
+    model.transcribe.side_effect = [utterance(2.3, 0.45), utterance(0.228, 0.01)]
+    with (
+        patch.object(local_provider, "SileroStreamVAD", return_value=_make_vad_sequence([0.9] * 110)),
+        patch.object(local_provider, "get_model", return_value=model),
+    ):
+        await LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None, prompt="Bento"), cb, "b")
+    assert _finals([c.args[1] for c in cb.await_args_list]) == ["Bento"]
+
+
+def test_local_rejected_echo_does_not_consume_overlap_anchor() -> None:
+    def segment(text, prob):
+        words = [SimpleNamespace(word=w, start=i * 0.3, end=i * 0.3 + 0.2) for i, w in enumerate(text)]
+        return SimpleNamespace(words=words, no_speech_prob=prob)
+
+    state = local_provider._StreamOverlapState(
+        overlap_audio_seconds=1.0, emitted_tail_units=[local_provider._TimedAlignmentUnit("go", 0, 0.2)]
+    )
+    model = MagicMock()
+    model.transcribe.return_value = ([segment(["go", " name"], 0.45), segment(["go", " now"], 0.01)], None)
+    with patch.object(local_provider, "get_model", return_value=model):
+        text = LocalProvider()._run_inference(
+            np.zeros(32000), "en", "base", None, prompt="name", pre_segmented=True, overlap_state=state
+        )
+    assert text == "now"
+    assert state.emitted_words == [(" now", 0.3, 0.5)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["cancel", "failed", "overload"])
+async def test_local_discard_stale_preview(mode: str) -> None:
+    preview = local_provider.SpeechSegment(b"xx", False, is_interim=True)
+    commit = local_provider.SpeechSegment(b"xx", True)
+    batch = [commit] * (8 if mode == "overload" else 1)
+    pipe = AudioPipe()
+    cb = AsyncMock()
+    shown = asyncio.Event()
+
+    async def broadcast(booth, msg):
+        await cb(booth, msg)
+        shown.set()
+
+    with (
+        patch.object(local_provider, "AcousticSegmenter", return_value=scripted_segments([preview], batch)),
+        patch.object(LocalProvider, "process_chunk", side_effect=["unverified", RuntimeError("decode")]),
+    ):
+        task = asyncio.create_task(LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), broadcast, "b"))
+        pipe.write(b"xx")
+        await asyncio.wait_for(shown.wait(), 2)
+        if mode == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            pipe.write(b"yy")
+            pipe.close()
+            await asyncio.wait_for(task, 2)
+    msgs = [call.args[1] for call in cb.await_args_list]
+    assert [m["status"] for m in msgs if isinstance(m, dict)] == ["partial", "clear"]
+    if mode == "overload":
+        assert "overloaded" in msgs[-1]
+
+
+@pytest.mark.anyio
+async def test_local_evicted_pause_separates_verified_turns() -> None:
+    pipe = AudioPipe()
+    cb = AsyncMock()
+    settled = asyncio.Event()
+
+    async def broadcast(booth, msg):
+        await cb(booth, msg)
+        settled.set()
+
+    S = local_provider.SpeechSegment
+    with (
+        patch.object(
+            local_provider,
+            "AcousticSegmenter",
+            return_value=scripted_segments([S(b"xx", False)], [S(b"", True), S(b"xx", True)]),
+        ),
+        patch.object(local_provider, "STREAM_QUEUE_MAXSIZE", 1),
+        patch.object(LocalProvider, "process_chunk", side_effect=["before", "after"]),
+    ):
+        task = asyncio.create_task(LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), broadcast, "b"))
+        pipe.write(b"xx")
+        await asyncio.wait_for(settled.wait(), 2)
+        pipe.write(b"yy")
+        pipe.close()
+        await asyncio.wait_for(task, 2)
+    assert _finals([c.args[1] for c in cb.await_args_list]) == ["before", "after"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("direct", [False, True])
+async def test_local_running_thread_blocks_other_preview_after_cancel(direct: bool) -> None:
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def blocked(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return "late"
+
+    pipe = AudioPipe()
+    pipe.write(b"xx")
+    provider = LocalProvider()
+    S = local_provider.SpeechSegment
+    with (
+        patch.object(local_provider, "AcousticSegmenter", return_value=scripted_segments([S(b"xx", True)])),
+        patch.object(provider, "_run_inference", side_effect=blocked),
+    ):
+        task = asyncio.create_task(
+            provider.process_chunk(b"xx", "en", "base", ProviderConfig(None))
+            if direct
+            else provider.run_stream(pipe, "en", "base", ProviderConfig(None), AsyncMock(), "b")
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            count = local_provider._get_active_inferences()
+            other = AudioPipe()
+            other.write(b"xx")
+            attempted = asyncio.Event()
+
+            async def read(n):
+                if attempted.is_set():
+                    await asyncio.sleep(0)
+                    return b""
+                attempted.set()
+                return b"xx"
+
+            other.stdout.read = read
+            with (
+                patch.object(
+                    local_provider,
+                    "AcousticSegmenter",
+                    return_value=scripted_segments([S(b"xx", False, is_interim=True)]),
+                ),
+                patch.object(LocalProvider, "process_chunk", return_value="preview") as preview,
+            ):
+                await LocalProvider().run_stream(other, "en", "base", ProviderConfig(None), AsyncMock(), "other")
+            preview.assert_not_called()
+            assert count == 1
+        finally:
+            release.set()
+            pipe.close()
+            async with asyncio.timeout(2):
+                while local_provider._get_active_inferences():
+                    await asyncio.sleep(0.005)
+    assert local_provider._get_active_inferences() == 0
+
+
+@pytest.mark.anyio
+async def test_local_queued_cancellation_does_not_leak_capacity() -> None:
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    release = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        occupied = pool.submit(release.wait, 5)
+        try:
+            provider = LocalProvider()
+            with (
+                patch.object(loop, "run_in_executor", side_effect=lambda _, fn: submit(pool, fn)),
+                patch.object(provider, "_run_inference") as infer,
+            ):
+                task = asyncio.create_task(provider.process_chunk(b"xx", "en", "base", ProviderConfig(None)))
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+            occupied.result(timeout=2)
+    infer.assert_not_called()
+    assert local_provider._get_active_inferences() == 0
+
+
+@pytest.mark.anyio
+async def test_local_failed_commit_resets_overlap_before_next_decode() -> None:
+    S = local_provider.SpeechSegment
+    pipe = AudioPipe()
+    pipe.write(b"xx")
+    pipe.close()
+    cb = AsyncMock()
+    sizes = []
+
+    def decode(audio, *args, **kwargs):
+        sizes.append(audio.size)
+        state = kwargs["overlap_state"]
+        if len(sizes) == 1:
+            state.emitted_words = [("before", 0.1, 0.5)]
+            state.last_word_end = 0.5
+            return "before"
+        if len(sizes) == 2:
+            raise RuntimeError("failed")
+        assert not state.emitted_tail_units and not state.skip_seconds
+        return "after"
+
+    provider = LocalProvider()
+    with (
+        patch.object(
+            local_provider,
+            "AcousticSegmenter",
+            return_value=scripted_segments(
+                [S(bytes(32000), False, False), S(bytes(32000), False, False), S(bytes(16000), True)]
+            ),
+        ),
+        patch.object(provider, "_run_inference", side_effect=decode),
+    ):
+        await provider.run_stream(pipe, "en", "base", ProviderConfig(None), cb, "b")
+    assert sizes == [16000, 32000, 8000]
+    assert _finals([c.args[1] for c in cb.await_args_list]) == ["before", "after"]
+    assert local_provider._get_active_inferences() == 0
+
+
+@pytest.mark.anyio
+async def test_local_inflight_preview_yields_to_queued_commit() -> None:
+    pipe = AudioPipe()
+    cb = AsyncMock()
+    started = asyncio.Event()
+    queued = asyncio.Event()
+    S = local_provider.SpeechSegment
+    seg = scripted_segments([S(b"xx", False, is_interim=True)], [S(b"yy", True)])
+
+    async def decode(audio, *args, **kwargs):
+        if kwargs.get("interim"):
+            started.set()
+            await queued.wait()
+            return "obsolete"
+        return "verified"
+
+    def flush():
+        queued.set()
+        return []
+
+    seg.flush = flush
+    with (
+        patch.object(local_provider, "AcousticSegmenter", return_value=seg),
+        patch.object(LocalProvider, "process_chunk", side_effect=decode),
+    ):
+        task = asyncio.create_task(LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), cb, "b"))
+        pipe.write(b"xx")
+        await asyncio.wait_for(started.wait(), 2)
+        pipe.write(b"yy")
+        pipe.close()
+        await asyncio.wait_for(task, 2)
+    messages = [c.args[1] for c in cb.await_args_list]
+    assert _finals(messages) == ["verified"]
+    assert all(m["text"] != "obsolete" for m in messages)
+
+
+@pytest.mark.anyio
+async def test_local_unexpected_decode_error_is_not_swallowed() -> None:
+    pipe = AudioPipe()
+    pipe.write(b"xx")
+    pipe.close()
+    cb = AsyncMock()
+    S = local_provider.SpeechSegment
+    with (
+        patch.object(
+            local_provider, "AcousticSegmenter", return_value=scripted_segments([S(b"xx", False), S(b"yy", True)])
+        ),
+        patch.object(LocalProvider, "process_chunk", side_effect=["verified", TypeError("bug")]),
+    ):
+        with pytest.raises(TypeError, match="bug"):
+            await LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), cb, "b")
+    assert _finals([c.args[1] for c in cb.await_args_list]) == ["verified"]
