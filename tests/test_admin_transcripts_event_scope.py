@@ -115,7 +115,8 @@ async def test_translated_transcript_uses_source_times_when_translations_finish_
     token, event_id, room_id, _ = await _setup()
     client.cookies.set("user_token", token)
     async with get_session() as s:
-        for second, finished, text in [(0, 8, "Bonjour"), (3, 5, "Merci")]:
+        # Insert the later speech first so neither segment ID nor translation time gives the expected order.
+        for second, finished, text in [(3, 5, "Merci"), (0, 8, "Bonjour")]:
             segment = TranscriptSegment(
                 room_id=room_id, language_code="floor", text="Speech", created_at=datetime(2026, 1, 1, 9, 0, second)
             )
