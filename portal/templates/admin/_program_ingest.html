@@ -10,7 +10,7 @@
     <span id='program-state-badge' class='program-state-badge' data-state='loading'>Checking status</span>
   </div>
 
-  <div class='program-signal-path' data-mode-panel='whip' aria-label='OBS sends a WHIP stream to VoxBento, which produces captions, translations, and speech'>
+  <div class='program-signal-path' {% if not program_offered.whip %}hidden {% endif %}data-mode-panel='whip' aria-label='OBS sends a WHIP stream to VoxBento, which produces captions, translations, and speech'>
     <span class='program-signal-node'>OBS</span>
     <span class='program-signal-arrow' aria-hidden='true'>→</span>
     <span class='program-signal-node program-signal-node--active'>VoxBento</span>
@@ -36,30 +36,29 @@
 
   <fieldset class='program-mode-picker program-mode-picker--three'>
     <legend>How does your stream reach YouTube?</legend>
-    <label class='program-mode-option'>
-      <input type='radio' name='program-mode' value='whip' checked>
+    <label class='program-mode-option'{% if not program_offered.whip %} hidden{% endif %}>
+      <input type='radio' name='program-mode' value='whip' checked{% if not program_offered.whip %} disabled{% endif %}>
       <span>
         <strong>OBS streams to YouTube itself</strong>
         <small>A second encoder or output sends a separate WHIP stream here for captions. A VoxBento outage never touches YouTube.</small>
       </span>
     </label>
-    <label class='program-mode-option'>
-      <input type='radio' name='program-mode' value='rtmps' id='program-mode-rtmps'>
+    <label class='program-mode-option'{% if not program_offered.rtmps %} hidden{% endif %}>
+      <input type='radio' name='program-mode' value='rtmps' id='program-mode-rtmps'{% if not program_offered.rtmps %} disabled{% endif %}>
       <span>
         <strong>Add VoxBento as an extra destination</strong>
         <small>StreamYard, Restream, vMix, Zoom/Teams live streaming or an OBS multi-output plugin keep sending to YouTube and also send to VoxBento.</small>
-        <small id='program-rtmps-unavailable' class='program-mode-note' hidden>Not switched on for this server yet. Ask the server operator to run <code>scripts/setup-youtube-relay.sh --ingest-only</code>.</small>
       </span>
     </label>
-    <label class='program-mode-option'>
-      <input type='radio' name='program-mode' value='rtmps_relay' id='program-mode-relay'>
+    <label class='program-mode-option'{% if not program_offered.rtmps_relay %} hidden{% endif %}>
+      <input type='radio' name='program-mode' value='rtmps_relay' id='program-mode-relay'{% if not program_offered.rtmps_relay %} disabled{% endif %}>
       <span>
         <strong>VoxBento forwards to YouTube</strong>
         <small>OBS sends one stream here; VoxBento passes it to YouTube unchanged. One output, one upload.</small>
-        <small id='program-relay-unavailable' class='program-mode-note' hidden>Not switched on for this server yet. Ask the server operator to run <code>scripts/setup-youtube-relay.sh</code>.</small>
       </span>
     </label>
   </fieldset>
+  <p id='program-mode-note' class='program-mode-note program-mode-fallback' role='status' hidden></p>
 
   <div id='program-relay-risk' class='program-ingest-warning program-relay-risk' role='note' hidden>
     <span class='program-ingest-warning-icon' aria-hidden='true'>!</span>
@@ -103,7 +102,7 @@
         <p id='program-destination-status' class='program-relay-note' role='status' aria-live='polite'>Not saved yet.</p>
       </form>
 
-      <div class='program-setup-step'>
+      <div class='program-setup-step' {% if not program_offered.whip %}hidden {% endif %}data-mode-panel='whip rtmps rtmps_relay'>
         <div class='program-section-head'>
           <span class='program-step' data-step='connect' id='program-connect-step'>1</span>
           <div>
@@ -218,4 +217,4 @@
     </div>
   </div>
 </section>
-<script type='module' src='/static/js/program-ingest.js'></script>
+<script type='module' src='/static/js/program-ingest.js?v={{ asset_version }}'></script>
