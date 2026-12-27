@@ -17,7 +17,7 @@ import os
 import pkgutil
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.routing import APIRoute
 
@@ -2227,6 +2227,23 @@ class TestRoomCRUD:
         assert upload.status_code == 303
         assert "vocab_imported=0" in upload.headers["location"]
         assert "unsupported+match_type" in upload.headers["location"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(("bad_rows", "note"), [(5, None), (8, "Not shown: 3 more")])
+    async def test_vocabulary_upload_counts_warnings_it_does_not_show(self, admin_cookie, seed_event, bad_rows, note):
+        event, room, _ = seed_event
+        rows = "".join(f"Term{i},de,Term,regex\n" for i in range(bad_rows))
+        async with _client() as c:
+            upload = await c.post(
+                f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary/upload",
+                files={"vocabulary_file": ("glossary.csv", "source_term,target_language,target_term,match_type\n" + rows)},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+        query = parse_qs(urlsplit(upload.headers["location"]).query)
+        shown = query["vocab_warnings"][0].split(" | ")
+        assert shown[:5] == [f"Row {i}: unsupported match_type 'regex'" for i in range(2, 7)]
+        assert shown[5:] == ([note] if note else [])
 
     @pytest.mark.anyio
     async def test_update_room_audio_delay(self, admin_cookie, seed_event):

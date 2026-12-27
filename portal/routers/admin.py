@@ -2346,10 +2346,14 @@ def glossary_url(request: Request, event_id: int, room_id: int | None) -> str:
 def _vocabulary_result_url(
     request: Request, event_id: int, room_id: int | None, imported: int, warnings: list[str], languages: set[str]
 ) -> str:
+    shown = warnings[:5]
+    if len(warnings) > len(shown):
+        # The redirect URL cannot carry every message, so say how many are missing.
+        shown.append(f"Not shown: {len(warnings) - len(shown)} more")
     query = urllib.parse.urlencode(
         {
             "vocab_imported": imported,
-            "vocab_warnings": " | ".join(warnings[:5]),
+            "vocab_warnings": " | ".join(shown),
             "vocab_languages": ", ".join(sorted(languages)),
         }
     )
