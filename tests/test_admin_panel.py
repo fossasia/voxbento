@@ -2035,7 +2035,7 @@ class TestRoomCRUD:
             assert f'action="{event_page}/upload"' in html
             assert "EventOnly" in html and "BoothOnly" not in html and "OtherEvent" not in html
             html = await upload(f"{event_page}/upload", "EventOnly,de,Duplicate\nNewTerm,en,New\n")
-            assert "Added 1 term" in html and "Existing duplicate" in html
+            assert "Added 1 term" in html and "Some rows were skipped" in html and "Existing duplicate" in html
             exported = await http.get(f"{event_page}/export?room_id={room.id}", cookies=admin_cookie)
             assert f"event-{event.id}-ai-vocabulary.csv" in exported.headers["content-disposition"]
             assert "NewTerm" in exported.text and "EventOnly" in exported.text
@@ -2061,6 +2061,7 @@ class TestRoomCRUD:
             assert "EventOnly" in html and "NewTerm" not in html
             html = await upload(f"{event_page}/upload", "BadTerm,de,\n", "replace")
             assert "EventOnly" in html and "Some rows were skipped" in html
+            assert "alert-success" not in html and "Added 0 terms" not in html
             html = await upload(f"{event_page}/upload", "Replacement,de,Test\n", "replace")
             assert "Replacement" in html and "EventOnly" not in html
             assert "RoomOnly" in (await http.get(f"{room_page}/export", cookies=admin_cookie)).text
@@ -2130,6 +2131,13 @@ class TestRoomCRUD:
             assert overlapping_upload.status_code == 303
             assert "vocab_imported=0" in overlapping_upload.headers["location"]
             assert "Existing+duplicate" in overlapping_upload.headers["location"]
+
+            overlap_page = await c.get(overlapping_upload.headers["location"], cookies=admin_cookie)
+            assert overlap_page.status_code == 200
+            assert b"Some rows were skipped" in overlap_page.content
+            assert b"Existing duplicate" in overlap_page.content
+            assert b"alert-success" not in overlap_page.content
+            assert b"Added 0 terms" not in overlap_page.content
 
             export = await c.get(
                 f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary/export",
