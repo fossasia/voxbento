@@ -1426,11 +1426,34 @@ async def test_local_run_stream_finalizes_short_utterance_on_natural_pause_and_g
     assert _finals(captions2) == ["renewable energy technology."]
 
 
+async def _capture_after_preview(frame_count: int, expected: str) -> list[dict]:
+    """Keep the pipe open until the specific preview has reached the client."""
+    captions: list[dict] = []
+    shown = asyncio.Event()
+
+    async def broadcast(booth_id, msg):
+        if isinstance(msg, dict):
+            captions.append(msg)
+            if msg.get("status") == "partial" and msg.get("preview_id") and msg.get("text") == expected:
+                shown.set()
+
+    pipe = AudioPipe()
+    task = asyncio.create_task(LocalProvider().run_stream(pipe, "en", "tiny", ProviderConfig(None), broadcast, "b"))
+    try:
+        pipe.write(bytes(25 * local_provider.VAD_FRAME_BYTES))
+        await asyncio.wait_for(shown.wait(), timeout=5)
+        pipe.write(bytes((frame_count - 25) * local_provider.VAD_FRAME_BYTES))
+    finally:
+        pipe.close()
+        await asyncio.wait_for(task, timeout=5)
+    return captions
+
+
 @pytest.mark.anyio
 async def test_local_run_stream_skips_interim_when_busy_and_does_not_duplicate_finals() -> None:
     """Interim previews emit live partial updates without duplicating words into final captions."""
     from portal.transcription.providers import local as local_mod
-    from portal.transcription.providers.local import VAD_FRAME_BYTES, AcousticSegmenter
+    from portal.transcription.providers.local import AcousticSegmenter
 
     # 35 speech frames (triggers interim at frame 20) + 13 silence frames -> natural pause commit
     probs = [0.9] * 35 + [0.05] * 13
@@ -1451,25 +1474,11 @@ async def test_local_run_stream_skips_interim_when_busy_and_does_not_duplicate_f
                 return [SimpleNamespace(text="Welcome to", words=None, no_speech_prob=0.05)], None
             return [_Segment(_Word(" Welcome", 0.2), _Word(" to", 0.4), _Word(" VoxBento.", 0.8))], None
 
-    captions: list[dict] = []
-
-    async def broadcast(booth_id, msg):
-        if isinstance(msg, dict):
-            captions.append(msg)
-
-    pipe = AudioPipe()
     with (
         patch.object(local_mod, "AcousticSegmenter", return_value=seg),
         patch.object(local_mod, "get_model", return_value=PreviewModel()),
     ):
-        task = asyncio.create_task(LocalProvider().run_stream(pipe, "en", "tiny", ProviderConfig(None), broadcast, "b"))
-        # Feed speech past interim_first_frames while the speaker is still talking so the preview runs.
-        pipe.write(b"\x00" * (25 * VAD_FRAME_BYTES))
-        await asyncio.sleep(0.05)
-        # Feed the rest of the utterance + natural pause, then close the stream.
-        pipe.write(b"\x00" * ((len(probs) - 25) * VAD_FRAME_BYTES))
-        pipe.close()
-        await asyncio.wait_for(task, timeout=5)
+        captions = await _capture_after_preview(len(probs), "Welcome to")
 
     assert _finals(captions) == ["Welcome to VoxBento."]
     assert any(c.get("status") == "partial" and c.get("text") == "Welcome to" for c in captions)
@@ -1992,7 +2001,7 @@ async def test_local_run_stream_clears_stale_interim_preview_when_formal_commit_
     """When an onset preview was displayed and the formal commit transcribes as empty (e.g.
     filtered noise or low-confidence silence), a clear event must remove the stale preview."""
     from portal.transcription.providers import local as local_mod
-    from portal.transcription.providers.local import SILENCE_END_FRAMES, VAD_FRAME_BYTES, AcousticSegmenter
+    from portal.transcription.providers.local import SILENCE_END_FRAMES, AcousticSegmenter
 
     probs = [0.9] * 35 + [0.02] * SILENCE_END_FRAMES
     seg = AcousticSegmenter(
@@ -2011,23 +2020,11 @@ async def test_local_run_stream_clears_stale_interim_preview_when_formal_commit_
             # Formal commit returns empty (filtered hallucination / silence).
             return [], None
 
-    captions: list[dict] = []
-
-    async def broadcast(booth_id, msg):
-        if isinstance(msg, dict):
-            captions.append(msg)
-
-    pipe = AudioPipe()
     with (
         patch.object(local_mod, "AcousticSegmenter", return_value=seg),
         patch.object(local_mod, "get_model", return_value=PreviewThenEmptyCommitModel()),
     ):
-        task = asyncio.create_task(LocalProvider().run_stream(pipe, "en", "tiny", ProviderConfig(None), broadcast, "b"))
-        pipe.write(b"\x00" * (25 * VAD_FRAME_BYTES))
-        await asyncio.sleep(0.05)
-        pipe.write(b"\x00" * ((len(probs) - 25) * VAD_FRAME_BYTES))
-        pipe.close()
-        await asyncio.wait_for(task, timeout=5)
+        captions = await _capture_after_preview(len(probs), "Stale preview text")
 
     assert _finals(captions) == []
     statuses = [(c.get("status"), c.get("text")) for c in captions]

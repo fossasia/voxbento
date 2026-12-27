@@ -14,6 +14,7 @@ const token = root ? (root.dataset.token || "") : "";
 const config = { position: "bottom", fontSize: 36, bg: 70, lines: 2 };
 let finals = [];
 let partial = "";
+let partialSegmentId = null;
 let preview = null;
 let idleTimer = null;
 
@@ -63,6 +64,7 @@ function touch() {
   idleTimer = setTimeout(() => {
     finals = [];
     partial = "";
+    partialSegmentId = null;
     preview = null;
     render();
   }, IDLE_CLEAR_MS);
@@ -70,19 +72,29 @@ function touch() {
 
 export function handleCaption(data) {
   if (!data || !CAPTION_TYPES.includes(data.type)) return;
+  const translated = data.type !== "caption";
+  const lang = document.documentElement?.lang;
+  if (translated && data.language_code && lang && lang !== "und" && data.language_code !== lang) return;
+  const id = data.segment_id || null;
   const rawText = typeof data.text === "string" ? data.text : (typeof data.translated_text === "string" ? data.translated_text : "");
   const text = rawText.trim();
   const status = data.status || (data.type === "caption" ? "partial" : "final");
 
   if (status === "partial") {
+    partialSegmentId = id;
     preview = data.preview_id ? { id: data.preview_id, previous: preview?.previous ?? partial } : null;
     partial = text;
   } else if (status === "final") {
-    preview = null;
+    // A translation for an earlier segment can arrive while the next one is
+    // visible. Without both IDs, keep the legacy finalization behavior.
+    if (!translated || !id || !partialSegmentId || id === partialSegmentId) {
+      partial = "";
+      partialSegmentId = null;
+      preview = null;
+    }
     if (text) {
       // A booth whose language is also a translation target gets the same segment
       // twice (caption + translated_caption); replace it instead of showing it twice.
-      const id = data.segment_id || null;
       const existing = id ? finals.findIndex((f) => f.id === id) : -1;
       if (existing >= 0) {
         finals = finals.map((f, i) => (i === existing ? { id, text } : f));
@@ -90,10 +102,10 @@ export function handleCaption(data) {
         finals = finals.concat([{ id, text }]).slice(-4);
       }
     }
-    partial = "";
   } else if (status === "clear") {
     if (data.preview_id && data.preview_id !== preview?.id) return;
     partial = data.preview_id ? preview.previous : "";
+    if (!partial) partialSegmentId = null;
     preview = null;
   }
   render();

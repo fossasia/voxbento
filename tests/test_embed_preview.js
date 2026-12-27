@@ -58,5 +58,25 @@ for (const headless of [false, true]) {
     assert.equal(displayed(), headless ? 'earlier translated newer' : 'earlier newer');
     send('clear', '');
     assert.equal(displayed(), headless ? '' : 'earlier');
+
+    if (headless) {
+      const receive = (data) => socket.onmessage({ data: JSON.stringify(data) });
+      const source = { type: 'caption', status: 'partial', segment_id: 's2', text: 'accepted' };
+      const translation = { type: 'translated_caption', segment_id: 's1', text: 'prior' };
+      receive(source);
+      receive({ ...source, preview_id: 'p3', text: 'accepted guess' });
+      receive(translation);
+      assert.equal(displayed(), 'prior accepted guess');
+      assert.equal(messages.at(-1).raw_text, 'prior');
+      assert.equal(messages.at(-1).raw_status, 'final');
+      send('clear', '', 'p3');
+      assert.equal(displayed(), 'prior accepted');
+      receive({ ...translation, segment_id: 's0', text: 'older' });
+      assert.equal(displayed(), 'prior older accepted');
+      receive({ ...source, preview_id: 'p4', text: 'new guess' });
+      receive({ ...translation, segment_id: 's2', text: 'done' });
+      send('clear', '', 'p4');
+      assert.equal(displayed(), 'older done');
+    }
   });
 }

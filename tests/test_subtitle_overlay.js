@@ -57,6 +57,7 @@ function runOverlay(dataset = {}, search = '') {
   };
 
   const documentStub = {
+    documentElement: { lang: dataset.boothId?.split('-').at(-1) },
     getElementById(id) {
       if (id === 'overlay') return rootElement;
       if (id === 'overlay-lines') return linesBox;
@@ -273,11 +274,48 @@ console.log('\n── Real-time subtitles updates (Issue #1072) ──');
   const clear = { type: 'caption', status: 'clear', preview_id: 'p' };
   handleCaption(partial);
   handleCaption({ ...partial, text: 'accepted guess', preview_id: 'p' });
+  assert(linesBox.children[0]?.textContent === 'accepted guess', 'preview appears before its clear');
   handleCaption(clear);
   assert(linesBox.children[0]?.textContent === 'accepted', 'preview clear restores accepted overlay text');
+  handleCaption({ ...partial, text: 'another guess', preview_id: 'p2' });
+  assert(linesBox.children[0]?.textContent === 'another guess', 'second preview is visible before replacement');
   handleCaption({ ...partial, text: 'newer' });
-  handleCaption(clear);
+  handleCaption({ ...clear, preview_id: 'p2' });
   assert(linesBox.children[0]?.textContent === 'newer', 'late preview clear leaves newer partial alone');
+}
+
+// A translation can arrive after the next source segment has begun.
+{
+  const { activeWs, linesBox } = runOverlay({ boothId: 'pycon-1-en' }, '?lines=4');
+  const send = (data) => activeWs.onmessage({ data: JSON.stringify({ type: 'caption', ...data }) });
+  const lines = () => linesBox.children.map((line) => line.textContent).join('|');
+  const partial = { status: 'partial', segment_id: 's2', text: 'accepted' };
+  const guess = { ...partial, text: 'accepted guess', preview_id: 'p' };
+  const clear = { status: 'clear', preview_id: 'p' };
+  const translation = { type: 'translated_caption', segment_id: 's1', text: 'translated' };
+  send({ status: 'final', segment_id: 's1', text: 'earlier' });
+  send(partial);
+  send(guess);
+  send(translation);
+  assert(lines() === 'translated|accepted guess', 'late translation updates only the older segment');
+  send(clear);
+  assert(lines() === 'translated|accepted', 'matching clear still restores the accepted prefix');
+  send({ ...translation, type: 'translation', language_code: 'en', text: 'revised' });
+  assert(lines() === 'revised|accepted', 'legacy translation keeps a newer accepted partial');
+  send(guess);
+  send({ ...translation, segment_id: 's2', language_code: 'fr', text: 'wrong channel' });
+  assert(lines() === 'revised|accepted guess', 'a different target language cannot settle the preview');
+  send({ ...translation, segment_id: 's2', text: 'done' });
+  send(clear);
+  assert(lines() === 'revised|done', 'same-segment translation settles the preview and invalidates clear');
+  send({ ...guess, segment_id: 's3' });
+  send({ status: 'final', segment_id: 's3', text: 'source final' });
+  send(clear);
+  assert(lines() === 'revised|done|source final', 'same-segment source final stays final');
+  send({ ...guess, segment_id: 's4' });
+  send({ type: 'translation', text: 'legacy final' });
+  send(clear);
+  assert(lines() === 'revised|done|source final|legacy final', 'a legacy final without segment_id still settles');
 }
 
 // Test 10: silence timeout (8s) clears stale captions

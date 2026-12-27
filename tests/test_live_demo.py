@@ -1040,11 +1040,20 @@ async def test_room_speech_runs_the_service_as_its_worker_does_and_finishes_the_
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("accepted", ["", "settled words"])
-async def test_local_preview_never_becomes_demo_final(accepted):
+@pytest.mark.parametrize("ending", ["clear", "partial", "final"])
+async def test_local_preview_never_becomes_demo_final(accepted, ending):
     async def stream(pipe, broadcast, request):
         if accepted:
             await broadcast("demo", {"status": "partial", "text": accepted})
         await broadcast("demo", {"status": "partial", "text": "unverified words", "preview_id": "p"})
+        # Empty updates, filtered guesses and stale clears are not commits.
+        await broadcast("demo", {"status": "partial", "text": "  "})
+        await broadcast("demo", {"status": "partial", "text": "You", "preview_id": "p"})
+        await broadcast("demo", {"status": "clear", "preview_id": "old"})
+        assert sent[-1]["text"] == "unverified words"
+        if ending != "clear":
+            await broadcast("demo", {"status": ending, "text": " Thank  you. "})
+            assert sent[-1]["text"] == accepted
         await broadcast("demo", {"status": "clear", "text": "", "preview_id": "p"})
 
     sent, send_json, send_bytes = collector()
@@ -1053,7 +1062,25 @@ async def test_local_preview_never_becomes_demo_final(accepted):
     session = live_demo.LiveDemoSession(request, send_json, send_bytes, engines=engines)
     await session._stream_loop()
     assert [m["text"] for m in sent if m["type"] == "final"] == ([accepted] if accepted else [])
-    assert [m["text"] for m in sent if m["type"] == "partial"][-1] == accepted
+    partials = [m["text"] for m in sent if m["type"] == "partial"]
+    assert partials == ([accepted] if accepted else []) + ["unverified words", accepted]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", ["partial", "final"])
+async def test_demo_valid_replacement_ignores_old_preview_clear(status):
+    async def stream(pipe, broadcast, request):
+        await broadcast("demo", {"status": "partial", "text": "guess", "preview_id": "p"})
+        await broadcast("demo", {"status": status, "text": "verified speech"})
+        await broadcast("demo", {"status": "clear", "preview_id": "p"})
+        assert sent[-1]["text"] == "verified speech"
+
+    sent, send_json, send_bytes = collector()
+    request = live_demo.parse_start({"source": "en", "targets": ["es"]}, DEMO)
+    engines = dataclasses.replace(live_demo.LOCAL_ENGINES, stream=stream)
+    session = live_demo.LiveDemoSession(request, send_json, send_bytes, engines=engines)
+    await session._stream_loop()
+    assert [m["text"] for m in sent if m["type"] == "final"] == ["verified speech"]
 
 
 @pytest.mark.anyio
