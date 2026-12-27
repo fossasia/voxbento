@@ -23,6 +23,8 @@ async def test_task_failure_retries_with_backoff_and_stops_cleanly(
     monkeypatch, caplog, enabled, phase, stop_during_retry
 ):
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", enabled)
+    # The delayed meeting report outlives the worker and has its own lifecycle tests.
+    monkeypatch.setattr("portal.meeting_analysis.auto.schedule_auto_report", lambda *args: None)
     before = asyncio.all_tasks()
     attempts = []
     closed = []
