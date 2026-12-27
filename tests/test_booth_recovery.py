@@ -287,6 +287,61 @@ async def test_restore_brings_back_go_live_and_holds_the_slot_for_the_same_sessi
 
 
 @pytest.mark.anyio
+async def test_reloaded_tab_takes_back_the_restored_slot_without_naming_an_id():
+    """A page reload after a restart has no participant ID; the session alone identifies the person."""
+    record, ana_id = await _live_record_of_running_booth()
+    registry = BoothRegistry()
+    await registry.restore([record])
+
+    again, state = await join(registry, "Ana", ANA, connection_id="new-socket")
+
+    assert again.participant_id == ana_id
+    assert state["active_interpreter_id"] == ana_id
+    assert person(state, ana_id)["connected"] is True
+    assert person(state, ana_id)["ingest_connected"] is True
+    assert len(state["participants"]) == 1
+
+
+@pytest.mark.anyio
+async def test_restart_expiry_does_not_remove_a_slot_taken_back_by_a_reloaded_tab():
+    record, ana_id = await _live_record_of_running_booth()
+    registry = BoothRegistry()
+    await registry.restore([record])
+    await join(registry, "Ana", ANA, connection_id="new-socket")
+
+    # The expiry task scheduled at startup fires after the interpreter came back.
+    assert await registry.expire_participant(BOOTH, ana_id, None) is None
+    assert (await registry.get_booth(BOOTH))["active_interpreter_id"] == ana_id
+
+
+@pytest.mark.anyio
+async def test_other_session_cannot_take_the_restored_slot_by_id_or_by_joining_blank():
+    record, ana_id = await _live_record_of_running_booth()
+    registry = BoothRegistry()
+    await registry.restore([record])
+
+    named, state = await join(registry, "Ben", BEN, participant_id=ana_id, connection_id="ben-1")
+    blank, state = await join(registry, "Ben", BEN, connection_id="ben-2")
+
+    assert ana_id not in (named.participant_id, blank.participant_id)
+    assert state["active_interpreter_id"] == ana_id
+    assert person(state, ana_id)["connected"] is False
+    assert person(state, ana_id)["display_name"] == "Ana"
+
+
+@pytest.mark.anyio
+async def test_second_tab_does_not_take_a_connected_participant():
+    registry = BoothRegistry()
+    ana, _ = await join(registry, "Ana", ANA)
+
+    second, state = await join(registry, "Ana", ANA, connection_id="tab-2")
+
+    assert second.participant_id != ana.participant_id
+    assert person(state, ana.participant_id)["connected"] is True
+    assert state["active_interpreter_id"] == ana.participant_id
+
+
+@pytest.mark.anyio
 async def test_restored_interpreter_who_does_not_return_expires():
     record, ana_id = await _live_record_of_running_booth()
     registry = BoothRegistry()

@@ -31,6 +31,13 @@
   </form>
 </div>
 
+{% if total_rooms and requested_page != page %}
+<div class="form-card-hint" role="status">
+  Page {{ requested_page }} is out of range. Showing page {{ page }}.
+  <a href="?page={{ page }}{% if search %}&amp;search={{ search|urlencode }}{% endif %}">View page {{ page }}</a>
+</div>
+{% endif %}
+
 {% if room_data %}
 <table class="data-table">
   <thead>
@@ -65,6 +72,7 @@
     {% endfor %}
   </tbody>
 </table>
+{% include 'admin/pagination.html' %}
 {% else %}
 <div class="empty-state" role="status" aria-live="polite">
   <div class="empty-state-icon empty-state-icon--sm">🏛️</div>

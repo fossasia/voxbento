@@ -22,6 +22,7 @@
   >
 
   <!-- External Stylesheet -->
+  <link rel="stylesheet" href="{{ url_for('static', path='css/tokens.css') }}?v={{ js_version }}" />
   <link rel="stylesheet" href="{{ url_for('static', path='css/embed.css') }}?v={{ js_version }}" />
 
   {% if custom_css_url %}
@@ -32,21 +33,26 @@
   <style>
     /* ── CSS variables — all values are server-sanitised ─────────────────── */
     :root {
-      --primary:  #{{ primary_color }};
-      --font:     '{{ font_family }}', Inter, system-ui, sans-serif;
       {% if theme == "dark" %}
-      --bg:       #0d0f10;
-      --surface:  #1a1d21;
-      --border:   #2a2d32;
-      --text:     #f1f5f9;
-      --muted:    #94a3b8;
+      --primary:    #{{ primary_color if primary_color != "2563eb" else "3b82f6" }};
+      --surface:    #161a21;
+      --border:     rgb(255 255 255 / .09);
+      --text:       #eef1f6;
+      --older-text: #aab3c2;
+      --muted:      #9aa4b5;
+      --live-text:  #4ade80;
+      --error-text: #f87171;
       {% else %}
-      --bg:       #f8f9fa;
-      --surface:  #ffffff;
-      --border:   #e2e8f0;
-      --text:     #0d0f10;
-      --muted:    #64748b;
+      --primary:    #{{ primary_color }};
+      --surface:    var(--vb-color-surface);
+      --border:     var(--vb-color-border);
+      --text:       var(--vb-color-text);
+      --older-text: var(--vb-color-text-secondary);
+      --muted:      var(--vb-color-muted);
+      --live-text:  var(--vb-color-success-text);
+      --error-text: var(--vb-color-danger-text);
       {% endif %}
+      --font:       '{{ font_family }}', var(--vb-font);
     }
   </style>
 </head>
@@ -56,46 +62,65 @@
 
   <div class="player {% if headless %}headless{% endif %}">
 
-    <div class="status-row">
-      <div class="status-dot connecting" id="status-dot"></div>
-      <span id="status-text">Connecting&hellip;</span>
+    <div class="player-row">
+      {% if audio_mode != 'none' %}
+      <button class="play-btn" id="play-btn" type="button" aria-label="Play audio" disabled>
+        <svg class="icon-play" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.75a.75.75 0 0 1 1.14-.64l8.5 5.25a.75.75 0 0 1 0 1.28l-8.5 5.25A.75.75 0 0 1 4 13.25V2.75Z"/></svg>
+      </button>
+      {% endif %}
+
+      <span class="channel-label"
+            title="{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}">
+        <span aria-hidden="true">{{- language_code | upper }}{% if audio_mode == 'tts' %} &middot; AI{% elif audio_mode == 'none' %} &middot; CC{% endif -%}</span>
+        <span class="sr-only">{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}</span>
+      </span>
+
+      <div class="status-row">
+        <div class="status-dot connecting" id="status-dot" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <span id="status-text" class="status-text">Connecting&hellip;</span>
+      </div>
     </div>
 
-    <button class="play-btn" id="play-btn" disabled>
-      &#9654;&nbsp; Play Audio
-    </button>
+    <p id="embed-message" class="embed-message" hidden></p>
 
     {% if captions_enabled %}
     <div class="captions-box empty" id="captions-box">
-      <div id="embed-caption-history"></div>
-      <div id="embed-caption-current" class="embed-caption-current"></div>
-      <div id="embed-caption-placeholder">Captions will appear here&hellip;</div>
+      <div class="captions-inner" id="embed-caption-scroll">
+        <div id="embed-caption-history" class="embed-caption-history"></div>
+        <div id="embed-caption-current" class="embed-caption-current"></div>
+      </div>
     </div>
     {% endif %}
 
     <div class="footer">
-      Powered by <a href="https://voxbento.com" target="_blank" rel="noopener noreferrer">VoxBento</a>
+      <a href="https://voxbento.com" target="_blank" rel="noopener noreferrer">VoxBento</a>
     </div>
 
   </div>
 
   <script src="/static/js/whep-listener.js?v={{ js_version }}"></script>
+  <script src="/static/js/tts-parser.js?v={{ js_version }}"></script>
+  <script src="/static/js/audio-scheduler.js?v={{ js_version }}"></script>
 
   <script type="application/json" id="embed-config">
     {
       "whep_url": {{ whep_url | tojson }},
       "caption_url": {{ caption_url | tojson }},
+      "tts_url": {{ tts_url | tojson }},
+      "audio_mode": {{ audio_mode | tojson }},
       "captions_enabled": {{ captions_enabled | tojson }},
       "token": {{ token | tojson }},
       "audio_delay_ms": {{ audio_delay_ms | tojson }},
-      "source_lang_code": "{{ language_code }}",
+      "source_lang_code": "{{ language_code | lower }}",
       "target_lang_code": "{{ target_lang_code }}",
       "headless": {{ headless | tojson }},
       "target_origin": {{ postmessage_target_origin | tojson }},
       "allowed_origins": {{ allowed_origins_list | tojson }}
     }
   </script>
-  <script src="/static/js/embed-player.js?v={{ js_version }}"></script>
+  <script type="module" src="/static/js/embed-player.js?v={{ js_version }}"></script>
   {% include "_auth_sync.html" %}
 
 </body>

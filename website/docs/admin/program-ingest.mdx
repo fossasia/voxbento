@@ -95,7 +95,7 @@ Before connecting your encoder, configure the room's transcription settings so t
 
 Use this when your streaming tool already sends to YouTube and can add a second **Custom RTMP** destination. YouTube keeps receiving the tool's own output; VoxBento only listens to its copy.
 
-If the option says *Not switched on for this server yet*, the server operator runs `scripts/setup-youtube-relay.sh --ingest-only` once (see `docs/program-relay.md` → *RTMPS ingest only*).
+If the option is not offered, the server operator has not switched it on: they run `scripts/setup-youtube-relay.sh --ingest-only` once (see `docs/program-relay.md` → *RTMPS ingest only*).
 
 1. On the room page, open **Room audio → From streaming software** and choose **Add VoxBento as an extra destination**.
 2. Click **Create stream key**. Copy the **Server** (`rtmps://{domain}:1936/{event_slug}/{room_id}`) and the **Stream key** (`floor?key=…`, shown once, valid 30 days). Tools with a single URL field use **Copy full URL**.
@@ -118,7 +118,7 @@ To caption a stream that plays in a browser tab, such as a YouTube live stream, 
 
 Use **VoxBento forwards to YouTube** when OBS should send a single stream. VoxBento passes it to YouTube unchanged and uses its audio for captions. While this mode is on, a VoxBento outage interrupts YouTube, so do a test run with an unlisted stream first.
 
-If the option says *Not switched on for this server yet*, the server operator runs `scripts/setup-youtube-relay.sh` once (see `docs/program-relay.md` → *Server setup*).
+If the option is not offered, the server operator has not switched it on: they run `scripts/setup-youtube-relay.sh` once (see `docs/program-relay.md` → *Server setup*).
 
 1. **YouTube Studio:** **Create → Go live → Stream**, choose *Unlisted* for the test run, and copy the **Stream key**. Turn **Auto-start off** (so you can check the preview before anyone sees it) and **Auto-stop off** (so a short reconnect does not end the broadcast).
 2. **Room page → Room audio → From streaming software:** choose **VoxBento forwards to YouTube**.
