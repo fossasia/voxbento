@@ -52,8 +52,8 @@ Codec conversion and SRT are follow-up work.
 ## Organizer setup (step by step)
 
 Before you start, the server operator must have turned relay mode on once
-([Server setup](#server-setup-operator)). If the room page says *Not switched on for
-this server yet* under **VoxBento forwards to YouTube**, ask them to do that first.
+([Server setup](#server-setup-operator)). If the room page does not show
+**VoxBento forwards to YouTube**, ask them to do that first.
 
 You need: YouTube Studio access for the channel (live streaming enabled; new channels
 wait up to 24 h after enabling), OBS (or vMix, Wirecast, a hardware encoder with RTMPS)
@@ -133,8 +133,8 @@ The badge at the top reads **Live on YouTube**. Check the preview in YouTube Stu
 | *Live* here, but YouTube Studio shows *No data* | Studio is showing a different stream/key | Open the stream whose key you saved |
 | YouTube preview plays but never goes public | Auto-start is off (recommended) | Click **Go live** in YouTube Studio |
 | *The YouTube relay service on the server is not responding* | `program-relay` container not running | Operator: `docker compose ps program-relay`, `docker compose logs program-relay` |
-| *Not switched on for this server yet* | Relay mode not deployed | Operator: run `scripts/setup-youtube-relay.sh` |
-| *Not switched on for this server yet* under **Add VoxBento as an extra destination** | RTMPS ingest not deployed | Operator: run `scripts/setup-youtube-relay.sh --ingest-only` (a relay deployment also covers it) |
+| **VoxBento forwards to YouTube** is not shown | Relay mode not deployed | Operator: run `scripts/setup-youtube-relay.sh` |
+| **Add VoxBento as an extra destination** is not shown | RTMPS ingest not deployed | Operator: run `scripts/setup-youtube-relay.sh --ingest-only` (a relay deployment also covers it) |
 | *At capacity* | `PROGRAM_RELAY_MAX` rooms already forwarding | Stop another room's forwarding, or the operator raises the limit |
 
 ## Security
@@ -294,7 +294,7 @@ The portal reconciler (every 2 s) converges the relay service on the desired set
 relay wanted ⇔ relay mode on, floor owned by program ingest, valid credential, live
 H.264+AAC feed, destination configured. It restarts relays on destination change, stops
 relays for rooms that no longer qualify, and stops orphans left by a portal restart.
-The relay service retries a failed push with back-off (1 s → 30 s) while it is wanted.
+The relay service retries a failed push with equal-jitter exponential back-off while it is wanted. With the default 1 s base, retry delays grow through 0.5–1 s, 1–2 s, 2–4 s, 4–8 s, and 8–16 s, then cap at 15–30 s.
 If the relay service is unreachable, relay health shows *Needs attention*; ingest and
 captions continue.
 
