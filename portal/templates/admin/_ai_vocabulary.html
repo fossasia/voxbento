@@ -21,6 +21,10 @@
       Added {{ vocabulary_imported }} term{% if vocabulary_imported != '1' %}s{% endif %}.
       {% if vocabulary_languages %} Languages: {{ vocabulary_languages }}.{% endif %}
     </div>
+  {% elif vocabulary_imported is not none and not vocabulary_warnings %}
+    <div class="alert alert-info ai-vocabulary-alert">
+      No new terms were imported. Please check your CSV file or verify that it contains valid glossary entries.
+    </div>
   {% endif %}
   {% if vocabulary_warnings %}
     <div class="alert alert-warning ai-vocabulary-alert"><strong>Some rows were skipped:</strong> {{ vocabulary_warnings }}</div>

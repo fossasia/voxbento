@@ -2061,7 +2061,15 @@ class TestRoomCRUD:
             assert "EventOnly" in html and "NewTerm" not in html
             html = await upload(f"{event_page}/upload", "BadTerm,de,\n", "replace")
             assert "EventOnly" in html and "Some rows were skipped" in html
-            assert "alert-success" not in html and "Added 0 terms" not in html
+            assert "alert-success" not in html and "alert-info" not in html and "Added 0 terms" not in html
+            html = await upload(f"{event_page}/upload", "", "append")
+            assert "EventOnly" in html and "alert-info ai-vocabulary-alert" in html
+            assert "No new terms were imported." in html
+            assert "alert-success" not in html and "Some rows were skipped" not in html
+            html = await upload(f"{event_page}/upload", "", "replace")
+            assert "EventOnly" in html and "alert-info ai-vocabulary-alert" in html
+            assert "No new terms were imported." in html
+            assert "alert-success" not in html and "Some rows were skipped" not in html
             html = await upload(f"{event_page}/upload", "Replacement,de,Test\n", "replace")
             assert "Replacement" in html and "EventOnly" not in html
             assert "RoomOnly" in (await http.get(f"{room_page}/export", cookies=admin_cookie)).text
@@ -2137,7 +2145,33 @@ class TestRoomCRUD:
             assert b"Some rows were skipped" in overlap_page.content
             assert b"Existing duplicate" in overlap_page.content
             assert b"alert-success" not in overlap_page.content
+            assert b"alert-info" not in overlap_page.content
             assert b"Added 0 terms" not in overlap_page.content
+
+            for mode in ("append", "replace"):
+                empty_upload = await c.post(
+                    f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary/upload",
+                    data={"import_mode": mode},
+                    files={
+                        "vocabulary_file": (
+                            "empty.csv",
+                            "source_term,target_language,target_term\n",
+                            "text/csv",
+                        )
+                    },
+                    cookies=admin_cookie,
+                    follow_redirects=False,
+                )
+                assert empty_upload.status_code == 303
+                assert "vocab_imported=0" in empty_upload.headers["location"]
+                assert "vocab_warnings=&" in empty_upload.headers["location"]
+                empty_page = await c.get(empty_upload.headers["location"], cookies=admin_cookie)
+                assert empty_page.status_code == 200
+                assert b"alert-info ai-vocabulary-alert" in empty_page.content
+                assert b"No new terms were imported." in empty_page.content
+                assert b"alert-success" not in empty_page.content
+                assert b"Some rows were skipped" not in empty_page.content
+                assert b"Voxbento" in empty_page.content
 
             export = await c.get(
                 f"/admin/events/{event.id}/rooms/{room.id}/ai-vocabulary/export",
