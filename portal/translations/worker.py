@@ -728,11 +728,11 @@ class TranslationWorker:
             translation_metrics.record(provider, model, room.id, kind, start_lag=start_lag, latency=latency)
             recorded = True
 
-        def leave_primary() -> None:
-            # A segment the primary did not translate counts against the primary in the health
+        def leave_primary(kind: str = FAILED) -> None:
+            # A segment the primary did not translate is recorded for the primary in the health
             # metrics; the fallback's own outcome is then recorded for the fallback.
             nonlocal recorded, start_lag, latency
-            record(FAILED)
+            record(kind)
             recorded = False
             start_lag = latency = None
 
@@ -743,7 +743,7 @@ class TranslationWorker:
             # reached the primary, so the attempt is not scored.
             attempt.finish(None)
             attempt = None
-            leave_primary()
+            leave_primary(STALE)
             provider, model, api_key = fallback.provider, fallback.model, fallback.api_key
             fallback = None
             job = scheduler_for(provider, model, event.id).admit(room.id, queue_key, arrived_at=arrived_at)
@@ -754,15 +754,15 @@ class TranslationWorker:
         if job is None:
             if attempt is not None:
                 attempt.finish(None)
-            logger.warning(f"[{booth_id_str}] Queue full for {lang_code}. Dropping segment {seq}.")
-            record(FAILED)
+            logger.warning("[%s] Queue full for %s. Dropping segment %s as stale.", booth_id_str, lang_code, seq)
+            record(STALE)
             if delivery_turn is None:
                 return
             try:
                 if delivery_turn is not None:
                     await delivery_turn.wait()
                 await tts_manager.broadcast_bundle(
-                    room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "pipeline_failed"
+                    room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "stale"
                 )
             finally:
                 if delivery_turn is not None:
@@ -894,11 +894,11 @@ class TranslationWorker:
                             room.id, queue_key, arrived_at=fallback_arrived_at or arrived_at
                         )
                     if fallback_job is None:
-                        record(FAILED)
+                        record(STALE)
                         if delivery_turn is not None:
                             await delivery_turn.wait()
                         await tts_manager.broadcast_bundle(
-                            room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "pipeline_failed"
+                            room.id, lang_code, booth_id_str, b"", uuid_segment_id, seq, text, "", "stale"
                         )
                         return
                     job.close()
@@ -1100,7 +1100,9 @@ class TranslationWorker:
             if turn is not None:
                 turn.close()
 
-        async def notify_target(target: _BatchTarget, *, downloading: bool = False) -> None:
+        async def notify_target(
+            target: _BatchTarget, *, downloading: bool = False, error: str = "pipeline_failed"
+        ) -> None:
             turn = turns.get(target.code)
             if job is None and turn is None:
                 # Over the rejection limit: the notice is left out, as for a single language.
@@ -1123,7 +1125,7 @@ class TranslationWorker:
                             seq,
                             text,
                             "",
-                            "pipeline_failed",
+                            error,
                         )
             except Exception as exc:
                 logger.warning("Batch status notification failed for %s (%s)", target.code, type(exc).__name__)
@@ -1160,10 +1162,11 @@ class TranslationWorker:
             for target in targets
         }
         if job is None:
+            logger.warning("[%s] Queue full for a batched segment %s. Dropping it as stale.", booth_id_str, seq)
             for target in targets:
-                record(target.code, FAILED)
+                record(target.code, STALE)
             try:
-                await asyncio.gather(*(notify_target(target) for target in targets))
+                await asyncio.gather(*(notify_target(target, error="stale") for target in targets))
             finally:
                 # A notice task cancelled before it starts never runs its own cleanup.
                 for code in list(turns):

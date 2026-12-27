@@ -92,7 +92,10 @@ and trusted clients (`OAUTH_TRUSTED_CLIENT_IDS`) retain their management access.
 
 `GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires `rooms:read`
 or `rooms:write` and returns the room with the settings `PUT` accepts.
-`target_languages` also lists languages that have captions but no booth. `PUT` with
+`target_languages` includes both booth and caption languages. Send
+`interpreter_only_languages` back with a saved room to keep booths without AI
+captions. A `PUT` with `enable_translation: true` and `target_languages` restores
+disabled targets in place except for those interpreter-only languages. `PUT` with
 `room_id` links a room made in the portal that has no eventyay ID yet.
 
 Saving a change to a room, its booths or its caption languages, or deleting an
@@ -105,6 +108,12 @@ that event.
 room-deletion helper to clear self-relay and incoming relay references and delete
 dependent data. Publishing booths return 409; missing or foreign events/rooms
 return 404; successful deletion returns 204.
+
+`DELETE /api/v1/events/{event_slug}/rooms/{room_id}/booths/{language_code}`
+requires `booths:write` and management access. It returns 409 for connected
+ingest, a recorded WHIP publisher that MediaMTX has not confirmed ended, or
+a deletion already in progress. An open microphone alone does not count as
+publishing. An idle booth returns 200 after deletion.
 
 The event, room and booth deletes, from the admin pages or this API, the guided
 room setup and the v1 room update (`upsert_room`, for a language it drops) also
@@ -170,6 +179,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | GET/POST | `/admin/events/{event_id}/setup/rooms` | `admin/wizard_rooms.html` | Rooms & languages step; GET links to guided room creation, legacy POST still creates a room |
 | GET/POST | `/admin/events/{event_id}/setup/booths` | — | Legacy GET redirects to Rooms & languages; legacy POST still creates a booth in this event and redirects there |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/` | `admin/room_detail.html` | Room + booths |
+| GET | `/admin/events/by-slug/{event_slug}/rooms/{room_id}/`, `…/rooms/by-eventyay/{eventyay_room_id}/` | — | Redirects a room link by event slug or display name (also under `/workspace`). The handler checks access after the lookup, since the event is only known then: Admins and event owners go to the room page in the link's namespace; room coordinators go to the `/admin` room page, or to Mission Control from a `/workspace` link. Signed out gets 403 (a browser goes to `/login`); anyone else gets the same 403 for real, deleted and unknown events (#1476). |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/edit` | — | Updates jitsi_url + relay_booth_id |
 | GET | `/admin/events/{event_id}/ai-vocabulary/` | `admin/event_vocabulary.html` | Event owner or Admin, also under `/workspace`. Lists only event terms |
 | POST | `/admin/events/{event_id}/ai-vocabulary/upload` | — | Owner or Admin + CSRF. Append or replace event terms from CSV |

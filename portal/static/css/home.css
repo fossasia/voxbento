@@ -427,3 +427,27 @@
 /* Phone mockup screen aspect ratio */
 .demo-phone-screen { aspect-ratio: 9 / 19; }
 
+/* Hero audio language greeting badge */
+.hero-greeting-float {
+    animation: hero-greeting-float 800ms ease-in-out;
+}
+
+#hero-greeting-ai[hidden] {
+    display: none;
+}
+
+@keyframes hero-greeting-float {
+    0%, 100% {
+        transform: translateY(0);
+    }
+
+    50% {
+        transform: translateY(-6px);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .hero-greeting-float {
+        animation: none;
+    }
+}

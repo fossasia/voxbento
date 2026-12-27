@@ -18,6 +18,7 @@ from portal.translations import worker as worker_module
 from portal.translations.circuit import CircuitBreaker, circuit_for
 from portal.translations.delivery import TranslationDeliveryOrder
 from portal.translations.engine import EngineKind, TranslationEngine
+from portal.translations.metrics import STALE, TRANSLATED, TranslationMetrics
 from portal.translations.providers.local import _in_thread
 from portal.translations.worker import FallbackTranslation, TranslationWorker
 
@@ -302,7 +303,7 @@ async def test_full_fallback_queue_keeps_primary_admission_until_notice_is_deliv
         blocker.close()
         await task
     assert primary.idle() and backup.idle()
-    assert env.bundle.await_args.args[8] == "pipeline_failed"
+    assert env.bundle.await_args.args[8] == "stale"
 
 
 @pytest.mark.anyio
@@ -587,16 +588,18 @@ async def test_rejected_segments_have_a_bounded_ordered_notification_backlog(pip
         blocker.close()
     assert [(call.args[5], call.args[8]) for call in env.bundle.await_args_list] == [
         (1, None),
-        (2, "pipeline_failed"),
-        (3, "pipeline_failed"),
+        (2, "stale"),
+        (3, "stale"),
     ]
     assert scheduler.idle() and backup.idle() and not order.tails and not order.rejections
     assert not env.backup.calls
 
 
 @pytest.mark.anyio
-async def test_full_primary_queue_sends_the_segment_to_the_fallback(pipeline):
+async def test_full_primary_queue_sends_the_segment_to_the_fallback(pipeline, monkeypatch):
     env = pipeline
+    metrics = TranslationMetrics()
+    monkeypatch.setattr(worker_module, "translation_metrics", metrics)
     env.primary.result = "Bonjour primaire"
     scheduler = worker_module.scheduler_for("self_hosted", "primary", env.event.id)
     scheduler.queue_limit = 1
@@ -609,6 +612,10 @@ async def test_full_primary_queue_sends_the_segment_to_the_fallback(pipeline):
     assert [(call.args[7], call.args[8]) for call in env.bundle.await_args_list] == [("Bonjour", None)] * 2
     # Nothing reached the primary, so the attempt is not counted against it.
     assert next(iter(circuit_module.CIRCUITS.values())).failures == 0
+    assert [(outcome.model, outcome.kind) for outcome in metrics.recent()] == [
+        ("primary", STALE),
+        ("nllb-200-distilled-600M", TRANSLATED),
+    ]
     assert scheduler.idle()
 
 
