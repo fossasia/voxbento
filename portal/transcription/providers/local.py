@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import unicodedata
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
@@ -729,7 +730,7 @@ class LocalProvider(TranscriptionProvider):
             segmenter = AcousticSegmenter()
         dropped_since_last = False
         inference_busy = False
-        has_active_interim = False
+        preview_id: str | None = None
 
         def _allow_interim() -> bool:
             return (
@@ -739,15 +740,28 @@ class LocalProvider(TranscriptionProvider):
                 and booth_state.inference_latency_avg_ms <= INTERIM_MAX_AVG_LATENCY_MS
             )
 
+        async def dismiss_preview() -> None:
+            # UI only. An interrupted handle_chunk/handle_clear may already have
+            # allocated or published a final, so never retry it during teardown.
+            nonlocal preview_id
+            if preview_id is not None:
+                await broadcast_callback(
+                    booth_id, {"type": "caption", "status": "clear", "text": "", "preview_id": preview_id}
+                )
+                preview_id = None
+
         async def finish_turn() -> None:
-            nonlocal has_active_interim
+            nonlocal preview_id
             booth_state.overlap_buffer = b""
             overlap_state.reset()
-            clear_preview = has_active_interim
-            has_active_interim = False
-            await aggregator.handle_clear(booth_id, broadcast_if_empty=clear_preview)
+            state = aggregator.states.get(booth_id)
+            if state and state.current_utterance:
+                await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
+                preview_id = None
+            else:
+                await dismiss_preview()
 
-        async def audio_reader_task() -> None:
+        async def read_segments() -> None:
             nonlocal dropped_since_last, pending_interim, read_error
             while True:
                 try:
@@ -796,17 +810,37 @@ class LocalProvider(TranscriptionProvider):
             for segment in segmenter.flush():
                 await commit_queue.put(segment)
                 work_available.set()
-            reader_done.set()
-            work_available.set()
+
+        async def audio_reader_task() -> None:
+            nonlocal read_error, pending_interim
+            try:
+                await read_segments()
+            except Exception as exc:
+                # A failed push must not flush the broken VAD. A failed flush
+                # must not replace an earlier stdout error or cancel valid work.
+                if read_error is None:
+                    read_error = exc
+                else:
+                    logger.exception("[%s] Secondary failure flushing audio", booth_id)
+            finally:
+                pending_interim = None
+                reader_done.set()
+                work_available.set()
 
         async def inference_task() -> None:
-            nonlocal dropped_since_last, inference_busy, pending_interim, has_active_interim
+            nonlocal dropped_since_last, inference_busy, pending_interim, preview_id
             consecutive_errors = 0
             while True:
                 # Strict commit-first scheduling: always drain commit_queue before touching pending_interim.
                 if not commit_queue.empty():
                     segment = commit_queue.get_nowait()
                 elif reader_done.is_set():
+                    if read_error is not None:
+                        # The missing pause may have been in the failed VAD batch.
+                        # Leave preview-only cleanup to the bounded teardown below.
+                        state = aggregator.states.get(booth_id)
+                        if state and state.current_utterance:
+                            await finish_turn()
                     break
                 elif pending_interim is not None:
                     segment = pending_interim
@@ -837,8 +871,8 @@ class LocalProvider(TranscriptionProvider):
                         logger.debug("[%s] Interim preview skipped after error: %s", booth_id, exc)
                     else:
                         if preview and commit_queue.empty() and not reader_done.is_set():
-                            has_active_interim = True
-                            await aggregator.handle_interim(booth_id, preview)
+                            preview_id = preview_id or uuid.uuid4().hex
+                            await aggregator.handle_interim(booth_id, preview, preview_id=preview_id)
                     finally:
                         inference_busy = False
                     continue
@@ -941,17 +975,17 @@ class LocalProvider(TranscriptionProvider):
 
                     if text:
                         logger.debug("[%s] Transcribed: %s", booth_id, text)
-                        has_active_interim = False
                         await aggregator.handle_chunk(booth_id, text)
-                    elif has_active_interim:
+                        preview_id = None
+                    elif preview_id is not None:
                         # Formal commit returned empty after an earlier preview was shown:
                         # restore settled partial text or clear the stale preview on screen.
                         state = aggregator.states.get(booth_id)
                         if state and state.current_utterance:
                             await aggregator.handle_partial(booth_id, state.current_utterance, finalize_on_limit=False)
+                            preview_id = None
                         else:
-                            await aggregator.handle_clear(booth_id, broadcast_if_empty=True)
-                        has_active_interim = False
+                            await dismiss_preview()
                     if segment.is_natural_pause:
                         await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
                 finally:
@@ -971,13 +1005,14 @@ class LocalProvider(TranscriptionProvider):
 
         try:
             done, _ = await asyncio.wait([reader, inference], return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                if not task.cancelled():
-                    exc = task.exception()
-                    if exc is not None:
-                        raise exc
-            if reader in done and not inference.done():
+            if reader in done:
+                await reader
+            try:
                 await inference
+            except Exception as exc:
+                if read_error is not None:
+                    raise read_error from exc
+                raise
             if read_error is not None:
                 raise read_error
         finally:
@@ -985,12 +1020,12 @@ class LocalProvider(TranscriptionProvider):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(reader, inference, return_exceptions=True)
-            if has_active_interim:
+            if preview_id is not None:
                 # A disconnected client must not block teardown or mask cancellation.
                 try:
                     async with asyncio.timeout(1):
-                        await finish_turn()
-                except (OSError, RuntimeError):
+                        await dismiss_preview()
+                except Exception:
                     logger.debug("[%s] Cannot clear stopped preview", booth_id, exc_info=True)
 
     async def process_chunk(

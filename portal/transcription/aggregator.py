@@ -138,9 +138,7 @@ class CaptionAggregator:
         state.current_word_count = len(text.split())
 
         # Check forced finalization rules (15s or 50 words)
-        if finalize_on_limit and (
-            state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0
-        ):
+        if finalize_on_limit and (state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0):
             logger.info(f"[{booth_id}] Forced utterance finalization triggered (words: {state.current_word_count})")
             await self.handle_final(booth_id, text)
             return True
@@ -176,7 +174,7 @@ class CaptionAggregator:
             logger.debug("[%s] Partial-caption timing unavailable during database failure.", booth_id, exc_info=True)
         return {}
 
-    async def handle_interim(self, booth_id: str, text: str):
+    async def handle_interim(self, booth_id: str, text: str, *, preview_id: str | None = None):
         """Show words still being recognised after the ones already settled, without keeping them.
 
         Used by streaming providers that settle audio in chunks (Deepgram): the next interim
@@ -187,8 +185,15 @@ class CaptionAggregator:
         state = self._get_state(booth_id)
         preview = f"{state.current_utterance} {text.strip()}".strip()
         await self.broadcast_callback(
-            booth_id, {"type": "caption", "status": "partial", "text": self.spelling.correct(preview),
-                       "segment_id": state.segment_id, **await self.partial_timing(booth_id)}
+            booth_id,
+            {
+                "type": "caption",
+                "status": "partial",
+                "text": self.spelling.correct(preview),
+                "segment_id": state.segment_id,
+                **({"preview_id": preview_id} if preview_id is not None else {}),
+                **await self.partial_timing(booth_id),
+            },
         )
 
     async def handle_chunk(self, booth_id: str, text: str):

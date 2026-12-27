@@ -172,7 +172,12 @@ eight seconds of audio per stream. Direct `process_chunk` callers still manage t
 | `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Force-finalizes if ≥50 words or ≥15 seconds in same utterance, and returns whether it did |
 | `handle_final(booth_id, text)` | completed utterance | Broadcasts `{type:"caption", status:"final", text}`; resets state |
 | `handle_chunk(booth_id, text)` | Whisper text chunk | Appends to buffer; splits on sentence boundary (`[.?!]+`); broadcasts `final` for each sentence, `partial` for remainder |
-| `handle_clear(booth_id)` | silence/endpoint | Broadcasts `{type:"caption", status:"clear"}` |
+| `handle_clear(booth_id)` | silence/endpoint | Finalizes accepted text, otherwise optionally broadcasts `{type:"caption", status:"clear"}` |
+
+Local Whisper marks temporary `partial` captions with a `preview_id`. They include the accepted
+prefix for display only. A `clear` with that ID withdraws just the matching preview, restoring
+the accepted prefix. An ordinary partial or final for the segment replaces its preview.
+Consumers must not store preview text as a final at EOF. Other providers can omit this field.
 
 `RunningTranscript` (same module) sits in front of the aggregator for providers whose interim
 text is the whole segment so far (NVIDIA Riva, ElevenLabs): it passes on only the words not yet

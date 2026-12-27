@@ -1039,6 +1039,24 @@ async def test_room_speech_runs_the_service_as_its_worker_does_and_finishes_the_
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("accepted", ["", "settled words"])
+async def test_local_preview_never_becomes_demo_final(accepted):
+    async def stream(pipe, broadcast, request):
+        if accepted:
+            await broadcast("demo", {"status": "partial", "text": accepted})
+        await broadcast("demo", {"status": "partial", "text": "unverified words", "preview_id": "p"})
+        await broadcast("demo", {"status": "clear", "text": "", "preview_id": "p"})
+
+    sent, send_json, send_bytes = collector()
+    request = live_demo.parse_start({"source": "en", "targets": ["es"]}, DEMO)
+    engines = dataclasses.replace(live_demo.LOCAL_ENGINES, stream=stream, translate=FakeEngines().translate)
+    session = live_demo.LiveDemoSession(request, send_json, send_bytes, engines=engines)
+    await session._stream_loop()
+    assert [m["text"] for m in sent if m["type"] == "final"] == ([accepted] if accepted else [])
+    assert [m["text"] for m in sent if m["type"] == "partial"][-1] == accepted
+
+
+@pytest.mark.anyio
 async def test_a_failing_room_service_ends_the_try_with_a_message(monkeypatch):
     monkeypatch.setitem(live_demo.SPEECH_PROVIDERS, "deepgram", FakeStreamingService(fail=True))
     sent, send_json, send_bytes = collector()

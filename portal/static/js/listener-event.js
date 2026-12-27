@@ -1,6 +1,8 @@
 import { createDeliveryQueue } from './program-delivery.js';
 
 const captionDelivery = createDeliveryQueue();
+let pendingPreview = null;
+let activePreview = null;
 const speechDelivery = createDeliveryQueue();
 
 var captionsContainer = document.getElementById("captions-container");
@@ -247,6 +249,7 @@ document.getElementById("live-captions").addEventListener(
 jumpToLatestBtn.addEventListener("click", scrollCaptionsToLatest);
 
 function resetCaptions() {
+  pendingPreview = activePreview = null;
   document.getElementById("caption-history").innerHTML = "";
   document.getElementById("caption-current").innerHTML = "";
   var waitingText = document.getElementById("waiting-text");
@@ -1011,11 +1014,42 @@ function finishSegmentWithDelay(seg, seqId) {
   }, readingDelayMs);
 }
 
+function restorePreview() {
+  if (!activePreview) return;
+  activePreview.node.textContent = activePreview.previous;
+  activePreview = null;
+  onCaptionsChanged();
+}
+
+// A local preview includes any accepted prefix. Temporarily replace only its
+// text, or use the live box for a new segment. Never evict a history row for it.
+function showPreview(data) {
+  restorePreview();
+  const block = document.getElementById("segment-" + data.segment_id);
+  const node = block?.querySelector(".caption-src-text")?.querySelector(".untrusted-text")
+    || document.getElementById("caption-current");
+  activePreview = { id: data.preview_id, segment: data.segment_id, node, previous: node.textContent };
+  node.textContent = data.text;
+  onCaptionsChanged();
+}
+
 function handleCaptionsMessage(event) {
   try {
     var data = JSON.parse(event.data);
     if (!event.programDelivered && ['caption', 'translation', 'translated_caption'].includes(data.type)) {
-      captionDelivery.schedule(data, () => handleCaptionsMessage({data: event.data, programDelivered: true}));
+      // A clear or final may have zero delay even while its preview is queued.
+      const preview = data.type === "caption" && data.status === "partial" && data.preview_id;
+      if (preview) {
+        pendingPreview = data;
+      } else if (pendingPreview && data.type === "caption" &&
+        (data.preview_id === pendingPreview.preview_id || data.segment_id === pendingPreview.segment_id)) {
+        pendingPreview = null;
+      }
+      captionDelivery.schedule(data, () => {
+        if (preview && pendingPreview?.preview_id !== data.preview_id) return;
+        if (pendingPreview === data) pendingPreview = null;
+        handleCaptionsMessage({data: event.data, programDelivered: true});
+      });
       return;
     }
     var waitingText = document.getElementById("waiting-text");
@@ -1070,8 +1104,17 @@ function handleCaptionsMessage(event) {
     }
 
     if (data.type === "caption") {
+      if (data.status === "clear" && data.preview_id) {
+        if (activePreview?.id === data.preview_id) restorePreview();
+        return;
+      }
       if (waitingText) waitingText.classList.add("listener-hidden");
 
+      if (data.status === "partial" && data.preview_id) {
+        showPreview(data);
+        return;
+      }
+      if (activePreview && data.segment_id === activePreview.segment) restorePreview();
       if (data.status === "partial") {
         var sid = data.segment_id;
         if (sid) {

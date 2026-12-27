@@ -102,6 +102,8 @@
       
       var captionHistoryHeadless = [];
       var maxHistoryHeadless = 2;
+      let previewId = null;
+      let acceptedPartial = '';
 
       function handleCaptionMessage(ev) {
         try {
@@ -124,10 +126,18 @@
           if (isValid) {
             var status = msg.type === 'translation' ? 'final' : (msg.status || 'final');
             var text = (msg.text || '').trim();
+            if (status === 'clear' && msg.preview_id) {
+              if (msg.preview_id !== previewId) return;
+              previewId = null;
+              text = acceptedPartial;
+            } else {
+              previewId = msg.preview_id || null;
+              if (!previewId) acceptedPartial = status === 'partial' ? text : '';
+            }
 
             if (config.headless) {
               // Headless: maintain a short array buffer and send concatenated string
-              if (status === 'clear') {
+              if (status === 'clear' && !msg.preview_id) {
                 captionHistoryHeadless = [];
                 text = '';
               } else if (status === 'final') {
@@ -160,7 +170,7 @@
               var followLatest =
                 captionsEl.scrollHeight - captionsEl.scrollTop - captionsEl.clientHeight <= FOLLOW_THRESHOLD_PX;
               if (status === 'clear') {
-                currentEl.textContent = '';
+                currentEl.textContent = msg.preview_id ? acceptedPartial : '';
               } else if (status === 'final') {
                 if (text) {
                   var p = document.createElement('div');

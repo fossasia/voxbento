@@ -14,6 +14,7 @@ const token = root ? (root.dataset.token || "") : "";
 const config = { position: "bottom", fontSize: 36, bg: 70, lines: 2 };
 let finals = [];
 let partial = "";
+let preview = null;
 let idleTimer = null;
 
 
@@ -62,6 +63,7 @@ function touch() {
   idleTimer = setTimeout(() => {
     finals = [];
     partial = "";
+    preview = null;
     render();
   }, IDLE_CLEAR_MS);
 }
@@ -73,8 +75,10 @@ export function handleCaption(data) {
   const status = data.status || (data.type === "caption" ? "partial" : "final");
 
   if (status === "partial") {
+    preview = data.preview_id ? { id: data.preview_id, previous: preview?.previous ?? partial } : null;
     partial = text;
   } else if (status === "final") {
+    preview = null;
     if (text) {
       // A booth whose language is also a translation target gets the same segment
       // twice (caption + translated_caption); replace it instead of showing it twice.
@@ -88,7 +92,9 @@ export function handleCaption(data) {
     }
     partial = "";
   } else if (status === "clear") {
-    partial = "";
+    if (data.preview_id && data.preview_id !== preview?.id) return;
+    partial = data.preview_id ? preview.previous : "";
+    preview = null;
   }
   render();
   touch();

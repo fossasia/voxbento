@@ -267,6 +267,19 @@ console.log('\n── Real-time subtitles updates (Issue #1072) ──');
   assert(linesBox.children.length === 0, 'partial line cleared after clear status');
 }
 
+{
+  const { handleCaption, linesBox } = runOverlay({ boothId: 'pycon-1-en' }, '');
+  const partial = { type: 'caption', status: 'partial', text: 'accepted' };
+  const clear = { type: 'caption', status: 'clear', preview_id: 'p' };
+  handleCaption(partial);
+  handleCaption({ ...partial, text: 'accepted guess', preview_id: 'p' });
+  handleCaption(clear);
+  assert(linesBox.children[0]?.textContent === 'accepted', 'preview clear restores accepted overlay text');
+  handleCaption({ ...partial, text: 'newer' });
+  handleCaption(clear);
+  assert(linesBox.children[0]?.textContent === 'newer', 'late preview clear leaves newer partial alone');
+}
+
 // Test 10: silence timeout (8s) clears stale captions
 {
   const { activeWs, linesBox, triggerTimeout, getTimerDelay } = runOverlay({ boothId: 'pycon-1-en' }, '');

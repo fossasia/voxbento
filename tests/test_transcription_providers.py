@@ -9,6 +9,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse, urlsplit
@@ -28,6 +29,7 @@ from portal.transcription.providers.base import ProviderConfig, TranscriptionPro
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
 from portal.transcription.vocabulary import SpeechVocabulary
+from portal.websockets.manager import broadcast_transcription, listener_manager
 
 
 def _atlas_response(status: int, body: object) -> httpx.Response:
@@ -2350,6 +2352,114 @@ async def test_local_reader_drains_commits_before_exit(failure: bool) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["push", "flush"])
+@pytest.mark.parametrize("queued", [False, True])
+async def test_local_vad_failure_drains_accepted_work(failure: str, queued: bool) -> None:
+    error = RuntimeError("vad")
+    shown = asyncio.Event()
+    messages = []
+    S = local_provider.SpeechSegment
+    first = S(b"first", False, is_clean_boundary=False)
+    seg = scripted_segments([first], [S(b"second", False)], error) if queued else scripted_segments([first], error)
+    seg.flush = MagicMock(side_effect=error)
+    reads = iter([b"first", *([b"second"] if queued else []), b"bad" if failure == "push" else b""])
+
+    async def read(_size):
+        raw = next(reads)
+        if raw != b"first":
+            await shown.wait()
+        return raw
+
+    async def broadcast(_, msg):
+        messages.append(msg)
+        shown.set()
+
+    async def decode(audio, *args, **kwargs):
+        if audio == b"second":
+            # Allow the reader to terminate while the queued commit is still decoding.
+            await asyncio.sleep(0.01)
+        return audio.decode()
+
+    pipe = SimpleNamespace(stdout=SimpleNamespace(read=read))
+    with (
+        patch.object(local_provider, "AcousticSegmenter", return_value=seg),
+        patch.object(LocalProvider, "process_chunk", side_effect=decode),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        await asyncio.wait_for(LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), broadcast, "b"), 2)
+    assert caught.value is error
+    assert seg.flush.call_count == int(failure == "flush")
+    assert _finals(messages) == ["first second" if queued else "first"]
+    assert messages[-1]["status"] == "final"
+
+
+@pytest.mark.anyio
+async def test_local_preserves_first_reader_error_during_drain() -> None:
+    original = OSError("input")
+    pipe = SimpleNamespace(stdout=SimpleNamespace(read=AsyncMock(side_effect=[b"audio", original])))
+    seg = scripted_segments([local_provider.SpeechSegment(b"audio", True)])
+    seg.flush = MagicMock(side_effect=RuntimeError("flush"))
+    with (
+        patch.object(local_provider, "AcousticSegmenter", return_value=seg),
+        patch.object(LocalProvider, "process_chunk", side_effect=TypeError("secondary")) as decode,
+        pytest.raises(OSError) as caught,
+    ):
+        await asyncio.wait_for(
+            LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), AsyncMock(), "b"), 2
+        )
+    assert caught.value is original
+    decode.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("block", ["clear", "partial", "final", "after_final", "timeout"])
+async def test_local_cancel_during_preview_replacement(block: str) -> None:
+    pipe = AudioPipe()
+    shown = asyncio.Event()
+    blocked = asyncio.Event()
+    attempts = []
+    delivered = []
+    S = local_provider.SpeechSegment
+    commit = S(b"" if block in {"clear", "timeout"} else b"yy", True)
+    seg = scripted_segments([S(b"xx", False, is_interim=True)], [commit])
+    accepted = "These are five accepted words." if block in {"final", "after_final"} else "accepted"
+
+    async def broadcast(_, msg):
+        attempts.append(msg)
+        if len(attempts) == (3 if block == "after_final" else 2) or (block == "timeout" and len(attempts) > 2):
+            blocked.set()
+            await asyncio.Future()
+        delivered.append(msg)
+        shown.set()
+
+    before = asyncio.all_tasks()
+    with (
+        patch.object(local_provider, "AcousticSegmenter", return_value=seg),
+        patch.object(LocalProvider, "process_chunk", side_effect=["unverified", accepted]),
+        patch.object(CaptionAggregator, "_allocate_booth_sequence", return_value=(1, None)) as allocate,
+        patch("portal.database.save_transcript_segment", return_value=None) as save,
+    ):
+        task = asyncio.create_task(
+            LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), broadcast, "b", 1)
+        )
+        pipe.write(b"xx")
+        await asyncio.wait_for(shown.wait(), 2)
+        pipe.write(b"yy")
+        await asyncio.wait_for(blocked.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    interrupted = ["final", "clear"] if block == "after_final" else ["clear" if block == "timeout" else block]
+    assert [m["status"] for m in attempts] == ["partial", *interrupted, "clear"]
+    assert attempts[0]["preview_id"] == attempts[-1]["preview_id"]
+    assert _finals(delivered) == ([accepted] if block == "after_final" else [])
+    assert delivered[-1]["status"] == ("partial" if block == "timeout" else "clear")
+    assert allocate.await_count == int(block in {"final", "after_final"})
+    assert save.await_count == int(block == "after_final")
+    assert not (asyncio.all_tasks() - before)
+
+
+@pytest.mark.anyio
 async def test_local_echo_cannot_erase_later_confident_word() -> None:
     pipe = AudioPipe()
     pipe.write(bytes(110 * local_provider.VAD_FRAME_BYTES))
@@ -2419,8 +2529,49 @@ async def test_local_discard_stale_preview(mode: str) -> None:
             await asyncio.wait_for(task, 2)
     msgs = [call.args[1] for call in cb.await_args_list]
     assert [m["status"] for m in msgs if isinstance(m, dict)] == ["partial", "clear"]
+    assert msgs[0]["segment_id"] and msgs[0]["preview_id"] == msgs[1]["preview_id"]
     if mode == "overload":
         assert "overloaded" in msgs[-1]
+
+
+@pytest.mark.anyio
+async def test_local_preview_wire_contract_on_vad_failure() -> None:
+    """The listener socket test consumes the same two messages, with just the random IDs normalized."""
+    shown = asyncio.Event()
+    wire = []
+    socket = AsyncMock()
+
+    async def send(payload):
+        wire.append(json.loads(payload))
+        shown.set()
+
+    socket.send_text.side_effect = send
+    error = RuntimeError("vad")
+    seg = scripted_segments([local_provider.SpeechSegment(b"xx", False, is_interim=True)], error)
+    pipe = AudioPipe()
+    listener_manager.add(socket, "preview-test")
+    try:
+        with (
+            patch.object(local_provider, "AcousticSegmenter", return_value=seg),
+            patch.object(LocalProvider, "process_chunk", return_value="unverified"),
+        ):
+            task = asyncio.create_task(
+                LocalProvider().run_stream(
+                    pipe, "en", "base", ProviderConfig(None), broadcast_transcription, "preview-test"
+                )
+            )
+            pipe.write(b"xx")
+            await asyncio.wait_for(shown.wait(), 2)
+            pipe.write(b"yy")
+            with pytest.raises(RuntimeError) as caught:
+                await asyncio.wait_for(task, 2)
+    finally:
+        listener_manager.remove(socket, "preview-test")
+    assert caught.value is error
+    assert wire[0]["segment_id"] and wire[0]["preview_id"] == wire[1]["preview_id"]
+    wire[0]["segment_id"] = "new"
+    wire[0]["preview_id"] = wire[1]["preview_id"] = "p1"
+    assert wire == json.loads(Path(__file__).with_name("local_preview.json").read_text(encoding="utf-8"))
 
 
 @pytest.mark.anyio
@@ -2580,19 +2731,39 @@ async def test_local_failed_commit_resets_overlap_before_next_decode() -> None:
 
 
 @pytest.mark.anyio
-async def test_local_inflight_preview_yields_to_queued_commit() -> None:
+@pytest.mark.parametrize("release", ["open", "eof", "eof_only"])
+async def test_local_inflight_preview_yields_to_queued_commit(release: str) -> None:
     pipe = AudioPipe()
     cb = AsyncMock()
     started = asyncio.Event()
     queued = asyncio.Event()
+    committing = asyncio.Event()
     S = local_provider.SpeechSegment
     seg = scripted_segments([S(b"xx", False, is_interim=True)], [S(b"yy", True)])
+    reads = iter([b"xx", b"yy"])
+
+    async def read(_size):
+        if raw := next(reads, None):
+            if raw == b"yy":
+                await started.wait()
+                if release == "eof_only":
+                    return b""
+            return raw
+        # The next read proves the commit has been enqueued. Keep EOF out of
+        # the open-reader case until inference actually starts that commit.
+        if release == "open":
+            queued.set()
+            await committing.wait()
+        return b""
+
+    pipe.stdout.read = read
 
     async def decode(audio, *args, **kwargs):
         if kwargs.get("interim"):
             started.set()
             await queued.wait()
             return "obsolete"
+        committing.set()
         return "verified"
 
     def flush():
@@ -2604,14 +2775,9 @@ async def test_local_inflight_preview_yields_to_queued_commit() -> None:
         patch.object(local_provider, "AcousticSegmenter", return_value=seg),
         patch.object(LocalProvider, "process_chunk", side_effect=decode),
     ):
-        task = asyncio.create_task(LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), cb, "b"))
-        pipe.write(b"xx")
-        await asyncio.wait_for(started.wait(), 2)
-        pipe.write(b"yy")
-        pipe.close()
-        await asyncio.wait_for(task, 2)
+        await asyncio.wait_for(LocalProvider().run_stream(pipe, "en", "base", ProviderConfig(None), cb, "b"), 2)
     messages = [c.args[1] for c in cb.await_args_list]
-    assert _finals(messages) == ["verified"]
+    assert _finals(messages) == ([] if release == "eof_only" else ["verified"])
     assert all(m["text"] != "obsolete" for m in messages)
 
 

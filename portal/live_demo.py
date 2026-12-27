@@ -1101,6 +1101,7 @@ class LiveDemoSession:
         self._pipe = AudioPipe() if self.engines.stream else None
         #: Words a streaming service is still working on, captioned if the audio ends first.
         self._pending_partial = ""
+        self._preview_id: str | None = None
         self._closing = False
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -1192,14 +1193,24 @@ class LiveDemoSession:
             await self._send({"type": "notice", "message": message.strip("[] ")})
             return
         status = message.get("status")
+        preview_id = message.get("preview_id")
+        if status == "clear" and preview_id:
+            if preview_id == self._preview_id:
+                await self._on_caption(_stream, {"status": "partial", "text": self._pending_partial})
+                self._preview_id = None
+            return
         if status in ("partial", "final") and not clean_transcript(message.get("text") or ""):
             # Whisper's "You" or "Thank you." from silence: not something the visitor said.
             if status == "final":
                 self._pending_partial = ""
             return
         if status == "partial":
-            self._pending_partial = message.get("text") or ""
+            self._preview_id = preview_id
+            # Only accepted speech can be promoted to a final at EOF.
+            if not preview_id:
+                self._pending_partial = message.get("text") or ""
         elif status == "final":
+            self._preview_id = None
             self._pending_partial = ""
         await self._on_caption(_stream, message)
 
