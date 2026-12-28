@@ -243,19 +243,19 @@ wheels = [
 
 [[package]]
 name = "ctranslate2"
-version = "4.9.4"
+version = "4.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "pyyaml" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/01/20/50320db9577b390fd7f0e5969fc30fc30383ca59666cc2850e5019a3d0b9/ctranslate2-4.9.4-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:a44cced9024d42147773e873a71ee8bf6c71fe625d894260026a8fc879471359", size = 1703608, upload-time = "2026-12-18T08:48:42.102Z" },
-    { url = "https://files.pythonhosted.org/packages/7f/bb/c02c507531a502d44a56416851004dc2e2aee1644f1eb3f0fdd292145cc2/ctranslate2-4.9.4-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:55daab309e94e24bca2c0a65bdf62c6c6c26730d3d5bf6c06ebdb87fc9b770d1", size = 12234089, upload-time = "2026-12-18T08:48:44.151Z" },
-    { url = "https://files.pythonhosted.org/packages/61/cf/b6d2c12a7a0ed448a0a9efa130b44bfd7b8ab1c9618ed70c472d2a1e712e/ctranslate2-4.9.4-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a1f61e44652bb2c22eb21765f84ce5cd36445edeb067cde37aade33adb2da35b", size = 2164807, upload-time = "2026-12-18T08:48:46.578Z" },
-    { url = "https://files.pythonhosted.org/packages/88/68/006e797506ad96c159deafdd7bbad5c3caa221a458fae256b67b1bfb7b01/ctranslate2-4.9.4-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:79c4756b2b1f53826bdbe869cf2d8747b2a65013ead20e5cb1457e8288cf902e", size = 28793182, upload-time = "2026-12-18T08:48:50.028Z" },
-    { url = "https://files.pythonhosted.org/packages/3e/04/62a3d7fc86f357353e3ff3e63ba22cca380a8fc3c957c912f34aff066bee/ctranslate2-4.9.4-cp313-cp313-win_amd64.whl", hash = "sha256:82be3083f6f54d4c6d1facdb74438e5beb2b15898a5ccff5c8d4269e3515020f", size = 23574222, upload-time = "2026-12-18T08:48:54.656Z" },
-    { url = "https://files.pythonhosted.org/packages/d6/d6/560a646045bafe80563a15b1dc67e05f52a872f00bee805062cd50c448af/ctranslate2-4.9.4-cp313-cp313-win_arm64.whl", hash = "sha256:b8e98ea8af634eea7e348582456c90afb6b1c35a85deabef645f1048c4370ef0", size = 2392220, upload-time = "2026-12-18T08:48:56.86Z" },
+    { url = "https://files.pythonhosted.org/packages/82/1d/81983d576c2aad62c7c319cd73e5ef4d2a9a13ed312e37cb61a79c8ff31e/ctranslate2-4.9.5-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:4e57c07665b59ee9d7a70f37467663c8f0926565b18a7088f47c01eafd5aaa34", size = 1809129, upload-time = "2026-12-24T20:36:22.652Z" },
+    { url = "https://files.pythonhosted.org/packages/94/84/04ee43766c31a16f814d82faedbc2d408c22f418f350ab6b4f151152031f/ctranslate2-4.9.5-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:cc701c6a9d1165b02bc2814a8260f3575c0ade437bba37e6296772852c6ab579", size = 12797438, upload-time = "2026-12-24T20:36:24.141Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/a8/1c6cbb77329ad055670a658c9dfa51a86ece59cc9508d9eb427619ffe73e/ctranslate2-4.9.5-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4b6d16159152585d6468143eebe422866bbcebc50ddd891c3af387f18b816532", size = 2303458, upload-time = "2026-12-24T20:36:25.819Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/6c/863001af0b596adfa538a50fcf3adacb8c7967b3593ddf88afeffe082ea0/ctranslate2-4.9.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7188bb3fee9543912b04bcbd2c7bc09936d761c3a14560bd658f6f435b01a81d", size = 30676766, upload-time = "2026-12-24T20:36:27.216Z" },
+    { url = "https://files.pythonhosted.org/packages/47/fd/f380317a25375cbf461efd4ca766c34c73a338547280858463779735da52/ctranslate2-4.9.5-cp313-cp313-win_amd64.whl", hash = "sha256:d0afb4e99871a7561d4ac2e8014b7641987f73a79c2c5a3455327f05ccf4ef42", size = 24416126, upload-time = "2026-12-24T20:36:29.385Z" },
+    { url = "https://files.pythonhosted.org/packages/75/5d/c0613bb0dd70f22361ecc9db0fbaba031639060b45b4751cddf6868415aa/ctranslate2-4.9.5-cp313-cp313-win_arm64.whl", hash = "sha256:f1168f922a83b1ceb33f7e74b1c9bccb8d31f965e79c67e0729a5971f085a1cc", size = 2515052, upload-time = "2026-12-24T20:36:31.342Z" },
 ]
 
 [[package]]
