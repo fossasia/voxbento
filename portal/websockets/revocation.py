@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable
 
@@ -101,8 +102,56 @@ async def end_deleted_booths(keys: Iterable[tuple[str, int, str]]) -> None:
     # Close a booth's sockets before dropping it, so none of them can join it back into memory. Clear every
     # booth before any worker's shutdown yields: a booth added back meanwhile keeps its own state, and a stop
     # cut short leaves no saved state behind to restore.
+    # Clean up every booth even if one fails; raise the first error at the end.
+    first_error: Exception | None = None
     for event_slug, room_id, language_code in keys:
-        await manager.close_booth_sessions(make_booth_id(event_slug, room_id, language_code))
-        await booths.remove_booth(event_slug, room_id, language_code)
+        booth_id = make_booth_id(event_slug, room_id, language_code)
+        try:
+            await manager.close_booth_sessions(booth_id)
+        except Exception as exc:
+            logger.exception("Failed to close the sessions of deleted booth %s", booth_id)
+            first_error = first_error or exc
+        try:
+            await booths.remove_booth(event_slug, room_id, language_code)
+        except Exception as exc:
+            logger.exception("Failed to drop the live state of deleted booth %s", booth_id)
+            first_error = first_error or exc
     for event_slug, room_id, language_code in keys:
-        await stop_transcription_worker(make_booth_id(event_slug, room_id, language_code))
+        booth_id = make_booth_id(event_slug, room_id, language_code)
+        try:
+            await stop_transcription_worker(booth_id)
+        except Exception as exc:
+            logger.exception("Failed to stop the captions worker of deleted booth %s", booth_id)
+            first_error = first_error or exc
+    if first_error is not None:
+        raise first_error
+
+
+DELETED_BOOTH_CLEANUP_TIMEOUT_S = 10.0
+# Keeps background cleanups referenced until they finish.
+_cleanup_tasks: set[asyncio.Task[None]] = set()
+
+
+async def _end_deleted_booths_logged(keys: list[tuple[str, int, str]]) -> None:
+    try:
+        await end_deleted_booths(keys)
+    except Exception:
+        logger.exception("Cleanup of deleted booths %s did not finish cleanly", keys)
+
+
+async def finish_deleted_booths(
+    keys: Iterable[tuple[str, int, str]], *, timeout: float = DELETED_BOOTH_CLEANUP_TIMEOUT_S
+) -> None:
+    """Run end_deleted_booths in a shielded task, waiting at most *timeout* seconds and logging failures."""
+    keys = list(keys)
+    if not keys:
+        return
+    task = asyncio.create_task(_end_deleted_booths_logged(keys))
+    _cleanup_tasks.add(task)
+    task.add_done_callback(_cleanup_tasks.discard)
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout)
+    except TimeoutError:
+        logger.warning(
+            "Cleanup of deleted booths %s is taking over %.0fs; it continues in the background", keys, timeout
+        )

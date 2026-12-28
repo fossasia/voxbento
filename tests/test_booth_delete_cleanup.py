@@ -784,3 +784,89 @@ async def test_api_v1_delete_closes_a_socket_opened_before_the_commit(site, monk
     for ws, session in sockets:
         assert ws.closed and session.revoked
     assert booths.get_booth_sync(booth_id) is None
+
+
+LEGACY_DELETE_PATHS = {
+    "room_id": "/api/events/main/rooms/{hall}/booths/es",
+    "eventyay_room_id": "/api/events/main/eventyay-rooms/hall/booths/es",
+}
+
+
+@pytest.mark.parametrize("route", sorted(LEGACY_DELETE_PATHS))
+async def test_legacy_booth_delete_ends_the_booth_and_closes_its_sockets(site, open_socket, route):
+    ids = site["booth_ids"]
+    ws, session = open_socket(ids["es"])
+    async with _client() as c:
+        resp = await c.delete(
+            LEGACY_DELETE_PATHS[route].format(hall=site["hall"]), headers=ORIGIN, cookies=site["cookies"]
+        )
+    assert resp.status_code == 204, resp.text
+    assert ws.closed and session.revoked
+    changes = await booths.take_changes()
+    await _assert_ended(ids["es"], changes)
+    for code in ("fr", "de", "it"):
+        _assert_running(ids[code], changes)
+
+
+async def _drain_cleanups() -> None:
+    while revocation._cleanup_tasks:
+        await asyncio.gather(*revocation._cleanup_tasks)
+
+
+async def test_deleted_booth_cleanup_finishes_when_the_request_is_cancelled(site, monkeypatch):
+    booth_id = site["booth_ids"]["es"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    real_close = manager.close_booth_sessions
+
+    async def slow_close(bid):
+        entered.set()
+        await release.wait()
+        await real_close(bid)
+
+    monkeypatch.setattr(revocation.manager, "close_booth_sessions", slow_close)
+    request = asyncio.create_task(revocation.finish_deleted_booths([("main", site["hall"], "es")]))
+    await entered.wait()
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    release.set()
+    await _drain_cleanups()
+    await _assert_ended(booth_id, await booths.take_changes())
+
+
+async def test_deleted_booth_cleanup_is_bounded_and_releases_the_worker_slot_later(site, monkeypatch):
+    booth_id = site["booth_ids"]["es"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    real_stop = revocation.stop_transcription_worker
+
+    async def hung_stop(bid):
+        entered.set()
+        await release.wait()
+        await real_stop(bid)
+
+    monkeypatch.setattr(revocation, "stop_transcription_worker", hung_stop)
+    await asyncio.wait_for(revocation.finish_deleted_booths([("main", site["hall"], "es")], timeout=0.05), 5)
+    await asyncio.wait_for(entered.wait(), 5)
+    assert booths.get_booth_sync(booth_id) is None
+    assert booth_id in active_workers
+    release.set()
+    await _drain_cleanups()
+    assert booth_id not in active_workers
+
+
+async def test_a_failure_on_one_deleted_booth_does_not_skip_the_others(site, monkeypatch):
+    ids = site["booth_ids"]
+    real_close = manager.close_booth_sessions
+
+    async def close(bid):
+        if bid == ids["es"]:
+            raise RuntimeError("socket close failed")
+        await real_close(bid)
+
+    monkeypatch.setattr(revocation.manager, "close_booth_sessions", close)
+    with pytest.raises(RuntimeError):
+        await revocation.end_deleted_booths([("main", site["hall"], "es"), ("main", site["hall"], "fr")])
+    changes = await booths.take_changes()
+    for code in ("es", "fr"):
+        await _assert_ended(ids[code], changes)
+    _assert_running(ids["de"], changes)
