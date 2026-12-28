@@ -9,8 +9,28 @@ const successAlert = document.getElementById("demo-success");
 const errorAlert = document.getElementById("demo-error");
 
 let demoStep = 1;
+let lastFocusedElement = null;
 
 const stepTwoFields = ["demo-firstname", "demo-lastname", "demo-phone", "demo-company", "demo-country", "demo-language"];
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+].join(", ");
+
+function isModalOpen() {
+  return Boolean(modal?.classList.contains("is-open"));
+}
+
+function getFocusableElements() {
+  if (!modal || typeof modal.querySelectorAll !== "function") return [];
+  return [...modal.querySelectorAll(FOCUSABLE_SELECTOR)].filter(
+    (element) => !element.disabled && !element.hidden && !element.closest?.(".is-hidden"),
+  );
+}
 
 function fieldValue(id) {
   return document.getElementById(id)?.value ?? "";
@@ -28,6 +48,9 @@ function setStepTwoRequirements(required) {
 function openDemoModal() {
   if (!modal) return;
 
+  if (!isModalOpen()) {
+    lastFocusedElement = document.activeElement || null;
+  }
   modal.classList.add("is-open");
   modal.setAttribute("aria-hidden", "false");
   document.body.classList.add("demo-modal-no-scroll");
@@ -39,14 +62,21 @@ function openDemoModal() {
   errorAlert?.classList.remove("is-visible");
   submitButton?.classList.remove("is-hidden");
   if (submitLabel) submitLabel.textContent = "Continue";
+  const initialFocus = document.getElementById("demo-email") || getFocusableElements()[0];
+  initialFocus?.focus?.();
 }
 
 function closeDemoModal() {
-  if (!modal) return;
+  if (!modal || !isModalOpen()) return;
 
   modal.classList.remove("is-open");
   modal.setAttribute("aria-hidden", "true");
   document.body.classList.remove("demo-modal-no-scroll");
+  const opener = lastFocusedElement;
+  lastFocusedElement = null;
+  if (opener && opener.isConnected !== false && typeof opener.focus === "function") {
+    opener.focus();
+  }
 }
 
 function showStepTwo() {
@@ -55,6 +85,37 @@ function showStepTwo() {
   step2?.classList.remove("is-hidden");
   setStepTwoRequirements(true);
   if (submitLabel) submitLabel.textContent = "Submit Request";
+  document.getElementById("demo-firstname")?.focus?.();
+}
+
+function handleModalKeydown(event) {
+  if (!isModalOpen()) return;
+
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeDemoModal();
+    return;
+  }
+
+  if (event.key !== "Tab") return;
+
+  const focusables = getFocusableElements();
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey) {
+    if (active === first || !focusables.includes(active)) {
+      event.preventDefault();
+      last.focus?.();
+    }
+  } else if (active === last || !focusables.includes(active)) {
+    event.preventDefault();
+    first.focus?.();
+  }
 }
 
 const DEMO_REQUEST_TIMEOUT_MS = 15000;
@@ -125,6 +186,7 @@ document.querySelectorAll("[data-demo-modal-open]").forEach((trigger) => {
 document.querySelectorAll("[data-demo-modal-close]").forEach((trigger) => {
   trigger.addEventListener("click", closeDemoModal);
 });
+document.addEventListener("keydown", handleModalKeydown);
 form?.addEventListener("submit", (event) => {
   event.preventDefault();
   if (demoStep === 1) {
