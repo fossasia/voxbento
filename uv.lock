@@ -709,11 +709,11 @@ wheels = [
 
 [[package]]
 name = "langcodes"
-version = "3.5.1"
+version = "3.5.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a9/75/f9edc5d72945019312f359e69ded9f82392a81d49c5051ed3209b100c0d2/langcodes-3.5.1.tar.gz", hash = "sha256:40bff315e01b01d11c2ae3928dd4f5cbd74dd38f9bd912c12b9a3606c143f731", size = 191084, upload-time = "2025-12-02T16:22:01.627Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/18/ea/893e47463dbdcf08922d3b06b8105a95b7a4a86ae4684fe0573667359fb7/langcodes-3.5.2.tar.gz", hash = "sha256:d8280fc8f4b6d277d3cb7b5628f613f52c8670e7b7bad711b5695f28f7cbf236", size = 193087, upload-time = "2026-12-22T14:21:46.741Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dd/c1/d10b371bcba7abce05e2b33910e39c33cfa496a53f13640b7b8e10bb4d2b/langcodes-3.5.1-py3-none-any.whl", hash = "sha256:b6a9c25c603804e2d169165091d0cdb23934610524a21d226e4f463e8e958a72", size = 183050, upload-time = "2025-12-02T16:21:59.954Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/aa/0aa86fdae6eb9c2c2b2ad730a72309beedc64d7bf96e0e717b24c0c50641/langcodes-3.5.2-py3-none-any.whl", hash = "sha256:20453c126a117e9c574487d8c62ffac3810cf0b46f53087dcbea7cbcac352471", size = 184818, upload-time = "2026-12-22T14:21:45.31Z" },
 ]
 
 [[package]]
