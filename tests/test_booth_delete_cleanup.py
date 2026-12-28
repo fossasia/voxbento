@@ -870,3 +870,21 @@ async def test_a_failure_on_one_deleted_booth_does_not_skip_the_others(site, mon
     for code in ("es", "fr"):
         await _assert_ended(ids[code], changes)
     _assert_running(ids["de"], changes)
+
+
+async def test_a_slow_delete_answers_only_after_the_booth_leaves_memory(site, monkeypatch):
+    booth_id = site["booth_ids"]["es"]
+    channel = make_mediamtx_path("main", site["hall"], "es")
+    real_close = manager.close_booth_sessions
+
+    async def slow_close(bid):
+        await asyncio.sleep(0.2)
+        await real_close(bid)
+
+    monkeypatch.setattr(revocation.manager, "close_booth_sessions", slow_close)
+    await revocation.finish_deleted_booths([("main", site["hall"], "es")], timeout=0.05)
+    assert booths.get_booth_sync(booth_id) is None
+    # A booth recreated after the response must keep its state once the old cleanup finishes.
+    await booths.join_participant(booth_id, "Bea", INTERPRETER, "es", channel, room_id=site["hall"], joined_by="new")
+    await _drain_cleanups()
+    assert booths.get_booth_sync(booth_id) is not None

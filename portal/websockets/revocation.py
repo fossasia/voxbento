@@ -92,7 +92,7 @@ async def revoke_booths_for_deleted_entity(
             logger.exception("Failed to close booth %s sessions on %s deletion", booth_id, level)
 
 
-async def end_deleted_booths(keys: Iterable[tuple[str, int, str]]) -> None:
+async def end_deleted_booths(keys: Iterable[tuple[str, int, str]], *, cleared: asyncio.Event | None = None) -> None:
     """Close the sockets of booths whose rows were just deleted, stop their captions and drop their live state.
 
     The worker and the live state are in memory, not in the deleted rows. Left there, the worker keeps its
@@ -104,18 +104,22 @@ async def end_deleted_booths(keys: Iterable[tuple[str, int, str]]) -> None:
     # cut short leaves no saved state behind to restore.
     # Clean up every booth even if one fails; raise the first error at the end.
     first_error: Exception | None = None
-    for event_slug, room_id, language_code in keys:
-        booth_id = make_booth_id(event_slug, room_id, language_code)
-        try:
-            await manager.close_booth_sessions(booth_id)
-        except Exception as exc:
-            logger.exception("Failed to close the sessions of deleted booth %s", booth_id)
-            first_error = first_error or exc
-        try:
-            await booths.remove_booth(event_slug, room_id, language_code)
-        except Exception as exc:
-            logger.exception("Failed to drop the live state of deleted booth %s", booth_id)
-            first_error = first_error or exc
+    try:
+        for event_slug, room_id, language_code in keys:
+            booth_id = make_booth_id(event_slug, room_id, language_code)
+            try:
+                await manager.close_booth_sessions(booth_id)
+            except Exception as exc:
+                logger.exception("Failed to close the sessions of deleted booth %s", booth_id)
+                first_error = first_error or exc
+            try:
+                await booths.remove_booth(event_slug, room_id, language_code)
+            except Exception as exc:
+                logger.exception("Failed to drop the live state of deleted booth %s", booth_id)
+                first_error = first_error or exc
+    finally:
+        if cleared is not None:
+            cleared.set()
     for event_slug, room_id, language_code in keys:
         booth_id = make_booth_id(event_slug, room_id, language_code)
         try:
@@ -132,9 +136,9 @@ DELETED_BOOTH_CLEANUP_TIMEOUT_S = 10.0
 _cleanup_tasks: set[asyncio.Task[None]] = set()
 
 
-async def _end_deleted_booths_logged(keys: list[tuple[str, int, str]]) -> None:
+async def _end_deleted_booths_logged(keys: list[tuple[str, int, str]], cleared: asyncio.Event) -> None:
     try:
-        await end_deleted_booths(keys)
+        await end_deleted_booths(keys, cleared=cleared)
     except Exception:
         logger.exception("Cleanup of deleted booths %s did not finish cleanly", keys)
 
@@ -142,13 +146,16 @@ async def _end_deleted_booths_logged(keys: list[tuple[str, int, str]]) -> None:
 async def finish_deleted_booths(
     keys: Iterable[tuple[str, int, str]], *, timeout: float = DELETED_BOOTH_CLEANUP_TIMEOUT_S
 ) -> None:
-    """Run end_deleted_booths in a shielded task, waiting at most *timeout* seconds and logging failures."""
+    """Run end_deleted_booths in a shielded task; only the worker stops may outlast *timeout* seconds."""
     keys = list(keys)
     if not keys:
         return
-    task = asyncio.create_task(_end_deleted_booths_logged(keys))
+    cleared = asyncio.Event()
+    task = asyncio.create_task(_end_deleted_booths_logged(keys, cleared))
     _cleanup_tasks.add(task)
     task.add_done_callback(_cleanup_tasks.discard)
+    # Never answer before the booths leave memory, so a booth recreated afterwards keeps its state.
+    await asyncio.shield(cleared.wait())
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout)
     except TimeoutError:
