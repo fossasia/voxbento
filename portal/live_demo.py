@@ -59,9 +59,11 @@ from portal.translations.engine import Language, TranslationContext
 from portal.translations.providers.local import LocalProvider as LocalTranslator
 from portal.translations.providers.local import (
     ModelMemoryBudgetError,
+    decrement_model_ref,
     ensure_model_fits_budget,
     get_download_progress,
     get_model_and_tokenizer,
+    increment_model_ref,
     trigger_download,
 )
 from portal.translations.providers.local import is_model_loaded as translator_loaded
@@ -1020,6 +1022,19 @@ def _local_models(demo: DemoSettings) -> tuple[str | None, str | None, bool]:
             demo.voice and ai.voice_provider == "supertonic",
         )
     return demo.whisper_model, settings.live_demo_translation_model, demo.voice
+
+
+def reserve_translation_model(demo: DemoSettings) -> str | None:
+    """Keep the demo's local translation model from being evicted for its session."""
+    _, model, _ = _local_models(demo)
+    if model is not None:
+        increment_model_ref(model)
+    return model
+
+
+def release_translation_model(model: str | None) -> None:
+    if model is not None:
+        decrement_model_ref(model)
 
 
 def models_ready(demo: DemoSettings) -> bool:

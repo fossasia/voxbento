@@ -140,6 +140,7 @@ async def ws_live_demo(websocket: WebSocket) -> None:
         return
 
     session: live_demo.LiveDemoSession | None = None
+    reserved_translation_model: str | None = None
     try:
         client_ip = websocket.client.host if websocket.client else "unknown"
         if not check_rate_limit(
@@ -161,6 +162,7 @@ async def ws_live_demo(websocket: WebSocket) -> None:
             return
 
         await websocket.send_json({"type": "status", "state": "warming"})
+        reserved_translation_model = live_demo.reserve_translation_model(demo)
         try:
             await live_demo.warm_up(demo)
         except (OSError, RuntimeError, ValueError):
@@ -199,6 +201,7 @@ async def ws_live_demo(websocket: WebSocket) -> None:
     finally:
         if session is not None:
             session.cancel()
+        live_demo.release_translation_model(reserved_translation_model)
         live_demo.release()
 
 

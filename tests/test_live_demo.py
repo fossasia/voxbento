@@ -7,7 +7,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import threading
+import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -24,6 +26,7 @@ from portal.database import configure, create_event, create_room, create_user, d
 from portal.models import AIVocabularyEntry, LiveDemoSettings
 from portal.routers.demo import router as demo_router
 from portal.transcription.providers import local
+from portal.translations.providers import local as translation_local
 from portal.translations.vocabulary import VocabularyEntryInput
 from portal.tts.constants import SUPERTONIC_SUPPORTED_LANGS
 
@@ -647,6 +650,57 @@ def test_socket_runs_a_whole_demo(client):
     assert any(isinstance(m, bytes) for m in messages)
     assert '"reason":"stopped"' in texts[-1].replace(" ", "")
     assert live_demo.active_sessions() == 0
+
+
+def test_socket_reserves_translation_model_during_voice_warm_up(client, monkeypatch):
+    model = "nllb-200-distilled-600M"
+    competing_model = "competing-room-model"
+    voice_started, finish_voice = threading.Event(), threading.Event()
+    monkeypatch.setattr(settings, "live_demo_translation_model", model)
+    monkeypatch.setattr(settings, "local_translation_memory_mb", 1000)
+    monkeypatch.setattr(
+        translation_local,
+        "model_memory_mb",
+        lambda name: {model: 600, competing_model: 600}.get(name, 0),
+    )
+
+    async def blocked_voice_warm_up(demo) -> None:
+        def wait_for_voice() -> None:
+            voice_started.set()
+            if not finish_voice.wait(timeout=5):
+                raise TimeoutError("voice warm-up was not released")
+
+        await asyncio.to_thread(wait_for_voice)
+
+    monkeypatch.setattr(live_demo, "warm_up", blocked_voice_warm_up)
+    entry = translation_local.ModelEntry(
+        model=SimpleNamespace(),
+        tokenizer=SimpleNamespace(),
+        last_used=time.monotonic(),
+    )
+    with (
+        patch.dict(translation_local._loaded_models, {model: entry}, clear=True),
+        patch.dict(translation_local._active_translations_per_model, {}, clear=True),
+    ):
+        try:
+            with client.websocket_connect("/ws/demo/live", headers=ORIGIN) as ws:
+                ws.send_json(START)
+                assert ws.receive_json() == {"type": "status", "state": "warming"}
+                assert voice_started.wait(timeout=5)
+
+                with pytest.raises(translation_local.ModelMemoryBudgetError):
+                    translation_local.make_room_for(competing_model)
+                assert translation_local.is_model_loaded(model)
+
+                finish_voice.set()
+                assert ws.receive_json()["type"] == "ready"
+                assert translation_local.is_model_loaded(model)
+                ws.send_json({"type": "stop"})
+                assert ws.receive_json() == {"type": "done", "reason": "stopped"}
+        finally:
+            finish_voice.set()
+
+        assert translation_local._active_translations_per_model.get(model, 0) == 0
 
 
 def test_socket_refuses_other_origins(client):
