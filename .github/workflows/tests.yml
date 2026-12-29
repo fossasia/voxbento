@@ -332,6 +332,8 @@ jobs:
           node --check portal/static/js/mic-activity.js
           node --check portal/static/js/cough-key.js
           node --check portal/static/js/whep-listener.js
+          node --check portal/static/js/embed-player.js
+          node --check portal/static/js/audio-scheduler.js
           node --check portal/static/js/admin.js
           node --check portal/static/js/attendance.js
           node --check portal/static/js/booth-detail.js
@@ -343,6 +345,7 @@ jobs:
           node --check portal/static/js/program-sender-source.js
           node --check portal/static/js/youtube-connect.js
           node --check portal/static/js/youtube-source.js
+          node --check portal/static/js/program-ingest.js
           node --check portal/static/js/translation-fit.js
           node --check portal/static/js/modal-dialog.js
           node --check portal/static/js/developer.js
@@ -355,6 +358,7 @@ jobs:
         run: |
           node tests/test_audio_scheduler.js
           node tests/test_tts_parser.js
+          node tests/test_embed_player.js
           node --test tests/test_demo_modal.js
           node --test tests/test_demo_player.js
           node tests/test_listener_event.js
@@ -380,6 +384,7 @@ jobs:
           node tests/test_program_sender_source.mjs
           node tests/test_youtube_connect.mjs
           node tests/test_youtube_source.mjs
+          node tests/test_program_ingest.mjs
           node tests/test_live_demo_core.mjs
           node --test tests/test_modal_dialogs.mjs
           node --test tests/test_agent_attribution.mjs
