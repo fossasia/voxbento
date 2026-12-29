@@ -38,7 +38,8 @@ async def environment(monkeypatch):
     def control(request):
         calls.append((request.method, request.url.path))
         if "/paths/list" in request.url.path:
-            return httpx.Response(200, json={"items": list(media.values())})
+            items = list(media.values())
+            return httpx.Response(200, json={"pageCount": 1 if items else 0, "itemCount": len(items), "items": items})
         if "/paths/get/" in request.url.path:
             name = request.url.path.split("/paths/get/")[1]
             return httpx.Response(200, json=media[name]) if name in media else httpx.Response(404)
@@ -808,3 +809,644 @@ async def test_deleted_event_feed_is_released_while_media_listing_fails(environm
     async with get_session() as session:
         assert (await session.get(Room, room.id)).program_session_id is None
     assert (await client.post("/internal/media-auth", json=credentials(room, token))).status_code == 401
+
+
+@pytest.mark.anyio
+async def test_paginated_media_paths_keep_later_page_publisher_processing(environment, monkeypatch):
+    client, event, rooms, media, calls, start, stop, *_ = environment
+    room = rooms[0]
+    monkeypatch.setattr(settings, "program_ingest_disconnect_grace_secs", 15.0)
+    clock = [1000.0]
+    monkeypatch.setattr(ingest.time, "monotonic", lambda: clock[0])
+
+    async def fake_start(**kwargs):
+        ingest.audio_progress[kwargs["booth_id"]] = clock[0]
+        return True
+
+    start.side_effect = fake_start
+    _, auth = await connect_whip(client, event, room, media)
+    active_item = media[auth["path"]]
+    page0_items = [
+        {"name": f"other-event/{idx}/floor", "ready": True, "tracks": ["Opus"], "bytesReceived": idx}
+        for idx in range(1000)
+    ]
+    list_pages = []
+
+    def paginated_control(request):
+        calls.append((request.method, request.url.path))
+        if "/paths/list" in request.url.path:
+            page = request.url.params.get("page")
+            list_pages.append((request.url.params.get("itemsPerPage"), page))
+            if page == "0":
+                return httpx.Response(200, json={"pageCount": 2, "itemCount": 1001, "items": page0_items})
+            if page == "1":
+                return httpx.Response(200, json={"pageCount": 2, "itemCount": 1001, "items": [active_item]})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(paginated_control)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        calls.clear()
+        stop.reset_mock()
+        await ingest.reconcile_once()
+        assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+
+        clock[0] += 16.0
+        active_item["bytesReceived"] = 2048
+        ingest.audio_progress[f"program-test-{room.id}-floor"] = clock[0]
+        await ingest.reconcile_once()
+
+    assert list_pages == [("1000", "0"), ("1000", "1")] * 4
+    assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+    assert stop.await_count == 0
+    assert not any("/kick/" in path for _, path in calls)
+
+
+@pytest.mark.anyio
+async def test_paginated_media_paths_later_page_http_error_triggers_degraded_without_kick(environment, monkeypatch):
+    client, event, rooms, media, calls, _, stop, *_ = environment
+    room = rooms[0]
+    _, auth = await connect_whip(client, event, room, media)
+    await ingest.reconcile_once()
+    assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+
+    def failing_page_one(request):
+        calls.append((request.method, request.url.path))
+        if "/paths/list" in request.url.path:
+            if request.url.params.get("page") == "0":
+                return httpx.Response(
+                    200,
+                    json={
+                        "pageCount": 2,
+                        "itemCount": 2,
+                        "items": [{"name": "other-event/1/floor", "ready": True, "tracks": ["Opus"]}],
+                    },
+                )
+            return httpx.Response(500, text="mediamtx error")
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(failing_page_one)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        calls.clear()
+        stop.reset_mock()
+        with pytest.raises(httpx.HTTPStatusError):
+            await ingest.media_paths()
+        await ingest.reconcile_once()
+
+    status = (await client.get(admin_url(event, room))).json()
+    assert status["state"] == "degraded"
+    assert status["reason"] == "Media control unavailable; retrying automatically."
+    assert stop.await_count == 0
+    assert not any("/kick/" in path for _, path in calls)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"itemCount": 0, "items": []},
+        {"pageCount": 1, "items": []},
+        {"pageCount": 1, "itemCount": True, "items": []},
+        {"pageCount": 1, "itemCount": "1", "items": []},
+        {"pageCount": 1, "itemCount": -1, "items": []},
+        {"pageCount": 0, "itemCount": 1, "items": []},
+        {"pageCount": 1, "itemCount": 0, "items": []},
+        {"pageCount": True, "items": []},
+        {"pageCount": False, "items": []},
+        {"pageCount": "2", "items": []},
+        {"pageCount": -1, "items": []},
+        {"pageCount": 0, "items": [{"name": "program-test/1/floor", "ready": True}]},
+        {"pageCount": ingest.MEDIA_LIST_MAX_PAGES + 1, "items": []},
+        {"pageCount": 1, "items": "not-a-list"},
+        ["not-a-dict"],
+    ],
+)
+async def test_media_paths_rejects_invalid_pagination_metadata(environment, monkeypatch, body):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+    ) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(ValueError):
+            await ingest.media_paths()
+
+
+@pytest.mark.anyio
+async def test_media_paths_handles_empty_paginated_list(environment, monkeypatch):
+    seen_pages = []
+
+    def handler(request):
+        seen_pages.append((request.url.params.get("itemsPerPage"), request.url.params.get("page")))
+        return httpx.Response(200, json={"pageCount": 0, "itemCount": 0, "items": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        assert await ingest.media_paths() == {}
+
+    assert seen_pages == [("1000", "0")]
+
+
+@pytest.mark.anyio
+async def test_media_paths_rejects_inconsistent_page_count_across_pages(environment, monkeypatch):
+    def handler(request):
+        page = request.url.params.get("page")
+        if page == "0":
+            return httpx.Response(
+                200,
+                json={
+                    "pageCount": 2,
+                    "itemCount": 2,
+                    "items": [{"name": "program-test/1/floor", "ready": True}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "pageCount": 3,
+                "itemCount": 3,
+                "items": [{"name": "program-test/2/floor", "ready": True}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(ValueError, match="Inconsistent MediaMTX path list pageCount"):
+            await ingest.media_paths()
+
+
+@pytest.mark.anyio
+async def test_media_paths_rejects_inconsistent_item_count_across_pages(environment, monkeypatch):
+    def handler(request):
+        page = request.url.params.get("page")
+        if page == "0":
+            return httpx.Response(
+                200,
+                json={
+                    "pageCount": 2,
+                    "itemCount": 2,
+                    "items": [{"name": "program-test/1/floor", "ready": True}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "pageCount": 2,
+                "itemCount": 3,
+                "items": [{"name": "program-test/2/floor", "ready": True}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(ValueError, match="Inconsistent MediaMTX path list itemCount"):
+            await ingest.media_paths()
+
+
+@pytest.mark.anyio
+async def test_media_paths_rejects_collected_count_not_matching_item_count(environment, monkeypatch):
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "pageCount": 1,
+                "itemCount": 2,
+                "items": [{"name": "program-test/1/floor", "ready": True}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(ValueError, match="Inconsistent MediaMTX path list itemCount"):
+            await ingest.media_paths()
+
+
+@pytest.mark.anyio
+async def test_media_paths_retries_when_paths_shift_without_changing_page_count(environment, monkeypatch):
+    scans = [
+        {
+            "0": [{"name": "program-test/1/floor", "ready": True}],
+            "1": [{"name": "program-test/2/floor", "ready": True}],
+        },
+        {
+            "0": [{"name": "program-test/2/floor", "ready": True}],
+            "1": [{"name": "program-test/3/floor", "ready": True}],
+        },
+        {
+            "0": [{"name": "program-test/2/floor", "ready": True}],
+            "1": [{"name": "program-test/3/floor", "ready": True}],
+        },
+    ]
+    seen = []
+
+    def handler(request):
+        page = request.url.params.get("page")
+        scan_idx = len(seen) // 2
+        seen.append((scan_idx, page))
+        return httpx.Response(
+            200,
+            json={"pageCount": 2, "itemCount": 2, "items": scans[scan_idx][page]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        result = await ingest.media_paths()
+
+    assert list(result) == ["program-test/2/floor", "program-test/3/floor"]
+    assert len(seen) == 6
+
+
+@pytest.mark.anyio
+async def test_media_paths_raises_when_snapshot_retries_exhausted(environment, monkeypatch):
+    requests = 0
+
+    def handler(request):
+        nonlocal requests
+        scan_idx = requests // 2
+        page = request.url.params.get("page")
+        requests += 1
+        offset = 1 if page == "0" else 2
+        return httpx.Response(
+            200,
+            json={
+                "pageCount": 2,
+                "itemCount": 2,
+                "items": [{"name": f"program-test/{scan_idx + offset}/floor", "ready": True}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(ValueError, match="Inconsistent MediaMTX path list snapshot"):
+            await ingest.media_paths()
+
+    assert requests == ingest.MEDIA_LIST_MAX_ATTEMPTS * 2
+
+
+@pytest.mark.anyio
+async def test_media_paths_enforces_single_overall_timeout_across_pages(environment, monkeypatch):
+    client, event, rooms, media, *_ = environment
+    room = rooms[0]
+    await connect_whip(client, event, room, media)
+
+    clock = [1000.0]
+    monkeypatch.setattr(ingest.time, "monotonic", lambda: clock[0])
+    timeouts = []
+
+    def handler(request):
+        timeouts.append(request.extensions["timeout"])
+        page = request.url.params.get("page")
+        if page == "0":
+            clock[0] += 2.0
+            return httpx.Response(
+                200,
+                json={
+                    "pageCount": 2,
+                    "itemCount": 2,
+                    "items": [{"name": "program-test/1/floor", "ready": True}],
+                },
+            )
+        clock[0] += 1.5
+        return httpx.Response(
+            200,
+            json={
+                "pageCount": 2,
+                "itemCount": 2,
+                "items": [{"name": "program-test/2/floor", "ready": True}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(httpx.TimeoutException):
+            await ingest.media_paths()
+
+        assert len(timeouts) == 2
+        assert timeouts[0]["read"] == pytest.approx(ingest.MEDIA_CONTROL_TIMEOUT)
+        assert timeouts[1]["read"] == pytest.approx(ingest.MEDIA_CONTROL_TIMEOUT - 2.0)
+
+        clock[0] = 2000.0
+        await ingest.reconcile_once()
+
+    status = (await client.get(admin_url(event, room))).json()
+    assert status["state"] == "degraded"
+    assert status["reason"] == "Media control unavailable; retrying automatically."
+
+
+@pytest.mark.parametrize("bad_tracks2", [1, 0, "Opus", {"codec": "Opus"}, False])
+def test_media_path_rejects_invalid_tracks2(bad_tracks2):
+    with pytest.raises(ValueError, match="Invalid MediaMTX path tracks2"):
+        ingest.MediaPath.model_validate({"name": "z/floor", "tracks2": bad_tracks2})
+
+
+def test_media_path_preserves_valid_and_empty_tracks2():
+    assert ingest.MediaPath.model_validate(
+        {"name": "z/floor", "tracks2": [{"codec": "Opus"}, {"codec": "H264"}]}
+    ).tracks == ["Opus", "H264"]
+    assert ingest.MediaPath.model_validate({"name": "z/floor", "tracks2": None}).tracks == []
+    assert ingest.MediaPath.model_validate({"name": "z/floor"}).tracks == []
+
+
+@pytest.mark.anyio
+async def test_page_boundary_shift_across_matching_scans_does_not_disconnect_healthy_publisher(
+    environment, monkeypatch
+):
+    client, event, rooms, media, _calls, _start, stop, _csrf = environment
+    room = rooms[0]
+    await enable(client, event, rooms[1])  # Idle room should not trigger /v3/paths/get/ lookups.
+    _token, auth = await connect_whip(client, event, room, media)
+    await ingest.reconcile_once()
+    assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+    target_path = auth["path"]
+    active_item = dict(media[target_path])
+
+    page0_items = [{"name": f"other/{idx:04d}/floor", "ready": True} for idx in range(1000)]
+    shifted_later_item = {"name": "other/1000/floor", "ready": True}
+    list_pages = []
+    get_paths = []
+    kicks = []
+
+    def shifted_control(request):
+        if "/kick/" in request.url.path:
+            kicks.append(request.url.path)
+            return httpx.Response(200, json={})
+        if "/paths/list" in request.url.path:
+            page = request.url.params.get("page")
+            list_pages.append(page)
+            if page == "0":
+                return httpx.Response(200, json={"pageCount": 2, "itemCount": 1001, "items": page0_items})
+            # Between page 0 and page 1, an earlier path is removed and a later path is added,
+            # moving target_path into page 0 while page 1 still reports itemCount=1001, pageCount=2.
+            return httpx.Response(200, json={"pageCount": 2, "itemCount": 1001, "items": [shifted_later_item]})
+        if "/paths/get/" in request.url.path:
+            name = request.url.path.split("/paths/get/")[1]
+            get_paths.append(name)
+            return httpx.Response(200, json=active_item) if name == target_path else httpx.Response(404)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(shifted_control)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        stop.reset_mock()
+        await ingest.reconcile_once()
+
+    assert list_pages == ["0", "1", "0", "1"]
+    assert get_paths == [target_path]
+    assert kicks == []
+    assert not any(c.args[0] == f"program-test-{room.id}-floor" for c in stop.await_args_list)
+    status = (await client.get(admin_url(event, room))).json()
+    assert status["state"] == "processing"
+
+
+@pytest.mark.anyio
+async def test_genuinely_missing_publisher_still_disconnects_after_grace_and_verification(environment, monkeypatch):
+    client, event, rooms, media, calls, _start, stop, _csrf = environment
+    room = rooms[0]
+    _token, auth = await connect_whip(client, event, room, media)
+    target_path = auth["path"]
+
+    clock = [1000.0]
+    monkeypatch.setattr(ingest.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(settings, "program_ingest_disconnect_grace_secs", 10.0)
+    await ingest.reconcile_once()
+    assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+    media.clear()
+    calls.clear()
+    stop.reset_mock()
+
+    await ingest.reconcile_once()
+    assert ("GET", f"/v3/paths/get/{target_path}") in calls
+    stop.assert_not_awaited()
+    assert (await client.get(admin_url(event, room))).json()["state"] == "disconnected"
+
+    clock[0] += 5.0
+    await ingest.reconcile_once()
+    stop.assert_not_awaited()
+
+    clock[0] += 6.0
+    await ingest.reconcile_once()
+    stop.assert_any_await(f"program-test-{room.id}-floor")
+    async with get_session() as session:
+        stored = await session.get(ingest.Room, room.id)
+        assert stored.program_session_id is None
+        assert stored.program_disconnected_at is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "get_outcome",
+    [
+        httpx.Response(500),
+        httpx.ReadTimeout("timeout"),
+        httpx.ConnectError("mediamtx down"),
+        httpx.Response(200, content=b"{not-json"),
+        httpx.Response(200, json={"unexpected": True}),
+    ],
+)
+async def test_inconclusive_path_verification_does_not_disconnect_healthy_publisher(
+    environment, monkeypatch, get_outcome
+):
+    client, event, rooms, media, _calls, _start, stop, _csrf = environment
+    room = rooms[0]
+    _token, auth = await connect_whip(client, event, room, media)
+    await ingest.reconcile_once()
+    assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+    target_path = auth["path"]
+    active_item = dict(media[target_path])
+    kicks = []
+    recovered = False
+
+    def control(request):
+        if "/kick/" in request.url.path:
+            kicks.append(request.url.path)
+            return httpx.Response(200, json={})
+        if "/paths/list" in request.url.path:
+            return httpx.Response(200, json={"pageCount": 0, "itemCount": 0, "items": []})
+        if "/paths/get/" in request.url.path:
+            if recovered:
+                return httpx.Response(200, json=active_item)
+            if isinstance(get_outcome, Exception):
+                raise get_outcome
+            return get_outcome
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(control)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        stop.reset_mock()
+        await ingest.reconcile_once()
+        status = (await client.get(admin_url(event, room))).json()
+        assert status["state"] == "degraded"
+        assert kicks == []
+        stop.assert_not_awaited()
+        assert ingest.health[room.id].missing_since is None
+
+        recovered = True
+        await ingest.reconcile_once()
+        assert (await client.get(admin_url(event, room))).json()["state"] == "processing"
+        assert kicks == []
+        stop.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_media_paths_final_matching_scan_exceeding_deadline_raises_timeout(environment, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(ingest.time, "monotonic", lambda: clock[0])
+    step_advances = [0.5, 1.0, 0.5, 1.5]  # Total 3.5s > 3.0s; final matching scan finishes past deadline.
+    call_idx = 0
+
+    def handler(request):
+        nonlocal call_idx
+        page = request.url.params.get("page")
+        clock[0] += step_advances[call_idx]
+        call_idx += 1
+        item_name = "program-test/1/floor" if page == "0" else "program-test/2/floor"
+        return httpx.Response(
+            200,
+            json={"pageCount": 2, "itemCount": 2, "items": [{"name": item_name, "ready": True}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(httpx.TimeoutException):
+            await ingest.media_paths()
+
+    assert call_idx == 4
+
+
+@pytest.mark.anyio
+async def test_media_paths_enforces_wall_clock_deadline_on_slow_chunked_final_response(environment, monkeypatch):
+    monkeypatch.setattr(ingest, "MEDIA_CONTROL_TIMEOUT", 0.06)
+
+    class SlowChunkStream(httpx.AsyncByteStream):
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        async def __aiter__(self):
+            mid = len(self._payload) // 2
+            await asyncio.sleep(0.04)
+            yield self._payload[:mid]
+            await asyncio.sleep(0.04)
+            yield self._payload[mid:]
+
+    def handler(request):
+        payload = b'{"pageCount":1,"itemCount":1,"items":[{"name":"program-test/1/floor","ready":true}]}'
+        return httpx.Response(200, stream=SlowChunkStream(payload))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(httpx.TimeoutException):
+            await ingest.media_paths()
+
+
+@pytest.mark.anyio
+async def test_media_paths_propagates_cancellation_and_preserves_fast_paths(environment, monkeypatch):
+    calls = []
+
+    def empty_handler(request):
+        calls.append(request.url.params.get("page"))
+        return httpx.Response(200, json={"pageCount": 0, "itemCount": 0, "items": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(empty_handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        assert await ingest.media_paths() == {}
+    assert calls == ["0"]
+
+    calls.clear()
+
+    def single_page_handler(request):
+        calls.append(request.url.params.get("page"))
+        return httpx.Response(
+            200,
+            json={"pageCount": 1, "itemCount": 1, "items": [{"name": "program-test/1/floor", "ready": True}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(single_page_handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        result = await ingest.media_paths()
+        assert list(result) == ["program-test/1/floor"]
+    assert calls == ["0"]
+
+    started = asyncio.Event()
+
+    class HangingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            await asyncio.sleep(10)
+            yield b"{}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, stream=HangingStream()))
+    ) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        task = asyncio.create_task(ingest.media_paths())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.anyio
+async def test_media_path_enforces_overall_deadline_on_slow_chunked_response(environment, monkeypatch):
+    monkeypatch.setattr(ingest, "MEDIA_CONTROL_TIMEOUT", 0.06)
+
+    class SlowChunkStream(httpx.AsyncByteStream):
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        async def __aiter__(self):
+            mid = len(self._payload) // 2
+            await asyncio.sleep(0.04)
+            yield self._payload[:mid]
+            await asyncio.sleep(0.04)
+            yield self._payload[mid:]
+
+    def handler(_request):
+        payload = b'{"name":"program-test/1/floor","ready":true}'
+        return httpx.Response(200, stream=SlowChunkStream(payload))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        with pytest.raises(httpx.TimeoutException):
+            await ingest.media_path("program-test/1/floor")
+
+    started = asyncio.Event()
+
+    class HangingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            await asyncio.sleep(10)
+            yield b"{}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, stream=HangingStream()))
+    ) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        task = asyncio.create_task(ingest.media_path("program-test/1/floor"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.anyio
+async def test_reconcile_once_per_room_failure_updates_ingest_health_fields(environment, monkeypatch):
+    client, event, rooms, media, *_ = environment
+    room = rooms[0]
+    await connect_whip(client, event, room, media)
+    await ingest.reconcile_once()
+
+    connected = (await client.get(admin_url(event, room))).json()
+    assert connected["state"] == "processing"
+    assert connected["health"]["ingest"]["state"] == "connected"
+
+    def failing_get(request):
+        if "/paths/list" in request.url.path:
+            return httpx.Response(200, json={"pageCount": 0, "itemCount": 0, "items": []})
+        if "/paths/get/" in request.url.path:
+            return httpx.Response(500)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(failing_get)) as media_client:
+        monkeypatch.setattr(ingest, "get_http_client", lambda: media_client)
+        await ingest.reconcile_once()
+
+    degraded = (await client.get(admin_url(event, room))).json()
+    assert degraded["state"] == "degraded"
+    assert degraded["health"]["ingest"]["state"] == "degraded"
+    assert degraded["health"]["ingest"]["reason"] == "Media control or processing unavailable; retrying automatically."

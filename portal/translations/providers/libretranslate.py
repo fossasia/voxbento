@@ -6,8 +6,8 @@ returns ``{"translatedText": "..."}``. The operator sets the server URL (and, wh
 instance requires it, the API key) in the environment, so an event owner never points
 the server at a different address.
 
-Like NLLB, LibreTranslate is sequence-to-sequence: it does not take a persona, style
-or glossary, so those context fields are ignored here.
+Like the built-in models, LibreTranslate takes no persona or style instructions.
+Glossary matches are protected locally with numbered placeholders.
 """
 
 from __future__ import annotations
@@ -18,8 +18,10 @@ from typing import Any, NotRequired, TypedDict
 
 import httpx
 
+import portal.globals as pg
 from portal.config import settings
 from portal.translations.providers.base import TranslationProvider
+from portal.translations.vocabulary import protect_terms, restore_terms
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +96,9 @@ class LibreTranslateProvider(TranslationProvider):
         # is English; the server guesses and returns detectedLanguage.
         source = language_to_iso(source_lang_code) or language_to_iso(source_lang_name) or "auto"
 
+        segment = protect_terms(text, vocabulary_entries)
         payload: _LibreTranslateRequest = {
-            "q": text,
+            "q": segment.text,
             "source": source,
             "target": target,
             "format": "text",
@@ -103,23 +106,33 @@ class LibreTranslateProvider(TranslationProvider):
         if api_key:
             payload["api_key"] = api_key
 
-        timeout = httpx.Timeout(10.0)
+        translated = await request_translation(endpoint, payload, target_lang_name)
+        if translated is None or not segment.target_terms:
+            return translated
+        restored = restore_terms(translated, segment)
+        if restored is not None:
+            return restored
 
-        import portal.globals as pg
+        # A missing, damaged or duplicated placeholder makes the whole response unsafe to display.
+        payload["q"] = text
+        return await request_translation(endpoint, payload, target_lang_name)
 
-        try:
-            client = pg.get_http_client()
-            res = await client.post(endpoint, json=payload, timeout=timeout)
-            res.raise_for_status()
-            body = res.json()
-        # httpx.HTTPError covers network failures, timeouts and raise_for_status; ValueError
-        # covers a body that isn't JSON. Anything else is a bug and should surface.
-        except (httpx.HTTPError, ValueError) as e:
-            logger.error("Translation via LibreTranslate failed for %s: %r", target_lang_name, e)
-            return None
 
-        translated = body.get("translatedText") if isinstance(body, dict) else None
-        if not isinstance(translated, str) or not translated.strip():
-            logger.error("LibreTranslate returned no translatedText for %s", target_lang_name)
-            return None
-        return translated.strip()
+async def request_translation(endpoint: str, payload: _LibreTranslateRequest, target_lang_name: str) -> str | None:
+    timeout = httpx.Timeout(10.0)
+    try:
+        client = pg.get_http_client()
+        res = await client.post(endpoint, json=payload, timeout=timeout)
+        res.raise_for_status()
+        body = res.json()
+    # httpx.HTTPError covers network failures, timeouts and raise_for_status; ValueError
+    # covers a body that isn't JSON. Anything else is a bug and should surface.
+    except (httpx.HTTPError, ValueError) as e:
+        logger.error("Translation via LibreTranslate failed for %s: %r", target_lang_name, e)
+        return None
+
+    translated = body.get("translatedText") if isinstance(body, dict) else None
+    if not isinstance(translated, str) or not translated.strip():
+        logger.error("LibreTranslate returned no translatedText for %s", target_lang_name)
+        return None
+    return translated.strip()

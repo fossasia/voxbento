@@ -65,7 +65,7 @@ updates:
     commit-message:
       prefix: "deps(compose)"
 
-  # The floor bot has its own nested Dockerfile and Playwright base image.
+  # The floor bot has its own nested Dockerfile and Python requirements.
   - package-ecosystem: "docker"
     directory: "/floor-bot"
     schedule:
@@ -74,5 +74,16 @@ updates:
     labels:
       - "dependencies"
       - "docker"
+    commit-message:
+      prefix: "deps(floor-bot)"
+
+  - package-ecosystem: "pip"
+    directory: "/floor-bot"
+    schedule:
+      interval: "daily"
+    target-branch: "dev"
+    labels:
+      - "dependencies"
+      - "floor-bot"
     commit-message:
       prefix: "deps(floor-bot)"

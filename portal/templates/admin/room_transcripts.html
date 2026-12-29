@@ -26,15 +26,11 @@
       <label for="transcript_lang_select">Select Transcript Channel</label>
       <select id="transcript_lang_select" class="input">
         <option value="">-- Select Channel --</option>
-        {% if room.floor_transcription_enabled %}
+        {% if room.floor_transcription_enabled or has_floor_transcript %}
         <option value="floor">Floor Audio (Original)</option>
-          {% if room.floor_translation_enabled %}
-            {% for lang in room.translation_languages %}
-              {% if lang.enabled %}
-              <option value="floor?target_lang={{ lang.language_code }}">Floor Audio (Translation: {{ lang.language_name }})</option>
-              {% endif %}
-            {% endfor %}
-          {% endif %}
+          {% for code, name in floor_translations %}
+          <option value="floor?target_lang={{ code }}">Floor Audio (Translation: {{ name }})</option>
+          {% endfor %}
         {% endif %}
         {% for bs in booths %}
         <option value="{{ bs.language_code }}">{{ bs.language_name }} ({{ bs.language_code }})</option>

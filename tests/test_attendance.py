@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timedelta, timezone
+from html import unescape
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -467,6 +469,17 @@ async def test_day_tabs_and_booth_filter_narrow_the_page_and_the_csv(event_setup
         german = await http.get(f"{base}?booth={room}-de", cookies=owner)
         bogus = await http.get(f"{base}?day=not-a-day&booth=<script>", cookies=owner)
         export = await http.get(f"{base}export?day=2026-11-10", cookies=owner)
+        empty_query = f"?day=2026-11-09&booth={room}-fr"
+        empty = await http.get(f"{base}{empty_query}", cookies=owner)
+        assert empty.status_code == 200
+        assert "Nobody in this booth on this day" in empty.text
+        assert re.search(rf"href='{re.escape(base + empty_query)}'\s+aria-current='page'", unescape(empty.text))
+        assert "Day one German" not in empty.text and "Day two French" not in empty.text
+        download = re.search(r"href='([^']+)'[^>]*\bdownload>", empty.text)
+        assert download is not None
+        export_url = unescape(download[1])
+        assert export_url == f"{base}export{empty_query}"
+        empty_export = await http.get(export_url, cookies=owner)
 
     assert all(name in everything.text for name in ("Day one German", "Day two French", "Late German"))
     assert "?day=2026-11-11" in everything.text, "the late visit is on the 11th in the viewer's time zone"
@@ -478,6 +491,8 @@ async def test_day_tabs_and_booth_filter_narrow_the_page_and_the_csv(event_setup
     assert "2026-11-10" in export.headers["content-disposition"]
     assert "Day two French" in export.text and "Day one German" not in export.text
     assert "Late German" not in export.text, "the late visit belongs to the 11th, not the 10th"
+    assert empty_export.status_code == 200
+    assert empty_export.text.splitlines() == export.text.splitlines()[:1]
 
 
 @pytest.mark.anyio

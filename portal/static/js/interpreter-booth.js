@@ -145,17 +145,26 @@ async function boot() {
 // ── JWT and WebSocket lifecycle ───────────────────────────────────────────────
 
 async function acquireJwt() {
+  // Session cookies already authorize booth pages; only exchange an explicitly
+  // supplied legacy access token for the API/WebSocket JWT.
+  if (!state.token) return
   try {
     const response = await fetch('/api/auth/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: state.token }),
     })
-    if (!response.ok) return
+    if (!response.ok) {
+      state.jwt = null
+      console.warn(`Legacy API JWT exchange failed with HTTP ${response.status}; continuing with session-cookie authorization.`)
+      return
+    }
     const data = await response.json()
     state.jwt = data.access_token || null
   } catch {
-    // Server may not require auth; proceed without JWT
+    // An old JWT would be rejected before the server can check the session cookie.
+    state.jwt = null
+    console.warn('Legacy API JWT exchange failed; continuing with session-cookie authorization.')
   }
 }
 
@@ -179,7 +188,7 @@ function connectWebSocket() {
       clearTimeout(openTimer)
       if (state.ws !== ws || state.stopReconnecting) return
       state.wsConnected = true
-      setBadge(elements.connectionStatus, 'Connected', 'success')
+      setBadge(elements.connectionStatus, 'Joining booth', 'warning')
       // Once boot() has asked to join, every new socket (re)joins with the same
       // participant ID so the server can give this interpreter back their place.
       if (state.joinRequested) joinBooth()
@@ -249,6 +258,8 @@ function reconcileIngestAfterRejoin() {
   if (!state.ingestConnected || state.relayingOut) return
   if (state.activeInterpreterId === state.participantId && state.broadcastUnlocked) {
     wsSend({ type: 'booth:update-state', mic_active: currentMicActive(), ingest_connected: true })
+    // A restarted server has lost the caption worker too. Starting a running one changes nothing.
+    startTranscription()
   } else {
     stopLiveIngest().catch((error) => console.warn('Could not finish stopping previous booth audio:', error))
   }
@@ -258,6 +269,7 @@ function handleServerMessage(data) {
   const type = data.type
   if (type === 'booth:joined') {
     reconnectBackoff.reset()
+    setBadge(elements.connectionStatus, 'Connected', 'success')
     const rejoined = state.monitoringStarted
     state.participantId = data.participant_id
     state.joined = true
@@ -284,6 +296,7 @@ function handleServerMessage(data) {
     state.chatMessages.push(data.message)
     renderChat()
   } else if (type === 'booth:error') {
+    if (!state.joined && data.request_type === 'booth:join') setBadge(elements.connectionStatus, 'Booth join failed', 'danger')
     showError(data.message || 'An unknown booth error occurred.')
   }
 }
@@ -383,7 +396,8 @@ function bindEventHandlers() {
     state.micDeviceId = elements.micDeviceSelect.value
     localStorage.setItem('mic-device-id', state.micDeviceId)
     if (micTestStream) {
-      stopMicTest().then(startMicTest).catch(() => {})
+      stopMicTest()
+      startMicTest()
     }
   })
 
@@ -1245,69 +1259,6 @@ async function doWhipIngest(peerConnection) {
   await peerConnection.setRemoteDescription({ type: 'answer', sdp: answerSdp })
 }
 
-async function startLiveIngest() {
-  if (!state.joined || !state.participantId) {
-    showError('Join the booth before going live.')
-    return
-  }
-  if (!state.ingestReachable) {
-    showError('Ingest backend is unavailable. Check server configuration.')
-    return
-  }
-  const isActive = state.activeInterpreterId === state.participantId
-  if (!isActive) {
-    showError('Only the active interpreter can go live.')
-    return
-  }
-  try {
-    await ensureMicStream()
-    if (state.micStream) {
-      state.micStream.getAudioTracks().forEach((t) => { t.enabled = !state.micMuted })
-    }
-    if (state.peerConnection) {
-      state.peerConnection.close()
-      state.peerConnection = null
-    }
-    const peerConnection = new RTCPeerConnection({ iceServers: [] })
-    state.peerConnection = peerConnection
-    state.micStream.getAudioTracks().forEach((track) => {
-      peerConnection.addTrack(track, state.micStream)
-    })
-    peerConnection.addEventListener('connectionstatechange', () => {
-      if (peerConnection.connectionState === 'failed' || peerConnection.connectionState === 'disconnected') {
-        setBadge(elements.ingestStatus, 'Ingest reconnecting', 'warning')
-      }
-      if (peerConnection.connectionState === 'connected') {
-        setBadge(elements.ingestStatus, 'Ingest connected', 'success')
-      }
-    })
-
-    const offer = await peerConnection.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false })
-    await peerConnection.setLocalDescription(offer)
-    await waitForIceGathering(peerConnection)
-
-    if (state.whipBase) {
-      await doWhipIngest(peerConnection)
-    } else {
-      throw new Error('MEDIAMTX_WHIP_BASE is not configured. Set it in your .env and restart the server.')
-    }
-
-    state.ingestConnected = true
-    
-    await startTranscription()
-    wsSend({
-      type: 'booth:update-state',
-      mic_active: currentMicActive(),
-      ingest_connected: true,
-    })
-    showError('')
-  } catch (error) {
-    showError(`Unable to start ingest: ${error.message}`)
-    await stopLiveIngest()
-  }
-  renderMicControls()
-}
-
 async function startTranscription() {
   try {
     const response = await fetch(`/api/events/${portal.dataset.eventSlug}/rooms/${portal.dataset.roomId}/booths/${portal.dataset.languageCode}/transcription/start`, { method: 'POST', headers: authHeaders() })
@@ -1478,9 +1429,6 @@ function renderRoleControls() {
 }
 
 function renderParticipants() {
-  const currentParticipant = state.participants.find((p) => p.participant_id === state.participantId)
-  const isActiveInterpreter = state.activeInterpreterId === state.participantId
-  const canReassign = Boolean(currentParticipant?.can_set_active) || isActiveInterpreter
   const activeParticipant = state.participants.find((p) => p.participant_id === state.activeInterpreterId)
   setBadge(
     elements.activeIndicator,
@@ -1495,8 +1443,6 @@ function renderParticipants() {
     if (participant.participant_id === state.activeInterpreterId) {
       tile.classList.add('active')
     }
-    const canActivateSelf = participant.participant_id === state.participantId
-    const canActivate = participant.can_go_live && (canReassign || canActivateSelf)
     const isThisActive = participant.participant_id === state.activeInterpreterId
 
     const top = document.createElement('div')
