@@ -66,6 +66,17 @@ def test_effective_jitsi_internal_base_override():
     assert s.effective_jitsi_internal_base == "http://internal.jitsi"
 
 
+@pytest.mark.parametrize("sender", ["not-an-email", "noreply@voxbento.local"])
+def test_smtp_sender_rejects_invalid_addresses(sender: str) -> None:
+    with pytest.raises(ValidationError, match="email"):
+        Settings(_env_file=None, smtp_from_email=sender)
+
+
+def test_smtp_sender_accepts_standard_address() -> None:
+    settings = Settings(_env_file=None, smtp_from_email="noreply@voxbento.com")
+    assert str(settings.smtp_from_email) == "noreply@voxbento.com"
+
+
 @pytest.mark.parametrize(
     "public_base_url",
     [
