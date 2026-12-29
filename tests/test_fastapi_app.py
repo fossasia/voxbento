@@ -2764,10 +2764,11 @@ def _seed_embed_event(event_slug: str = "test-event", language_code: str = "en")
     Uses client.post() so the booth is recorded in SQLite, where the embed
     route's list_booths_for_event() will find it.
     """
-    client.post(
+    res = client.post(
         f"/api/events/{event_slug}/booths",
         json={"language_code": language_code, "language": language_code.upper()},
     )
+    assert res.status_code in (200, 201), res.text
 
 
 def test_embed_no_token_returns_403():
