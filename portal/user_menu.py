@@ -41,6 +41,12 @@ AREA_LABELS = {
 
 MY_EVENTS_URL = "/workspace/"
 MY_BOOTHS_URL = "/interpreter"
+ADMIN_URL = "/admin/"
+
+
+def signed_in_home(*, is_admin: bool) -> str:
+    """Where someone lands after signing in when they weren't on their way to a specific page."""
+    return ADMIN_URL if is_admin else MY_EVENTS_URL
 
 
 @dataclass(frozen=True)
@@ -105,7 +111,7 @@ def menu_entries(*, is_admin: bool, has_developer_app: bool, interprets: bool = 
     if has_developer_app:
         entries.append(MenuEntry(AREA_DEVELOPER, "Developer API", "/developer", "code"))
     if is_admin:
-        entries.append(MenuEntry(AREA_ADMIN, "Admin", "/admin/", "shield"))
+        entries.append(MenuEntry(AREA_ADMIN, "Admin", ADMIN_URL, "shield"))
     return tuple(entries)
 
 

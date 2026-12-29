@@ -23,9 +23,10 @@ from portal.booth_identity import (
     validate_booth_language_code,
     validate_language_code,
 )
+from portal.booth_publish import has_recorded_publisher
 from portal.config import settings
+from portal.database import delete_booth, get_db_session
 from portal.database import delete_room as delete_db_room
-from portal.database import get_db_session
 from portal.globals import booths
 from portal.models import (
     DBBooth,
@@ -44,7 +45,7 @@ from portal.models import (
 )
 from portal.rate_limit import auth_rate_limiter
 from portal.roles import EVENT_OWNER, INTERPRETER
-from portal.room_setup import default_jitsi_url
+from portal.room_setup import default_jitsi_url, language_name
 from portal.routers.oauth import is_trusted_client
 from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
@@ -310,7 +311,7 @@ async def get_event(
         "slug": event.slug,
         "display_name": event.display_name,
         "owner_id": owner_id,
-        "created_at": event.created_at.isoformat(),
+        "created_at": _format_timestamp(event.created_at),
     }
 
 
@@ -340,7 +341,7 @@ async def get_rooms(
         {
             "id": r.id,
             "display_name": r.display_name,
-            "created_at": r.created_at.isoformat(),
+            "created_at": _format_timestamp(r.created_at),
         }
         for r in rooms
     ]
@@ -555,9 +556,15 @@ async def delete_event(
 
 class RoomUpsert(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
+    room_id: int | None = Field(
+        None, description="Link this room, made in VoxBento and not linked yet, instead of creating a new one."
+    )
     description: str | None = Field(None, max_length=1000)
     enabled: bool | None = None
     target_languages: list[str] | None = None
+    interpreter_only_languages: list[str] | None = Field(
+        None, description="Booth languages to keep without AI captions when saving a room returned by GET."
+    )
     enable_transcription: bool | None = None
     transcription_provider: ProviderEnum | None = Field(None)
     transcription_model: str | None = Field(None, max_length=40)
@@ -580,7 +587,7 @@ class RoomUpsert(BaseModel):
             return None
         return v
 
-    @field_validator("target_languages")
+    @field_validator("target_languages", "interpreter_only_languages")
     @classmethod
     def check_language_codes(cls, codes: list[str] | None) -> list[str] | None:
         if codes is None:
@@ -722,12 +729,14 @@ async def _check_translation_languages(db: AsyncSession, payload_dict: dict, roo
         return current if value is None else value
 
     targets = payload_dict.get("target_languages")
+    # A stale GET must never switch off a translation someone enabled in the meantime.
+    interpreter_only = set(payload_dict.get("interpreter_only_languages") or ()) - set(saved_targets)
     proposed = (
         after("enable_translation", before[0]),
         payload_dict["translation_provider"] if "translation_provider" in payload_dict else before[1],
         payload_dict["translation_model"] if "translation_model" in payload_dict else before[2],
         payload_dict["source_language"] if "source_language" in payload_dict else before[3],
-        before[4] if targets is None else sorted(set(targets)),
+        before[4] if targets is None else sorted(set(targets) - interpreter_only),
     )
     if not proposed[0] or (room is not None and proposed == before):
         return
@@ -755,6 +764,15 @@ async def _create_or_update_base_room(
         select(Room).where(Room.event_id == event.id, Room.eventyay_room_id == eventyay_room_id)
     )
     room = room_res.scalars().first()
+    if room is None and payload_dict.get("room_id") is not None:
+        room = await db.scalar(
+            select(Room).where(
+                Room.id == payload_dict["room_id"], Room.event_id == event.id, Room.eventyay_room_id.is_(None)
+            )
+        )
+        if room is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No unlinked room with this ID")
+        room.eventyay_room_id = eventyay_room_id
 
     _check_server_translation(payload_dict, room)
     _check_libretranslate(payload_dict, room)
@@ -848,24 +866,34 @@ async def _create_missing_languages_and_booths(
     existing_booths: dict[str, DBBooth],
     existing_langs: dict[str, RoomTranslationLanguage],
     token: OAuthToken,
+    *,
+    restore_disabled_targets: bool,
+    interpreter_only: set[str],
 ) -> None:
-    """Create missing translation languages and booths inside savepoints."""
+    """Restore explicitly requested targets and create missing languages and booths."""
     from sqlalchemy.exc import IntegrityError
 
-    # Create Missing Booths & Languages
-    for code in requested_langs:
+    # A booth can exist without an AI caption target.
+    for code in requested_langs - interpreter_only:
         if code not in existing_langs:
             try:
                 async with db.begin_nested():
-                    db.add(RoomTranslationLanguage(room_id=room.id, language_code=code, language_name=code))
+                    db.add(
+                        RoomTranslationLanguage(room_id=room.id, language_code=code, language_name=language_name(code))
+                    )
                     await db.flush()
             except IntegrityError:
                 pass
+        elif restore_disabled_targets and not existing_langs[code].enabled:
+            existing_langs[code].enabled = True
 
+    for code in requested_langs:
         if code not in existing_booths:
             try:
                 async with db.begin_nested():
-                    new_booth = DBBooth(room_id=room.id, language_code=code, event_id=event.id, language_name=code)
+                    new_booth = DBBooth(
+                        room_id=room.id, language_code=code, event_id=event.id, language_name=language_name(code)
+                    )
                     db.add(new_booth)
                     db.add(
                         OAuthAuditLog(
@@ -888,6 +916,9 @@ async def _sync_target_languages_and_booths(
     eventyay_room_id: str,
     requested_langs: set[str],
     token: OAuthToken,
+    *,
+    restore_disabled_targets: bool,
+    interpreter_only: set[str],
 ) -> list[str]:
     """Reconcile requested target languages with the room's persisted booths and translation languages.
 
@@ -903,12 +934,21 @@ async def _sync_target_languages_and_booths(
         db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
     )
     await _create_missing_languages_and_booths(
-        db, event, room, eventyay_room_id, requested_langs, existing_booths, existing_langs, token
+        db,
+        event,
+        room,
+        eventyay_room_id,
+        requested_langs,
+        existing_booths,
+        existing_langs,
+        token,
+        restore_disabled_targets=restore_disabled_targets,
+        interpreter_only=interpreter_only,
     )
     return removed_codes
 
 
-async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int) -> list[dict[str, str]]:
+async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int) -> list[dict[str, str | bool]]:
     """Build the canonical booth response list with WHEP and WHIP URLs."""
     from portal.booth_identity import make_mediamtx_path
     from portal.config import settings
@@ -921,12 +961,62 @@ async def _build_booths_response(db: AsyncSession, event_slug: str, room_id: int
         for b in final_booths:
             whip_path = make_mediamtx_path(event_slug, room_id, b.language_code)
             whep_url = f"{settings.mediamtx_whip_base}/{whip_path}/whep"
-            returned_booths.append({"language": b.language_code, "whip_path": whip_path, "whep_url": whep_url})
+            state = booths.get_booth_sync(make_booth_id(event_slug, room_id, b.language_code))
+            is_live = state is not None and state.ingest_status == "connected"
+            returned_booths.append(
+                {"language": b.language_code, "whip_path": whip_path, "whep_url": whep_url, "is_live": is_live}
+            )
     except Exception:
         logger.exception("Error generating canonical WHEP URLs")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error")
 
     return returned_booths
+
+
+@router.get("/events/{event_slug}/rooms/{eventyay_room_id}")
+async def get_room(
+    event_slug: str,
+    eventyay_room_id: str,
+    db: AsyncSession = Depends(get_db_session),
+    token: OAuthToken = Depends(require_oauth_scope("rooms:read", "rooms:write")),
+):
+    """Return a room with the settings ``PUT`` accepts, so an app can see what was changed here.
+
+    ``is_live`` says whether listeners get an interpreter or captions right now.
+    """
+    event = await db.scalar(select(Event).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
+    if not event:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    room = await _verify_token_rbac(db, token, event, eventyay_room_id, lock_event=True)
+    # The check above also accepts the internal ID, which can be another room's eventyay ID.
+    if room.eventyay_room_id != eventyay_room_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+
+    booth_codes = (await db.scalars(select(DBBooth.language_code).where(DBBooth.room_id == room.id))).all()
+    translation_codes = await db.scalars(
+        select(RoomTranslationLanguage.language_code).where(
+            RoomTranslationLanguage.room_id == room.id, RoomTranslationLanguage.enabled.is_(True)
+        )
+    )
+    enabled_codes = set(translation_codes)
+    returned_booths = await _build_booths_response(db, event.slug, room.id)
+    captioned = (make_booth_id(event.slug, room.id, code) for code in (*booth_codes, "floor"))
+    return {
+        "room_id": room.id,
+        "eventyay_room_id": room.eventyay_room_id,
+        "name": room.display_name,
+        "target_languages": sorted({*booth_codes, *enabled_codes}),
+        "interpreter_only_languages": sorted(set(booth_codes) - enabled_codes),
+        "enable_transcription": room.floor_transcription_enabled,
+        "transcription_provider": room.floor_transcription_provider,
+        "transcription_model": room.floor_transcription_model,
+        "source_language": room.floor_language_code,
+        "enable_translation": room.floor_translation_enabled,
+        "translation_provider": room.floor_translation_provider,
+        "translation_model": room.floor_translation_model,
+        "is_live": any(b["is_live"] for b in returned_booths) or any(bid in active_workers for bid in captioned),
+        "booths": returned_booths,
+    }
 
 
 @router.put("/events/{event_slug}/rooms/{eventyay_room_id}")
@@ -937,7 +1027,11 @@ async def upsert_room(
     db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("rooms:write")),
 ):
-    """Create or update a room after validating its resulting translation configuration."""
+    """Create or update a room after validating its resulting translation configuration.
+
+    With enable_translation set to true, target_languages explicitly restores captions.
+    Echo interpreter_only_languages from GET to preserve booths without AI captions.
+    """
     event = await _get_event_for_request(db, event_slug, write_lock=True)
     if not event:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
@@ -945,13 +1039,21 @@ async def upsert_room(
     await _verify_token_rbac(db, token, event, manage=True, lock_event=True, write_lock=True)
 
     payload_dict = payload.model_dump(exclude_unset=True)
+    restore_disabled_targets = payload_dict.get("enable_translation") is True
     room, action, status_code_ret = await _create_or_update_base_room(db, event, eventyay_room_id, payload_dict)
 
     removed_codes: list[str] = []
     if "target_languages" in payload_dict and payload_dict["target_languages"] is not None:
         requested_langs = set(payload_dict["target_languages"])
         removed_codes = await _sync_target_languages_and_booths(
-            db, event, room, eventyay_room_id, requested_langs, token
+            db,
+            event,
+            room,
+            eventyay_room_id,
+            requested_langs,
+            token,
+            restore_disabled_targets=restore_disabled_targets,
+            interpreter_only=set(payload.interpreter_only_languages or ()),
         )
 
     # Audit Logging
@@ -1069,7 +1171,7 @@ async def list_booths(
             "id": b.id,
             "language_code": b.language_code,
             "whip_path": make_mediamtx_path(event.slug, target_room_id, b.language_code),
-            "created_at": b.created_at.isoformat(),
+            "created_at": _format_timestamp(b.created_at),
         }
         for b in booths_list
     ]
@@ -1106,7 +1208,7 @@ async def get_booth(
         "id": booth.id,
         "language_code": booth.language_code,
         "whip_path": make_mediamtx_path(event.slug, target_room_id, booth.language_code),
-        "created_at": booth.created_at.isoformat(),
+        "created_at": _format_timestamp(booth.created_at),
     }
 
 
@@ -1136,7 +1238,12 @@ async def create_booth(
     if result.scalars().first():
         raise HTTPException(status_code=409, detail="Booth already exists")
 
-    booth = DBBooth(room_id=target_room_id, language_code=language_code, event_id=event.id, language_name=language_code)
+    booth = DBBooth(
+        room_id=target_room_id,
+        language_code=language_code,
+        event_id=event.id,
+        language_name=language_name(language_code),
+    )
     db.add(booth)
     await db.flush()
 
@@ -1144,7 +1251,12 @@ async def create_booth(
     return {"status": "success", "booth_id": booth.id, "whip_path": whip_path}
 
 
-@router.delete("/events/{event_slug}/rooms/{room_id}/booths/{language_code}")
+@router.delete(
+    "/events/{event_slug}/rooms/{room_id}/booths/{language_code}",
+    responses={
+        409: {"description": "Connected ingest, an active or unverified WHIP publisher, or deletion in progress."}
+    },
+)
 async def delete_booth_endpoint(
     event_slug: str,
     room_id: int | str,
@@ -1152,7 +1264,11 @@ async def delete_booth_endpoint(
     db: AsyncSession = Depends(get_db_session),
     token: OAuthToken = Depends(require_oauth_scope("booths:write")),
 ):
-    """Delete a language booth from a room and revoke active connections."""
+    """Delete an idle booth and revoke its connections.
+
+    Connected ingest or a recorded WHIP session prevents deletion until publishing ends.
+    An open microphone alone does not establish that audio is being published.
+    """
     event = await _get_event_for_request(db, event_slug, write_lock=True)
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -1170,12 +1286,21 @@ async def delete_booth_endpoint(
     if not booth:
         raise HTTPException(status_code=404, detail="Booth not found")
 
-    from portal.database import delete_booth
-
-    await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
-    await delete_booth(db, booth.id)
-    await db.commit()
-    await end_deleted_booths([(event_slug, target_room_id, language_code)])
+    booth_id = make_booth_id(event_slug, target_room_id, language_code)
+    if await has_recorded_publisher(booth_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Cannot confirm the booth has stopped publishing."
+        )
+    # No await between checking the publisher records and blocking new ticket redemptions.
+    with booths.reserve_idle_booth_for_deletion(booth_id) as reserved:
+        if not reserved:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="Cannot delete a live booth or one already being deleted."
+            )
+        await revoke_booths_for_deleted_entity(db, level="booth", target_id=booth.id)
+        await delete_booth(db, booth.id)
+        await db.commit()
+        await end_deleted_booths([(event_slug, target_room_id, language_code)])
     return {"status": "deleted"}
 
 
@@ -1264,9 +1389,11 @@ async def get_transcription_status(
 
 
 def _format_timestamp(dt: datetime) -> str:
-    """Normalize naive datetimes to UTC before formatting as ISO 8601 string."""
+    """Normalize datetimes to UTC before formatting as ISO 8601 string."""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
     return dt.isoformat()
 
 

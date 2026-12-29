@@ -13,19 +13,23 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import Update, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from portal.database import configure, create_event, create_user, dispose, get_session, init_db
+from portal.models import DeveloperAccount, OAuthAuthorizationCode, OAuthClient, OAuthToken
 
 
 @pytest.fixture(autouse=True)
 async def setup_db():
     """Set up and tear down in-memory test database."""
-    from portal.database import configure, dispose, init_db
-
     configure("sqlite+aiosqlite://")
     await init_db()
     yield
@@ -51,6 +55,76 @@ def _client():
 
     from fastapi_app import app
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+async def _seed_authorization_code(client_id: str, *, with_family: bool = False) -> dict[str, str]:
+    """Create a public client and one live authorization code for it."""
+    async with get_session() as s:
+        user = await create_user(s, email=f"{client_id}@example.com", display_name=client_id)
+        event = await create_event(s, slug=f"{client_id}-event", display_name=client_id)
+        dev = DeveloperAccount(user_id=user.id, status="approved")
+        s.add(dev)
+        await s.flush()
+        client = OAuthClient(
+            developer_account_id=dev.id,
+            client_id=client_id,
+            name=client_id,
+            is_confidential=False,
+            scopes_requested=["events:read"],
+        )
+        s.add(client)
+        await s.flush()
+
+        raw_code = secrets.token_urlsafe(32)
+        verifier, challenge = _pkce_pair()
+        s.add(
+            OAuthAuthorizationCode(
+                client_id=client.id,
+                user_id=user.id,
+                event_id=event.id,
+                scopes=["events:read"],
+                code_hash=_hash(raw_code),
+                redirect_uri="https://example.com/cb",
+                code_challenge=challenge,
+                code_challenge_method="S256",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                used=False,
+            )
+        )
+        if with_family:
+            # A rotated family for the same user, grant and client must survive a rejected exchange.
+            parent_id = None
+            for revoked in (True, False):
+                token = OAuthToken(
+                    client_id=client.id,
+                    user_id=user.id,
+                    event_id=event.id,
+                    scopes=["events:read"],
+                    access_token_hash=_hash(secrets.token_urlsafe(32)),
+                    refresh_token_hash=_hash(secrets.token_urlsafe(32)),
+                    parent_token_id=parent_id,
+                    revoked=revoked,
+                    expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+                )
+                s.add(token)
+                await s.flush()
+                parent_id = token.id
+        await s.commit()
+
+    return {
+        "grant_type": "authorization_code",
+        "client_id": client_id,
+        "code": raw_code,
+        "redirect_uri": "https://example.com/cb",
+        "code_verifier": verifier,
+    }
+
+
+async def _token_snapshot():
+    """Capture persisted token identities, credentials and rotation state across all clients."""
+    async with get_session() as s:
+        result = await s.execute(select(OAuthToken.__table__).order_by(OAuthToken.id))
+        return result.all()
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +345,90 @@ async def test_token_exchange_expired_auth_code_tz_aware():
         )
     assert response.status_code == 400
     assert response.json().get("error") == "invalid_grant"
+
+
+@pytest.mark.anyio
+async def test_token_exchange_wrong_pkce_verifier_issues_no_tokens_or_consumes_code():
+    """A PKCE failure rejects the request without consuming either authorization code."""
+    exchange = await _seed_authorization_code("pkce-failure-client", with_family=True)
+    other = await _seed_authorization_code("pkce-other-client")
+    before = await _token_snapshot()
+    assert len(before) == 2
+
+    async with _client() as http:
+        for invalid in (
+            {**exchange, "code_verifier": f"{exchange['code_verifier']}-wrong"},
+            {**other, "client_id": exchange["client_id"]},
+        ):
+            response = await http.post("/oauth/token", data=invalid)
+            assert response.status_code == 400
+            assert response.json()["error"] == "invalid_grant"
+            assert "access_token" not in response.json()
+            assert "refresh_token" not in response.json()
+            assert await _token_snapshot() == before
+
+        assert (await http.post("/oauth/token", data=other)).status_code == 200
+        assert (await http.post("/oauth/token", data=exchange)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_token_exchange_replayed_authorization_code_issues_no_second_token():
+    """Replay leaves the new grant, a rotated family and the other client's code intact."""
+    exchange = await _seed_authorization_code("replay-code-client", with_family=True)
+    other = await _seed_authorization_code("replay-other-client")
+
+    async with _client() as http:
+        first = await http.post("/oauth/token", data=exchange)
+        assert first.status_code == 200
+        before = await _token_snapshot()
+        assert len(before) == 3
+        assert before[-1].refresh_token_hash == _hash(first.json()["refresh_token"])
+        assert before[-1].revoked is False
+
+        replay = await http.post("/oauth/token", data=exchange)
+        assert replay.status_code == 400
+        assert replay.json()["error"] == "invalid_grant"
+        assert "access_token" not in replay.json()
+        assert "refresh_token" not in replay.json()
+        assert await _token_snapshot() == before
+        assert (await http.post("/oauth/token", data=other)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_concurrent_authorization_code_exchange_issues_one_token(tmp_path, monkeypatch):
+    """Use separate SQLite connections so the two exchanges have independent transactions."""
+    await dispose()
+    configure(f"sqlite+aiosqlite:///{tmp_path / 'exchange.db'}")
+    await init_db()
+    exchange = await _seed_authorization_code("concurrent-code-client")
+
+    # Both requests must observe the unused code before either transaction can claim it.
+    claims = asyncio.Barrier(2)
+    execute = AsyncSession.execute
+    claim_count = 0
+
+    async def synchronize_claim(session, statement, *args, **kwargs):
+        nonlocal claim_count
+        if isinstance(statement, Update) and statement.table.name == OAuthAuthorizationCode.__tablename__:
+            claim_count += 1
+            await asyncio.wait_for(claims.wait(), timeout=5)
+        return await execute(session, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", synchronize_claim)
+
+    async with _client() as http:
+        responses = await asyncio.gather(
+            http.post("/oauth/token", data=exchange),
+            http.post("/oauth/token", data=exchange),
+        )
+
+    assert claim_count == 2
+    success, rejected = sorted(responses, key=lambda response: response.status_code)
+    assert success.status_code == 200
+    assert rejected.status_code == 400
+    assert rejected.json()["error"] == "invalid_grant"
+    (token,) = await _token_snapshot()
+    assert token.access_token_hash == _hash(success.json()["access_token"])
 
 
 @pytest.mark.anyio
