@@ -271,7 +271,7 @@ def server_unavailable_reason(provider: str) -> str | None:
     return None
 
 
-def engine_catalog(event: Event) -> EngineCatalog:
+def engine_catalog(event: Event, *, room: Room | None = None) -> EngineCatalog:
     """List the engines this event can use, so the setup only offers choices that will work."""
     speech: list[Engine] = []
     translation: list[Engine] = []
@@ -302,9 +302,12 @@ def engine_catalog(event: Event) -> EngineCatalog:
         else:
             locked.append(_BRANDS[provider])
             locked_translation.append(_BRANDS[provider])
-    default_local_model = settings.local_translation_model_or_default(None)
-    if default_local_model:
-        translation.append(Engine("local", default_local_model, "Built-in translator", _ADMIN_DOWNLOADS))
+    saved_model = (
+        room.floor_translation_model if room is not None and room.floor_translation_provider == "local" else None
+    )
+    local_model = settings.local_translation_model_or_default(saved_model)
+    if local_model:
+        translation.append(Engine("local", local_model, "Built-in translator", _ADMIN_DOWNLOADS))
     else:
         reason = "Built-in translator needs LOCAL_TRANSLATION_MODELS"
         unavailable.append(reason)

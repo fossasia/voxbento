@@ -48,6 +48,8 @@ class OpenAIProvider(TranscriptionProvider):
         headers = {"Authorization": f"Bearer {api_key}"}
         files = {"file": ("audio.wav", wav_data, "audio/wav")}
         data = {"model": model_variant, "language": language_code}
+        if config.terms:
+            data["prompt"] = ", ".join(config.terms)
         client = get_http_client()
         try:
             async for attempt in AsyncRetrying(
@@ -59,6 +61,11 @@ class OpenAIProvider(TranscriptionProvider):
                     resp = await client.post(
                         "https://api.openai.com/v1/audio/transcriptions", headers=headers, files=files, data=data
                     )
+                    if "prompt" in data and resp.status_code in (400, 422):
+                        data = {"model": model_variant, "language": language_code}
+                        resp = await client.post(
+                            "https://api.openai.com/v1/audio/transcriptions", headers=headers, files=files, data=data
+                        )
                     # Surface every non-2xx (401/403/400/500…) instead of dropping the chunk silently.
                     resp.raise_for_status()
                     return resp.json().get("text", "").strip()
@@ -84,7 +91,7 @@ class OpenAIProvider(TranscriptionProvider):
             return
         from portal.transcription.aggregator import CaptionAggregator
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         model_variant = RETIRED_OPENAI_REALTIME_MODELS.get(model_variant, model_variant)
         if model_variant in LANGUAGES_LIST_MODELS:
             language = {"languages": [language_code]}
