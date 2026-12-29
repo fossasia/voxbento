@@ -330,11 +330,11 @@
       <div class="field-row">
         <div class="field">
           <label for="language_name">Language name</label>
-          <input type="text" id="language_name" name="language_name" value="{{ booth.language_name }}">
+          <input type="text" id="language_name" name="language_name" value="{{ booth.language_name }}" maxlength="100" required>
         </div>
         <div class="field">
           <label for="language_code">Language code</label>
-          <input type="text" id="language_code" name="language_code" value="{{ booth.language_code }}">
+          <input type="text" id="language_code" name="language_code" value="{{ booth.language_code }}" required>
           <p class="hint">Changing it keeps the transcript recorded so far under the old language.</p>
         </div>
       </div>

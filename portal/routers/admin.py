@@ -2099,11 +2099,15 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
 
 
 def _process_room_general_section(room: Room, form: FormData) -> None:
-    display_name = form.get("display_name", "").strip()
+    if "display_name" in form:
+        display_name = str(form.get("display_name", "")).strip()
+        if not display_name:
+            raise TranslationLanguageError(status_code=400, detail="Room name is required.")
+        if len(display_name) > 200:
+            raise TranslationLanguageError(status_code=400, detail="Room name must be 200 characters or fewer.")
+        room.display_name = display_name
     jitsi_url = form.get("jitsi_url", "").strip()
     audio_delay_ms = parse_audio_delay_ms(form.get("audio_delay_ms", "0"))
-    if display_name:
-        room.display_name = display_name
     room.jitsi_url = jitsi_url if jitsi_url else None
     room.audio_delay_ms = audio_delay_ms
 
@@ -3285,15 +3289,25 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
     sessions), so it can't change while anyone is using the booth.
     """
     form = await request.form()
-    language_name = form.get("language_name", "").strip()
-    language_code_raw = form.get("language_code", "").strip()
+    has_language_name = "language_name" in form
+    language_name = str(form.get("language_name", "")).strip()
+    has_language_code = "language_code" in form
+    language_code_raw = str(form.get("language_code", "")).strip()
     old_booth_key: tuple[str, int, str] | None = None
     try:
         async with get_session() as session:
             booth = await booth_in_room(session, event_id, room_id, booth_id)
-            if language_name:
+            if has_language_name:
+                if not language_name:
+                    raise TranslationLanguageError(status_code=400, detail="Language name is required.")
+                if len(language_name) > 100:
+                    raise TranslationLanguageError(
+                        status_code=400, detail="Language name must be 100 characters or fewer."
+                    )
                 booth.language_name = language_name
-            if language_code_raw:
+            if has_language_code:
+                if not language_code_raw:
+                    raise TranslationLanguageError(status_code=400, detail="Language code is required.")
                 try:
                     language_code = validate_booth_language_code(language_code_raw)
                 except ValueError as e:
