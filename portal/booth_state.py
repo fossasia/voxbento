@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+import logging
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -26,6 +28,8 @@ from portal.webhooks.events import (
     SESSION_STATUS_CHANGED,
 )
 from portal.webhooks.payloads import booth_payload
+
+logger = logging.getLogger(__name__)
 
 # Booth roles come from portal.roles, the one place roles are defined (#757).
 ParticipantRole = Role
@@ -208,11 +212,70 @@ def _disconnected_of_session(booth: Booth, joined_by: str) -> Participant | None
     return records[0] if records else None
 
 
+@dataclass(frozen=True)
+class BoothEvent:
+    """A committed booth state change, published to the registry's subscribers.
+
+    ``chat_message`` is set when the change is a new chat message.
+    """
+
+    booth_id: str
+    state: dict
+    chat_message: dict | None = None
+
+
+BoothEventSink = Callable[[BoothEvent], Awaitable[None]]
+
+# A subscriber, or a join reply, that takes longer than this is abandoned (and logged), so one
+# stuck recipient cannot hold up everyone behind it. Subscribers bound their own sends too.
+DELIVERY_TIMEOUT_SECONDS = 10.0
+
+# Once this many events wait for a booth, queued state-only events are collapsed into the newest.
+# The same number of chat messages, join replies and state requests may wait at most: past it, new
+# ones are refused with BoothBusyError instead of queued, so a booth's queue stays under
+# MAX_PENDING_EVENTS + 1 however slow a subscriber is.
+MAX_PENDING_EVENTS = 50
+
+
+class BoothBusyError(ValueError):
+    """The booth has too many undelivered messages; the caller should try again shortly."""
+
+
+@dataclass
+class _Queued:
+    """One entry of a booth's delivery queue.
+
+    A change (``event``) goes to the subscribers. A state request (``snapshot``) has no event: it
+    is given the booth's state when its turn comes, so what it sends can never be older than
+    something already delivered.
+    """
+
+    event: BoothEvent | None
+    before_delivery: Callable[[], Awaitable[None]] | None = None
+    snapshot: Callable[[dict], Awaitable[None]] | None = None
+
+    @property
+    def protected(self) -> bool:
+        """True if dropping it would lose a message (chat, a join or request reply, a state request)."""
+        return self.event is None or self.event.chat_message is not None or self.before_delivery is not None
+
+
+@dataclass
+class _Delivery:
+    """A booth's queue of committed changes and the task delivering them."""
+
+    queue: deque[_Queued] = field(default_factory=deque)
+    task: asyncio.Task = field(init=False)
+
+
 class BoothRegistry:
     def __init__(self, attendance: AttendanceTracker | None = None) -> None:
         self._booths: dict[str, Booth] = {}
         self._deleting: set[str] = set()
         self._lock = asyncio.Lock()
+        # Told about every committed change, in order, by each booth's delivery task.
+        self._sinks: list[BoothEventSink] = []
+        self._deliveries: dict[str, _Delivery] = {}
         # Told about every participant change, under the lock (#1215).
         self.attendance = attendance or AttendanceTracker()
         # Booths whose live record may have changed since portal.booth_recovery last saved it.
@@ -220,6 +283,116 @@ class BoothRegistry:
         self._dirty_event = asyncio.Event()
         # Booths that webhooks last reported as live.
         self._reported_live: set[str] = set()
+
+    def subscribe(self, sink: BoothEventSink) -> None:
+        """Deliver every committed booth change to *sink*. Subscribing twice has no effect."""
+        if sink not in self._sinks:
+            self._sinks.append(sink)
+
+    def _publish(
+        self,
+        booth_id: str,
+        state: dict,
+        chat_message: dict | None = None,
+        *,
+        before_delivery: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Queue a committed change for the subscribers.
+
+        Caller holds the lock, or changes the booth without awaiting (``lock_broadcast_sync``).
+
+        Nothing here awaits, so the change is queued in commit order and the
+        mutator never waits for delivery. The booth's queue is drained by its own
+        task, so a slow subscriber or a cancelled mutator cannot hold up or drop
+        the change, and one booth's stalled socket does not delay another booth.
+
+        Every event carries the whole booth state, so when events pile up the
+        state-only ones are collapsed into the newest. Chat messages and join
+        replies are never dropped and keep their order.
+        """
+        event = BoothEvent(booth_id=booth_id, state=state, chat_message=chat_message)
+        self._enqueue(booth_id, _Queued(event, before_delivery))
+
+    def _delivery(self, booth_id: str) -> _Delivery:
+        """The booth's delivery queue, starting its task if it is not running."""
+        loop = asyncio.get_running_loop()
+        delivery = self._deliveries.get(booth_id)
+        if delivery is None or delivery.task.done() or delivery.task.get_loop() is not loop:
+            delivery = _Delivery()
+            self._deliveries[booth_id] = delivery
+            delivery.task = loop.create_task(self._deliver(booth_id, delivery), name=f"booth-events-{booth_id}")
+            track_task(delivery.task)
+        return delivery
+
+    def _enqueue(self, booth_id: str, item: _Queued) -> None:
+        queue = self._delivery(booth_id).queue
+        if len(queue) >= MAX_PENDING_EVENTS:
+            kept = [queued for queued in queue if queued.protected]
+            queue.clear()
+            queue.extend(kept)
+        queue.append(item)
+
+    def _check_capacity(self, booth_id: str) -> None:
+        """Refuse a change that must not be dropped while too many such messages are waiting.
+
+        Call it under the lock before changing anything, so a refused change leaves no trace.
+        """
+        delivery = self._deliveries.get(booth_id)
+        if delivery is not None and sum(queued.protected for queued in delivery.queue) >= MAX_PENDING_EVENTS:
+            raise BoothBusyError("The booth is busy. Try again in a moment.")
+
+    async def send_snapshot(self, booth_id: str, send: Callable[[dict], Awaitable[None]]) -> bool:
+        """Give *send* the booth's state in its turn in the delivery queue.
+
+        Sending a state directly could overtake a queued, older one, so a client would see the
+        newer state and then the older one. The state is read when the request's turn comes, so
+        it is never older than anything delivered before it. Returns False for an unknown booth,
+        which is never created. Raises :class:`BoothBusyError` while too many messages wait.
+        """
+        async with self._lock:
+            if booth_id not in self._booths:
+                return False
+            self._check_capacity(booth_id)
+            self._enqueue(booth_id, _Queued(None, snapshot=send))
+        return True
+
+    async def _deliver(self, booth_id: str, delivery: _Delivery) -> None:
+        """Deliver the booth's queued events in order, then stop until the next one."""
+        try:
+            while delivery.queue:
+                queued = delivery.queue.popleft()
+                if queued.snapshot is not None:
+                    async with self._lock:
+                        booth = self._booths.get(booth_id)
+                        state = booth.as_public_dict() if booth is not None else None
+                    if state is not None:
+                        try:
+                            await asyncio.wait_for(queued.snapshot(state), timeout=DELIVERY_TIMEOUT_SECONDS)
+                        except Exception:
+                            logger.exception("Booth state request failed for %s", booth_id)
+                    continue
+                if queued.before_delivery is not None:
+                    try:
+                        await asyncio.wait_for(queued.before_delivery(), timeout=DELIVERY_TIMEOUT_SECONDS)
+                    except Exception:
+                        logger.exception("Booth event preparation failed for %s", booth_id)
+                for sink in list(self._sinks):
+                    try:
+                        await asyncio.wait_for(sink(queued.event), timeout=DELIVERY_TIMEOUT_SECONDS)
+                    except Exception:
+                        logger.exception("Booth event subscriber failed for %s", booth_id)
+        finally:
+            # Checked and removed with no await in between, so no event is queued meanwhile.
+            if self._deliveries.get(booth_id) is delivery:
+                del self._deliveries[booth_id]
+
+    async def drain(self) -> None:
+        """Wait until every change published so far has been delivered."""
+        loop = asyncio.get_running_loop()
+        while pending := [
+            d.task for d in self._deliveries.values() if not d.task.done() and d.task.get_loop() is loop
+        ]:
+            await asyncio.wait(pending)
 
     def _changed(self, booth: Booth) -> None:
         """Record a change to *booth*'s participants or live state. Caller holds the lock."""
@@ -410,6 +583,17 @@ class BoothRegistry:
         async with self._lock:
             return self._get_or_create_booth(booth_id, language, channel_id, room_id=room_id).as_public_dict()
 
+    def publish_state(self, booth_id: str) -> None:
+        """Publish the booth's current state, if it exists.
+
+        For a change made outside the mutators, e.g. booth provisioning, which
+        publishes the new booth once its database transaction has committed.
+        Nothing here awaits, so the state read is consistent without the lock.
+        """
+        booth = self._booths.get(booth_id)
+        if booth is not None:
+            self._publish(booth_id, booth.as_public_dict())
+
     async def join_participant(
         self,
         booth_id: str,
@@ -425,6 +609,7 @@ class BoothRegistry:
         user_id: int | None = None,
         invite_public_id: str | None = None,
         connection_id: str | None = None,
+        before_delivery: Callable[[Participant, dict], Awaitable[None]] | None = None,
     ) -> tuple[Participant, dict]:
         """Add a participant, auto-assigning the active slot if it is free.
 
@@ -436,6 +621,8 @@ class BoothRegistry:
         gets a fresh one instead of taking over that record, e.g. the active interpreter's.
         ``joined_by`` records the session that joined, for checks made outside the
         socket; ``connection_id`` names the socket that now holds the record.
+        ``before_delivery`` runs in the booth's delivery queue just before this change reaches the
+        subscribers, so the joining socket can be told first; the change is delivered even if it raises.
         """
         fields = [
             ("display_name", display_name, DISPLAY_NAME_MAX_LENGTH),
@@ -450,8 +637,11 @@ class BoothRegistry:
             if len(value) > max_length:
                 raise ValueError(f"{name} must not exceed {max_length} characters.")
         async with self._lock:
+            if before_delivery is not None:
+                self._check_capacity(booth_id)
             booth = self._get_or_create_booth(booth_id, language, channel_id, room_id=room_id)
             existing = booth.participants.get(participant_id) if participant_id else None
+            participant: Participant | None = None
             if existing is not None:
                 same_session = joined_by is not None and existing.joined_by == joined_by
                 if not (reclaim or same_session):
@@ -463,30 +653,30 @@ class BoothRegistry:
             if existing is not None:
                 self._reclaim(booth, existing, display_name, role, language, channel_id, connection_id,
                               user_id=user_id, invite_public_id=invite_public_id)
-                self._changed(booth)
-                return existing, booth.as_public_dict()
-            participant = Participant(
-                participant_id=participant_id or uuid4().hex,
-                display_name=display_name.strip() or "Interpreter",
-                role=role,
-                language=language.strip() or booth.language,
-                channel_id=channel_id.strip() or booth.channel_id,
-                joined_by=joined_by,
-                user_id=user_id,
-                invite_public_id=invite_public_id,
-                connection_id=connection_id,
-            )
-            booth.participants[participant.participant_id] = participant
-            # Auto-assign active slot to any role that can go live.
-            # Mission control now uses silent-observer mode (no booth:join),
-            # so only real interpreter-booth participants appear here.
-            if (
-                can_go_live(participant.role)
-                and booth.active_interpreter_id is None
-            ):
-                booth.active_interpreter_id = participant.participant_id
+                participant = existing
+            if participant is None:
+                participant = Participant(
+                    participant_id=participant_id or uuid4().hex,
+                    display_name=display_name.strip() or "Interpreter",
+                    role=role,
+                    language=language.strip() or booth.language,
+                    channel_id=channel_id.strip() or booth.channel_id,
+                    joined_by=joined_by,
+                    user_id=user_id,
+                    invite_public_id=invite_public_id,
+                    connection_id=connection_id,
+                )
+                booth.participants[participant.participant_id] = participant
+                # Auto-assign active slot to any role that can go live.
+                # Mission control now uses silent-observer mode (no booth:join),
+                # so only real interpreter-booth participants appear here.
+                if can_go_live(participant.role) and booth.active_interpreter_id is None:
+                    booth.active_interpreter_id = participant.participant_id
             self._changed(booth)
-            return participant, booth.as_public_dict()
+            state = booth.as_public_dict()
+            before = None if before_delivery is None else (lambda: before_delivery(participant, state))
+            self._publish(booth_id, state, before_delivery=before)
+        return participant, state
 
     @staticmethod
     def _reclaim(
@@ -542,7 +732,9 @@ class BoothRegistry:
             participant = booth.participants.get(participant_id)
             if participant is not None and (connection_id is None or participant.connection_id == connection_id):
                 self._remove_participant(booth, participant_id)
-            return booth.as_public_dict()
+            state = booth.as_public_dict()
+            self._publish(booth_id, state)
+        return state
 
     async def disconnect_participant(self, booth_id: str, participant_id: str, connection_id: str) -> dict | None:
         """Mark a participant whose socket dropped as reconnecting, keeping their place.
@@ -561,7 +753,9 @@ class BoothRegistry:
                 booth.handoff_state = "idle"
                 booth.handoff_initiator_id = None
             self._changed(booth)
-            return booth.as_public_dict()
+            state = booth.as_public_dict()
+            self._publish(booth_id, state)
+        return state
 
     async def expire_participant(self, booth_id: str, participant_id: str, connection_id: str | None) -> dict | None:
         """Remove a participant who did not reconnect in time.
@@ -574,7 +768,9 @@ class BoothRegistry:
             if participant is None or participant.connected or participant.connection_id != connection_id:
                 return None
             self._remove_participant(booth, participant_id)
-            return booth.as_public_dict()
+            state = booth.as_public_dict()
+            self._publish(booth_id, state)
+        return state
 
     async def remove_disconnected(
         self,
@@ -586,7 +782,7 @@ class BoothRegistry:
         """Remove participants kept after their socket dropped, for a user or invite whose access ended.
 
         Covers records held for the reconnect grace and placeholders restored after a restart,
-        which have no socket for revocation to close. Returns ``(booth_id, state)`` per changed booth.
+        which have no socket for revocation to close. Publishes each changed booth. Returns ``(booth_id, state)`` per changed booth.
         """
         if user_id is None and invite_public_id is None:
             return []
@@ -607,7 +803,9 @@ class BoothRegistry:
                 for participant_id in matches:
                     self._remove_participant(booth, participant_id)
                 if matches:
-                    changed.append((key, booth.as_public_dict()))
+                    state = booth.as_public_dict()
+                    changed.append((key, state))
+                    self._publish(key, state)
         return changed
 
     def _remove_participant(self, booth: Booth, participant_id: str) -> None:
@@ -667,7 +865,9 @@ class BoothRegistry:
 
             self._send_webhook(SESSION_STATUS_CHANGED, booth_payload(booth_id, is_active=unlocked))
 
-            return booth.as_public_dict()
+            state = booth.as_public_dict()
+            self._publish(booth_id, state)
+        return state
 
     async def set_active_interpreter(
         self,
@@ -677,6 +877,8 @@ class BoothRegistry:
         language: str,
         channel_id: str,
         expected_active_id: str | None | object = ANY_ACTIVE,
+        *,
+        before_delivery: Callable[[dict], Awaitable[None]] | None = None,
     ) -> dict:
         """Make *target_id* the active interpreter and take everyone else off air.
 
@@ -688,7 +890,8 @@ class BoothRegistry:
         Raises ``ValueError`` if either participant is missing, the target
         cannot go live or is reconnecting, or the live interpreter is no longer
         *expected_active_id*; ``PermissionError`` if the requester may not
-        reassign.
+        reassign. ``before_delivery`` runs in the booth's delivery queue just
+        before this change reaches the subscribers.
         """
         async with self._lock:
             booth = self._get_or_create_booth(booth_id, language, channel_id)
@@ -701,7 +904,7 @@ class BoothRegistry:
                 raise PermissionError(
                     "Only room coordinators, event owners, Admins or the active interpreter can reassign another interpreter."
                 )
-            return self._make_active(booth, target_id, expected_active_id)
+            return self._make_active(booth, target_id, expected_active_id, before_delivery)
 
     async def observer_set_active(
         self,
@@ -709,6 +912,8 @@ class BoothRegistry:
         requester_role: str | None,
         target_id: str,
         expected_active_id: str | None | object = ANY_ACTIVE,
+        *,
+        before_delivery: Callable[[dict], Awaitable[None]] | None = None,
     ) -> dict:
         """Make *target_id* live for someone watching the booth without joining it.
 
@@ -726,10 +931,18 @@ class BoothRegistry:
             booth = self._booths.get(booth_id)
             if booth is None or target_id not in booth.participants:
                 raise ValueError("That interpreter is no longer in this booth.")
-            return self._make_active(booth, target_id, expected_active_id)
+            return self._make_active(booth, target_id, expected_active_id, before_delivery)
 
-    def _make_active(self, booth: Booth, target_id: str, expected_active_id: str | None | object) -> dict:
-        """Put *target_id* live and everyone else off air. Call with ``self._lock`` held."""
+    def _make_active(
+        self,
+        booth: Booth,
+        target_id: str,
+        expected_active_id: str | None | object,
+        before_delivery: Callable[[dict], Awaitable[None]] | None = None,
+    ) -> dict:
+        """Put *target_id* live and everyone else off air, and queue the change. Call with ``self._lock`` held."""
+        if before_delivery is not None:
+            self._check_capacity(booth.booth_id)
         target = booth.participants[target_id]
         if not can_go_live(target.role):
             raise ValueError("Only people who can go live can be set active.")
@@ -748,7 +961,10 @@ class BoothRegistry:
             p.updated_at = utc_now_iso()
         booth.refresh_ingest_status()
         self._changed(booth)
-        return booth.as_public_dict()
+        state = booth.as_public_dict()
+        before = None if before_delivery is None else (lambda: before_delivery(state))
+        self._publish(booth.booth_id, state, before_delivery=before)
+        return state
 
     async def initiate_handoff(
         self,
@@ -786,7 +1002,9 @@ class BoothRegistry:
             is_active = booth.active_interpreter_id == requester_id
             booth.handoff_state = "offered" if is_active else "requested"
             booth.handoff_initiator_id = requester_id
-            return booth.as_public_dict()
+            state = booth.as_public_dict()
+            self._publish(booth_id, state)
+        return state
 
     async def accept_handoff(
         self,
@@ -847,7 +1065,9 @@ class BoothRegistry:
                 p.updated_at = utc_now_iso()
             booth.refresh_ingest_status()
             self._changed(booth)
-            return booth.as_public_dict()
+            state = booth.as_public_dict()
+            self._publish(booth_id, state)
+        return state
 
     async def cancel_handoff(
         self,
@@ -865,7 +1085,9 @@ class BoothRegistry:
                 raise PermissionError("Only the handoff initiator can cancel.")
             booth.handoff_state = "idle"
             booth.handoff_initiator_id = None
-            return booth.as_public_dict()
+            state = booth.as_public_dict()
+            self._publish(booth_id, state)
+        return state
 
     async def add_chat_message(
         self,
@@ -876,6 +1098,7 @@ class BoothRegistry:
         channel_id: str,
     ) -> tuple[dict, dict]:
         async with self._lock:
+            self._check_capacity(booth_id)
             booth = self._get_or_create_booth(booth_id, language, channel_id)
             sender = booth.participants.get(sender_id)
             if sender is None:
@@ -895,7 +1118,10 @@ class BoothRegistry:
             booth.chat_messages.append(message)
             if len(booth.chat_messages) > 500:
                 booth.chat_messages = booth.chat_messages[-500:]
-            return asdict(message), booth.as_public_dict()
+            chat_message = asdict(message)
+            state = booth.as_public_dict()
+            self._publish(booth_id, state, chat_message)
+        return chat_message, state
 
     async def update_participant_state(
         self,
@@ -935,7 +1161,9 @@ class BoothRegistry:
             participant.updated_at = utc_now_iso()
             booth.refresh_ingest_status()
             self._changed(booth)
-            return booth.as_public_dict()
+            state = booth.as_public_dict()
+            self._publish(booth_id, state)
+        return state
 
     async def check_publish_permission(
         self,
@@ -1008,6 +1236,7 @@ class BoothRegistry:
         if booth is not None and booth.broadcast_unlocked:
             booth.broadcast_unlocked = False
             self._changed(booth)
+            self._publish(booth_id, booth.as_public_dict())
 
     def get_booth_sync(self, booth_id: str) -> Booth | None:
         """Return the raw Booth dataclass without locking.
