@@ -177,8 +177,15 @@ _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "sentencepiece.bp
 _TOKENIZER_FILES_BY_TYPE = {"m2m_100": ("vocab.json", "sentencepiece.bpe.model")}
 
 
+def _has_vocabulary(snapshot: Path) -> bool:
+    def present(stem: str) -> bool:
+        return any((snapshot / f"{stem}{suffix}").is_file() for suffix in (".json", ".txt"))
+
+    return present("shared_vocabulary") or (present("source_vocabulary") and present("target_vocabulary"))
+
+
 def _complete(snapshot: Path, model_size: str) -> bool:
-    if not all((snapshot / name).is_file() for name in _REQUIRED_FILES):
+    if not all((snapshot / name).is_file() for name in _REQUIRED_FILES) or not _has_vocabulary(snapshot):
         return False
     entry = get_translation_model(model_size)
     needed = _TOKENIZER_FILES_BY_TYPE.get(entry.tokenizer_type) if entry and entry.tokenizer_type else None
@@ -240,6 +247,8 @@ def trigger_download(model_size: str):
         hf_repo_id, rev = _hf_source(model_size)
 
         snapshot = snapshot_download(repo_id=hf_repo_id, revision=rev, tqdm_class=ScopedTqdm)
+        if not (Path(snapshot) / VERIFIED_MARKER).exists():
+            _mark(snapshot, verified=False)
         try:
             _verify_checksums(snapshot, hf_repo_id, rev)
             if not _complete(Path(snapshot), model_size):

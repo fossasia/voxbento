@@ -425,7 +425,7 @@ def test_m2m100_inference_marks_the_source_language_and_forces_the_target():
 )
 def test_the_tokenizer_is_loaded_as_the_registry_entry_says(model_id, tokenizer_options, tmp_path):
     """M2M100's repository names no tokenizer class, and its tokenizer has no eng_Latn language."""
-    for name in ("config.json", "model.bin", "vocab.json", "sentencepiece.bpe.model"):
+    for name in ("config.json", "model.bin", "shared_vocabulary.json", "vocab.json", "sentencepiece.bpe.model"):
         (tmp_path / name).write_bytes(b"{}")
     _loaded_models.pop(model_id, None)
     try:

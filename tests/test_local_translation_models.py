@@ -45,6 +45,7 @@ M2M = M2M100_418M.id
 EARLIER_REVISION = "0" * 40
 TOKENIZER = {
     "config.json": (b"{}", b"{}"),
+    "shared_vocabulary.json": (b'["a"]', b'["a"]'),
     "vocab.json": (b"[]", b"[]"),
     "sentencepiece.bpe.model": (b"spm", b"spm"),
 }
@@ -386,7 +387,7 @@ def test_rooms_do_not_load_a_revision_that_failed_verification(hub_cache, monkey
 def _copied_snapshot(cache: Path) -> Path:
     snapshot = cache / "copies"
     snapshot.mkdir()
-    for name in ("config.json", "vocab.json", "sentencepiece.bpe.model", "model.bin"):
+    for name in ("config.json", "shared_vocabulary.json", "vocab.json", "sentencepiece.bpe.model", "model.bin"):
         (snapshot / name).write_bytes(b"{}")
     return snapshot
 
@@ -510,6 +511,41 @@ def test_an_interrupted_first_download_is_not_shown_as_downloaded_and_does_not_l
     with patch("ctranslate2.Translator") as translator, pytest.raises(LocalEntryNotFoundError):
         local.get_model_and_tokenizer(M2M)
     translator.assert_not_called()
+
+
+class Stopped(BaseException):
+    pass
+
+
+def test_a_verification_cut_off_by_a_restart_leaves_the_snapshot_unused(hub_cache, monkeypatch):
+    earlier = _snapshot(hub_cache, EARLIER_REVISION, COMPLETE_OLD)
+    pinned = _snapshot(hub_cache, M2M100_418M.hf_revision, COMPLETE_NEW)
+    with (
+        patch("huggingface_hub.snapshot_download", return_value=str(pinned)),
+        patch.object(local, "_verify_checksums", side_effect=Stopped),
+        pytest.raises(Stopped),
+    ):
+        trigger_download(M2M)
+    monkeypatch.setattr(local, "_download_progress", {})
+    assert get_download_progress(M2M)["status"] == "error"
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    with patch("ctranslate2.Translator") as translator, patch("transformers.AutoTokenizer.from_pretrained"):
+        local.get_model_and_tokenizer(M2M)
+    local._loaded_models.pop(M2M)
+    assert translator.call_args.args == (str(earlier),)
+
+
+def test_a_snapshot_without_a_ctranslate2_vocabulary_is_incomplete(hub_cache):
+    files = {name: value for name, value in COMPLETE_NEW.items() if name != "shared_vocabulary.json"}
+    _snapshot(hub_cache, M2M100_418M.hf_revision, files)
+    assert get_download_progress(M2M) == {}
+
+
+def test_separate_source_and_target_vocabularies_count_as_complete(hub_cache):
+    files = {name: value for name, value in COMPLETE_NEW.items() if name != "shared_vocabulary.json"}
+    files |= {"source_vocabulary.txt": (b"a", b"a"), "target_vocabulary.json": (b"[]", b"[]")}
+    _snapshot(hub_cache, M2M100_418M.hf_revision, files)
+    assert get_download_progress(M2M)["status"] == "completed"
 
 
 def test_a_model_never_downloaded_still_does_not_load(hub_cache, monkeypatch):
