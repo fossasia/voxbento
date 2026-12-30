@@ -69,7 +69,7 @@ VoxBento is a production-grade **browser-first interpretation booth console** fo
 | `portal/room_setup.py` | Room plan parsing, available AI services, booth/translation-language reconciliation, and room summaries |
 | `portal/workspace_routing.py` | `/workspace` handler mapping, legacy organizer redirects, management URL/template namespace helpers |
 | `portal/websockets/` | `handlers.py` authenticates and decodes WS frames; `booth_protocol.py` owns one handler per booth message type (`handle_join`, etc.); `manager.py` owns connection pools and delivers the registry's booth events |
-| `portal/booth_state.py` | In-memory `BoothRegistry`, `Booth`, `Participant`, handoff policy, chat history; every mutator queues a `BoothEvent` under the lock and a per-booth task delivers it to subscribers in commit order, so callers never broadcast state or wait for delivery |
+| `portal/booth_state.py` | In-memory `BoothRegistry`, `Booth`, `Participant`, handoff policy, chat history; every mutator queues a `BoothEvent` under the lock and a per-booth task delivers it to subscribers in commit order, so callers never broadcast state or wait for delivery; the queue is bounded (state-only events collapse, chat/join/state requests are refused with `BoothBusyError` when too many wait) |
 | `portal/auth.py` | JWT create/decode, bcrypt password, `require_admin`, `require_user`, `resolve_booth_role`, `can_perform_role` |
 | `portal/config.py` | `Settings` — pydantic-settings; all env vars / `.env` |
 | `portal/models.py` | SQLAlchemy declarative models: `Event`, `Room`, `DBBooth`, `InviteToken`, `User`, `EventMembership`, `RoomMembership`, `BoothMembership`, `HostingRequest`, `AIVocabularyEntry`, etc. |

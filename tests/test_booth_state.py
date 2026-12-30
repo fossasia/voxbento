@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 
 import pytest
 
 from portal.auth import booth_session_key, create_participant_token, create_token, create_user_token, decode_token
-from portal.booth_state import BoothRegistry
+from portal.booth_state import BoothBusyError, BoothRegistry
 from portal.websockets.booth_protocol import BOOTH_HANDLERS
 
 
@@ -1314,3 +1315,148 @@ async def test_piled_up_state_events_collapse_but_chat_and_join_replies_stay_in_
     assert [e.chat_message["body"] for e in delivered if e.chat_message] == ["first", "second"]
     assert len(delivered) < 12
     assert delivered[-1].state["participants"][0]["mic_active"] is True
+
+
+class _Blocked:
+    """A subscriber that holds the first event it gets until released."""
+
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.delivered = []
+
+    async def __call__(self, event):
+        self.entered.set()
+        await self.release.wait()
+        self.delivered.append(event)
+
+
+@pytest.mark.anyio
+async def test_sustained_chat_behind_a_blocked_subscriber_is_refused_not_queued(monkeypatch):
+    monkeypatch.setattr("portal.booth_state.MAX_PENDING_EVENTS", 5)
+    registry = BoothRegistry()
+    sink = _Blocked()
+    registry.subscribe(sink)
+    ana = await join(registry, "Ana")
+    await asyncio.wait_for(sink.entered.wait(), timeout=5)  # the join is now stuck in delivery
+
+    accepted = refused = 0
+    for n in range(40):
+        try:
+            await registry.add_chat_message("hall-1-fr", ana.participant_id, f"m{n}", "French", "c")
+            accepted += 1
+        except BoothBusyError:
+            refused += 1
+        await registry.update_participant_state("hall-1-fr", ana.participant_id, "French", "c", mic_active=bool(n % 2))
+    queue = registry._deliveries["hall-1-fr"].queue
+
+    assert (accepted, refused) == (5, 35)
+    assert len(queue) <= 5 + 1
+    # A refused message leaves no trace in the booth.
+    assert len((await registry.get_booth("hall-1-fr"))["chat_messages"]) == 5
+
+    sink.release.set()
+    await registry.drain()
+    assert [e.chat_message["body"] for e in sink.delivered if e.chat_message] == [f"m{n}" for n in range(5)]
+    await registry.add_chat_message("hall-1-fr", ana.participant_id, "after", "French", "c")  # room again
+
+
+@pytest.mark.anyio
+async def test_refused_join_reply_is_not_queued(monkeypatch):
+    monkeypatch.setattr("portal.booth_state.MAX_PENDING_EVENTS", 2)
+    registry = BoothRegistry()
+    sink = _Blocked()
+    registry.subscribe(sink)
+    await join(registry, "Ana")
+    await asyncio.wait_for(sink.entered.wait(), timeout=5)
+
+    async def reply(_participant, _state):
+        return None
+
+    for name in ("Ben", "Cleo"):
+        await registry.join_participant("hall-1-fr", name, "interpreter", "French", "c", before_delivery=reply)
+    with pytest.raises(BoothBusyError):
+        await registry.join_participant("hall-1-fr", "Dee", "interpreter", "French", "c", before_delivery=reply)
+
+    assert [p["display_name"] for p in (await registry.get_booth("hall-1-fr"))["participants"]] == ["Ana", "Ben", "Cleo"]
+    sink.release.set()
+    await registry.drain()
+
+
+@pytest.mark.anyio
+async def test_a_state_request_waits_behind_older_queued_states():
+    """A reconnecting coordinator must not see the newest state and then an older one."""
+    registry = BoothRegistry()
+    sink = _Blocked()
+    registry.subscribe(sink)
+    await join(registry, "Ana")
+    await asyncio.wait_for(sink.entered.wait(), timeout=5)
+    log = []
+
+    async def record(event):
+        log.append(("event", len(event.state["participants"])))
+
+    registry.subscribe(record)
+    await join(registry, "Ben")  # state A: two participants, queued behind the stuck delivery
+
+    async def send(state):
+        log.append(("snapshot", len(state["participants"])))
+
+    assert await registry.send_snapshot("hall-1-fr", send) is True
+    assert log == []  # nothing overtakes the queue
+    await join(registry, "Cleo")  # state B: three participants
+    sink.release.set()
+    await registry.drain()
+
+    # The recorder joined after the first delivery began, so it sees only what follows it.
+    assert log == [("event", 2), ("snapshot", 3), ("event", 3)]
+    versions = [count for _kind, count in log]
+    assert versions == sorted(versions)
+
+
+@pytest.mark.anyio
+async def test_state_request_for_an_unknown_booth_creates_nothing():
+    registry = BoothRegistry()
+
+    async def send(_state):
+        raise AssertionError("nothing to send")
+
+    assert await registry.send_snapshot("hall-9-fr", send) is False
+    assert registry.get_booth_sync("hall-9-fr") is None
+
+
+@pytest.mark.anyio
+async def test_get_state_handler_answers_in_queue_order_and_reports_a_busy_booth(monkeypatch):
+    monkeypatch.setattr("portal.booth_state.MAX_PENDING_EVENTS", 1)
+    from portal.globals import booths as shared
+    from portal.websockets.booth_protocol import handle_get_state
+    from portal.websockets.manager import Session
+
+    class Socket:
+        def __init__(self):
+            self.sent = []
+
+        async def send_text(self, text):
+            self.sent.append(json.loads(text))
+
+    booth_id = "queue-1-en"
+    sink = _Blocked()
+    shared.subscribe(sink)
+    try:
+        await shared.join_participant(booth_id, "Ana", "interpreter", "English", "c", room_id=1)
+        await asyncio.wait_for(sink.entered.wait(), timeout=5)
+        session = Session(
+            booth_id=booth_id, participant_id=None, language="English", channel_id="c", granted_role="room_coordinator"
+        )
+        ws = Socket()
+        await handle_get_state(ws, session, {})
+        assert ws.sent == []  # queued, not sent past the stuck delivery
+        await handle_get_state(ws, session, {})  # a second one finds the queue full
+        assert [m["type"] for m in ws.sent] == ["booth:error"]
+
+        sink.release.set()
+        await shared.drain()
+        assert [m["type"] for m in ws.sent] == ["booth:error", "booth:state"]
+    finally:
+        shared._sinks.remove(sink)
+        await shared.remove_booth("queue", 1, "en")

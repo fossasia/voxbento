@@ -302,9 +302,14 @@ async def handle_get_state(ws: WebSocket, session: Session, _data: dict) -> None
         return
     # Never create the booth here: nobody has joined, so there is nothing to
     # choose between, and a booth made now could keep a missing language.
-    state = await booths.get_booth(session.booth_id)
-    if state is not None:
+    async def send(state: dict) -> None:
         await ws.send_text(json.dumps({"type": "booth:state", "state": state}))
+
+    # Sent in its turn in the booth's delivery queue, so it cannot overtake an older queued state.
+    try:
+        await booths.send_snapshot(session.booth_id, send)
+    except ValueError as exc:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
 
 
 async def handle_update_state(ws: WebSocket, session: Session, data: dict) -> None:

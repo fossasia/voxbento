@@ -231,14 +231,40 @@ BoothEventSink = Callable[[BoothEvent], Awaitable[None]]
 DELIVERY_TIMEOUT_SECONDS = 10.0
 
 # Once this many events wait for a booth, queued state-only events are collapsed into the newest.
+# The same number of chat messages, join replies and state requests may wait at most: past it, new
+# ones are refused with BoothBusyError instead of queued, so a booth's queue stays under
+# MAX_PENDING_EVENTS + 1 however slow a subscriber is.
 MAX_PENDING_EVENTS = 50
+
+
+class BoothBusyError(ValueError):
+    """The booth has too many undelivered messages; the caller should try again shortly."""
+
+
+@dataclass
+class _Queued:
+    """One entry of a booth's delivery queue.
+
+    A change (``event``) goes to the subscribers. A state request (``snapshot``) has no event: it
+    is given the booth's state when its turn comes, so what it sends can never be older than
+    something already delivered.
+    """
+
+    event: BoothEvent | None
+    before_delivery: Callable[[], Awaitable[None]] | None = None
+    snapshot: Callable[[dict], Awaitable[None]] | None = None
+
+    @property
+    def protected(self) -> bool:
+        """True if dropping it would lose a message (chat, a join or request reply, a state request)."""
+        return self.event is None or self.event.chat_message is not None or self.before_delivery is not None
 
 
 @dataclass
 class _Delivery:
     """A booth's queue of committed changes and the task delivering them."""
 
-    queue: deque[tuple[BoothEvent, Callable[[], Awaitable[None]] | None]] = field(default_factory=deque)
+    queue: deque[_Queued] = field(default_factory=deque)
     task: asyncio.Task = field(init=False)
 
 
@@ -285,6 +311,10 @@ class BoothRegistry:
         replies are never dropped and keep their order.
         """
         event = BoothEvent(booth_id=booth_id, state=state, chat_message=chat_message)
+        self._enqueue(booth_id, _Queued(event, before_delivery))
+
+    def _delivery(self, booth_id: str) -> _Delivery:
+        """The booth's delivery queue, starting its task if it is not running."""
         loop = asyncio.get_running_loop()
         delivery = self._deliveries.get(booth_id)
         if delivery is None or delivery.task.done() or delivery.task.get_loop() is not loop:
@@ -292,26 +322,63 @@ class BoothRegistry:
             self._deliveries[booth_id] = delivery
             delivery.task = loop.create_task(self._deliver(booth_id, delivery), name=f"booth-events-{booth_id}")
             track_task(delivery.task)
-        queue = delivery.queue
+        return delivery
+
+    def _enqueue(self, booth_id: str, item: _Queued) -> None:
+        queue = self._delivery(booth_id).queue
         if len(queue) >= MAX_PENDING_EVENTS:
-            kept = [item for item in queue if item[0].chat_message is not None or item[1] is not None]
+            kept = [queued for queued in queue if queued.protected]
             queue.clear()
             queue.extend(kept)
-        queue.append((event, before_delivery))
+        queue.append(item)
+
+    def _check_capacity(self, booth_id: str) -> None:
+        """Refuse a change that must not be dropped while too many such messages are waiting.
+
+        Call it under the lock before changing anything, so a refused change leaves no trace.
+        """
+        delivery = self._deliveries.get(booth_id)
+        if delivery is not None and sum(queued.protected for queued in delivery.queue) >= MAX_PENDING_EVENTS:
+            raise BoothBusyError("The booth is busy. Try again in a moment.")
+
+    async def send_snapshot(self, booth_id: str, send: Callable[[dict], Awaitable[None]]) -> bool:
+        """Give *send* the booth's state in its turn in the delivery queue.
+
+        Sending a state directly could overtake a queued, older one, so a client would see the
+        newer state and then the older one. The state is read when the request's turn comes, so
+        it is never older than anything delivered before it. Returns False for an unknown booth,
+        which is never created. Raises :class:`BoothBusyError` while too many messages wait.
+        """
+        async with self._lock:
+            if booth_id not in self._booths:
+                return False
+            self._check_capacity(booth_id)
+            self._enqueue(booth_id, _Queued(None, snapshot=send))
+        return True
 
     async def _deliver(self, booth_id: str, delivery: _Delivery) -> None:
         """Deliver the booth's queued events in order, then stop until the next one."""
         try:
             while delivery.queue:
-                event, before_delivery = delivery.queue.popleft()
-                if before_delivery is not None:
+                queued = delivery.queue.popleft()
+                if queued.snapshot is not None:
+                    async with self._lock:
+                        booth = self._booths.get(booth_id)
+                        state = booth.as_public_dict() if booth is not None else None
+                    if state is not None:
+                        try:
+                            await asyncio.wait_for(queued.snapshot(state), timeout=DELIVERY_TIMEOUT_SECONDS)
+                        except Exception:
+                            logger.exception("Booth state request failed for %s", booth_id)
+                    continue
+                if queued.before_delivery is not None:
                     try:
-                        await asyncio.wait_for(before_delivery(), timeout=DELIVERY_TIMEOUT_SECONDS)
+                        await asyncio.wait_for(queued.before_delivery(), timeout=DELIVERY_TIMEOUT_SECONDS)
                     except Exception:
                         logger.exception("Booth event preparation failed for %s", booth_id)
                 for sink in list(self._sinks):
                     try:
-                        await asyncio.wait_for(sink(event), timeout=DELIVERY_TIMEOUT_SECONDS)
+                        await asyncio.wait_for(sink(queued.event), timeout=DELIVERY_TIMEOUT_SECONDS)
                     except Exception:
                         logger.exception("Booth event subscriber failed for %s", booth_id)
         finally:
@@ -570,6 +637,8 @@ class BoothRegistry:
             if len(value) > max_length:
                 raise ValueError(f"{name} must not exceed {max_length} characters.")
         async with self._lock:
+            if before_delivery is not None:
+                self._check_capacity(booth_id)
             booth = self._get_or_create_booth(booth_id, language, channel_id, room_id=room_id)
             existing = booth.participants.get(participant_id) if participant_id else None
             participant: Participant | None = None
@@ -872,6 +941,8 @@ class BoothRegistry:
         before_delivery: Callable[[dict], Awaitable[None]] | None = None,
     ) -> dict:
         """Put *target_id* live and everyone else off air, and queue the change. Call with ``self._lock`` held."""
+        if before_delivery is not None:
+            self._check_capacity(booth.booth_id)
         target = booth.participants[target_id]
         if not can_go_live(target.role):
             raise ValueError("Only people who can go live can be set active.")
@@ -1027,6 +1098,7 @@ class BoothRegistry:
         channel_id: str,
     ) -> tuple[dict, dict]:
         async with self._lock:
+            self._check_capacity(booth_id)
             booth = self._get_or_create_booth(booth_id, language, channel_id)
             sender = booth.participants.get(sender_id)
             if sender is None:
