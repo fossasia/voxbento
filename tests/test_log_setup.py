@@ -26,8 +26,11 @@ def configure(monkeypatch):
     are cleared right before the call, not in the fixture setup.
     """
     root = logging.getLogger()
-    portal = logging.getLogger("portal")
-    levels = root.level, portal.level
+    loggers = [root, *(logging.getLogger(name) for name in ("portal", "httpx", "httpcore"))]
+    levels = [logger.level for logger in loggers]
+    # An earlier test may have imported the app, which already gave these two a level.
+    for logger in loggers[2:]:
+        logger.setLevel(logging.NOTSET)
 
     def run(level, *, existing=None):
         monkeypatch.setattr(root, "handlers", list(existing or []))
@@ -36,8 +39,8 @@ def configure(monkeypatch):
 
     yield run
     # setLevel, not a plain attribute restore, so the loggers' cached levels are cleared too.
-    root.setLevel(levels[0])
-    portal.setLevel(levels[1])
+    for logger, level in zip(loggers, levels, strict=True):
+        logger.setLevel(level)
 
 
 def test_portal_messages_show_at_info_and_libraries_stay_quiet(configure, capsys):
@@ -90,6 +93,25 @@ def test_logging_the_host_already_set_up_is_kept(configure):
     assert root.handlers == [host]
     assert root.level == logging.ERROR
     assert logging.getLogger("portal").level == logging.DEBUG
+
+
+def test_httpx_stays_quiet_when_the_host_logs_at_info(configure, capsys):
+    logging.getLogger().setLevel(logging.INFO)
+    configure("INFO", existing=[logging.StreamHandler()])
+    logging.getLogger("httpx").info("HTTP Request: GET https://api.example.com/v1/listen?keyterm=x")
+    logging.getLogger("httpcore.connection").info("connect_tcp.started host='api.example.com'")
+    logging.getLogger("portal.meeting_source").info("meeting_agent action=connect")
+    err = capsys.readouterr().err
+    assert "HTTP Request" not in err
+    assert "connect_tcp" not in err
+    assert "meeting_agent action=connect" in err
+
+
+def test_a_level_the_host_gave_httpx_is_kept(configure):
+    logging.getLogger("httpx").setLevel(logging.DEBUG)
+    configure("INFO", existing=[logging.NullHandler()])
+    assert logging.getLogger("httpx").level == logging.DEBUG
+    assert logging.getLogger("httpcore").level == logging.WARNING
 
 
 @pytest.mark.parametrize(("given", "expected"), [("info", "INFO"), (" debug ", "DEBUG"), ("WARNING", "WARNING")])

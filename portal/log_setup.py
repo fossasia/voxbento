@@ -14,17 +14,26 @@ import logging
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
+# Their INFO lines carry full request URLs, and some provider URLs have query values.
+URL_LOGGERS = ("httpx", "httpcore")
+
 
 def configure_logging(level: str) -> None:
     """Set the portal's level and, unless logging is already set up, add one formatted handler.
 
     If the root logger already has a handler (ours from an earlier call, or one the host set up
     before importing the app), the root logger is left as it is, so no record prints twice.
+    httpx and httpcore are set to WARNING either way, unless something gave them a level already,
+    so a host that logs at INFO does not print request URLs.
 
     uvicorn's own loggers keep their handlers and do not propagate, so access lines and their
     redaction filters are unchanged.
     """
     logging.getLogger("portal").setLevel(level)
+    for name in URL_LOGGERS:
+        library = logging.getLogger(name)
+        if library.level == logging.NOTSET:
+            library.setLevel(logging.WARNING)
     root = logging.getLogger()
     if root.handlers:
         return
