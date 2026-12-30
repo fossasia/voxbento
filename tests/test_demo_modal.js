@@ -12,13 +12,14 @@ const source = fs.readFileSync(
 );
 
 class FakeElement {
-  constructor(id = '', { parent = null, hidden = false, doc = null } = {}) {
+  constructor(id = '', { parent = null, hidden = false, doc = null, tagName = 'div', attrs = {} } = {}) {
     this.id = id;
+    this.tagName = tagName.toLowerCase();
     this.parent = parent;
     this.hidden = hidden;
     this.doc = doc;
     this.isConnected = true;
-    this.attributes = {};
+    this.attributes = { ...attrs };
     this.classNames = new Set();
     this.listeners = new Map();
     this.required = false;
@@ -69,7 +70,35 @@ class FakeElement {
   }
 
   querySelector(selector) {
-    return selector === 'span' ? this.label : null;
+    if (selector === 'span') return this.label;
+    if (selector === 'button[data-demo-modal-close]') {
+      return this.querySelectorAll?.(selector)[0] || null;
+    }
+    return null;
+  }
+
+  matches(selector) {
+    return selector.split(',').some((rawPart) => {
+      let part = rawPart.trim();
+      const notMatches = [...part.matchAll(/:not\(([^)]+)\)/g)];
+      part = part.replace(/:not\([^)]+\)/g, '');
+      const attrMatches = [...part.matchAll(/\[([^=\]]+)(?:='([^']*)')?\]/g)];
+      const tag = part.replace(/\[[^\]]+\]/g, '').trim().toLowerCase();
+      if (tag && this.tagName !== tag) return false;
+      for (const [, name, value] of attrMatches) {
+        if (value !== undefined) {
+          if (this.getAttribute(name) !== value) return false;
+        } else if (this.getAttribute(name) === null) {
+          return false;
+        }
+      }
+      for (const [, inner] of notMatches) {
+        if (inner === '[disabled]' && this.disabled) return false;
+        const innerAttr = inner.match(/^\[([^=\]]+)='([^']*)'\]$/);
+        if (innerAttr && this.getAttribute(innerAttr[1]) === innerAttr[2]) return false;
+      }
+      return true;
+    });
   }
 
   setAttribute(name, value) {
@@ -115,13 +144,28 @@ function createModal(fetchImpl = () => Promise.resolve({ json: async () => ({ ok
 
   const make = (id, opts = {}) => new FakeElement(id, { doc: document, ...opts });
   const modalRoot = make('demo-modal');
-  const form = make('demo-request-form', { parent: modalRoot });
+  const form = make('demo-request-form', { parent: modalRoot, tagName: 'form' });
   const step1 = make('demo-step-1', { parent: form });
   const step2 = make('demo-step-2', { parent: form });
-  const closeButton = make('close-demo', { parent: modalRoot });
-  const openButton = make('open-demo');
-  const submitButton = make('demo-submit-btn', { parent: form });
-  submitButton.label = make('submit-label', { parent: submitButton });
+  const closeButton = make('close-demo', {
+    parent: modalRoot,
+    tagName: 'button',
+    attrs: { 'data-demo-modal-close': '' },
+  });
+  const openButton = make('open-demo', { tagName: 'button' });
+  const mobileMenu = make('mobile-menu');
+  mobileMenu.classList.add('hidden');
+  const mobileMenuButton = make('mobile-menu-btn', { tagName: 'button' });
+  const mobileOpenButton = make('mobile-request-demo-btn', { parent: mobileMenu, tagName: 'button' });
+  const submitButton = make('demo-submit-btn', { parent: form, tagName: 'button' });
+  submitButton.label = make('submit-label', { parent: submitButton, tagName: 'span' });
+  const privacyLink = make('demo-privacy-link', {
+    parent: step1,
+    tagName: 'a',
+    attrs: { href: 'https://voxbento.com/privacy' },
+  });
+  const hiddenInput = make('demo-hidden', { parent: form, tagName: 'input', attrs: { type: 'hidden' } });
+  const skipTab = make('demo-skip-tab', { parent: form, tagName: 'div', attrs: { tabindex: '-1' } });
 
   const elements = new Map([
     ['demo-modal', modalRoot],
@@ -129,26 +173,30 @@ function createModal(fetchImpl = () => Promise.resolve({ json: async () => ({ ok
     ['demo-step-1', step1],
     ['demo-step-2', step2],
     ['demo-submit-btn', submitButton],
-    ['demo-spinner', make('demo-spinner', { parent: submitButton })],
+    ['demo-spinner', make('demo-spinner', { parent: submitButton, tagName: 'svg' })],
     ['demo-success', make('demo-success', { parent: form })],
     ['demo-error', make('demo-error', { parent: form })],
-    ['demo-email', make('demo-email', { parent: step1 })],
-    ['demo-privacy', make('demo-privacy', { parent: step1 })],
-    ['demo-firstname', make('demo-firstname', { parent: step2 })],
-    ['demo-lastname', make('demo-lastname', { parent: step2 })],
-    ['demo-phonecode', make('demo-phonecode', { parent: step2 })],
-    ['demo-phone', make('demo-phone', { parent: step2 })],
-    ['demo-company', make('demo-company', { parent: step2 })],
-    ['demo-country', make('demo-country', { parent: step2 })],
-    ['demo-industry', make('demo-industry', { parent: step2 })],
-    ['demo-size', make('demo-size', { parent: step2 })],
-    ['demo-language', make('demo-language', { parent: step2 })],
+    ['demo-email', make('demo-email', { parent: step1, tagName: 'input', attrs: { type: 'email' } })],
+    ['demo-privacy', make('demo-privacy', { parent: step1, tagName: 'input', attrs: { type: 'checkbox' } })],
+    ['demo-privacy-link', privacyLink],
+    ['demo-firstname', make('demo-firstname', { parent: step2, tagName: 'input', attrs: { type: 'text' } })],
+    ['demo-lastname', make('demo-lastname', { parent: step2, tagName: 'input', attrs: { type: 'text' } })],
+    ['demo-phonecode', make('demo-phonecode', { parent: step2, tagName: 'select' })],
+    ['demo-phone', make('demo-phone', { parent: step2, tagName: 'input', attrs: { type: 'tel' } })],
+    ['demo-company', make('demo-company', { parent: step2, tagName: 'input', attrs: { type: 'text' } })],
+    ['demo-country', make('demo-country', { parent: step2, tagName: 'select' })],
+    ['demo-industry', make('demo-industry', { parent: step2, tagName: 'select' })],
+    ['demo-size', make('demo-size', { parent: step2, tagName: 'select' })],
+    ['demo-language', make('demo-language', { parent: step2, tagName: 'select' })],
+    ['mobile-menu', mobileMenu],
+    ['mobile-menu-btn', mobileMenuButton],
   ]);
 
-  const focusableOrder = [
+  const descendants = [
     closeButton,
     elements.get('demo-email'),
     elements.get('demo-privacy'),
+    privacyLink,
     elements.get('demo-firstname'),
     elements.get('demo-lastname'),
     elements.get('demo-phonecode'),
@@ -158,9 +206,12 @@ function createModal(fetchImpl = () => Promise.resolve({ json: async () => ({ ok
     elements.get('demo-industry'),
     elements.get('demo-size'),
     elements.get('demo-language'),
+    hiddenInput,
+    skipTab,
     submitButton,
   ];
-  modalRoot.querySelectorAll = () => focusableOrder;
+  modalRoot.querySelectorAll = (selector) => descendants.filter((el) => el.matches(selector));
+  let reloadCount = 0;
 
   const timers = new Map();
   let nextTimerId = 0;
@@ -179,16 +230,19 @@ function createModal(fetchImpl = () => Promise.resolve({ json: async () => ({ ok
     clearTimeout(id) {
       timers.delete(id);
     },
-    window: { location: { reload() {} } },
+    window: { location: { reload() { reloadCount += 1; } } },
   });
   vm.runInContext(source, context);
 
   return {
     elements,
     openButton,
+    mobileOpenButton,
+    mobileMenuButton,
     closeButton,
     document,
     timers,
+    get reloadCount() { return reloadCount; },
     submit() {
       return elements.get('demo-request-form').dispatch('submit');
     },
@@ -305,4 +359,42 @@ test('Tab and Shift+Tab trap focus inside the visible controls of the modal', ()
   const fromOutsideVisible = modal.document.dispatch('keydown', { key: 'Tab', shiftKey: false });
   assert.equal(fromOutsideVisible.defaultPrevented, true);
   assert.equal(modal.document.activeElement, modal.closeButton);
+
+  // Confirm selector excludes hidden inputs and tabindex="-1" elements.
+  const matched = modal.elements.get('demo-modal').querySelectorAll(
+    "a[href], button:not([disabled]), input:not([disabled]):not([type='hidden']), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
+  );
+  assert.equal(matched.includes(modal.elements.get('demo-privacy-link')), true);
+  assert.equal(matched.some((el) => el.id === 'demo-hidden' || el.id === 'demo-skip-tab'), false);
+});
+
+test('closing after opening from a hidden mobile menu restores focus to the menu button', () => {
+  const modal = createModal();
+  modal.mobileOpenButton.focus();
+  modal.elements.get('mobile-menu').classList.add('hidden');
+  modal.openButton.dispatch('click');
+  modal.closeButton.dispatch('click');
+  assert.equal(modal.document.activeElement, modal.mobileMenuButton);
+});
+
+test('successful submit focuses close button and closing cancels stale auto-close timers', async () => {
+  const modal = createModal(() => Promise.resolve({ json: async () => ({ ok: true }) }));
+  modal.openButton.focus();
+  modal.openButton.dispatch('click');
+  modal.submit();
+  modal.submit();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(modal.document.activeElement, modal.closeButton);
+  const scheduled = [...modal.timers.values()];
+  assert.equal(scheduled.length, 2);
+
+  // Close and reopen before the old timers fire: reopened modal must stay open and not reload.
+  modal.closeButton.dispatch('click');
+  modal.openButton.dispatch('click');
+  for (const timer of scheduled) {
+    timer.callback();
+  }
+  assert.equal(modal.elements.get('demo-modal').classList.contains('is-open'), true);
+  assert.equal(modal.reloadCount, 0);
 });

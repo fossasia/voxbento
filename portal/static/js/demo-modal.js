@@ -10,6 +10,9 @@ const errorAlert = document.getElementById("demo-error");
 
 let demoStep = 1;
 let lastFocusedElement = null;
+let modalSession = 0;
+let successCloseTimer = null;
+let successReloadTimer = null;
 
 const stepTwoFields = ["demo-firstname", "demo-lastname", "demo-phone", "demo-company", "demo-country", "demo-language"];
 const FOCUSABLE_SELECTOR = [
@@ -23,6 +26,21 @@ const FOCUSABLE_SELECTOR = [
 
 function isModalOpen() {
   return Boolean(modal?.classList.contains("is-open"));
+}
+
+function isElementVisible(element) {
+  return Boolean(element) && element.isConnected !== false && !element.hidden && !element.closest?.(".hidden");
+}
+
+function clearSuccessTimers() {
+  if (successCloseTimer !== null) {
+    clearTimeout(successCloseTimer);
+    successCloseTimer = null;
+  }
+  if (successReloadTimer !== null) {
+    clearTimeout(successReloadTimer);
+    successReloadTimer = null;
+  }
 }
 
 function getFocusableElements() {
@@ -48,6 +66,8 @@ function setStepTwoRequirements(required) {
 function openDemoModal() {
   if (!modal) return;
 
+  clearSuccessTimers();
+  modalSession += 1;
   if (!isModalOpen()) {
     lastFocusedElement = document.activeElement || null;
   }
@@ -69,13 +89,23 @@ function openDemoModal() {
 function closeDemoModal() {
   if (!modal || !isModalOpen()) return;
 
+  if (successCloseTimer !== null) {
+    clearTimeout(successCloseTimer);
+    successCloseTimer = null;
+  }
+  modalSession += 1;
   modal.classList.remove("is-open");
   modal.setAttribute("aria-hidden", "true");
   document.body.classList.remove("demo-modal-no-scroll");
   const opener = lastFocusedElement;
   lastFocusedElement = null;
-  if (opener && opener.isConnected !== false && typeof opener.focus === "function") {
+  if (isElementVisible(opener) && typeof opener.focus === "function") {
     opener.focus();
+    return;
+  }
+  const mobileMenuBtn = document.getElementById("mobile-menu-btn");
+  if (isElementVisible(mobileMenuBtn) && typeof mobileMenuBtn.focus === "function") {
+    mobileMenuBtn.focus();
   }
 }
 
@@ -152,11 +182,21 @@ async function submitDemoRequest() {
     const result = await response.json();
 
     if (result.ok) {
+      const session = modalSession;
       step2?.classList.add("is-hidden");
       submitButton.classList.add("is-hidden");
       successAlert?.classList.add("is-visible");
-      setTimeout(closeDemoModal, 3000);
-      setTimeout(() => window.location.reload(), 3200);
+      const closeBtn = modal?.querySelector?.("button[data-demo-modal-close]") || getFocusableElements()[0];
+      closeBtn?.focus?.();
+      clearSuccessTimers();
+      successCloseTimer = setTimeout(() => {
+        successCloseTimer = null;
+        if (session === modalSession) closeDemoModal();
+      }, 3000);
+      successReloadTimer = setTimeout(() => {
+        successReloadTimer = null;
+        if (session === modalSession) window.location.reload();
+      }, 3200);
       return;
     }
 
