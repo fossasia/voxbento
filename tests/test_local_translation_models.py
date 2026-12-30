@@ -456,7 +456,12 @@ def test_an_m2m100_snapshot_with_only_part_of_its_tokenizer_is_not_used(hub_cach
     partial = _snapshot(
         hub_cache,
         "1" * 40,
-        {"config.json": (b"{}", b"{}"), "vocab.json": (b"[]", b"[]"), "model.bin": (b"x", b"x")},
+        {
+            "config.json": (b"{}", b"{}"),
+            "shared_vocabulary.json": (b'["a"]', b'["a"]'),
+            "vocab.json": (b"[]", b"[]"),
+            "model.bin": (b"x", b"x"),
+        },
     )
     os.utime(complete, (1, 1))
     os.utime(partial, (2, 2))
