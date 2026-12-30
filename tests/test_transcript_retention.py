@@ -1,7 +1,8 @@
-"""Removing a booth keeps the transcript and translations it recorded (#1364)."""
+"""Changing a room's languages or captions keeps the transcripts and translations already recorded (#1364)."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -28,6 +29,8 @@ from portal.models import (
     DeveloperAccount,
     OAuthClient,
     OAuthToken,
+    Room,
+    RoomTranslationLanguage,
     TranscriptSegment,
     TranscriptTranslation,
     User,
@@ -63,6 +66,7 @@ async def french_booth():
         admin = User(email="keep-admin@example.com", display_name="Admin", is_admin=True, email_verified=True)
         s.add(admin)
         event = await create_event(s, slug="keepcon", display_name="KeepCon")
+        event.meeting_analysis_enabled = True
         room = await create_room(s, event_id=event.id, display_name="Main Hall")
         room.eventyay_room_id = "main-hall"
         booth = await create_booth(s, event_id=event.id, room_id=room.id, language_code="fr", language_name="French")
@@ -119,6 +123,7 @@ async def _assert_still_readable(ids: dict[str, int], cookie: dict[str, str]) ->
     async with _client() as c:
         source = await c.get(f"/api/admin/events/{ids['event']}/rooms/{ids['room']}/transcripts/fr", cookies=cookie)
         page = await c.get(f"{base}/transcripts/", cookies=cookie)
+        reports = await c.get(f"{base}/analysis/", cookies=cookie)
         export = await c.get(
             "/api/v1/events/keepcon/rooms/main-hall/booths/fr/transcripts/export",
             params={"target_lang": "en"},
@@ -126,6 +131,8 @@ async def _assert_still_readable(ids: dict[str, int], cookie: dict[str, str]) ->
         )
     assert [row["text"] for row in source.json()] == ["Bonjour, jour 1."]
     assert page.status_code == 200 and '<option value="fr">French (fr) — no current booth</option>' in page.text
+    assert reports.status_code == 200
+    assert re.search(r'<optgroup label="French booth — no current booth">\s*<option value="fr:\d+">', reports.text)
     assert export.status_code == 200, export.text
     assert [row["text"] for row in export.json()["segments"]] == ["Hello, day 1."]
 
@@ -209,6 +216,109 @@ async def test_delete_booth_helper_keeps_the_transcript(french_booth):
     async with get_session() as s:
         assert await delete_booth(s, ids["booth"]) is True
     assert await _stored(ids["segment"]) == (None, "fr", 1)
+
+
+async def _floor_channels(ids: dict[str, int], cookie: dict[str, str]) -> list[str]:
+    """The floor entries in the transcript page's channel menu."""
+    async with _client() as c:
+        page = await c.get(f"/admin/events/{ids['event']}/rooms/{ids['room']}/transcripts/", cookies=cookie)
+    assert page.status_code == 200
+    return re.findall(r'<option value="(floor[^"]*)">', page.text)
+
+
+async def _enabled_translations(room_id: int) -> set[str]:
+    """The AI languages the room still uses."""
+    async with get_session() as s:
+        rows = await s.scalars(
+            select(RoomTranslationLanguage.language_code).where(
+                RoomTranslationLanguage.room_id == room_id, RoomTranslationLanguage.enabled.is_(True)
+            )
+        )
+        return set(rows)
+
+
+@pytest.fixture
+async def floor_transcript(french_booth):
+    """The same room with floor captions on, and one floor line translated into Spanish and German."""
+    ids, cookie = french_booth
+    async with get_session() as s:
+        room = await s.get(Room, ids["room"])
+        room.floor_language_code = "en"
+        room.floor_transcription_enabled = True
+        room.floor_translation_enabled = True
+        segment = TranscriptSegment(room_id=room.id, language_code="floor", text="Good morning.")
+        s.add(segment)
+        await s.flush()
+        for code, name, text in (("es", "Spanish", "Buenos días."), ("de", "German", "Guten Morgen.")):
+            s.add(RoomTranslationLanguage(room_id=room.id, language_code=code, language_name=name))
+            s.add(TranscriptTranslation(segment_id=segment.id, language_code=code, text=text))
+        # Another room's translation must never show up in this room's menu.
+        other_room = await create_room(s, event_id=ids["event"], display_name="Side Room")
+        other = TranscriptSegment(room_id=other_room.id, language_code="floor", text="Welcome.")
+        s.add(other)
+        await s.flush()
+        s.add(TranscriptTranslation(segment_id=other.id, language_code="it", text="Benvenuti."))
+    assert await _floor_channels(ids, cookie) == ["floor", "floor?target_lang=de", "floor?target_lang=es"]
+    return ids, cookie
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "languages",
+    [
+        pytest.param({"languages": ["fr"], "delivery_fr": INTERPRETER}, id="captions-off"),
+        pytest.param({"languages": ["es"], "delivery_es": AI_TEXT}, id="one-language-removed"),
+    ],
+)
+async def test_room_setup_keeps_the_floor_transcript_in_the_menu(floor_transcript, languages):
+    ids, cookie = floor_transcript
+    data = {
+        "display_name": "Main Hall",
+        "spoken_language": "en",
+        "speech_engine": "local",
+        "translation_engine": "local",
+        **languages,
+    }
+    async with _client() as c:
+        resp = await c.post(
+            f"/admin/events/{ids['event']}/rooms/{ids['room']}/setup",
+            data=data,
+            headers=ORIGIN,
+            cookies=cookie,
+            follow_redirects=False,
+        )
+    assert resp.status_code == 303
+    async with get_session() as s:
+        assert (await s.get(Room, ids["room"])).floor_transcription_enabled is ("es" in languages["languages"])
+    assert await _enabled_translations(ids["room"]) == {"es"} & set(languages["languages"])
+    assert await _floor_channels(ids, cookie) == ["floor", "floor?target_lang=de", "floor?target_lang=es"]
+
+
+@pytest.mark.anyio
+async def test_api_v1_removing_a_language_keeps_its_floor_translation_in_the_menu(floor_transcript):
+    ids, cookie = floor_transcript
+    async with _client() as c:
+        resp = await c.put(
+            "/api/v1/events/keepcon/rooms/main-hall",
+            json={"name": "Main Hall", "target_languages": ["es"]},
+            headers={"Authorization": f"Bearer {API_TOKEN}"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert await _enabled_translations(ids["room"]) == {"es"}
+    assert await _floor_channels(ids, cookie) == ["floor", "floor?target_lang=de", "floor?target_lang=es"]
+
+
+@pytest.mark.anyio
+async def test_floor_menu_follows_the_settings_until_something_is_stored(french_booth):
+    ids, cookie = french_booth
+    assert await _floor_channels(ids, cookie) == []
+
+    async with get_session() as s:
+        room = await s.get(Room, ids["room"])
+        room.floor_transcription_enabled = True
+        room.floor_translation_enabled = True
+        s.add(RoomTranslationLanguage(room_id=room.id, language_code="es", language_name="Spanish"))
+    assert await _floor_channels(ids, cookie) == ["floor", "floor?target_lang=es"]
 
 
 @pytest.mark.anyio

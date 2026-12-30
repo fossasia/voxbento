@@ -69,24 +69,8 @@ def _make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessio
 
 
 def _get_engine():
-    global _engine, _async_session_factory
     if _engine is None:
-        from portal.config import settings
-
-        _engine = create_async_engine(settings.database_url, echo=settings.debug)
-
-        if settings.database_url.startswith("sqlite"):
-            from sqlalchemy import event
-
-            @event.listens_for(_engine.sync_engine, "connect")
-            def set_sqlite_pragma(dbapi_connection, connection_record):
-                cursor = dbapi_connection.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute("PRAGMA busy_timeout=5000")
-                cursor.execute("PRAGMA journal_mode=WAL")
-                cursor.close()
-
-        _async_session_factory = _make_session_factory(_engine)
+        configure(settings.database_url, echo=settings.debug)
     return _engine
 
 
@@ -107,9 +91,8 @@ def configure(url: str, *, echo: bool = False) -> None:
     _engine = create_async_engine(url, echo=echo)
 
     if url.startswith("sqlite"):
-        from sqlalchemy import event
 
-        @event.listens_for(_engine.sync_engine, "connect")
+        @sa.event.listens_for(_engine.sync_engine, "connect")
         def set_sqlite_pragma(dbapi_connection, connection_record):
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
@@ -301,8 +284,19 @@ async def get_room_by_id(session: AsyncSession, room_id: int) -> Room | None:
     return result.scalar_one_or_none()
 
 
-async def count_rooms_for_event(session: AsyncSession, event_id: int) -> int:
-    result = await session.execute(select(func.count(Room.id)).where(Room.event_id == event_id))
+def _room_search_clause(search: str | None):
+    if not search or not search.strip():
+        return None
+    escaped_search = search.strip().replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+    return Room.display_name.ilike(f"%{escaped_search}%", escape="\\")
+
+
+async def count_rooms_for_event(session: AsyncSession, event_id: int, *, search: str | None = None) -> int:
+    stmt = select(func.count(Room.id)).where(Room.event_id == event_id)
+    search_clause = _room_search_clause(search)
+    if search_clause is not None:
+        stmt = stmt.where(search_clause)
+    result = await session.execute(stmt)
     return result.scalar_one()
 
 
@@ -317,10 +311,10 @@ async def list_rooms_for_event(
     from sqlalchemy.orm import selectinload
 
     query = select(Room).options(selectinload(Room.translation_languages)).where(Room.event_id == event_id)
-    if search and search.strip():
-        escaped_search = search.strip().replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        query = query.where(Room.display_name.ilike(f"%{escaped_search}%", escape="\\"))
-    query = query.order_by(Room.created_at)
+    search_clause = _room_search_clause(search)
+    if search_clause is not None:
+        query = query.where(search_clause)
+    query = query.order_by(Room.created_at, Room.id)
     if limit is not None:
         query = query.limit(limit)
     if offset:

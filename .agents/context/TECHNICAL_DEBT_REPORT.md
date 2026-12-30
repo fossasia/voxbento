@@ -96,4 +96,3 @@
 | `CaptionAggregator` 50-word and 15-second forced finalization | `tests/test_transcription_concurrency.py` |
 | Fernet key rotation (`MultiFernet` with multiple keys) | `tests/test_crypto.py` |
 | `BoothRegistry.set_active_interpreter` permission enforcement | `tests/test_booth_state.py` |
-| Admin panel route auth guard (all admin routes) | `tests/test_admin_panel.py` |

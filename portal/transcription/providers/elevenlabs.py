@@ -127,7 +127,7 @@ class ElevenLabsProvider(TranscriptionProvider):
     ) -> None:
         import websockets
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         api_key = config.get_key()
         if not api_key:
             logger.error("ElevenLabs API key missing")
@@ -137,7 +137,10 @@ class ElevenLabsProvider(TranscriptionProvider):
         # Normalise any legacy "scribe_v2" value stored in the DB.
         model_variant = "scribe_v2_realtime"
 
-        keyterms = fit_keyterms(config.keyterms) if config.keyterms else await load_keyterms(room_id)
+        if config.vocabulary is not None:
+            keyterms = fit_keyterms(config.vocabulary.keyterms)
+        else:
+            keyterms = fit_keyterms(config.keyterms) if config.keyterms else await load_keyterms(room_id)
         if keyterms:
             logger.info("[%s] ElevenLabs listening for %d glossary terms", booth_id, len(keyterms))
 
