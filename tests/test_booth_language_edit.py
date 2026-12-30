@@ -14,7 +14,7 @@ from portal.auth import create_user_token
 from portal.booth_identity import make_booth_id, make_mediamtx_path, parse_booth_id
 from portal.database import configure, create_booth, create_event, create_room, dispose, get_session, init_db
 from portal.globals import booths
-from portal.models import DBBooth, Event, TranscriptSegment, TranscriptTranslation, User
+from portal.models import DBBooth, Event, Room, TranscriptSegment, TranscriptTranslation, User
 from portal.roles import INTERPRETER
 from portal.routers import admin
 from portal.transcription.worker import active_workers
@@ -291,8 +291,6 @@ async def test_booth_edit_rejects_blank_or_overlong_fields(booth, data, expected
     ],
 )
 async def test_room_edit_rejects_blank_or_overlong_display_name(booth, display_name, expected):
-    from portal.models import Room
-
     url = f"/admin/events/{booth['event']}/rooms/{booth['room']}/edit"
     form = {"form_section": "general", "display_name": display_name, "audio_delay_ms": "0"}
     resp = await _edit(booth, form, url=url)
@@ -309,8 +307,6 @@ async def test_room_edit_rejects_blank_or_overlong_display_name(booth, display_n
 
 
 async def test_room_edit_allows_partial_general_update_without_display_name(booth):
-    from portal.models import Room
-
     url = f"/admin/events/{booth['event']}/rooms/{booth['room']}/edit"
     resp = await _edit(booth, {"form_section": "general", "audio_delay_ms": "250"}, url=url)
     assert resp.status_code == 303
@@ -319,3 +315,30 @@ async def test_room_edit_allows_partial_general_update_without_display_name(boot
         room = await s.get(Room, booth["room"])
         assert room.display_name == "Hall"
         assert room.audio_delay_ms == 250
+
+
+async def test_edit_rejects_non_text_multipart_fields(booth):
+    room_url = f"/admin/events/{booth['event']}/rooms/{booth['room']}/edit"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        room_resp = await c.post(
+            room_url,
+            data={"form_section": "general", "audio_delay_ms": "0"},
+            files={"display_name": ("name.txt", b"Uploaded", "text/plain")},
+            headers=ORIGIN,
+            cookies=booth["cookies"],
+            follow_redirects=False,
+        )
+        booth_resp = await c.post(
+            booth["url"],
+            files={"language_name": ("name.txt", b"Uploaded", "text/plain")},
+            headers=ORIGIN,
+            cookies=booth["cookies"],
+            follow_redirects=False,
+        )
+    assert room_resp.status_code == 400
+    assert room_resp.json()["detail"] == "Room name must be text."
+    assert booth_resp.status_code == 400
+    assert booth_resp.json()["detail"] == "Language name must be text."
+    assert await _saved(booth) == ("es", "Spanish")
+    async with get_session() as s:
+        assert (await s.get(Room, booth["room"])).display_name == "Hall"

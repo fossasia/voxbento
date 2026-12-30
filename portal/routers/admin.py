@@ -2098,14 +2098,21 @@ def _apply_ai_settings(room: Room, form: FormData, catalog: EngineCatalog) -> No
             room.floor_tts_voice = preset
 
 
+def _required_form_text(form: FormData, field: str, label: str, max_length: int | None = None) -> str:
+    raw = form.get(field)
+    if not isinstance(raw, str):
+        raise TranslationLanguageError(status_code=400, detail=f"{label} must be text.")
+    value = raw.strip()
+    if not value:
+        raise TranslationLanguageError(status_code=400, detail=f"{label} is required.")
+    if max_length is not None and len(value) > max_length:
+        raise TranslationLanguageError(status_code=400, detail=f"{label} must be {max_length} characters or fewer.")
+    return value
+
+
 def _process_room_general_section(room: Room, form: FormData) -> None:
     if "display_name" in form:
-        display_name = str(form.get("display_name", "")).strip()
-        if not display_name:
-            raise TranslationLanguageError(status_code=400, detail="Room name is required.")
-        if len(display_name) > 200:
-            raise TranslationLanguageError(status_code=400, detail="Room name must be 200 characters or fewer.")
-        room.display_name = display_name
+        room.display_name = _required_form_text(form, "display_name", "Room name", max_length=200)
     jitsi_url = form.get("jitsi_url", "").strip()
     audio_delay_ms = parse_audio_delay_ms(form.get("audio_delay_ms", "0"))
     room.jitsi_url = jitsi_url if jitsi_url else None
@@ -3289,25 +3296,14 @@ async def admin_edit_booth(request: Request, event_id: int, room_id: int, booth_
     sessions), so it can't change while anyone is using the booth.
     """
     form = await request.form()
-    has_language_name = "language_name" in form
-    language_name = str(form.get("language_name", "")).strip()
-    has_language_code = "language_code" in form
-    language_code_raw = str(form.get("language_code", "")).strip()
     old_booth_key: tuple[str, int, str] | None = None
     try:
         async with get_session() as session:
             booth = await booth_in_room(session, event_id, room_id, booth_id)
-            if has_language_name:
-                if not language_name:
-                    raise TranslationLanguageError(status_code=400, detail="Language name is required.")
-                if len(language_name) > 100:
-                    raise TranslationLanguageError(
-                        status_code=400, detail="Language name must be 100 characters or fewer."
-                    )
-                booth.language_name = language_name
-            if has_language_code:
-                if not language_code_raw:
-                    raise TranslationLanguageError(status_code=400, detail="Language code is required.")
+            if "language_name" in form:
+                booth.language_name = _required_form_text(form, "language_name", "Language name", max_length=100)
+            if "language_code" in form:
+                language_code_raw = _required_form_text(form, "language_code", "Language code")
                 try:
                     language_code = validate_booth_language_code(language_code_raw)
                 except ValueError as e:
