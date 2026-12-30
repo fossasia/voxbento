@@ -38,7 +38,7 @@
 
       <label for="password">Password <span class="field-hint-optional">(Optional)</span></label>
       <div class="password-input-wrapper">
-        <input type="password" id="password" name="password" placeholder="Leave blank for passwordless sign-in" minlength="8" autocomplete="new-password" />
+        <input type="password" id="password" name="password" placeholder="Leave blank for passwordless sign-in" minlength="8" autocomplete="new-password" aria-describedby="password-hint" />
         <button type="button" id="toggle-password" class="password-toggle-btn" aria-label="Show password" aria-controls="password" title="Show password">
           <svg class="password-toggle-icon password-toggle-icon--show" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
@@ -50,8 +50,8 @@
           </svg>
         </button>
       </div>
-      <p class="field-hint">
-        If you leave this blank, you'll sign in using secure email links.
+      <p id="password-hint" class="field-hint">
+        Use at least 8 characters, or leave this blank to sign in using secure email links.
       </p>
 
       <label for="password_confirm">Confirm Password</label>
