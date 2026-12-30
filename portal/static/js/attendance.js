@@ -30,19 +30,31 @@ export function matchesSearch(haystack, query) {
 
 function readCookie(name) {
   const match = document.cookie.split('; ').find((part) => part.startsWith(`${name}=`))
-  return match ? decodeURIComponent(match.slice(name.length + 1)) : ''
+  const value = match?.slice(name.length + 1) ?? ''
+  try {
+    return decodeURIComponent(value)
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error
+    return ''
+  }
 }
 
 /** Days start at the viewer's midnight: tell the server the time zone once, then reload. */
-function syncTimeZone() {
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
-  if (!zone || readCookie(TZ_COOKIE) === zone) return false
-  document.cookie = `${TZ_COOKIE}=${encodeURIComponent(zone)}; path=/; max-age=31536000; samesite=lax`
+function syncTimeZone(zone) {
+  if (!zone) return 'unavailable'
+  try {
+    if (readCookie(TZ_COOKIE) === zone) return 'ready'
+    document.cookie = `${TZ_COOKIE}=${encodeURIComponent(zone)}; path=/; max-age=31536000; samesite=lax`
+    if (readCookie(TZ_COOKIE) !== zone) return 'unavailable'
+  } catch (error) {
+    console.debug('Attendance time zone cookie unavailable', error)
+    return 'unavailable'
+  }
   location.reload()
-  return true
+  return 'reloading'
 }
 
-function localizeTimes() {
+function localizeTimes(name) {
   for (const el of document.querySelectorAll('time[data-local-time]')) {
     const date = new Date(el.getAttribute('datetime'))
     if (Number.isNaN(date.getTime())) continue
@@ -50,8 +62,7 @@ function localizeTimes() {
     el.title = date.toUTCString()
   }
   const zone = document.getElementById('att-timezone')
-  const name = Intl.DateTimeFormat().resolvedOptions().timeZone
-  if (zone && name) zone.textContent = `your time zone (${name.replace(/_/g, ' ')})`
+  if (zone) zone.textContent = `your time zone (${name.replace(/_/g, ' ')})`
 }
 
 function setupFilters() {
@@ -107,8 +118,12 @@ function setupSorting() {
   }
 }
 
-if (typeof document !== 'undefined' && !syncTimeZone()) {
-  localizeTimes()
-  setupFilters()
-  setupSorting()
+if (typeof document !== 'undefined') {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const state = syncTimeZone(zone)
+  if (state === 'ready') localizeTimes(zone)
+  if (state !== 'reloading') {
+    setupFilters()
+    setupSorting()
+  }
 }
