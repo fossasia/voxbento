@@ -290,6 +290,8 @@ def get_download_progress(model_size: str):
         found = snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
         if _unverified(found):
             return {"status": "error", "error": "The download did not pass its checks.", "rejected": True}
+        if not _complete(Path(found), model_size):
+            return {"status": "outdated"} if _earlier_snapshot(model_size) else {}
         return {"status": "completed", "n": 1, "total": 1, "rate": 0}
     except LocalEntryNotFoundError:
         return {"status": "outdated"} if _earlier_snapshot(model_size) else {}
@@ -373,6 +375,8 @@ def get_model_and_tokenizer(model_size: str):
                 local_model_path = snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
                 if _unverified(local_model_path):
                     raise LocalEntryNotFoundError(f"{model_size} revision {rev[:12]} did not pass its checks")
+                if not _complete(Path(local_model_path), model_size):
+                    raise LocalEntryNotFoundError(f"{model_size} revision {rev[:12]} is incomplete on disk")
             except LocalEntryNotFoundError:
                 local_model_path = _earlier_snapshot(model_size)
                 if local_model_path is None:

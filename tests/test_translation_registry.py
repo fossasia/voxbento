@@ -423,12 +423,14 @@ def test_m2m100_inference_marks_the_source_language_and_forces_the_target():
         ("someone/their-nllb-build", {"src_lang": "eng_Latn"}),
     ],
 )
-def test_the_tokenizer_is_loaded_as_the_registry_entry_says(model_id, tokenizer_options):
+def test_the_tokenizer_is_loaded_as_the_registry_entry_says(model_id, tokenizer_options, tmp_path):
     """M2M100's repository names no tokenizer class, and its tokenizer has no eng_Latn language."""
+    for name in ("config.json", "model.bin", "vocab.json", "sentencepiece.bpe.model"):
+        (tmp_path / name).write_bytes(b"{}")
     _loaded_models.pop(model_id, None)
     try:
         with (
-            patch("huggingface_hub.snapshot_download", return_value="/cache/model"),
+            patch("huggingface_hub.snapshot_download", return_value=str(tmp_path)),
             patch("ctranslate2.Translator"),
             patch("transformers.AutoTokenizer.from_pretrained") as from_pretrained,
         ):
@@ -436,4 +438,4 @@ def test_the_tokenizer_is_loaded_as_the_registry_entry_says(model_id, tokenizer_
     finally:
         _loaded_models.pop(model_id, None)
 
-    from_pretrained.assert_called_once_with("/cache/model", revision="main", **tokenizer_options)
+    from_pretrained.assert_called_once_with(str(tmp_path), revision="main", **tokenizer_options)

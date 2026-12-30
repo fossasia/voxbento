@@ -300,7 +300,7 @@ def test_an_earlier_version_on_disk_shows_the_model_as_outdated(hub_cache):
     assert get_download_progress(M2M) == {}
     _snapshot(hub_cache, EARLIER_REVISION, COMPLETE_OLD)
     assert get_download_progress(M2M) == {"status": "outdated"}
-    _snapshot(hub_cache, M2M100_418M.hf_revision, {"model.bin": (b"new", b"new")})
+    _snapshot(hub_cache, M2M100_418M.hf_revision, COMPLETE_NEW)
     assert get_download_progress(M2M)["status"] == "completed"
 
 
@@ -490,6 +490,26 @@ def test_progress_stays_below_full_until_every_file_has_arrived():
     assert _percent({"n": 50, "total": 50, "files_done": 3, "files_total": 3}) == 100
     assert _percent({"n": 25, "total": 50}) == 50
     assert _percent({"status": "downloading", "n": 50, "total": 50}) == 99
+
+
+def test_an_interrupted_current_download_is_not_shown_as_downloaded_and_the_older_one_is_used(hub_cache, monkeypatch):
+    earlier = _snapshot(hub_cache, EARLIER_REVISION, COMPLETE_OLD)
+    _snapshot(hub_cache, M2M100_418M.hf_revision, {"config.json": (b"{}", b"{}"), "model.bin": (b"new", b"new")})
+    assert get_download_progress(M2M) == {"status": "outdated"}
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    with patch("ctranslate2.Translator") as translator, patch("transformers.AutoTokenizer.from_pretrained"):
+        local.get_model_and_tokenizer(M2M)
+    local._loaded_models.pop(M2M)
+    assert translator.call_args.args == (str(earlier),)
+
+
+def test_an_interrupted_first_download_is_not_shown_as_downloaded_and_does_not_load(hub_cache, monkeypatch):
+    _snapshot(hub_cache, M2M100_418M.hf_revision, {"config.json": (b"{}", b"{}"), "model.bin": (b"new", b"new")})
+    assert get_download_progress(M2M) == {}
+    monkeypatch.delitem(local._loaded_models, M2M, raising=False)
+    with patch("ctranslate2.Translator") as translator, pytest.raises(LocalEntryNotFoundError):
+        local.get_model_and_tokenizer(M2M)
+    translator.assert_not_called()
 
 
 def test_a_model_never_downloaded_still_does_not_load(hub_cache, monkeypatch):
