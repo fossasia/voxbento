@@ -102,13 +102,18 @@ def test_a_misspelt_log_level_is_refused():
         Settings(log_level="verbose")
 
 
-def test_the_app_prints_portal_info_by_default(tmp_path):
+def test_the_app_prints_portal_info_and_keeps_httpx_quiet_by_default(tmp_path):
     """Import the app in a fresh process, away from any local .env or LOG_LEVEL."""
     env = {k: v for k, v in os.environ.items() if k != "LOG_LEVEL"}
     env["PYTHONPATH"] = str(ROOT)
-    code = "import logging, fastapi_app; logging.getLogger('portal.meeting_source').info('hello 1703')"
+    code = (
+        "import logging, fastapi_app\n"
+        "logging.getLogger('portal.meeting_source').info('hello 1703')\n"
+        "logging.getLogger('httpx').info('HTTP Request: GET https://api.example.com/v1/listen?keyterm=x')\n"
+    )
     result = subprocess.run(
         [sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120
     )
     assert result.returncode == 0, result.stderr
     assert re.search(r"^\S+ \S+ INFO portal\.meeting_source: hello 1703$", result.stderr, re.M)
+    assert "HTTP Request" not in result.stderr
