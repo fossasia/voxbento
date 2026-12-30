@@ -42,10 +42,10 @@ that server a context of at least the same size (for Ollama itself,
 Use the reports panel in Mission Control or the workspace room, or choose **View reports** (or go to
 `/workspace/events/{event_id}/rooms/{room_id}/analysis/`). The page lists the
 sessions of each channel that has a stored transcript (the floor audio and each
-booth). A session is a stretch of transcript with no break longer than 30
-minutes, so a room used over several sessions or days gets one entry per
-session. The latest session is selected; pick an earlier one to report on it
-instead. Choose **Spoken transcript and all available translations** to generate every available variant in sequence, then select **Generate report**. The report is written in the
+booth, including removed ones). A session is a stretch of transcript with no
+break longer than 30 minutes, so a room used over several sessions or days gets
+one entry per session. The latest session is selected; pick an earlier one to
+report on it instead. Choose **Spoken transcript and all available translations** to generate every available variant in sequence, then select **Generate report**. The report is written in the
 background and the page refreshes when it is ready.
 
 A report covers only its session, and the session's time range is stored on

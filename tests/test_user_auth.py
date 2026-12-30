@@ -627,7 +627,7 @@ class TestUserLogin:
                 follow_redirects=False,
             )
         assert resp.status_code == 303
-        assert resp.headers["location"] == "/account"
+        assert resp.headers["location"] == "/workspace/"
         assert "user_token" in resp.headers.get("set-cookie", "")
 
     @pytest.mark.anyio
@@ -981,7 +981,7 @@ class TestPasswordReset:
                 follow_redirects=False,
             )
             assert resp_post.status_code == 303
-            assert resp_post.headers["location"] == "/account"
+            assert resp_post.headers["location"] == "/workspace/"
 
             # Verify token is now marked as used
             async with get_session() as s:
@@ -1036,7 +1036,7 @@ class TestPasswordReset:
                 follow_redirects=False,
             )
             assert resp_retry.status_code == 303
-            assert resp_retry.headers["location"] == "/account"
+            assert resp_retry.headers["location"] == "/workspace/"
 
             # 4. Token is now marked used
             async with get_session() as s:
@@ -1136,7 +1136,7 @@ class TestAccountPage:
         async with _client() as c:
             resp = await c.get("/account", follow_redirects=False)
         assert resp.status_code == 303
-        assert resp.headers["location"] == "/login"
+        assert resp.headers["location"] == "/login?next=/account"
 
     @pytest.mark.anyio
     async def test_account_shows_user_info(self, setup_db):
@@ -1571,7 +1571,7 @@ class TestMagicLinkAuthentication:
             async with _client() as opener_client:
                 open_res = await opener_client.get(f"/auth/magic/{magic_token}", follow_redirects=False)
                 assert open_res.status_code == 303
-                assert "/account?auth_sync=1" in open_res.headers.get("location", "")
+                assert "/workspace/?auth_sync=1" in open_res.headers.get("location", "")
                 assert "user_token" in opener_client.cookies
                 assert "auth_sync" in opener_client.cookies
 

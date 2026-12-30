@@ -12,9 +12,10 @@ import pytest
 from sqlalchemy import select
 
 from portal.database import configure, dispose, get_session, init_db
-from portal.models import AIVocabularyEntry, Event, Room
+from portal.models import AIVocabularyEntry, DBBooth, Event, Room
 from portal.translations import worker as worker_module
 from portal.translations.engine import EngineKind, Language, TranslationContext, TranslationEngine
+from portal.translations.metrics import LAGGING, STALE, TranslationMetrics
 from portal.translations.providers import local
 from portal.translations.providers.local import LocalProvider
 from portal.translations.scheduler import TranslationScheduler
@@ -249,15 +250,20 @@ async def test_batch_cancellation_holds_slot_until_native_work_ends(worker_env, 
     assert scheduler.running == 0 and scheduler.idle()
 
 
-async def test_full_segment_queue_drops_each_target_without_calling_engine(worker_env, monkeypatch):
+async def test_full_segment_queue_drops_each_target_as_stale_without_calling_engine(worker_env, monkeypatch):
     worker, job, engine, bundle, _ = worker_env
+    metrics = TranslationMetrics()
+    monkeypatch.setattr(worker_module, "translation_metrics", metrics)
     scheduler = TranslationScheduler(1, queue_limit=1)
     blocker = scheduler.admit(job.room.id, "source:batch")
     monkeypatch.setitem(worker_module.SCHEDULERS, ("local", NLLB), scheduler)
     try:
         await worker._process_completed_sentence(job, 10, "Hello", "source")
         assert not engine.calls
-        assert [call.args[1] for call in bundle.await_args_list if call.args[-1] == "pipeline_failed"] == ["fr", "de"]
+        assert [call.args[1] for call in bundle.await_args_list if call.args[-1] == "stale"] == ["fr", "de"]
+        assert not [call for call in bundle.await_args_list if call.args[-1] == "pipeline_failed"]
+        assert [outcome.kind for outcome in metrics.recent()] == [STALE, STALE]
+        assert metrics.room(job.room.id, 4.0).state == LAGGING
     finally:
         blocker.close()
     assert scheduler.idle()
@@ -298,9 +304,8 @@ async def test_status_notices_reach_other_languages_while_one_connection_stalls(
             blocker.close()
     assert [call.args[1] for call in bundle.await_args_list].count("de") == 1
     notices = [call for call in bundle.await_args_list if call.args[1] in {"fr", "de"}]
-    assert all(
-        call.args[8] == ("model_downloading" if reason == "downloading" else "pipeline_failed") for call in notices
-    )
+    expected = {"downloading": "model_downloading", "queue_full": "stale"}.get(reason, "pipeline_failed")
+    assert all(call.args[8] == expected for call in notices)
     assert worker_module.scheduler_for("local", NLLB, 1).idle()
 
 
@@ -475,6 +480,47 @@ async def test_failed_notification_does_not_fail_siblings_or_wait_for_their_audi
     assert [call.args[1] for call in bundle.await_args_list if call.args[-1] == "pipeline_failed"] == ["fr"]
     assert [call.args[2] for call in delivery.await_args_list] == ["de"]
     assert worker_module.scheduler_for("local", NLLB, 1).idle()
+
+
+async def test_batch_merges_event_terms_with_each_targets_local_overrides(worker_env):
+    worker, job, engine, _, _ = worker_env
+    configure("sqlite+aiosqlite://")
+    await init_db()
+    try:
+        async with get_session() as session:
+            session.add(Event(id=1, slug="batch", display_name="Batch"))
+            await session.flush()
+            session.add(Room(id=7, event_id=1, display_name="Room"))
+            await session.flush()
+            session.add(DBBooth(id=9, event_id=1, room_id=7, language_code="en", language_name="English"))
+            await session.flush()
+            for term, language, target, room, booth in [
+                ("VoxBento", "all", "VoxBento", None, None),
+                ("hall", "all", "Hall", None, None),
+                ("hall", "fr", "salle", 7, None),
+                ("hall", "de", "Halle", 7, None),
+                ("hall", "de", "Saal", 7, 9),
+            ]:
+                session.add(
+                    AIVocabularyEntry(
+                        event_id=1,
+                        room_id=room,
+                        booth_id=booth,
+                        source_term=term,
+                        target_language=language,
+                        target_term=target,
+                    )
+                )
+        job.room.floor_ai_vocabulary_enabled = True
+        job.source_booth_id = 9
+        await worker._process_completed_sentence(job, 10, "VoxBento hall", "source")
+        context = engine.calls[0][3]
+        assert [[e.target_term for e in context.vocabulary_for(t)] for t in TARGETS] == [
+            ["salle", "VoxBento"],
+            ["Saal", "VoxBento"],
+        ]
+    finally:
+        await dispose()
 
 
 async def test_glossary_snapshot_survives_a_later_lookup_rolling_back(worker_env, monkeypatch):
