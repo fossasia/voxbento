@@ -1025,6 +1025,11 @@ async function run() {
   assert(tapButton.hidden === false, 'a feed waiting on a blocked audio context asks the listener to tap');
   feedSockets().pop().onclose({ code: 4003 });
   assert(tapButton.hidden === true, 'a refused feed no longer asks the listener to tap');
+  // The same when the listener turns the translation off: that feed is closed by the page itself.
+  choose(translationSelect, 'fr');
+  assert(tapButton.hidden === false, 'a new feed on a blocked audio context asks for a tap again');
+  choose(translationSelect, '');
+  assert(tapButton.hidden === true, 'a feed the listener turned off no longer asks for a tap');
   pageContext.state = 'running';
   choose(translationSelect, 'fr');
 

@@ -690,6 +690,8 @@ function stopTtsWs() {
   if (ttsWs) {
     ttsWs.close();
     ttsWs = null;
+    // The close handler skips sockets we closed ourselves, so update the button here.
+    updateTapToListen();
   }
 }
 
