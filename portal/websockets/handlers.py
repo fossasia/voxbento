@@ -15,6 +15,7 @@ from portal.auth import (
     decode_token,
     is_invite_token_revoked,
     is_listener_token,
+    load_membership_scope,
     resolve_booth_role,
     resolve_session_user,
     resolve_ws_auth,
@@ -357,13 +358,7 @@ async def _authorize_tts(
 
     import jwt
 
-    from portal.auth import (
-        EmbedTokenExpiredError,
-        WSAuthError,
-        decode_token,
-        get_booth_sessions,
-        load_membership_scope,
-    )
+    from portal.auth import EmbedTokenExpiredError, WSAuthError, decode_token, get_booth_sessions
     from portal.booth_identity import parse_booth_id, validate_language_code
     from portal.config import settings
     from portal.database import get_event_by_slug, get_session
