@@ -668,8 +668,16 @@ async function runTests() {
       createWhepClient: () => ({ start() {}, stop() {} }),
     });
     sockets[0].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'Nativo', segment_id: 's0' }) });
+    assert(
+      visDoc.getElementById('embed-caption-history').children.length === 1 &&
+        visDoc.getElementById('embed-caption-history').children[0].textContent === 'Nativo',
+      'Visible translating mode renders native target-booth caption'
+    );
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Nativo', segment_id: 's0' }) });
-    assert(visDoc.getElementById('embed-caption-history').children.length === 1, 'Visible translating mode accepts native target-booth caption and deduplicates matching segment_id');
+    assert(
+      visDoc.getElementById('embed-caption-history').children.length === 1,
+      'Visible translating mode deduplicates matching translated_caption segment_id'
+    );
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Hola', segment_id: 's1' }) });
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translation', language_code: 'ES', text: 'Mundo', segment_id: 's2' }) });
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translation', text: 'Sin idioma', segment_id: 's3' }) });
