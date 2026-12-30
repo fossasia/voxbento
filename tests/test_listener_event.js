@@ -1149,9 +1149,18 @@ async function run() {
     window.location.search = search;
     await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href + '?reload=' + tag);
   };
+  const feedsSince = (count) => sockets.slice(count).filter((s) => s.url.includes('/ws/tts/'));
+  const openFeed = (s) => s.readyState === FakeWebSocket.OPEN;
+  const beforeOriginalLink = sockets.length;
   await reloadWith('?room=2&lang=floor&translation=es&mode=original', 'uppercase-code');
   assert(translationSelect.value === 'ES', 'a language code is matched without case, got "' + translationSelect.value + '"');
   assert(captionModeSelect.value === 'original', 'a reload restores the Original caption mode');
+  assert(!feedsSince(beforeOriginalLink).some(openFeed), 'Original captions from a link leave the translation feed closed');
+  const beforeModeSwitch = sockets.length;
+  choose(captionModeSelect, 'translated');
+  assert(feedsSince(beforeModeSwitch).some(openFeed), 'switching from Original to Translated opens the translation feed again');
+  choose(captionModeSelect, 'original');
+  assert(!feedsSince(beforeModeSwitch).some(openFeed), 'switching back to Original closes it again');
   await reloadWith('?room=2&lang=floor&translation=pt&mode=translated&aloud=1', 'text-only');
   assert(translationSelect.value === 'pt', 'a text-only language is restored');
   assert(aloudToggle.checked === false, 'a text-only language does not turn the voice on');

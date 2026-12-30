@@ -1174,6 +1174,13 @@ function applyCaptionMode() {
 
 captionModeSelect.addEventListener("change", function () {
   applyCaptionMode();
+  // Translated and Stacked captions need the translation feed; Original needs it only for the voice.
+  // Open or close it to match, and leave a feed that is already right alone (a restart drops queued speech).
+  var needsText = Boolean(translationLangSelect.value) && captionModeSelect.value !== "original";
+  var feedOn = Boolean(ttsWs || ttsRetryTimer);
+  if (languageSelect.value && ((needsText && !feedOn) || (!needsText && feedOn && !ttsSyncEnabled))) {
+    applyTtsOverlay();
+  }
   if (followLatest) scrollCaptionsToLatest();
 });
 
@@ -1532,9 +1539,8 @@ function applyCaptionChoices(params) {
   var requestedMode = params.get("mode");
   if (CAPTION_MODES.indexOf(requestedMode) !== -1 && requestedMode !== captionModeSelect.value) {
     captionModeSelect.value = requestedMode;
+    // The change handler also closes the feed that the default mode opened, when Original doesn't need it.
     captionModeSelect.dispatchEvent(new Event("change"));
-    // The translation feed was opened for the default mode; Original captions don't need it.
-    applyTtsOverlay();
   }
   var ttsSyncGroup = document.getElementById("tts-sync-group");
   if (
