@@ -398,3 +398,49 @@ test('successful submit focuses close button and closing cancels stale auto-clos
   assert.equal(modal.elements.get('demo-modal').classList.contains('is-open'), true);
   assert.equal(modal.reloadCount, 0);
 });
+
+test('automatic close after success still reloads the page once', async () => {
+  const modal = createModal(() => Promise.resolve({ json: async () => ({ ok: true }) }));
+  modal.openButton.focus();
+  modal.openButton.dispatch('click');
+  modal.submit();
+  modal.submit();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const scheduled = [...modal.timers.values()].sort((a, b) => a.delay - b.delay);
+  assert.deepEqual(scheduled.map((t) => t.delay), [3000, 3200]);
+
+  scheduled[0].callback();
+  assert.equal(modal.elements.get('demo-modal').classList.contains('is-open'), false);
+  assert.equal(modal.document.activeElement, modal.openButton);
+
+  scheduled[1].callback();
+  assert.equal(modal.reloadCount, 1);
+});
+
+test('closing and reopening while a request is in flight ignores the stale response', async () => {
+  let resolveFetch;
+  const modal = createModal(() => new Promise((resolve) => {
+    resolveFetch = resolve;
+  }));
+  modal.openButton.focus();
+  modal.openButton.dispatch('click');
+  modal.submit();
+  modal.submit();
+
+  // Close and reopen before fetch resolves.
+  modal.closeButton.dispatch('click');
+  modal.openButton.dispatch('click');
+  assert.equal(modal.document.activeElement, modal.elements.get('demo-email'));
+
+  resolveFetch({ json: async () => ({ ok: true }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Stale response must not steal focus, hide step 1, or schedule reload timers.
+  assert.equal(modal.document.activeElement, modal.elements.get('demo-email'));
+  assert.equal(modal.elements.get('demo-success').classList.contains('is-visible'), false);
+  assert.equal(modal.elements.get('demo-submit-btn').classList.contains('is-hidden'), false);
+  assert.equal(modal.elements.get('demo-submit-btn').disabled, false);
+  assert.equal(modal.timers.size, 0);
+});

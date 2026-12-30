@@ -81,19 +81,20 @@ function openDemoModal() {
   successAlert?.classList.remove("is-visible");
   errorAlert?.classList.remove("is-visible");
   submitButton?.classList.remove("is-hidden");
+  if (submitButton) submitButton.disabled = false;
+  spinner?.classList.remove("is-active");
   if (submitLabel) submitLabel.textContent = "Continue";
   const initialFocus = document.getElementById("demo-email") || getFocusableElements()[0];
   initialFocus?.focus?.();
 }
 
-function closeDemoModal() {
+function hideDemoModal({ invalidateSession = true } = {}) {
   if (!modal || !isModalOpen()) return;
 
-  if (successCloseTimer !== null) {
-    clearTimeout(successCloseTimer);
-    successCloseTimer = null;
+  if (invalidateSession) {
+    clearSuccessTimers();
+    modalSession += 1;
   }
-  modalSession += 1;
   modal.classList.remove("is-open");
   modal.setAttribute("aria-hidden", "true");
   document.body.classList.remove("demo-modal-no-scroll");
@@ -107,6 +108,10 @@ function closeDemoModal() {
   if (isElementVisible(mobileMenuBtn) && typeof mobileMenuBtn.focus === "function") {
     mobileMenuBtn.focus();
   }
+}
+
+function closeDemoModal() {
+  hideDemoModal({ invalidateSession: true });
 }
 
 function showStepTwo() {
@@ -153,6 +158,7 @@ const DEMO_REQUEST_TIMEOUT_MS = 15000;
 async function submitDemoRequest() {
   if (!submitButton) return;
 
+  const session = modalSession;
   submitButton.disabled = true;
   spinner?.classList.add("is-active");
   errorAlert?.classList.remove("is-visible");
@@ -180,9 +186,9 @@ async function submitDemoRequest() {
       signal: controller.signal,
     });
     const result = await response.json();
+    if (session !== modalSession || !isModalOpen()) return;
 
     if (result.ok) {
-      const session = modalSession;
       step2?.classList.add("is-hidden");
       submitButton.classList.add("is-hidden");
       successAlert?.classList.add("is-visible");
@@ -191,7 +197,7 @@ async function submitDemoRequest() {
       clearSuccessTimers();
       successCloseTimer = setTimeout(() => {
         successCloseTimer = null;
-        if (session === modalSession) closeDemoModal();
+        if (session === modalSession) hideDemoModal({ invalidateSession: false });
       }, 3000);
       successReloadTimer = setTimeout(() => {
         successReloadTimer = null;
@@ -206,7 +212,7 @@ async function submitDemoRequest() {
     }
   } catch (error) {
     console.error("[demo-modal] Demo request failed:", error);
-    if (errorAlert) {
+    if (session === modalSession && isModalOpen() && errorAlert) {
       const message = error instanceof DOMException && error.name === "AbortError"
         ? "The request timed out. Please try again."
         : "Oops! Something went wrong. Please try again.";
@@ -215,8 +221,10 @@ async function submitDemoRequest() {
     }
   } finally {
     clearTimeout(timeoutId);
-    submitButton.disabled = false;
-    spinner?.classList.remove("is-active");
+    if (session === modalSession) {
+      submitButton.disabled = false;
+      spinner?.classList.remove("is-active");
+    }
   }
 }
 
