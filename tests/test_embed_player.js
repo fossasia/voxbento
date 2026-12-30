@@ -667,13 +667,14 @@ async function runTests() {
       WebSocket: FakeWS,
       createWhepClient: () => ({ start() {}, stop() {} }),
     });
-    sockets[0].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'Ignored source' }) });
-    assert(visDoc.getElementById('embed-caption-history').children.length === 0, 'Visible translating mode ignores source captions');
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'Nativo', segment_id: 's0' }) });
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Nativo', segment_id: 's0' }) });
+    assert(visDoc.getElementById('embed-caption-history').children.length === 1, 'Visible translating mode accepts native target-booth caption and deduplicates matching segment_id');
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Hola', segment_id: 's1' }) });
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translation', language_code: 'ES', text: 'Mundo', segment_id: 's2' }) });
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translation', text: 'Sin idioma', segment_id: 's3' }) });
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translation', language_code: 'fr', text: 'Ignored', segment_id: 's4' }) });
-    assert(visDoc.getElementById('embed-caption-history').children.length === 3, 'Visible translating mode renders translated_caption and valid translation frames');
+    assert(visDoc.getElementById('embed-caption-history').children.length === 4, 'Visible translating mode renders native, translated_caption, and valid translation frames');
 
     // Normalized same-language visible mode (EN vs en)
     const normDoc = makeFakeDoc({

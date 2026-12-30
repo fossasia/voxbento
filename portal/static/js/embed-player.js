@@ -551,12 +551,9 @@ export function initEmbedPlayer(env = {}) {
     }
 
     function isCaptionRelevant(msg) {
-      const isTranslating = Boolean(normTarget && normTarget !== normSource) || AUDIO_MODE !== 'whep';
-      const isTranslatedMsg = isTranslatedCaptionMsg(msg);
-      if (config.headless) {
-        return isTranslating ? isTranslatedMsg : (msg.type === 'caption' || isTranslatedMsg);
-      }
-      return isTranslating ? isTranslatedMsg : msg.type === 'caption';
+      // The caption socket already connects to the target booth when normTarget is set,
+      // so both native booth captions and translations for normTarget belong to this feed.
+      return msg.type === 'caption' || isTranslatedCaptionMsg(msg);
     }
 
     function handleCaptionMessage(ev) {
@@ -570,8 +567,10 @@ export function initEmbedPlayer(env = {}) {
       if (!isCaptionRelevant(msg)) return;
 
       const msgLang = typeof msg.language_code === 'string' ? msg.language_code.trim().toLowerCase() : '';
-      const isTranslatedMsg = isTranslatedCaptionMsg(msg);
       const status = msg.status || 'final';
+      if (status === 'final' && rememberFinalSegment(msg)) {
+        return;
+      }
       let text = (msg.text || '').trim();
 
       if (config.headless) {
@@ -579,9 +578,6 @@ export function initEmbedPlayer(env = {}) {
           captionHistoryHeadless = [];
           text = '';
         } else if (status === 'final') {
-          if (rememberFinalSegment(msg)) {
-            return;
-          }
           if (text) {
             captionHistoryHeadless.push(text);
             if (captionHistoryHeadless.length > maxHistoryHeadless) {
@@ -593,7 +589,7 @@ export function initEmbedPlayer(env = {}) {
         const displayText = captionHistoryHeadless.concat(text ? [text] : []).join(' ');
         postToParent('subtitle', {
           text: displayText,
-          language: msgLang || (isTranslatedMsg ? normTarget : normSource) || normSource,
+          language: msgLang || normTarget || normSource,
           msg_type: msg.type,
           raw_status: status,
           raw_text: msg.text,
