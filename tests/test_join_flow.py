@@ -364,8 +364,6 @@ class TestJoinRoute:
         _, _, booth = _seed
         token_str = await self._make_token(booth.id)
 
-        from httpx import ASGITransport, AsyncClient
-
         from fastapi_app import app
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -374,6 +372,7 @@ class TestJoinRoute:
             resp = await client.get(f"/join/{token_str}", headers={"accept": "text/html"}, follow_redirects=False)
 
         assert resp.status_code == 403
+        assert "Access Denied" in resp.text
         assert "already been used" in resp.text
 
     @pytest.mark.anyio
