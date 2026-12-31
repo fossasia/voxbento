@@ -52,7 +52,9 @@ The `room.*`, `event.deleted` and `connection.revoked` types go only to apps tha
 }
 ```
 
-A delivery can arrive twice or after a newer one. Treat a `room.updated` as a hint and read the current state from `GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}`. It returns the same settings that `PUT` accepts, and `is_live` for the room and each booth. `eventyay_room_id` is `null` for a room that was made in VoxBento; send a `PUT` with your own ID in the path and `"room_id": 7` in the body to link it.
+A delivery can arrive twice or after a newer one. Treat a `room.updated` as a hint and read the current state from `GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}`. It returns the same settings that `PUT` accepts, and `is_live` for the room and each booth.
+
+To find rooms created before you connected or while deliveries were interrupted, list `GET /api/v1/events/{event_slug}/rooms`. Each entry has a VoxBento `id` and a separate `eventyay_room_id`. Only an explicit `null` means the room is available to link. For example, if the VoxBento ID is 7, send a `PUT` with your own ID in the path and `"room_id": 7` in the body. Older servers may omit the field. Skip those entries to avoid creating duplicates.
 
 ## Check the signature
 

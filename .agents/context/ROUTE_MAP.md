@@ -90,6 +90,9 @@ event or membership changes. New-event creation checks and locks
 the grant's original event; a deleted authorizing event returns 404. Active Admins
 and trusted clients (`OAUTH_TRUSTED_CLIENT_IDS`) retain their management access.
 
+`GET /api/v1/events/{event_slug}/rooms` accepts `events:read` or `rooms:read` and
+returns the VoxBento `id` and nullable `eventyay_room_id` for each visible room.
+
 `GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires `rooms:read`
 or `rooms:write` and returns the room with the settings `PUT` accepts.
 `target_languages` includes both booth and caption languages. Send

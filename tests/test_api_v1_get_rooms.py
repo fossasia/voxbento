@@ -82,6 +82,7 @@ async def seeded_event_with_room(setup_db):
 
         session.add(EventMembership(user_id=owner.id, event_id=event.id, role="event_owner"))
         session.add(Room(event_id=event.id, display_name="Main Hall"))
+        session.add(Room(event_id=event.id, display_name="Studio", eventyay_room_id="external-71"))
         await session.flush()
 
         session.add(
@@ -114,7 +115,10 @@ async def test_list_rooms_returns_the_events_rooms(seeded_event_with_room):
 
     assert response.status_code == 200, response.text
     rooms = response.json()
-    assert [room["display_name"] for room in rooms] == [seeded_event_with_room["room_name"]]
+    assert {room["display_name"]: room["eventyay_room_id"] for room in rooms} == {
+        seeded_event_with_room["room_name"]: None,
+        "Studio": "external-71",
+    }
 
     # The payload must expose the room's real fields and must not reference
     # ``Room.is_active`` (the model has no such column).
