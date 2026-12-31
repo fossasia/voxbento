@@ -63,6 +63,17 @@ def test_local_provider_ref_count_decrements_on_exception():
     assert _active_translations_per_model.get(model_size, 0) == 0
 
 
+def test_a_failed_inference_is_logged_by_type_only(caplog):
+    """Its message and traceback can quote the text being translated."""
+    error = ValueError("private transcript words")
+    with patch("portal.translations.providers.local.get_model_and_tokenizer", side_effect=error):
+        result = LocalProvider()._run_inference("private transcript words", "eng_Latn", "fra_Latn", "test-model")
+    assert result is None
+    assert "ValueError" in caplog.text
+    assert "private transcript words" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
 @pytest.mark.anyio
 async def test_local_provider_eviction_respects_ref_count():
     model_size = "test-model-eviction"

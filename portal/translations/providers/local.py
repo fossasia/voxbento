@@ -572,12 +572,13 @@ class LocalProvider(TranslationProvider, TranslationEngine):
             )
             return None
         except Exception as e:
-            import traceback
-
+            # By type only: the message or traceback could quote the text being translated.
             logger.error(
-                f"[NLLB] _run_inference failed: {e}\n"
-                f"source_token={source_lang_token}, target_token={target_lang_token}, model={model_size}\n"
-                f"{traceback.format_exc()}"
+                "[NLLB] _run_inference failed (%s): source_token=%s, target_token=%s, model=%s",
+                type(e).__name__,
+                source_lang_token,
+                target_lang_token,
+                model_size,
             )
             return None
         finally:

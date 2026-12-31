@@ -129,13 +129,28 @@ Rooms never download a model themselves. A room can use a model that is already 
 
 Rooms and booths can only pick a listed model: the room forms fall back to the first listed model, and the booth form and the API v1 room update reject any other. If you take a model off the list, rooms and booths that use it translate nothing until they are saved again, which moves them to a listed model. Turning translation off always works.
 
+### Run the Models in a Separate Service
+
+By default the built-in models run in the portal process, next to the WebSockets and web pages. `docker-compose.translator.yml` runs them in a `translator` container instead:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.translator.yml up -d --build
+```
+
+To keep it on for every later command and deploy, add the file to `COMPOSE_FILE` in `.env`, for example `COMPOSE_FILE=docker-compose.yml:docker-compose.translator.yml`. Remove it and run `docker compose up -d --remove-orphans` to go back.
+
+- Rooms, models and glossaries work the same. Admins still download models on the **Translation models** page; the service reads them from the same volume. A model folder of your own must be mounted in both containers.
+- If the service stops, segments are not translated until it is back. The portal does not run the models itself meanwhile.
+- The service has no authentication, so it publishes no port. Keep it on the private Compose network.
+- Both containers still share the server's CPU. Speech recognition and voices stay in the portal.
+
 ### Translation Health
 
 The **Translation health** section at the bottom of the same page shows how translation is doing across all events over the last 5 minutes. Reload the page to update it.
 
 - **Engines now**: for each translation engine in use (a built-in model, the self-hosted server, or one event's hosted service), how many calls are running out of how many it may run at once, and how many segments are waiting for it.
 - **By model**: segments translated, failed and dropped as stale, with the median (p50) and slow (p95) start lag and inference time. Start lag is the time from when a segment arrived until the engine started on it; a segment that cannot start within `TRANSLATION_MAX_LAG_SECONDS` of arriving is dropped as stale so the language catches up with the speaker.
-- **Built-in models in memory**: which built-in models are loaded now and roughly how much memory they take. A model nobody uses for an hour is unloaded.
+- **Built-in models in memory**: which built-in models are loaded now and roughly how much memory they take. A model nobody uses for an hour is unloaded. With the separate translator service the page says so instead of listing them.
 
 The section keeps at most the latest 100,000 segments. On a server busy enough to pass that within 5 minutes, this page and the Mission Control status say so and count only those.
 

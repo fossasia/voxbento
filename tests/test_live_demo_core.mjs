@@ -4,6 +4,8 @@
  * Run with: node tests/test_live_demo_core.mjs
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 
 import {
   FRAME_SAMPLES,
@@ -141,4 +143,20 @@ run('a microphone granted to a running try is kept', () => {
   stopTracks(null);
   stopTracks(stream);
   assert.equal(stream.tracks[0].stopped, true);
+});
+
+run('a failed translation tells the visitor; a skipped one does not', () => {
+  const status = { textContent: '' };
+  const page = vm.createContext({
+    document: { getElementById: (id) => (id === 'live-demo-status' ? status : null), querySelector: () => null },
+  });
+  const source = readFileSync(new URL('../portal/static/js/live-demo.js', import.meta.url), 'utf8');
+  vm.runInContext(source.replace(/^import \{[^}]*\} from '\.\/live-demo-core\.js';\n/m, ''), page);
+  const message = { type: 'translation', id: 1, lang: 'es', text: '' };
+  const r = { shown: {}, lastFinal: 1 };
+
+  page.onMessage(r, JSON.stringify(message));
+  assert.equal(status.textContent, '');
+  page.onMessage(r, JSON.stringify({ ...message, failed: true }));
+  assert.match(status.textContent, /translation/i);
 });

@@ -394,6 +394,20 @@ async def test_the_worker_translates_through_the_engine_interface(monkeypatch):
     assert call.context == TranslationContext(persona="Formal", style="Concise", vocabulary={"fr": entries})
 
 
+async def test_an_empty_translation_is_logged_without_the_source_text(monkeypatch, caplog):
+    engine = FakeEngine()
+    monkeypatch.setattr(engine, "translate_batch", AsyncMock(return_value=[[""]]))
+    monkeypatch.setitem(worker_module.ENGINES, "fake", engine)
+
+    result = await TranslationWorker(MagicMock())._call_llm(
+        "fake", "fake-model", "key", "private transcript words", "French", target_lang_code="fr"
+    )
+
+    assert result == ""
+    assert "Provider fake returned empty translation" in caplog.text
+    assert "private transcript words" not in caplog.text
+
+
 async def test_the_worker_accepts_a_source_language_known_only_by_name(monkeypatch):
     engine = FakeEngine()
     monkeypatch.setitem(worker_module.ENGINES, "fake", engine)

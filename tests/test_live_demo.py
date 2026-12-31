@@ -8,7 +8,9 @@ import asyncio
 import dataclasses
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import httpx
 import numpy as np
 import pytest
 from fastapi import FastAPI
@@ -16,6 +18,7 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from starlette.websockets import WebSocketDisconnect
 
+import portal.globals as pg
 from portal import live_demo, live_demo_ai, rate_limit
 from portal.auth import create_user_token, hash_password
 from portal.config import settings
@@ -24,6 +27,7 @@ from portal.database import configure, create_event, create_room, create_user, d
 from portal.models import AIVocabularyEntry, LiveDemoSettings
 from portal.routers.demo import router as demo_router
 from portal.transcription.providers import local
+from portal.translations.providers.remote import RemoteTranslationEngine
 from portal.translations.vocabulary import VocabularyEntryInput
 from portal.tts.constants import SUPERTONIC_SUPPORTED_LANGS
 
@@ -475,7 +479,37 @@ async def test_a_failing_translation_leaves_the_rows_blank_and_captions_continue
     await session.finish()
     rows = [(m["lang"], m["text"]) for m in sent if isinstance(m, dict) and m["type"] == "translation"]
     assert rows == [("es", ""), ("fr", "")]
+    # The page tells the visitor, whose rows would otherwise just keep their last translation.
+    assert all(m["failed"] is True for m in sent if isinstance(m, dict) and m["type"] == "translation")
     assert [m["text"] for m in sent if isinstance(m, dict) and m["type"] == "final"] == ["One sentence here."]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("skipped", ["queue full", "stale"])
+async def test_a_skipped_segment_is_not_reported_as_a_failure(monkeypatch, skipped):
+    class StaleJob:
+        async def __aenter__(self):
+            raise live_demo.StaleTranslationJob(5.0)
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def close(self):
+            pass
+
+    job = None if skipped == "queue full" else StaleJob()
+    monkeypatch.setattr(live_demo, "scheduler_for", lambda *args: SimpleNamespace(admit=lambda *args: job))
+    fake = FakeEngines(["One sentence here."])
+    sent, send_json, send_bytes = collector()
+    request = live_demo.DemoRequest(source=lang("en"), targets=(lang("es"),), listen=None)
+    engines = live_demo.Engines(fake.transcribe, live_demo._local_translate, fake.synthesize)
+    session = live_demo.LiveDemoSession(request, send_json, send_bytes, engines=engines, audio_lead_seconds=FAST)
+    session.start()
+    for f in frames(5):
+        session.push_audio(f)
+    await session.finish()
+    translations = [m for m in sent if isinstance(m, dict) and m["type"] == "translation"]
+    assert translations == [{"type": "translation", "id": 1, "lang": "es", "text": ""}]
 
 
 @pytest.mark.anyio
@@ -785,6 +819,81 @@ async def test_warm_up_waits_for_a_download_an_admin_already_started(monkeypatch
     await live_demo.warm_up(DEMO)
     await admin_download
     assert done == ["downloaded"]
+
+
+@pytest.mark.anyio
+async def test_with_a_translator_service_warm_up_only_downloads_the_translation_model(monkeypatch):
+    """The service loads the model itself, so the portal must neither load it nor wait for it (#1205)."""
+    loads: list[str] = []
+    status = {}
+
+    def download(name):
+        loads.append(f"download:{name}")
+        status["status"] = "completed"
+
+    async def fake_synthesize(text, language):
+        loads.append("voice")
+        return b""
+
+    monkeypatch.setattr(settings, "translator_base_url", "http://translator:8091")
+    monkeypatch.setattr(live_demo, "get_whisper_model", lambda name: loads.append(f"whisper:{name}"))
+    monkeypatch.setattr(live_demo, "whisper_loaded", lambda name: f"whisper:{name}" in loads)
+    monkeypatch.setattr(live_demo.SupertonicTTSProvider, "engine_loaded", classmethod(lambda cls: "voice" in loads))
+    monkeypatch.setattr(live_demo, "_local_synthesize", fake_synthesize)
+    monkeypatch.setattr(live_demo, "get_download_progress", lambda name: status)
+    monkeypatch.setattr(live_demo, "trigger_download", download)
+    monkeypatch.setattr(live_demo, "get_model_and_tokenizer", lambda name: loads.append(f"load:{name}"))
+    monkeypatch.setattr(live_demo, "translator_loaded", lambda name: False)
+    monkeypatch.setattr(live_demo, "check_service", AsyncMock())
+
+    assert not live_demo.models_ready(DEMO)
+    await live_demo.warm_up(DEMO)
+    once = ["whisper:base", f"download:{settings.live_demo_translation_model}", "voice"]
+    assert loads == once
+    assert live_demo.models_ready(DEMO)
+    await live_demo.warm_up(DEMO)
+    assert loads == once
+
+
+@pytest.mark.anyio
+async def test_with_a_translator_service_a_failed_download_still_refuses_the_visitor(monkeypatch):
+    monkeypatch.setattr(settings, "translator_base_url", "http://translator:8091")
+    monkeypatch.setattr(live_demo, "get_whisper_model", lambda name: None)
+    monkeypatch.setattr(live_demo, "get_download_progress", lambda name: {"status": "error"})
+    monkeypatch.setattr(live_demo, "trigger_download", lambda name: None)
+    monkeypatch.setattr(live_demo, "check_service", AsyncMock())
+    with pytest.raises(RuntimeError, match="could not be downloaded"):
+        await live_demo.warm_up(DEMO)
+
+
+@pytest.mark.anyio
+async def test_a_stopped_translator_service_refuses_the_visitor_even_with_the_model_downloaded(monkeypatch):
+    """Otherwise the demo starts and every translation comes back blank."""
+    asked: list[str] = []
+    loads: list[str] = []
+
+    def refuse(request):
+        asked.append(str(request.url))
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(settings, "translator_base_url", "http://translator:8091")
+    monkeypatch.setattr(pg, "shared_http_client", httpx.AsyncClient(transport=httpx.MockTransport(refuse)))
+    monkeypatch.setattr(live_demo, "whisper_loaded", lambda name: True)
+    monkeypatch.setattr(live_demo.SupertonicTTSProvider, "engine_loaded", classmethod(lambda cls: True))
+    monkeypatch.setattr(live_demo, "get_download_progress", lambda name: {"status": "completed"})
+    monkeypatch.setattr(live_demo, "get_model_and_tokenizer", lambda name: loads.append(name))
+
+    assert live_demo.models_ready(DEMO)
+    with pytest.raises(RuntimeError, match="translator service"):
+        await live_demo.warm_up(DEMO)
+    assert asked == ["http://translator:8091/healthz"]
+    assert loads == []
+
+
+def test_the_demo_translates_through_the_translator_service_when_one_is_set(monkeypatch):
+    monkeypatch.setattr(settings, "translator_base_url", "http://translator:8091")
+    monkeypatch.setattr(live_demo, "_translator_instance", None)
+    assert isinstance(live_demo._translator(), RemoteTranslationEngine)
 
 
 # ── Admin page ────────────────────────────────────────────────────────────────
