@@ -81,6 +81,21 @@ class NVIDIAProvider(TranscriptionProvider):
 
         streaming_config = rc.StreamingRecognitionConfig(config=config_rc, interim_results=True)
 
+        owner = asyncio.current_task()
+        cancelled = False
+        publishing = set()
+
+        async def deliver(publish, transcript: str) -> None:
+            # A queued handover can start after the caller has already handled cancellation.
+            if cancelled or owner.cancelling():
+                return
+            task = asyncio.current_task()
+            publishing.add(task)
+            try:
+                await publish(transcript)
+            finally:
+                publishing.discard(task)
+
         consecutive_errors = 0
         while process.returncode is None:
             try:
@@ -104,7 +119,7 @@ class NVIDIAProvider(TranscriptionProvider):
                     with pending_lock:
                         if ended.is_set():
                             return
-                        future = asyncio.run_coroutine_threadsafe(publish(transcript), loop)
+                        future = asyncio.run_coroutine_threadsafe(deliver(publish, transcript), loop)
                         pending.add(future)
                     future.add_done_callback(published)
 
@@ -164,12 +179,18 @@ class NVIDIAProvider(TranscriptionProvider):
                     with pending_lock:
                         ended.set()
                         unpublished = list(pending)
-                    if asyncio.current_task().cancelling():
-                        for future in unpublished:
-                            future.cancel()
-                    else:
-                        await asyncio.gather(*map(asyncio.wrap_future, unpublished), return_exceptions=True)
+                    if unpublished and not owner.cancelling():
+                        # Stop must reach the owner immediately even during the final drain.
+                        await asyncio.shield(
+                            asyncio.gather(*map(asyncio.wrap_future, unpublished), return_exceptions=True)
+                        )
 
+            except asyncio.CancelledError:
+                cancelled = True
+                # Cancelling the thread-safe futures alone schedules task cancellation a turn too late.
+                for task in publishing:
+                    task.cancel()
+                raise
             except Exception as e:
                 consecutive_errors += 1
                 logger.error(f"[{booth_id}] NVIDIA streaming loop failed ({consecutive_errors}): {e}")

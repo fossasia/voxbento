@@ -910,7 +910,53 @@ async def test_a_result_from_a_replaced_nvidia_stream_is_not_published(monkeypat
 
 
 @pytest.mark.anyio
-async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch):
+@pytest.mark.parametrize("eof", [False, True])
+async def test_stopping_nvidia_before_a_queued_caption_starts(monkeypatch, eof):
+    """Stop has been requested when the recognition thread hands a caption to the loop."""
+    client = _riva(bytearray(), [])
+    submit = asyncio.run_coroutine_threadsafe
+    finished = asyncio.Event()
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        alternative = SimpleNamespace(transcript="Too late.")
+        yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+
+    def stop_before_submit(coro, loop):
+        async def deliver():
+            try:
+                await coro
+            finally:
+                finished.set()
+
+        loop.call_soon_threadsafe(run.cancel)
+        return submit(deliver(), loop)
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", stop_before_submit)
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    pipe = AudioPipe()
+    pipe.write(b"\0" * 4096)
+    if eof:
+        pipe.close()
+    broadcast = AsyncMock()
+
+    async def supervise():
+        with pytest.raises(asyncio.CancelledError):
+            await NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b")
+        # A caller such as asyncio.timeout can clear cancellation and keep running.
+        asyncio.current_task().uncancel()
+        await asyncio.wait_for(finished.wait(), 2)
+
+    run = asyncio.create_task(supervise())
+    await asyncio.wait_for(run, 2)
+    broadcast.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("resume_at", [None, "stop", "stop_during_drain"])
+async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch, resume_at):
     """A caption stuck on a listener that stopped reading must not hold the booth's stop up."""
     client = _riva(bytearray(), [])
     reader_stopped = threading.Event()
@@ -928,11 +974,14 @@ async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch)
     monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
     sending = asyncio.Event()
     stopped = asyncio.Event()
+    resume = asyncio.Event()
+    delivered = []
 
     async def broadcast(booth_id, message):
         sending.set()
         try:
-            await asyncio.Event().wait()  # never delivered
+            await resume.wait()
+            delivered.append(message)
         finally:
             stopped.set()
 
@@ -943,11 +992,27 @@ async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch)
     )
     try:
         await asyncio.wait_for(sending.wait(), 5)
+        if resume_at == "stop_during_drain":
+            draining = asyncio.Event()
+            wrap_future = asyncio.wrap_future
+
+            def watch_drain(future, *, loop=None):
+                if asyncio.current_task() is run:
+                    draining.set()
+                return wrap_future(future, loop=loop)
+
+            # Cancel after EOF, once the worker starts waiting for the pending caption.
+            monkeypatch.setattr(asyncio, "wrap_future", watch_drain)
+            pipe.close()
+            await asyncio.wait_for(draining.wait(), 2)
         run.cancel()
+        if resume_at is not None:
+            resume.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(run, 2)
         await asyncio.wait_for(stopped.wait(), 2)
         assert await asyncio.to_thread(reader_stopped.wait, 2)
+        assert not delivered
     finally:
         pipe.close()
 
