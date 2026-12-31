@@ -51,6 +51,7 @@ from portal.booth_identity import (
     validate_booth_language_code,
     validate_event_slug,
 )
+from portal.booth_publish import has_recorded_publisher
 from portal.config import settings
 from portal.connected_apps import disconnect_app, list_connected_apps
 from portal.crypto import encrypt_val
@@ -1608,7 +1609,7 @@ async def admin_delete_event(request: Request, event_id: int):
     try:
         async with get_session() as session:
             deleted_booths = await _booth_keys(session, event_id=event_id)
-            if _has_live_booth(deleted_booths):
+            if await _has_live_booth(deleted_booths):
                 return _live_delete_redirect(request, list_rel="events/", detail_rel=f"events/{event_id}/")
             await revoke_booths_for_deleted_entity(session, level="event", target_id=event_id)
             deleted = await delete_event(session, event_id)
@@ -2659,7 +2660,7 @@ async def admin_delete_room(request: Request, event_id: int, room_id: int):
         if room is None or room.event_id != event_id:
             raise HTTPException(status_code=404, detail="Room not found.")
         deleted_booths = await _booth_keys(session, room_id=room_id)
-        if _has_live_booth(deleted_booths):
+        if await _has_live_booth(deleted_booths):
             return _live_delete_redirect(
                 request,
                 list_rel=f"events/{event_id}/rooms/",
@@ -3143,7 +3144,7 @@ async def admin_delete_booth(request: Request, event_id: int, room_id: int, boot
     async with room_lock(room_id), get_session() as session:
         await booth_in_room(session, event_id, room_id, booth_id)
         deleted_booths = await _booth_keys(session, booth_id=booth_id)
-        if _has_live_booth(deleted_booths):
+        if await _has_live_booth(deleted_booths):
             return _live_delete_redirect(
                 request,
                 list_rel=f"events/{event_id}/rooms/{room_id}/booths/",
@@ -3578,11 +3579,14 @@ async def booth_in_room(session, event_id: int, room_id: int, booth_id: int):
 LIVE_BOOTH_DELETE_ERROR = "live_booth_active"
 
 
-def _has_live_booth(booth_keys: Iterable[tuple[str, int, str]]) -> bool:
-    """Return True if any booth in ``booth_keys`` currently has a live ingest stream."""
+async def _has_live_booth(booth_keys: Iterable[tuple[str, int, str]]) -> bool:
+    """Return True if any booth in ``booth_keys`` has a live ingest stream or a recorded WHIP publisher."""
     for event_slug, room_id, language_code in booth_keys:
-        mem_booth = booths.get_booth_sync(make_booth_id(event_slug, room_id, language_code))
+        booth_id = make_booth_id(event_slug, room_id, language_code)
+        mem_booth = booths.get_booth_sync(booth_id)
         if mem_booth is not None and mem_booth.ingest_status == "connected":
+            return True
+        if await has_recorded_publisher(booth_id):
             return True
     return False
 

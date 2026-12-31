@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from fastapi_app import app
+from portal import booth_publish, program_ingest
 from portal.auth import create_user_token
 from portal.booth_identity import make_booth_id, make_mediamtx_path, parse_booth_id
 from portal.database import configure, create_booth, create_event, create_room, dispose, get_session, init_db
@@ -28,6 +32,8 @@ async def setup_db():
     for booth_id in booths.booth_ids():
         await booths.remove_booth(*parse_booth_id(booth_id))
     await booths.take_changes()
+    booth_publish._publishers.clear()
+    booth_publish._tickets.clear()
     await dispose()
 
 
@@ -76,6 +82,30 @@ async def _connect_booth(event_slug: str, room_id: int, language_code: str) -> s
     booth = booths.get_booth_sync(booth_id)
     assert booth is not None and booth.ingest_status == "connected"
     return booth_id
+
+
+async def _record_disconnected_publisher(event_slug: str, room_id: int, language_code: str) -> tuple[str, str]:
+    """Authorize a WHIP publish session while leaving ingest_status as 'disconnected'."""
+    booth_id = make_booth_id(event_slug, room_id, language_code)
+    channel = make_mediamtx_path(event_slug, room_id, language_code)
+    participant, _ = await booths.join_participant(
+        booth_id, "Ana", INTERPRETER, language_code, channel, room_id=room_id, joined_by=f"sess-pub-{language_code}"
+    )
+    await booths.set_broadcast_unlocked(booth_id, True, language_code, channel)
+    ticket = booth_publish.issue_ticket(booth_id, participant.participant_id, channel)
+    session_id = str(uuid4())
+    assert await booth_publish.authorize_booth_publish(channel, ticket, session_id)
+    booth = booths.get_booth_sync(booth_id)
+    assert booth is not None and booth.ingest_status == "disconnected"
+    return booth_id, session_id
+
+
+class _FakeMediaMtxHttp:
+    def __init__(self, status_code: int) -> None:
+        self._status_code = status_code
+
+    async def get(self, url: str, **_kwargs) -> httpx.Response:
+        return httpx.Response(self._status_code, request=httpx.Request("GET", url))
 
 
 def _client() -> AsyncClient:
@@ -234,6 +264,58 @@ async def test_delete_live_booth_malformed_referer_falls_back_to_list(world):
         assert row is not None
     mem = booths.get_booth_sync(booth_id)
     assert mem is not None and mem.ingest_status == "connected"
+
+
+@pytest.mark.parametrize("target", ["booth", "room", "event"])
+async def test_recorded_publisher_with_disconnected_ingest_blocks_delete(world, monkeypatch, target):
+    """A booth actively publishing over WHIP must block booth/room/event delete even while ingest_status is disconnected."""
+    booth_id, _ = await _record_disconnected_publisher("main", world["hall"], "hi")
+    monkeypatch.setattr(booth_publish, "get_http_client", lambda: _FakeMediaMtxHttp(200))
+
+    if target == "booth":
+        delete_url = f"/admin/events/{world['main']}/rooms/{world['hall']}/booths/{world['hi']}/delete"
+        expected_loc = f"/admin/events/{world['main']}/rooms/{world['hall']}/booths/?error={LIVE_BOOTH_DELETE_ERROR}"
+    elif target == "room":
+        delete_url = f"/admin/events/{world['main']}/rooms/{world['hall']}/delete"
+        expected_loc = f"/admin/events/{world['main']}/rooms/?error={LIVE_BOOTH_DELETE_ERROR}"
+    else:
+        delete_url = f"/admin/events/{world['main']}/delete"
+        expected_loc = f"/admin/events/?error={LIVE_BOOTH_DELETE_ERROR}"
+
+    async with _client() as c:
+        resp = await c.post(delete_url, cookies=world["admin_cookies"], headers=ORIGIN)
+
+    assert resp.status_code == 303
+    assert resp.headers["location"] == expected_loc
+    async with get_session() as s:
+        assert (await s.execute(select(Event).where(Event.id == world["main"]))).scalar_one_or_none() is not None
+        assert (await s.execute(select(Room).where(Room.id == world["hall"]))).scalar_one_or_none() is not None
+        assert (await s.execute(select(DBBooth).where(DBBooth.id == world["hi"]))).scalar_one_or_none() is not None
+    assert booth_id in booth_publish._publishers
+
+
+async def test_stale_recorded_publisher_does_not_block_delete(world, monkeypatch):
+    """When MediaMTX confirms the recorded session is gone and the path has no source, deletion proceeds."""
+    booth_id, _ = await _record_disconnected_publisher("main", world["hall"], "hi")
+    monkeypatch.setattr(booth_publish, "get_http_client", lambda: _FakeMediaMtxHttp(404))
+
+    async def _no_media_path(_path: str):
+        return None
+
+    monkeypatch.setattr(program_ingest, "media_path", _no_media_path)
+
+    async with _client() as c:
+        resp = await c.post(
+            f"/admin/events/{world['main']}/rooms/{world['hall']}/booths/{world['hi']}/delete",
+            cookies=world["admin_cookies"],
+            headers=ORIGIN,
+        )
+
+    assert resp.status_code == 303
+    assert resp.headers["location"] == f"/admin/events/{world['main']}/rooms/{world['hall']}/booths/"
+    async with get_session() as s:
+        assert (await s.execute(select(DBBooth).where(DBBooth.id == world["hi"]))).scalar_one_or_none() is None
+    assert booth_id not in booth_publish._publishers
 
 
 async def test_error_banner_renders_on_delete_pages(world):
