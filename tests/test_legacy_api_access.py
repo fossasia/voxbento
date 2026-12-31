@@ -671,7 +671,7 @@ def test_legacy_api_bearer_only_skips_the_live_check_with_a_configured_token(
 def test_transcription_start_uses_logger_not_stdout(booth_team, caplog, capsys, monkeypatch):
     """Ensure transcription start uses structured logging and does not print to stdout."""
     _, room_id, _, _ = booth_team
-    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="portal")
 
     # 1. Nonexistent booth path (no DBBooth record, db_booth is None)
     response_nonexistent = client.post(

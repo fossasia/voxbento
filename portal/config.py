@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8000
     debug: bool = Field(default=False)
+    # Level for the portal's own log messages (DEBUG, INFO, WARNING, ERROR). Libraries stay at WARNING.
+    log_level: str = Field(default="INFO")
     secret_key: str = "change-me"
     api_key_encryption_key: str | None = Field(default=None)
     booth_access_token: str = ""
@@ -292,6 +294,15 @@ class Settings(BaseSettings):
     max_webhook_subscriptions: int = 50
     # Caption WebSocket Settings
     max_anonymous_caption_listeners_per_booth: int = 500
+
+    @field_validator("log_level")
+    @classmethod
+    def validate_log_level(cls, value: str) -> str:
+        """A misspelt level fails at startup instead of silently logging nothing."""
+        level = value.strip().upper()
+        if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR or CRITICAL")
+        return level
 
     @field_validator("public_base_url")
     @classmethod

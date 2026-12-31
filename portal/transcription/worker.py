@@ -324,7 +324,7 @@ async def start_transcription_worker(
             elif restart_on_key_change and existing_session.config.get_key() != config.get_key():
                 existing_session.stop()
             else:
-                logger.info(f"Transcription worker for {booth_id} is already running.")
+                logger.debug(f"Transcription worker for {booth_id} is already running.")
                 return False
 
         # We dropped the lock and the session is STOPPING. Wait for it to die completely.
