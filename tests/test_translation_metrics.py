@@ -301,7 +301,7 @@ async def test_a_stale_segment_is_recorded_apart_from_failures(monkeypatch, metr
 
 
 @pytest.mark.anyio
-async def test_a_segment_dropped_from_a_full_queue_is_a_failure(monkeypatch, metrics):
+async def test_a_segment_dropped_from_a_full_queue_is_stale_and_the_room_is_lagging(monkeypatch, metrics):
     monkeypatch.setitem(worker_module.ENGINES, "metrics-full", Engine(""))
     scheduler = worker_module.scheduler_for("metrics-full", "m", 1)
     held = [scheduler.admit(1, "event-1-floor:fr") for _ in range(scheduler.queue_limit)]
@@ -311,7 +311,8 @@ async def test_a_segment_dropped_from_a_full_queue_is_a_failure(monkeypatch, met
         job.close()
 
     [outcome] = metrics.recent()
-    assert (outcome.kind, outcome.start_lag, outcome.latency) == (FAILED, None, None)
+    assert (outcome.kind, outcome.start_lag, outcome.latency) == (STALE, None, None)
+    assert metrics.room(1, 4.0).state == LAGGING
 
 
 # ── Admins and Mission Control ──
