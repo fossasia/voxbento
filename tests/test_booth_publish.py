@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import httpx
@@ -17,7 +18,7 @@ from portal import booth_publish
 from portal import program_ingest as ingest
 from portal.config import settings
 from portal.globals import booths
-from portal.roles import ROOM_COORDINATOR
+from portal.roles import INTERPRETER, ROOM_COORDINATOR
 from portal.websockets import manager as manager_module
 from portal.websockets.manager import (
     Session,
@@ -28,6 +29,7 @@ from portal.websockets.manager import (
     _handle_request_publish_ticket,
     _handle_set_active,
     _handle_set_broadcast_unlocked,
+    broadcast_booth_state,
     manager,
     release_participant,
     schedule_participant_expiry,
@@ -753,144 +755,186 @@ async def test_the_new_live_interpreters_session_is_kept(media):
 
 
 @pytest.mark.anyio
-async def test_accepting_handoff_ends_the_outgoing_session(media):
-    """Accepting a handoff ends the outgoing interpreter's MediaMTX session."""
+@pytest.mark.parametrize("direction", ["offered", "requested"])
+async def test_accepting_handoff_ends_the_outgoing_session(media, direction):
+    """Whether the mic was offered or requested, only the outgoing interpreter loses their session."""
     client, (active, backup), paths, kicks, _ = media
     session_id = await go_live(client, active, paths)
+    initiator, acceptor = (active, backup) if direction == "offered" else (backup, active)
 
-    await _handle_initiate_handoff(MockWebSocket(), session_for(active), {})
-    await _handle_accept_handoff(MockWebSocket(), session_for(backup), {"type": "booth:accept-handoff"})
+    await _handle_initiate_handoff(MockWebSocket(), socket_session(initiator), {})
+    await _handle_accept_handoff(MockWebSocket(), socket_session(acceptor), {"type": "booth:accept-handoff"})
 
     assert booths.get_booth_sync(BOOTH_ID).active_interpreter_id == backup
     assert kicks == [session_id]
     assert PATH not in paths
 
 
+@asynccontextmanager
+async def handoff_during_kick(media, monkeypatch, *, requested: bool = False):
+    """Pause the first MediaMTX kick after acceptance, then finish it against the mock control API."""
+    client, (active, backup), paths, _, _ = media
+    await go_live(client, active, paths)
+    await booths.update_participant_state(BOOTH_ID, active, "English", PATH, mic_active=True, ingest_connected=True)
+    initiator, acceptor = (backup, active) if requested else (active, backup)
+    await _handle_initiate_handoff(MockWebSocket(), socket_session(initiator), {})
+
+    broadcasts: list[dict] = []
+    kick_started = asyncio.Event()
+    allow_kick_finish = asyncio.Event()
+    real_kick = booth_publish._kick_session
+
+    async def slow_kick(path, source_type, session_id):
+        if not kick_started.is_set():
+            kick_started.set()
+            await allow_kick_finish.wait()
+        await real_kick(path, source_type, session_id)
+
+    async def capture_broadcast(_booth_id, state):
+        broadcasts.append(state)
+
+    monkeypatch.setattr(booth_publish, "_kick_session", slow_kick)
+    monkeypatch.setattr(manager_module, "broadcast_booth_state", capture_broadcast)
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        tasks.create_task(_handle_accept_handoff(MockWebSocket(), socket_session(acceptor), {}))
+        await kick_started.wait()
+        try:
+            yield broadcasts
+        finally:
+            allow_kick_finish.set()
+
+
+@pytest.mark.anyio
+async def test_handoff_survives_outgoing_socket_loss_after_acceptance(media, monkeypatch):
+    """The outgoing tab misses the change. Its audio still ends and the booth gets fresh state."""
+    _, (active, _), paths, kicks, _ = media
+    async with handoff_during_kick(media, monkeypatch) as broadcasts:
+        older = paths[PATH]["source"]["id"]
+        await booths.disconnect_participant(BOOTH_ID, active, "Active-socket")
+
+    assert kicks == [older]
+    assert PATH not in paths
+    assert not booths.get_booth_sync(BOOTH_ID).participants[active].connected
+    assert broadcasts == [await booths.get_booth(BOOTH_ID)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("evict_new_session", [False, True])
+async def test_handoff_kick_spares_a_new_incoming_session(media, monkeypatch, evict_new_session):
+    """While the outgoing socket handles acceptance, the requester can already get a ticket."""
+    client, (_, backup), paths, kicks, _ = media
+    async with handoff_during_kick(media, monkeypatch, requested=True):
+        older = paths[PATH]["source"]["id"]
+        newer = await go_live(client, backup, paths)
+        if evict_new_session:
+            # Authorizations whose negotiation never finishes can crowd out the live session.
+            for _ in range(booth_publish.MAX_SESSIONS_PER_BOOTH):
+                reply = await request_ticket(backup)
+                assert await publish(client, token=reply["ticket"]) == 204
+            assert newer not in booth_publish._publishers[BOOTH_ID]
+
+    assert kicks == [older]
+    assert paths[PATH]["source"]["id"] == newer
+
+
 @pytest.mark.anyio
 async def test_accepting_handoff_suppresses_stale_broadcast_when_superseded(media, monkeypatch):
-    """If another transition finishes while kicking MediaMTX, the stale handoff state is not broadcast."""
-    client, (active, backup), paths, _kicks, _ = media
-    await go_live(client, active, paths)
-    await _handle_initiate_handoff(MockWebSocket(), session_for(active), {})
+    """Mission Control reselects the outgoing interpreter, who opens a fresh session during the kick."""
+    client, (active, backup), paths, kicks, _ = media
+    async with handoff_during_kick(media, monkeypatch) as broadcasts:
+        older = paths[PATH]["source"]["id"]
+        await _handle_set_active(
+            MockWebSocket(),
+            session_for(None, granted_role=ROOM_COORDINATOR),
+            {"target_id": active, "expected_active_id": backup},
+        )
+        newer = await go_live(client, active, paths)
 
-    broadcasts: list[dict] = []
-    kick_started = asyncio.Event()
-    allow_kick_finish = asyncio.Event()
-
-    async def slow_end_publishers(_publishers):
-        if not kick_started.is_set():
-            kick_started.set()
-            await allow_kick_finish.wait()
-
-    async def capture_broadcast(_booth_id, state):
-        broadcasts.append(state)
-
-    monkeypatch.setattr(manager_module, "end_publishers", slow_end_publishers)
-    monkeypatch.setattr(manager_module, "broadcast_booth_state", capture_broadcast)
-
-    handoff_task = asyncio.create_task(
-        _handle_accept_handoff(MockWebSocket(), session_for(backup), {"type": "booth:accept-handoff"})
-    )
-    await kick_started.wait()
-
-    # While MediaMTX kick is in flight, Mission Control switches active back to *active*.
-    await _handle_set_active(
-        MockWebSocket(), session_for(None, granted_role=ROOM_COORDINATOR), {"type": "booth:set-active", "target_id": active}
-    )
-    allow_kick_finish.set()
-    await handoff_task
-
-    assert broadcasts == [broadcasts[0]]
-    assert broadcasts[-1]["active_interpreter_id"] == active
+    assert kicks == [older]
+    assert paths[PATH]["source"]["id"] == newer
+    assert len(broadcasts) == 1
+    assert broadcasts[0]["active_interpreter_id"] == active
 
 
 @pytest.mark.anyio
-async def test_accepting_handoff_suppresses_stale_broadcast_on_concurrent_stop_and_deletion(media, monkeypatch):
-    """A concurrent Stop (or booth deletion) during the awaited kick must not be overwritten by stale handoff state."""
-    client, (active, backup), paths, _kicks, _ = media
-    await go_live(client, active, paths)
-    await _handle_initiate_handoff(MockWebSocket(), session_for(active), {})
-
-    broadcasts: list[dict] = []
-    kick_started = asyncio.Event()
-    allow_kick_finish = asyncio.Event()
-
-    async def slow_end_publishers(_publishers):
-        if not kick_started.is_set():
-            kick_started.set()
-            await allow_kick_finish.wait()
-
-    async def capture_broadcast(_booth_id, state):
-        broadcasts.append(state)
-
-    monkeypatch.setattr(manager_module, "end_publishers", slow_end_publishers)
-    monkeypatch.setattr(manager_module, "broadcast_booth_state", capture_broadcast)
-
-    handoff_task = asyncio.create_task(
-        _handle_accept_handoff(MockWebSocket(), session_for(backup), {"type": "booth:accept-handoff"})
-    )
-    await kick_started.wait()
-
-    # Mission Control stops the broadcast while the handoff's MediaMTX kick is in flight.
-    await _handle_set_broadcast_unlocked(
-        MockWebSocket(),
-        session_for(None, granted_role=ROOM_COORDINATOR),
-        {"type": "booth:set-broadcast-unlocked", "unlocked": False},
-    )
-    allow_kick_finish.set()
-    await handoff_task
+async def test_accepting_handoff_suppresses_stale_broadcast_on_concurrent_stop(media, monkeypatch):
+    async with handoff_during_kick(media, monkeypatch) as broadcasts:
+        await _handle_set_broadcast_unlocked(
+            MockWebSocket(), session_for(None, granted_role=ROOM_COORDINATOR), {"unlocked": False}
+        )
 
     assert len(broadcasts) == 1
     assert broadcasts[0]["broadcast_unlocked"] is False
 
-    # Booth deleted while the handoff's MediaMTX kick is in flight: no broadcast happens at all.
-    broadcasts.clear()
-    kick_started.clear()
-    allow_kick_finish.clear()
-    await booths.set_broadcast_unlocked(BOOTH_ID, True, "English", PATH)
-    await booths.observer_set_active(BOOTH_ID, ROOM_COORDINATOR, active)
-    await _handle_initiate_handoff(MockWebSocket(), session_for(active), {})
-    broadcasts.clear()
 
-    handoff_task = asyncio.create_task(
-        _handle_accept_handoff(MockWebSocket(), session_for(backup), {"type": "booth:accept-handoff"})
-    )
-    await kick_started.wait()
-    await booths.remove_booth(EVENT, ROOM, "en")
-    allow_kick_finish.set()
-    await handoff_task
+@pytest.mark.anyio
+async def test_accepting_handoff_suppresses_stale_broadcast_on_deletion(media, monkeypatch):
+    async with handoff_during_kick(media, monkeypatch) as broadcasts:
+        await booths.remove_booth(EVENT, ROOM, "en")
 
     assert broadcasts == []
 
 
 @pytest.mark.anyio
-async def test_accepting_handoff_retries_failed_kick(media, monkeypatch):
-    """A failed MediaMTX kick during handoff acceptance schedules a bounded retry."""
-    client, (active, backup), paths, kicks, _ = media
+async def test_failed_handoff_kick_cannot_evict_the_new_live_session(media, monkeypatch):
+    """A failed kick must not make the current path source look unowned when the store is full."""
+    client, (_, backup), paths, kicks, failure = media
+    monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 1)
+    media_path = ingest.media_path
+
+    async def recover_on_path_lookup(path):
+        failure.clear()
+        return await media_path(path)
+
+    monkeypatch.setattr(ingest, "media_path", recover_on_path_lookup)
+    async with handoff_during_kick(media, monkeypatch, requested=True):
+        newer = await go_live(client, backup, paths)
+        failure.append(httpx.ConnectError("media down"))
+
+    assert kicks == []
+    assert paths[PATH]["source"]["id"] == newer
+    await _handle_leave(socket_session(backup))
+    assert kicks == [newer]
+
+
+@pytest.mark.anyio
+async def test_stop_retries_failed_handoff_kick(media, monkeypatch, caplog):
+    """MediaMTX failure does not block the handoff. Stop retries the recorded session by ID."""
+    client, (active, backup), paths, kicks, failure = media
     session_id = await go_live(client, active, paths)
-    await _handle_initiate_handoff(MockWebSocket(), session_for(active), {})
+    await _handle_initiate_handoff(MockWebSocket(), socket_session(active), {})
+    ws = MockWebSocket()
+    recipient = socket_session(backup)
+    recipient.granted_role = INTERPRETER
+    scheduled = []
 
-    real_end_publishers = booth_publish.end_publishers
-    attempts = 0
+    # Only the incoming interpreter can receive the handoff broadcast.
+    monkeypatch.setattr(manager_module, "broadcast_booth_state", broadcast_booth_state)
+    monkeypatch.setattr(manager_module, "track_task", scheduled.append)
+    failure.append(httpx.ConnectError("media down"))
+    manager.add(ws, recipient)
+    try:
+        with caplog.at_level("WARNING", logger="portal.booth_publish"):
+            await _handle_accept_handoff(ws, recipient, {})
+    finally:
+        manager.remove(ws)
 
-    async def fail_once(publishers, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            for p in publishers:
-                booth_publish._remember(p)
-            return
-        await real_end_publishers(publishers, **kwargs)
+    assert "Could not end the publisher" in caplog.text
+    assert session_id not in caplog.text
+    assert kicks == []
+    assert scheduled == []
+    [message] = ws.sent
+    assert message["type"] == "booth:state"
+    assert message["state"]["active_interpreter_id"] == backup
+    assert message["state"]["handoff_state"] == "idle"
 
-    monkeypatch.setattr(manager_module, "end_publishers", fail_once)
-    monkeypatch.setattr(manager_module, "_HANDOFF_KICK_RETRY_DELAYS", (0.01, 0.01))
+    failure.clear()
+    # The old session is no longer the path source. Stop can reach it only via its retained record.
+    newer = await go_live(client, backup, paths)
+    await _handle_set_broadcast_unlocked(
+        MockWebSocket(), session_for(None, granted_role=ROOM_COORDINATOR), {"unlocked": False}
+    )
 
-    await _handle_accept_handoff(MockWebSocket(), session_for(backup), {"type": "booth:accept-handoff"})
-
-    for _ in range(100):
-        if kicks:
-            break
-        await asyncio.sleep(0.01)
-
-    assert attempts == 2
-    assert kicks == [session_id]
+    assert kicks == [session_id, newer]
+    assert PATH not in paths

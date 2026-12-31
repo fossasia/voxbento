@@ -57,7 +57,7 @@ class Publisher:
 
 # Keyed by SHA-256 of the ticket so raw secrets never sit in memory.
 _tickets: OrderedDict[str, PublishTicket] = OrderedDict()
-# Authorized sessions per booth, newest last, keyed by session id. More than one is kept
+# Authorized sessions per booth, keyed by session id. More than one is kept
 # because a retry can be authorized and then fail while the earlier session stays live.
 _publishers: dict[str, OrderedDict[str, Publisher]] = {}
 MAX_SESSIONS_PER_BOOTH = 8
@@ -133,10 +133,12 @@ async def authorize_booth_publish(path: str, secret: str, session_id: str = "") 
     return True
 
 
-def _remember(publisher: Publisher) -> None:
+def _remember(publisher: Publisher, *, failed_kick: bool = False) -> None:
     sessions = _publishers.setdefault(publisher.booth_id, OrderedDict())
     sessions[publisher.session_id] = publisher
-    sessions.move_to_end(publisher.session_id)
+    # Evict failed kicks first. Otherwise a failed cleanup can displace a fresh
+    # authorization and make the new live source look unowned.
+    sessions.move_to_end(publisher.session_id, last=not failed_kick)
     while len(sessions) > MAX_SESSIONS_PER_BOOTH:
         sessions.popitem(last=False)
 
@@ -177,12 +179,6 @@ def take_replaced_publishers(booth_id: str, active_id: str | None) -> list[Publi
     if not sessions:
         del _publishers[booth_id]
     return replaced
-
-
-def has_pending_publishers(booth_id: str, publishers: list[Publisher]) -> bool:
-    """Return True if any *publishers* remain recorded for *booth_id* after a failed kick."""
-    sessions = _publishers.get(booth_id)
-    return bool(sessions and any(p.session_id in sessions for p in publishers))
 
 
 async def has_recorded_publisher(booth_id: str) -> bool:
@@ -245,15 +241,15 @@ async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool
     is already gone counts as ended. A failed kick is recorded again, so the next
     removal in the booth, Stop or deletion retries it.
 
-    The path's current source is ended too when no remaining record owns it: the
-    per-booth cap can evict a live session after repeated failed retries.
+    A retry can evict the live session from the bounded store. Check the path
+    for such a source unless it could belong to the active interpreter.
     """
     for publisher in publishers:
         try:
             await _kick_session(publisher.path, "webRTCSession", publisher.session_id)
         except (httpx.HTTPError, HTTPException, ValueError) as exc:
             logger.warning("Could not end the publisher of booth %s (%s)", publisher.booth_id, type(exc).__name__)
-            _remember(publisher)
+            _remember(publisher, failed_kick=True)
     if publishers:
         await _end_unowned_source(publishers[0].booth_id, publishers[0].path, only_while_locked=only_while_locked)
 
@@ -264,11 +260,20 @@ async def _end_unowned_source(booth_id: str, path: str, *, only_while_locked: bo
     try:
         current = await program_ingest.media_path(path)
         source = current.source if current else None
-        if source is not None and source.id not in _publishers.get(booth_id, {}):
-            booth = booths.get_booth_sync(booth_id)
-            if only_while_locked and booth is not None and booth.broadcast_unlocked:
+        sessions = _publishers.get(booth_id, {})
+        if source is None or source.id in sessions:
+            return
+        booth = booths.get_booth_sync(booth_id)
+        if booth is not None and booth.broadcast_unlocked:
+            if only_while_locked:
                 return
-            await _kick_session(path, source.type, source.id)
+            # If the active interpreter filled the store with retries during the
+            # kick, the missing ID could be their own live session.
+            if len(sessions) >= MAX_SESSIONS_PER_BOOTH and all(
+                p.participant_id == booth.active_interpreter_id for p in sessions.values()
+            ):
+                return
+        await _kick_session(path, source.type, source.id)
     except (httpx.HTTPError, HTTPException, ValueError) as exc:
         logger.warning("Could not check the source of booth %s (%s)", booth_id, type(exc).__name__)
 
