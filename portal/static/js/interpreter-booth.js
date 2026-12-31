@@ -212,8 +212,11 @@ function connectWebSocket() {
       const finalMessage = finalCloseMessage(event.code)
       if (finalMessage) {
         state.stopReconnecting = true
-        state.micMuted = true
-        state.micStream?.getAudioTracks().forEach((track) => { track.enabled = false })
+        muteBoothMic()
+        micWatcher?.stop()
+        micWatcher = null
+        state.micStream?.getAudioTracks().forEach((track) => track.stop())
+        state.micStream = null
         stopLiveIngest().catch((error) => console.warn('Could not finish stopping revoked booth audio:', error))
         setBadge(elements.connectionStatus, 'Disconnected', 'danger')
         showError(finalMessage)
@@ -293,7 +296,8 @@ function handleServerMessage(data) {
       joinMonitoringFeed()
     }
     render()
-    showError('')
+    if (relayRecovery === 'spent' && !state.ingestConnected) showError(RELAY_LOST, 'relay')
+    else showError('')
   } else if (type === 'booth:publish-ticket') {
     settlePublishTicket(data)
   } else if (type === 'booth:state') {
@@ -575,6 +579,7 @@ async function fetchIngestReachability() {
 function applyBoothState(payload, { skipAutoStart = false } = {}) {
   const previousActiveInterpreterId = state.activeInterpreterId
   const previousHandoff = state.handoffState
+  const wasUnlocked = state.broadcastUnlocked
 
   state.participants = payload.participants || []
   state.activeInterpreterId = payload.active_interpreter_id || null
@@ -585,22 +590,16 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
 
   // Allow one automatic replacement per turn or new handoff. Repeated state
   // messages after a failure must never trigger a fresh microphone request.
-  if (
-    !state.broadcastUnlocked ||
-    state.activeInterpreterId !== state.participantId ||
-    (state.ingestConnected && previousHandoff === 'idle' && state.handoffState !== 'idle')
-  ) {
+  const eligible = state.broadcastUnlocked && state.activeInterpreterId === state.participantId
+  const hasRelay = state.ingestConnected || state.ingestStarting
+  if (!eligible) {
     relayRecovery = 'available'
-  }
-
-  // Ensure non-active interpreters are always muted locally
-  if (state.participantId && state.activeInterpreterId !== state.participantId) {
-    if (!state.micMuted) {
-      state.micMuted = true
-      if (state.micStream) {
-        state.micStream.getAudioTracks().forEach((t) => { t.enabled = false })
-      }
-    }
+    // A ticket refusal can precede Stop or reassignment. Leave a later local
+    // test alone on repeated updates while the booth remains locked.
+    if (hasRelay || wasUnlocked || state.activeInterpreterId !== state.participantId) muteBoothMic()
+    if (relayErrorVisible) showError('')
+  } else if (state.ingestConnected && previousHandoff === 'idle' && state.handoffState !== 'idle') {
+    relayRecovery = 'available'
   }
 
   const becameActive =
@@ -617,15 +616,8 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
 
   // Stop a pending handshake as well as an established peer, even if we missed
   // the transition that locked the booth or moved the mic to someone else.
-  const lostPublishingRights =
-    (state.ingestConnected || state.ingestStarting) &&
-    (!state.broadcastUnlocked || state.activeInterpreterId !== state.participantId)
-
-  if (lostPublishingRights) {
+  if (!eligible && hasRelay) {
     state.relayingOut = true
-    if (state.micStream) {
-      state.micStream.getAudioTracks().forEach((t) => { t.enabled = false })
-    }
     stopLiveIngest().catch((error) => console.warn('Could not stop booth audio:', error)).finally(() => {
       state.relayingOut = false
       // A new Go Live may have arrived while the previous session was stopping.
@@ -933,29 +925,43 @@ function stopBoothAudioListening() {
 // stream: a second stream would be published while the watcher followed the other.
 let micStreamRequest = null
 
-function ensureMicStream() {
-  if (state.micStream) return Promise.resolve(state.micStream)
-  // Cleared when settled, so a refused request (permission, unplugged device) can be retried.
-  micStreamRequest ??= openMicStream().finally(() => { micStreamRequest = null })
-  return micStreamRequest
+function muteBoothMic() {
+  micStreamRequest = null
+  state.micMuted = true
+  state.micStream?.getAudioTracks().forEach((track) => { track.enabled = false })
 }
 
-async function openMicStream() {
-  if (micTestStream) {
-    stopMicTest()
-  }
+function ensureMicStream() {
+  if (state.micStream) return Promise.resolve(state.micStream)
+  if (micStreamRequest) return micStreamRequest
+  if (micTestStream) stopMicTest()
   const deviceId = state.micDeviceId
-  state.micStream = await navigator.mediaDevices.getUserMedia({
+  const request = navigator.mediaDevices.getUserMedia({
     audio: {
       deviceId: deviceId ? { exact: deviceId } : undefined,
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
     },
+  }).then((stream) => {
+    // Permission prompts cannot be cancelled. Only the current request may
+    // install a stream or replace the meter of a newer turn or local test.
+    if (micStreamRequest !== request) {
+      stream.getAudioTracks().forEach((track) => {
+        track.enabled = false
+        track.stop()
+      })
+      return null
+    }
+    state.micStream = stream
+    watchMicDevice(stream)
+    startMicMeter(stream)
+    return stream
+  }).finally(() => {
+    if (micStreamRequest === request) micStreamRequest = null
   })
-  watchMicDevice(state.micStream)
-  startMicMeter(state.micStream)
-  return state.micStream
+  micStreamRequest = request
+  return request
 }
 
 // ── Real microphone state (#1214) ─────────────────────────────────────────────
@@ -1166,15 +1172,15 @@ function stopLoopbackTest() {
 }
 
 async function toggleMicMute() {
+  if (state.stopReconnecting || !state.participantId || state.activeInterpreterId !== state.participantId) return
   // Flip state and update UI immediately for instant visual feedback.
   state.micMuted = !state.micMuted
   state.micMutedByUser = state.micMuted
   renderMicControls()
   // Then acquire the mic stream if not yet open (may take a moment).
-  if (!state.micStream) {
-    await ensureMicStream()
-  }
-  state.micStream.getAudioTracks().forEach((track) => {
+  const stream = state.micStream || await ensureMicStream()
+  if (!stream || stream !== state.micStream) return
+  stream.getAudioTracks().forEach((track) => {
     track.enabled = !state.micMuted
   })
   if (state.joined && state.participantId) {
@@ -1281,11 +1287,14 @@ let relayStartTimer = null
 let disconnectTimer = null
 // An interrupted replacement stays pending until an authorized socket rejoins.
 let relayRecovery = 'available' // available | pending | spent
+let relayErrorVisible = false
+const RELAY_LOST = 'Audio connection lost. Reload the page to try again.'
 
 function closeRelayPeer() {
   clearTimeout(relayStartTimer)
   clearTimeout(disconnectTimer)
   const pc = state.peerConnection
+  micStreamRequest = null
   state.peerConnection = null
   state.ingestConnected = false
   state.ingestStarting = false
@@ -1293,6 +1302,7 @@ function closeRelayPeer() {
   releaseWhipResource(state.whipResourceUrl)
   state.whipResourceUrl = null
   if (pendingPublishTicket) settlePublishTicket({ error: 'Relay stopped' })
+  renderLiveBadge()
 }
 
 async function stopLiveIngest() {
@@ -1334,7 +1344,7 @@ function startIngestIfReady() {
 // A handoff kick can land after Mission Control has already selected us again.
 // There may be no further booth message to tell us the old peer is gone.
 function handleRelayConnectionChange(pc) {
-  if (!isCurrentRelay(pc) || !state.ingestConnected) return
+  if (state.peerConnection !== pc || !state.ingestConnected) return
   clearTimeout(disconnectTimer)
   if (pc.connectionState === 'connected') {
     setBadge(elements.ingestStatus, 'Ingest connected', 'success')
@@ -1349,17 +1359,20 @@ function handleRelayConnectionChange(pc) {
 }
 
 function recoverRelay(pc) {
-  if (!isCurrentRelay(pc)) return
+  // A dead peer is no longer live even while the socket is reconnecting.
+  // Starting its replacement still requires an authorized booth:joined.
+  if (state.peerConnection !== pc) return
   closeRelayPeer()
-  wsSend({ type: 'booth:update-state', mic_active: false, ingest_connected: false })
+  const authorized = canPublish()
+  if (authorized) wsSend({ type: 'booth:update-state', mic_active: false, ingest_connected: false })
   if (relayRecovery === 'spent') {
-    showError('Audio connection lost. Rejoin the booth to try again.')
+    if (authorized) showError(RELAY_LOST, 'relay')
     renderMicControls()
     return
   }
   relayRecovery = 'pending'
   setBadge(elements.ingestStatus, 'Ingest reconnecting', 'warning')
-  attemptRelayStart(0)
+  startIngestIfReady()
 }
 
 // Retry intervals for WHIP on relay handoff (ms from previous attempt).
@@ -1403,7 +1416,8 @@ function attemptRelayStart(attempt) {
       wsSend({ type: 'booth:update-state', mic_active: currentMicActive(), ingest_connected: true })
       // As on rejoin, reporting live audio must not wait for the caption worker.
       if (portal.dataset.eventSlug && portal.dataset.languageCode) startTranscription()
-      showError('')
+      renderLiveBadge()
+      if (relayErrorVisible) showError('')
     } catch (error) {
       if (state.peerConnection !== pc) return
       closeRelayPeer()
@@ -1412,8 +1426,13 @@ function attemptRelayStart(attempt) {
         attemptRelayStart(attempt + 1)
         return
       }
-      if (relayRecovery === 'pending') relayRecovery = 'spent'
-      showError(`Could not start relay: ${error.message}`)
+      if (relayRecovery === 'pending') {
+        relayRecovery = 'spent'
+        console.warn('Booth audio recovery failed:', error.message)
+        showError(RELAY_LOST, 'relay')
+      } else {
+        showError(`Could not start relay: ${error.message}`, 'relay')
+      }
     }
     renderMicControls()
   }, attempt === 0 ? 0 : _RELAY_RETRY_INTERVAL_MS)
@@ -1722,7 +1741,8 @@ function setTextIfChanged(element, text) {
   if (element && element.textContent !== text) element.textContent = text
 }
 
-function showError(message) {
+function showError(message, source) {
+  relayErrorVisible = source === 'relay'
   const isNew = message && elements.errorBanner.textContent !== message
   // The banner lives in the Audio Setup panel, which starts collapsed. Open it
   // before writing the text, so the alert is in the accessibility tree when it
