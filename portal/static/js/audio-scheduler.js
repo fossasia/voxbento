@@ -6,6 +6,9 @@
  * the Web Audio API's sample-accurate timing to schedule each buffer to
  * start exactly when the previous one ends.
  *
+ * If speech builds up, shorten incoming sentences by overlapping similar
+ * waveforms. The sample clock stays unchanged so the voice keeps its pitch.
+ *
  * When the queue empties (the speaker pauses), optional comfort noise
  * fades in to avoid jarring digital silence.
  *
@@ -59,6 +62,82 @@ function createAudioScheduler(audioCtx, opts) {
   var comfortNoiseBuffer = null;
   /** @type {boolean} Whether comfort noise is currently audible */
   var comfortNoiseActive = false;
+
+  // ── Speech catch-up ────────────────────────────────────────────────────
+
+  // The TTS feed carries 24 kHz mono PCM. Compare 20 ms windows, allowing
+  // 6 ms either side of the desired join to line up the voice's pitch cycles.
+  const windowSize = 480;
+  const searchRadius = 144;
+
+  function matchingShift(samples, start, target, remaining) {
+    let best = 0;
+    let bestError = Infinity;
+    const limit = Math.min(target + searchRadius, remaining, windowSize);
+    for (let shift = target - searchRadius; shift <= limit; shift++) {
+      // Sample every fourth point and abandon poor matches early. Squared
+      // differences also work on silence without normalizing by signal energy.
+      let error = 0;
+      for (let i = start; i < start + windowSize; i += 4) {
+        const difference = samples[i] - samples[i + shift];
+        error += difference * difference;
+        if (error >= bestError) break;
+      }
+      if (error < bestError) {
+        bestError = error;
+        best = shift;
+        if (error === 0) break;
+      }
+    }
+    return best;
+  }
+
+  function shortenSpeech(buffer, excessSec) {
+    // Bound synchronous work and leave very short utterances intact.
+    if (buffer.numberOfChannels !== 1 || buffer.sampleRate !== 24000 ||
+        buffer.duration < 0.2 || buffer.duration > 30 ||
+        !buffer.getChannelData || !audioCtx.createBuffer) return buffer;
+
+    // Ramp to 1.25x over one second of excess. A long sentence should
+    // never reclaim more time than the backlog actually warrants.
+    const speed = Math.min(1.25, 1 + excessSec / 4);
+    const samples = buffer.getChannelData(0);
+    const maxReduction = Math.floor(Math.min(
+      excessSec * buffer.sampleRate, samples.length - samples.length / speed
+    ));
+    const steps = Math.floor((samples.length - maxReduction) / windowSize) - 2;
+    const joins = [];
+    let removed = 0;
+    // Track cumulative progress, so matching one pitch cycle early or late
+    // doesn't compound. Leave at least one untouched window at each end.
+    for (let step = 1; step <= steps; step++) {
+      const target = Math.round(maxReduction * step / steps) - removed;
+      if (target <= searchRadius) continue;
+      const position = step * windowSize;
+      const shift = matchingShift(samples, position + removed, target, maxReduction - removed);
+      joins.push({ position, shift });
+      removed += shift;
+    }
+    if (!removed) return buffer;
+
+    const result = audioCtx.createBuffer(1, samples.length - removed, buffer.sampleRate);
+    const output = result.getChannelData(0);
+    let cursor = 0;
+    let offset = 0;
+    for (const { position, shift } of joins) {
+      output.set(samples.subarray(cursor + offset, position + offset), cursor);
+      // Crossfade at natural speed, always moving forward by at most one window.
+      for (let i = 0; i < windowSize; i++) {
+        const index = position + offset + i;
+        output[position + i] = samples[index] +
+          (samples[index + shift] - samples[index]) * (i / windowSize);
+      }
+      cursor = position + windowSize;
+      offset += shift;
+    }
+    output.set(samples.subarray(cursor + offset), cursor);
+    return result;
+  }
 
   // ── Comfort noise ──────────────────────────────────────────────────────
 
@@ -193,6 +272,16 @@ function createAudioScheduler(audioCtx, opts) {
       } else {
         // Schedule seamlessly after the last queued buffer
         startTime = nextScheduledTime;
+        // Keep two seconds of speech at normal speed, excluding the jitter
+        // margin. Program presentation delays have already elapsed upstream.
+        const excessSec = startTime - now - JITTER_BUFFER_SEC - 2;
+        if (excessSec > 0) {
+          try {
+            audioBuffer = shortenSpeech(audioBuffer, excessSec);
+          } catch (error) {
+            console.warn('Could not shorten TTS audio, playing at natural speed', error);
+          }
+        }
       }
 
       var source = audioCtx.createBufferSource();

@@ -23,7 +23,7 @@ function assert(condition, message) {
 
 function assertApprox(actual, expected, tolerance, message) {
   const diff = Math.abs(actual - expected);
-  if (diff > tolerance) {
+  if (!Number.isFinite(diff) || diff > tolerance) {
     console.error(
       '  FAIL: ' + message + ' (expected ~' + expected + ', got ' + actual + ')'
     );
@@ -41,6 +41,7 @@ function MockAudioContext() {
   this.sampleRate = 24000;
   this.state = 'running';
   this.destination = {};
+  this.sources = [];
 }
 
 Object.defineProperty(MockAudioContext.prototype, 'currentTime', {
@@ -50,25 +51,26 @@ Object.defineProperty(MockAudioContext.prototype, 'currentTime', {
 });
 
 MockAudioContext.prototype.createBuffer = function (channels, length, rate) {
+  const data = new Float32Array(length);
   return {
     duration: length / rate,
     numberOfChannels: channels,
     sampleRate: rate,
     length: length,
-    getChannelData: function () {
-      return new Float32Array(length);
-    },
-    copyToChannel: function () {},
+    getChannelData: () => data,
+    copyToChannel: (samples) => data.set(samples),
   };
 };
 
 MockAudioContext.prototype.createBufferSource = function () {
+  const sources = this.sources;
   return {
     buffer: null,
+    playbackRate: { value: 1 },
     loop: false,
     connect: function () {},
-    start: function () {},
-    stop: function () {},
+    start: function (time) { this.startTime = time; sources.push(this); },
+    stop: function () { this.stopped = true; },
     onended: null,
   };
 };
@@ -249,14 +251,7 @@ console.log('\n=== AudioScheduler Tests ===\n');
   console.log('\nTest 5b: reset() stops playing and queued speech');
   const ctx = new MockAudioContext();
   ctx._currentTime = 0.0;
-  const sources = [];
-  ctx.createBufferSource = function () {
-    const source = MockAudioContext.prototype.createBufferSource.call(this);
-    source.stopped = false;
-    source.stop = function () { source.stopped = true; };
-    sources.push(source);
-    return source;
-  };
+  const sources = ctx.sources;
 
   const scheduler = createAudioScheduler(ctx, {
     jitterBufferSec: 0.25,
@@ -424,6 +419,123 @@ console.log('\n=== AudioScheduler Tests ===\n');
     global.clearTimeout = origClearTimeout;
   }
 })();
+
+function tone(ctx, seconds) {
+  const buffer = ctx.createBuffer(1, Math.round(seconds * 24000), 24000);
+  const samples = buffer.getChannelData(0);
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = 0.5 * Math.sin(2 * Math.PI * 173 * i / 24000);
+  }
+  return buffer;
+}
+
+{
+  console.log('\nTest 10: 80 sentences of 3.375 s arriving every 3 s (#1756)');
+  const ctx = new MockAudioContext();
+  ctx.sampleRate = 48000; // Device rate differs from the bundled speech rate.
+  const scheduler = createAudioScheduler(ctx, { comfortNoiseEnabled: false });
+  const speech = tone(ctx, 3.375);
+  const waits = [];
+  let continuous = true;
+  let end = 0.25;
+  for (let i = 0; i < 80; i++) {
+    ctx._currentTime = 3 * i;
+    const sentence = ctx.createBuffer(1, speech.length, 24000);
+    sentence.copyToChannel(speech.getChannelData(0), 0);
+    const samples = sentence.getChannelData(0);
+    samples[0] = (i + 1) / 128;
+    samples[samples.length - 1] = -samples[0];
+    const timing = scheduler.scheduleBuffer(sentence);
+    const source = ctx.sources[i];
+    continuous &&= timing.startTime === end && source.startTime === end;
+    end = source.startTime + source.buffer.duration;
+    continuous &&= timing.endTime === end && scheduler.getNextScheduledTime() === end;
+    waits.push(timing.startTime - ctx.currentTime);
+  }
+  assert(ctx.sources.length === 80 && ctx.sources.every((source, i) => {
+    const data = source.buffer.getChannelData(0);
+    return data[0] === (i + 1) / 128 && data[data.length - 1] === -(i + 1) / 128;
+  }), 'Each sentence plays once, in order, with its beginning and end intact');
+  assert(continuous, 'Actual source durations agree with the gapless schedule');
+  assert(Math.max(...waits) < 3.25, 'Wait stays bounded, last wait = ' + waits[79].toFixed(3) + ' s');
+  assertApprox(ctx.sources[79].buffer.duration, 3, 0.02, 'Speech settles to the arrival cadence');
+  scheduler.reset();
+}
+
+{
+  console.log('\nTest 11: Bursts, pitch, and recovery after a pause or channel switch');
+  const ctx = new MockAudioContext();
+  const scheduler = createAudioScheduler(ctx, { jitterBufferSec: 5, comfortNoiseEnabled: false });
+  const short = tone(ctx, 1);
+  const speech = tone(ctx, 3.375);
+  scheduler.scheduleBuffer(short);
+  scheduler.scheduleBuffer(speech);
+  assert(ctx.sources[0].buffer === short && ctx.sources[1].buffer === speech,
+    'The initial delay and a short speech queue leave samples unchanged');
+  const burst = scheduler.scheduleBuffer(speech);
+  const source = ctx.sources[2];
+  const speed = speech.duration / source.buffer.duration;
+  assert(speed > 1.2 && speed <= 1.25, 'Large backlog speeds up speech within the cap');
+  assert(source.playbackRate.value === 1 && source.buffer.sampleRate === 24000,
+    'The sample clock stays at natural speed');
+  const samples = source.buffer.getChannelData(0);
+  let cycles = 0;
+  for (let i = 1; i < samples.length; i++) {
+    if (samples[i - 1] <= 0 && samples[i] > 0) cycles++;
+  }
+  assertApprox(cycles / source.buffer.duration, 173, 1, 'The shortened signal keeps its 173 Hz pitch');
+  ctx._currentTime = burst.endTime + 1;
+  const after = scheduler.scheduleBuffer(speech);
+  assert(after.startTime === ctx.currentTime + 5 && ctx.sources[3].buffer === speech,
+    'Speech returns to normal after the queue drains');
+  scheduler.scheduleBuffer(speech);
+  scheduler.reset();
+  assert(ctx.sources[4].stopped, 'Switching channel stops queued accelerated speech');
+  scheduler.scheduleBuffer(speech);
+  assert(ctx.sources[5].buffer === speech, 'A new channel starts at natural speed');
+  scheduler.reset();
+}
+
+{
+  console.log('\nTest 12: Partial windows, quiet and unsupported audio under backlog');
+  const ctx = new MockAudioContext();
+  const scheduler = createAudioScheduler(ctx, { comfortNoiseEnabled: false });
+  scheduler.scheduleBuffer(tone(ctx, 4));
+  const quiet = ctx.createBuffer(1, 24001, 24000);
+  scheduler.scheduleBuffer(quiet);
+  const played = ctx.sources[1].buffer;
+  assert(played.duration < quiet.duration && played.getChannelData(0).every(s => s === 0),
+    'Silence stays silent through partial windows');
+
+  // Encode time in the sample value to catch a jump or replay inside a sentence.
+  const ramp = ctx.createBuffer(1, 24001, 24000);
+  const input = ramp.getChannelData(0);
+  for (let i = 0; i < input.length; i++) input[i] = i / 32768;
+  scheduler.scheduleBuffer(ramp);
+  const output = ctx.sources[2].buffer.getChannelData(0);
+  assert(output.length < input.length && output[0] === 0 && output.at(-1) === input.at(-1) &&
+    output.every((s, i) => i === 0 || (s > output[i - 1] && s - output[i - 1] <= 2 / 32768)),
+    'The shortened sentence advances continuously through the final sample');
+
+  ctx._currentTime = scheduler.getNextScheduledTime() - 0.25 - 2.125;
+  const long = tone(ctx, 8);
+  scheduler.scheduleBuffer(long);
+  const saved = long.duration - ctx.sources.at(-1).buffer.duration;
+  assert(saved > 0.1 && saved <= 0.125, 'A long sentence only recovers the remaining excess');
+
+  for (const [reason, buffer] of [
+    ['short clip', tone(ctx, 0.04)],
+    ['oversized clip', ctx.createBuffer(1, 720001, 24000)],
+    ['stereo', ctx.createBuffer(2, 24000, 24000)],
+    ['other rate', ctx.createBuffer(1, 44100, 44100)],
+    ['unavailable samples', { duration: 1, sampleRate: 24000, numberOfChannels: 1 }],
+  ]) {
+    const timing = scheduler.scheduleBuffer(buffer);
+    assert(ctx.sources.at(-1).buffer === buffer && timing.endTime === timing.startTime + buffer.duration,
+      'Speech plays unmodified for ' + reason);
+  }
+  scheduler.reset();
+}
 
 // ── Summary ──────────────────────────────────────────────────────────────
 
