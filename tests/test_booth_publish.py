@@ -653,6 +653,28 @@ async def test_live_session_evicted_by_failed_retries_is_still_ended(media, monk
 
 
 @pytest.mark.anyio
+async def test_revocation_ends_unknown_source_even_when_backup_retries(media, monkeypatch):
+    """A full set of backup authorizations is no proof that the revoked interpreter left the path."""
+    client, (active, backup), paths, kicks, _ = media
+    monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 1)
+    live = await go_live(client, active, paths)
+    # Both interpreters get through auth but fail negotiation, leaving the first session live.
+    assert await publish(client, token=(await request_ticket(active))["ticket"]) == 204
+    real_kick = booth_publish._kick_session
+
+    async def backup_retries(path, source_type, session_id):
+        if not kicks:
+            assert await publish(client, token=(await request_ticket(backup))["ticket"]) == 204
+        await real_kick(path, source_type, session_id)
+
+    monkeypatch.setattr(booth_publish, "_kick_session", backup_retries)
+    await release_participant(socket_session(active), immediate=True)
+
+    assert kicks[-1] == live
+    assert PATH not in paths
+
+
+@pytest.mark.anyio
 async def test_stop_spares_an_evicted_session_that_started_after_unlock(media, monkeypatch):
     """A new session pushed out of the records while Stop's kick is pending is not treated as unowned."""
     client, (active, _), paths, kicks, _ = media

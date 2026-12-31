@@ -233,7 +233,9 @@ async def _kick_session(path: str, source_type: str, session_id: str) -> None:
     await program_ingest.kick(path, program_ingest.MediaSource(type=source_type, id=session_id))
 
 
-async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool = False) -> None:
+async def end_publishers(
+    publishers: list[Publisher], *, only_while_locked: bool = False, handoff: bool = False
+) -> None:
     """Best effort: kick each recorded WHIP session in MediaMTX.
 
     Kicking by session id leaves a newer publisher on the same path alone, and it
@@ -242,7 +244,8 @@ async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool
     removal in the booth, Stop or deletion retries it.
 
     A retry can evict the live session from the bounded store. Check the path
-    for such a source unless it could belong to the active interpreter.
+    for such a source. Only handoff protects an ambiguous incoming session:
+    departure and revocation must still end an unknown live source.
     """
     for publisher in publishers:
         try:
@@ -251,10 +254,12 @@ async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool
             logger.warning("Could not end the publisher of booth %s (%s)", publisher.booth_id, type(exc).__name__)
             _remember(publisher, failed_kick=True)
     if publishers:
-        await _end_unowned_source(publishers[0].booth_id, publishers[0].path, only_while_locked=only_while_locked)
+        await _end_unowned_source(
+            publishers[0].booth_id, publishers[0].path, only_while_locked=only_while_locked, handoff=handoff
+        )
 
 
-async def _end_unowned_source(booth_id: str, path: str, *, only_while_locked: bool = False) -> None:
+async def _end_unowned_source(booth_id: str, path: str, *, only_while_locked: bool, handoff: bool) -> None:
     from portal import program_ingest  # circular import, see _kick_session
 
     try:
@@ -269,8 +274,10 @@ async def _end_unowned_source(booth_id: str, path: str, *, only_while_locked: bo
                 return
             # If the active interpreter filled the store with retries during the
             # kick, the missing ID could be their own live session.
-            if len(sessions) >= MAX_SESSIONS_PER_BOOTH and all(
-                p.participant_id == booth.active_interpreter_id for p in sessions.values()
+            if (
+                handoff
+                and len(sessions) >= MAX_SESSIONS_PER_BOOTH
+                and all(p.participant_id == booth.active_interpreter_id for p in sessions.values())
             ):
                 return
         await _kick_session(path, source.type, source.id)

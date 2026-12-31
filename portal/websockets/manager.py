@@ -1152,7 +1152,7 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
     # The outgoing interpreter may miss the handoff broadcast. Claim their sessions
     # before yielding, just as Mission Control does when it chooses who is live.
     replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
-    await end_publishers(replaced)
+    await end_publishers(replaced, handoff=True)
     # Stop, deletion or reassignment can supersede the handoff during the kick.
     # Otherwise include any participant or chat updates that arrived meanwhile.
     current_state = await booths.get_booth(session.booth_id)
