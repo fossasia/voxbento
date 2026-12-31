@@ -332,6 +332,7 @@ listenerData.textContent = JSON.stringify({
 // ── Stubbed browser APIs ─────────────────────────────────────────────────
 
 let whepOpts = null;
+let whepStops = 0;
 let resumeCalls = 0;
 const WhepListener = {
   start(opts) {
@@ -341,6 +342,7 @@ const WhepListener = {
     resumeCalls++;
   },
   stop() {
+    whepStops++;
     if (whepOpts) whepOpts.onState({ peerConnection: 'closed', ice: 'closed', audioActive: false });
   },
 };
@@ -857,23 +859,29 @@ async function run() {
   assert(order() === '[31,32]', 'the feed plays its first two sentences in order, got ' + order());
   assert(gapless(), 'back to back');
 
+  useFakeTimers();
+  const sendDelayedSpeech = (seq) => ttsSocket().onmessage({
+    data: ttsFrame({ seq, source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 }, true),
+  });
   const floorStream = whepOpts;
   const frenchFeed = ttsSocket();
+  sendDelayedSpeech(33);
   assert(activeSpeech.size === 2 && floorStream.audioEl.muted, 'French speech is queued over muted floor audio');
+  assert(pendingTimers(3000) === 1, 'the next French sentence is held for program sync');
+  const stopsBeforeOriginal = whepStops;
   choose(translationLangSelect, '');
   assert(activeSpeech.size === 0, 'choosing Original stops all scheduled French speech');
+  assert(pendingTimers(3000) === 0, 'choosing Original cancels the held French sentence');
+  assert(whepStops === stopsBeforeOriginal, 'choosing Original keeps floor WHEP running');
   assert(
     frenchFeed.readyState === 3 && whepOpts === floorStream && !floorStream.audioEl.muted,
     'choosing Original closes the voice feed and unmutes the same floor stream',
   );
 
-  useFakeTimers();
   for (const code of [4001, 4003]) {
     choose(translationLangSelect, 'fr');
     sendFloorSegment(1, 'spoken', 'One', 'Un', 'audio');
-    ttsSocket().onmessage({
-      data: ttsFrame({ seq: 2, source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 }, true),
-    });
+    sendDelayedSpeech(2);
     assert(activeSpeech.size === 1 && pendingTimers(3000) === 1, 'one sentence is queued and another held for program sync');
     ttsSocket().onclose({ code });
     assert(activeSpeech.size === 0 && pendingTimers(3000) === 0, 'a ' + code + ' close cancels scheduled and held speech');

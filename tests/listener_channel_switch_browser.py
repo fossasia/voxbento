@@ -594,9 +594,11 @@ async def rehearse(browser, origin: str, run: int, artifacts: Path | None) -> No
         await until(lambda: ch.server_tts_sockets() == {ch.tts_key("floor", "fr"): 1}, "TTS socket moved to French")
         await feeds.translation("floor", "fr", f"spoken fr #{run}", feeds.next_seq("floor"), speech_frames=french)
         await until(lambda: speech_playing(page, french), "French speech scheduled")
+        posts_before_original = len(media.posts)
         await choose(page, "Target Language", "Original")
         await until(lambda: speech_stopped(page, french), "French speech stopped after choosing Original")
         await expect_only_channel(page, media, ch, "floor", None)
+        assert len(media.posts) == posts_before_original, "choosing Original restarted floor WHEP"
         await expect(page.locator("#audio-player")).to_have_js_property("muted", False)
 
         await choose(page, "Target Language", "French")
