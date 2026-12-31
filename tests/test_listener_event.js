@@ -786,12 +786,17 @@ async function run() {
   const stubScheduler = window.AudioScheduler;
   require(path.join(__dirname, '..', 'portal', 'static', 'js', 'audio-scheduler.js'));
   const realScheduler = window.AudioScheduler;
+  const activeSpeech = new Set();
   const audioClock = {
     currentTime: 10,
     state: 'running',
     sampleRate: 48000,
     destination: {},
-    createBufferSource: () => ({ connect() {}, start() {}, stop() {}, onended: null }),
+    createBufferSource: () => ({
+      connect() {},
+      start() { activeSpeech.add(this); },
+      stop() { activeSpeech.delete(this); },
+    }),
   };
   let timeline = [];
   window.AudioScheduler = {
@@ -851,6 +856,28 @@ async function run() {
   await waitFor(() => timeline.length >= 2);
   assert(order() === '[31,32]', 'the feed plays its first two sentences in order, got ' + order());
   assert(gapless(), 'back to back');
+
+  const floorStream = whepOpts;
+  const frenchFeed = ttsSocket();
+  assert(activeSpeech.size === 2 && floorStream.audioEl.muted, 'French speech is queued over muted floor audio');
+  choose(translationLangSelect, '');
+  assert(activeSpeech.size === 0, 'choosing Original stops all scheduled French speech');
+  assert(
+    frenchFeed.readyState === 3 && whepOpts === floorStream && !floorStream.audioEl.muted,
+    'choosing Original closes the voice feed and unmutes the same floor stream',
+  );
+
+  useFakeTimers();
+  for (const code of [4001, 4003]) {
+    choose(translationLangSelect, 'fr');
+    sendFloorSegment(1, 'spoken', 'One', 'Un', 'audio');
+    ttsSocket().onmessage({
+      data: ttsFrame({ seq: 2, source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 }, true),
+    });
+    assert(activeSpeech.size === 1 && pendingTimers(3000) === 1, 'one sentence is queued and another held for program sync');
+    ttsSocket().onclose({ code });
+    assert(activeSpeech.size === 0 && pendingTimers(3000) === 0, 'a ' + code + ' close cancels scheduled and held speech');
+  }
   window.AudioScheduler = stubScheduler;
 
   console.log('\n── Empty translations (#1184) ──');
@@ -898,7 +925,6 @@ async function run() {
 
   console.log('\n── Translation feed reconnects ──');
 
-  useFakeTimers();
   const feedSockets = () => sockets.filter((s) => s.url.includes('/ws/tts/'));
 
   // Count new audio contexts and schedulers from here on, and keep the page's context.
