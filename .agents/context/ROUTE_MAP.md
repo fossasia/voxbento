@@ -391,5 +391,6 @@ route). Going over the IP limit returns 429 with `Retry-After`.
 
 ## OAuth Routes (#980)
 
+- `GET /oauth/authorize` offers eligible permissions or a 403 with account recovery. `require_all_scopes=true` requires all requested scopes on GET and on consent POST. Rejected requests do not create events.
 - `POST /oauth/token`: exchanges authorization code for access and refresh tokens. Validates client, PKCE verifier, and enforces `auth_code.is_expired` with portable UTC timezone normalization.
 - Protected API endpoints (`portal/routers/api_v1.py`) use `require_oauth_scope`, verifying client active status, scope membership, and `oauth_token.is_expired` boundary.
