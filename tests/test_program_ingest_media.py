@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import secrets
 import shutil
@@ -69,8 +70,10 @@ def free_port() -> int:
                 return port
 
 
-async def test_native_whip_auth_decode_revoke(tmp_path, monkeypatch):
+async def test_native_whip_auth_decode_revoke(tmp_path, monkeypatch, caplog):
     assert shutil.which("ffmpeg")
+    # The decoder logs raw FFmpeg stderr at DEBUG.
+    caplog.set_level(logging.WARNING, logger="portal.transcription.process")
     configure(f"sqlite+aiosqlite:///{tmp_path}/test.db")
     await init_db()
     http_port, api_port, whip_port, rtsp_port, ice_port = free_ports(5)
@@ -144,10 +147,12 @@ paths:
                     pass
                 await asyncio.sleep(0.1)
             else:
-                pytest.fail((tmp_path / "media.log").read_text().replace(hook_secret, "[REDACTED]"))
+                pytest.fail(
+                    f"Startup timed out (portal started={server.started}, MediaMTX returncode={media.returncode})"
+                )
             url = f"http://127.0.0.1:{http_port}/admin/events/{event.id}/rooms/{room.id}/program-ingest"
             response = await admin_client.post(url, json={"action": "enable"})
-            assert response.status_code == 200, response.text
+            assert response.status_code == 200, f"Program ingest enable failed (HTTP {response.status_code})"
             token = response.json()["secret"]
             path = f"native/{room.id}/floor"
 
@@ -172,7 +177,7 @@ paths:
                     secret,
                     f"http://127.0.0.1:{whip_port}/{path}/whip",
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
                 )
 
             invalid = await publish("invalid")
@@ -185,18 +190,15 @@ paths:
                     break
                 await asyncio.sleep(0.1)
             else:
-                details = ""
-                if encoder.returncode is not None:
-                    _, stderr = await encoder.communicate()
-                    details = stderr.decode()
-                details += (tmp_path / "media.log").read_text()
-                details = details.replace(token, "[REDACTED]").replace(hook_secret, "[REDACTED]")
-                pytest.fail("WHIP did not publish: " + details)
+                pytest.fail(
+                    f"WHIP did not publish (FFmpeg returncode={encoder.returncode}, MediaMTX returncode={media.returncode})"
+                )
             assert "Opus" in ready.tracks
             async with FfmpegProcess(f"rtsp://127.0.0.1:{rtsp_port}/{path}", "16000", "native-test") as decoder:
                 pcm = await asyncio.wait_for(decoder.stdout.readexactly(32000), 15)
                 assert len(pcm) == 32000 and any(pcm)
-            assert (await admin_client.post(url, json={"action": "revoke"})).status_code == 200
+            response = await admin_client.post(url, json={"action": "revoke"})
+            assert response.status_code == 200, f"Program ingest revoke failed (HTTP {response.status_code})"
             for _ in range(30):
                 ready = await ingest.media_path(path)
                 if not ready or not ready.ready:
