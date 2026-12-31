@@ -839,6 +839,12 @@ function renderItem(data) {
 function pumpSegmentQueue() {
   if (isSegmentPlaying) return;
 
+  // A new frame can advance the queue before the scheduled callback runs.
+  if (fallbackQueueTimer) {
+    clearTimeout(fallbackQueueTimer);
+    fallbackQueueTimer = null;
+  }
+
   var nextSeg = segmentStore[expectedSeq];
   if (!nextSeg) {
     // It hasn't arrived yet. Set the 65s last-resort timeout if not already set (to accommodate slow local translation).

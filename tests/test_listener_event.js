@@ -865,13 +865,19 @@ async function run() {
   });
   const floorStream = whepOpts;
   const frenchFeed = ttsSocket();
-  sendDelayedSpeech(33);
-  assert(activeSpeech.size === 2 && floorStream.audioEl.muted, 'French speech is queued over muted floor audio');
+  // Two more sentences arrive before the queue's next 30 ms callback.
+  sendFloorSegment(33, 's33', 'Third', 'Troisième', 'audio');
+  sendFloorSegment(34, 's34', 'Fourth', 'Quatrième', 'audio');
+  sendDelayedSpeech(35);
+  assert(activeSpeech.size === 4 && floorStream.audioEl.muted, 'French speech is queued over muted floor audio');
+  assert(pendingTimers(30) === 1, 'rapid speech frames leave only one queue callback pending');
   assert(pendingTimers(3000) === 1, 'the next French sentence is held for program sync');
   const stopsBeforeOriginal = whepStops;
   choose(translationLangSelect, '');
   assert(activeSpeech.size === 0, 'choosing Original stops all scheduled French speech');
   assert(pendingTimers(3000) === 0, 'choosing Original cancels the held French sentence');
+  runTimers(30);
+  assert(pendingTimers(65000) === 0, 'the stopped queue never starts a wait for another French sentence');
   assert(whepStops === stopsBeforeOriginal, 'choosing Original keeps floor WHEP running');
   assert(
     frenchFeed.readyState === 3 && whepOpts === floorStream && !floorStream.audioEl.muted,
