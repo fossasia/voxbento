@@ -598,6 +598,7 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
   const hasRelay = state.ingestConnected || state.ingestStarting
   if (!eligible) {
     relayRecovery = 'available'
+    whipAttempts = 0
     // A ticket refusal can precede Stop or reassignment. Leave a later local
     // test alone on repeated updates while the booth remains locked.
     if (hasRelay || wasUnlocked || state.activeInterpreterId !== state.participantId) muteBoothMic()
@@ -1247,6 +1248,13 @@ function releaseWhipResource(url) {
   if (url) fetch(url, { method: 'DELETE' }).catch((error) => console.warn('WHIP release failed:', error))
 }
 
+class WhipError extends Error {
+  constructor(status, detail) {
+    super(`WHIP error ${status}: ${detail}`)
+    this.status = status
+  }
+}
+
 /** POST the local SDP offer to MediaMTX with a fresh publish ticket and apply the answer.
  * @throws {Error} If the ticket, WHIP offer or answer is refused.
  */
@@ -1254,6 +1262,7 @@ async function doWhipIngest(peerConnection) {
   const whipUrl = `${state.whipBase}/${encodeURIComponent(state.channelId)}/whip`
   const ticket = await requestPublishTicket()
   if (!isCurrentRelay(peerConnection)) return
+  whipAttempts++
   const response = await fetch(whipUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/sdp', Authorization: `Bearer ${ticket}` },
@@ -1261,7 +1270,7 @@ async function doWhipIngest(peerConnection) {
   })
   if (!response.ok) {
     const detail = await response.text().catch(() => response.statusText)
-    throw new Error(`WHIP error ${response.status}: ${detail}`)
+    throw new WhipError(response.status, detail)
   }
   const location = response.headers.get('Location')
   const resource = location ? new URL(location, whipUrl).href : null
@@ -1291,6 +1300,8 @@ let relayStartTimer = null
 let disconnectTimer = null
 // An interrupted replacement stays pending until an authorized socket rejoins.
 let relayRecovery = 'available' // available | pending | spent
+// Count POSTs across socket interruptions until this start succeeds or the turn ends.
+let whipAttempts = 0
 let relayErrorVisible = false
 const RELAY_LOST = 'Audio connection lost. Reload the page to try again.'
 
@@ -1383,8 +1394,13 @@ function recoverRelay(pc) {
 const _RELAY_RETRY_INTERVAL_MS = 200
 const _RELAY_MAX_ATTEMPTS = 8
 
-function attemptRelayStart(attempt) {
-  if (attempt >= _RELAY_MAX_ATTEMPTS) { state.ingestStarting = false; return }
+function attemptRelayStart(delayMs) {
+  if (whipAttempts >= _RELAY_MAX_ATTEMPTS) {
+    relayRecovery = 'spent'
+    showError(RELAY_LOST, 'relay')
+    renderMicControls()
+    return
+  }
   state.ingestStarting = true
   relayStartTimer = window.setTimeout(async () => {
     if (!canPublish() || state.ingestConnected) { state.ingestStarting = false; return }
@@ -1411,6 +1427,7 @@ function attemptRelayStart(attempt) {
       if (!state.whipBase) throw new Error('MEDIAMTX_WHIP_BASE is not configured')
       await doWhipIngest(pc)
       if (!isCurrentRelay(pc)) return
+      whipAttempts = 0
       if (relayRecovery === 'pending') relayRecovery = 'spent'
       state.ingestConnected = true
       state.ingestStarting = false
@@ -1426,20 +1443,22 @@ function attemptRelayStart(attempt) {
       if (state.peerConnection !== pc) return
       closeRelayPeer()
       if (!canPublish()) return
-      if (error.message.includes('409') && attempt < _RELAY_MAX_ATTEMPTS - 1) {
-        attemptRelayStart(attempt + 1)
+      if (error instanceof WhipError && error.status === 409) {
+        attemptRelayStart(_RELAY_RETRY_INTERVAL_MS)
         return
       }
-      if (relayRecovery === 'pending') {
-        relayRecovery = 'spent'
+      const recovering = relayRecovery === 'pending'
+      relayRecovery = 'spent'
+      if (recovering) {
         console.warn('Booth audio recovery failed:', error.message)
         showError(RELAY_LOST, 'relay')
       } else {
-        showError(`Could not start relay: ${error.message}`, 'relay')
+        const retry = state.micStream ? 'Reload the page to try again.' : 'Allow microphone access, then reload the page.'
+        showError(`Could not start relay (${error.message}). ${retry}`, 'relay')
       }
     }
     renderMicControls()
-  }, attempt === 0 ? 0 : _RELAY_RETRY_INTERVAL_MS)
+  }, delayMs)
 }
 
 

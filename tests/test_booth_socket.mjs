@@ -342,7 +342,7 @@ function micTrack() {
   return Object.assign(new EventTarget(), { readyState: 'live', enabled: true, stop() { this.readyState = 'ended' } })
 }
 
-async function joinedBooth({ holdReplacement, getUserMedia, participants = [] } = {}) {
+async function joinedBooth({ holdReplacement, getUserMedia, participants = [], whipErrors = [] } = {}) {
   class Peer {
     iceGatheringState = 'complete'
     connectionState = 'new'
@@ -365,6 +365,7 @@ async function joinedBooth({ holdReplacement, getUserMedia, participants = [] } 
       if (options.method === 'DELETE') deleted.push(url)
       if (!url.endsWith('/whip') || options.method !== 'POST') return { ok: true }
       tickets.push(options.headers.Authorization)
+      if (whipErrors.length) return whipErrors.shift()
       const session = tickets.length
       if (session === 2) await holdReplacement
       return { ok: true, headers: { get: () => '/session/' + session }, text: async () => 'answer' }
@@ -386,14 +387,14 @@ async function joinedBooth({ holdReplacement, getUserMedia, participants = [] } 
     timers.delete(id)
     return timer.fn()
   }
-  async function publish(ticket) {
+  async function publish(ticket, connected = true) {
     const ws = booth.sockets.at(-1)
     const start = fireTimer()
     await new Promise(setImmediate)
     assert.equal(ws.sent.at(-1).type, 'booth:request-publish-ticket')
     ws.message({ type: 'booth:publish-ticket', ticket })
     await start
-    assert.equal(state.ingestConnected, true)
+    assert.equal(state.ingestConnected, connected)
     return state.peerConnection
   }
   const update = (fields = {}) => ws.message({ type: 'booth:state', state: { ...active, ...fields } })
@@ -541,24 +542,58 @@ for (const flag of ['stopReconnecting', 'relayingOut']) {
 }
 
 // A reload has no previous participant ID, but the session can reclaim a live seat.
-{
+for (const denied of [true, false]) {
   const track = micTrack()
   let opens = 0
   const b = await joinedBooth({
     participants: [{ participant_id: 'A', mic_active: true, ingest_connected: true }],
-    getUserMedia: async () => { opens++; return { getAudioTracks: () => [track] } },
+    getUserMedia: async () => {
+      opens++
+      if (denied) throw new Error('Permission denied')
+      return { getAudioTracks: () => [track] }
+    },
   })
   assert.equal(b.ws.sent[0].participant_id, null)
   b.update()
   const start = b.fireTimer()
   await new Promise(setImmediate)
-  b.ws.message({ type: 'booth:publish-ticket', error: 'Publish ticket refused' })
+  if (!denied) b.ws.message({ type: 'booth:publish-ticket', error: 'Publish ticket refused' })
   await start
-  assert.deepEqual(b.ws.sent.slice(1), [
-    { type: 'booth:update-state', mic_active: false, ingest_connected: false },
-    { type: 'booth:request-publish-ticket' },
-  ])
+  b.update({ participants: [{ participant_id: 'A', mic_active: false, ingest_connected: false }] })
+  const expected = [{ type: 'booth:update-state', mic_active: false, ingest_connected: false }]
+  if (!denied) expected.push({ type: 'booth:request-publish-ticket' })
+  assert.deepEqual(b.ws.sent.slice(1), expected)
   assert.equal(opens, 1)
+  assert.equal(b.timers.size, 0, 'the corrective state cannot restart a failed relay')
+  assert.match(b.elements.errorBanner.textContent, /reload/i)
+}
+
+// Only a real WHIP conflict retries. Neither chat nor a socket reconnect
+// grants a fresh set of attempts for the same start.
+for (const status of [500, 409]) {
+  const attempts = status === 409 ? 8 : 1
+  const whipErrors = Array(attempts).fill({ ok: false, status, text: async () => 'resource 14097' })
+  const b = await joinedBooth({ whipErrors })
+  let ws = b.ws
+  const active = { active_interpreter_id: 'A', broadcast_unlocked: true }
+  for (let i = 0; i < attempts; i++) {
+    if (i === 7) {
+      ws.close()
+      await b.fireTimer()
+      ws = b.sockets.at(-1)
+      ws.open()
+      ws.message({ type: 'booth:joined', participant_id: 'A', state: active })
+    }
+    await b.publish('ticket-' + i, false)
+  }
+  ws.message({ type: 'booth:state', state: active })
+  assert.equal(b.timers.size, 0)
+  ws.message({ type: 'booth:state', state: { ...active, broadcast_unlocked: false } })
+  assert.equal(b.elements.errorBanner.textContent, '')
+  ws.message({ type: 'booth:state', state: active })
+  const next = await b.publish('new-turn')
+  next.change('failed')
+  await b.publish('recovery')
 }
 
 // The server retains live flags through socket grace. Correct them on rejoin
