@@ -861,8 +861,9 @@ async def test_handoff_kick_spares_a_new_incoming_session(media, monkeypatch, ev
 
 
 @pytest.mark.anyio
-async def test_accepting_handoff_suppresses_stale_broadcast_when_superseded(media, monkeypatch):
-    """Mission Control reselects the outgoing interpreter, who opens a fresh session during the kick."""
+@pytest.mark.parametrize("publish_before_kick", [True, False])
+async def test_accepting_handoff_suppresses_stale_broadcast_when_superseded(media, monkeypatch, publish_before_kick):
+    """Mission Control reselects the outgoing interpreter before the old session is kicked."""
     client, (active, backup), paths, kicks, _ = media
     async with handoff_during_kick(media, monkeypatch) as broadcasts:
         older = paths[PATH]["source"]["id"]
@@ -871,12 +872,18 @@ async def test_accepting_handoff_suppresses_stale_broadcast_when_superseded(medi
             session_for(None, granted_role=ROOM_COORDINATOR),
             {"target_id": active, "expected_active_id": backup},
         )
-        newer = await go_live(client, active, paths)
+        if publish_before_kick:
+            newer = await go_live(client, active, paths)
 
     assert kicks == [older]
-    assert paths[PATH]["source"]["id"] == newer
     assert len(broadcasts) == 1
     assert broadcasts[0]["active_interpreter_id"] == active
+    if not publish_before_kick:
+        # The tab only saw itself selected. Peer loss prompts it to get another ticket.
+        assert PATH not in paths
+        assert broadcasts[0]["ingest_status"] == "disconnected"
+        newer = await go_live(client, active, paths)
+    assert paths[PATH]["source"]["id"] == newer
 
 
 @pytest.mark.anyio
