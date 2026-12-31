@@ -372,7 +372,8 @@ class TestJoinRoute:
             resp = await client.get(f"/join/{token_str}", headers={"accept": "text/html"}, follow_redirects=False)
 
         assert resp.status_code == 403
-        assert "Access Denied" in resp.text
+        assert resp.headers["content-type"].startswith("text/html")
+        assert '<h1 class="error-title">Access Denied</h1>' in resp.text
         assert "already been used" in resp.text
 
     @pytest.mark.anyio
