@@ -111,6 +111,7 @@ class TranscriptionProvider:
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         chunk_size_bytes = self.sample_rate * 2 * 3  # 3 seconds
         queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
+        drain_requested = asyncio.Event()
         booth_state = BoothTranscriptionState(booth_id=booth_id)
 
         async def audio_reader_task() -> bool:
@@ -119,10 +120,10 @@ class TranscriptionProvider:
                 try:
                     chunk = await process.stdout.readexactly(chunk_size_bytes)
                 except asyncio.IncompleteReadError as e:
-                    chunk = e.partial
-                    if chunk:
-                        # The last words before the stream ended: wait for room rather than drop them.
-                        await queue.put(chunk)
+                    if e.partial:
+                        # Wake paused inference before waiting for space for the last words.
+                        drain_requested.set()
+                        await queue.put(e.partial)
                     return True
                 except Exception as e:
                     logger.error("[%s] Reader error: %s", booth_id, e)
@@ -132,7 +133,9 @@ class TranscriptionProvider:
                     return True
 
                 # Drop old audio only to keep up with a live source. Drain an exited process in order.
-                if queue.full() and process.returncode is None:
+                if process.returncode is not None:
+                    drain_requested.set()
+                elif queue.full():
                     queue.get_nowait()
                     booth_state.chunks_dropped_total += 1
                     booth_state.consecutive_drops += 1
@@ -143,9 +146,13 @@ class TranscriptionProvider:
                     )
                 await queue.put(chunk)
 
+        def reader_finished(_: asyncio.Task[bool]) -> None:
+            drain_requested.set()
+            # Shut down only once all the buffered audio has been queued.
+            queue.shutdown()
+
         reader = asyncio.create_task(audio_reader_task())
-        # Graceful shutdown drains queued audio and cannot be discarded by the overload purge.
-        reader.add_done_callback(lambda _: queue.shutdown())
+        reader.add_done_callback(reader_finished)
         try:
             consecutive_errors = 0
             while True:
@@ -162,7 +169,11 @@ class TranscriptionProvider:
                     while not queue.empty():
                         queue.get_nowait()
                     await broadcast_callback(booth_id, "[Server overloaded - transcription temporarily paused]")
-                    await asyncio.wait([reader], timeout=10)
+                    try:
+                        async with asyncio.timeout(10):
+                            await drain_requested.wait()
+                    except TimeoutError:
+                        pass
                     booth_state.consecutive_drops = 0
                     consecutive_errors = 0
                     continue

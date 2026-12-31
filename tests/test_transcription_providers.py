@@ -767,6 +767,31 @@ async def test_chunked_eof_ends_the_overload_pause_and_drains_the_short_tail():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("returncode", "full_chunks"), [(None, 2), (0, 3)])
+async def test_chunked_eof_wakes_paused_inference_when_the_queue_refills(returncode, full_chunks):
+    chunk_size = 16000 * 2 * 3
+    process = SimpleNamespace(stdout=asyncio.StreamReader(), returncode=None)
+    process.stdout.feed_data(bytes(6 * chunk_size))
+    provider = TranscriptionProvider()
+    provider.process_chunk = AsyncMock(side_effect=("we", "are", "ready", "now"))
+    captions = []
+
+    async def broadcast(booth_id, message):
+        if isinstance(message, str):
+            assert "overloaded" in message
+            # The reader runs next, once inference has begun its overload pause.
+            process.returncode = returncode
+            process.stdout.feed_data(bytes(full_chunks * chunk_size + 1000))
+            process.stdout.feed_eof()
+        else:
+            captions.append(message)
+
+    await asyncio.wait_for(provider.run_stream(process, "en", "m", ProviderConfig(None), broadcast, "b"), 1)
+    assert [len(call.args[0]) for call in provider.process_chunk.await_args_list] == [chunk_size] * full_chunks + [1000]
+    assert _finals(captions) == ["we are ready" if full_chunks == 2 else "we are ready now"]
+
+
+@pytest.mark.anyio
 async def test_cancelling_chunked_stream_stops_reader_and_inference_without_finalizing():
     started = asyncio.Event()
     delayed = asyncio.get_running_loop().create_future()
