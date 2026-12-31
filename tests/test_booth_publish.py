@@ -21,6 +21,7 @@ from portal.globals import booths
 from portal.roles import INTERPRETER, ROOM_COORDINATOR
 from portal.websockets import manager as manager_module
 from portal.websockets.manager import (
+    ConnectionManager,
     Session,
     _handle_accept_handoff,
     _handle_initiate_handoff,
@@ -750,10 +751,13 @@ async def test_making_someone_else_live_ends_the_outgoing_session(media, from_mi
         coordinator = next(
             p for p, r in booths.get_booth_sync(BOOTH_ID).participants.items() if r.role == ROOM_COORDINATOR
         )
-        requester = session_for(coordinator)
+        requester = session_for(coordinator, granted_role=ROOM_COORDINATOR)
     ws = MockWebSocket()
-
-    await _handle_set_active(ws, requester, {"type": "booth:set-active", "target_id": backup})
+    manager.add(ws, requester)
+    try:
+        await _handle_set_active(ws, requester, {"type": "booth:set-active", "target_id": backup})
+    finally:
+        manager.remove(ws)
 
     assert ws.sent[-1]["state"]["active_interpreter_id"] == backup
     assert kicks == [session_id]
@@ -774,6 +778,109 @@ async def test_the_new_live_interpreters_session_is_kept(media):
 
     assert kicks == [older]
     assert paths[PATH]["source"]["id"] == newer
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("wait_for", ["kick", "membership", "send", "reply"])
+async def test_late_assignment_cannot_overwrite_newer_selection(media, monkeypatch, wait_for):
+    """The first switch to Backup must not arrive after Mission Control selected Active again."""
+    client, (active, backup), paths, _, _ = media
+    await go_live(client, active, paths)
+    room = ConnectionManager()
+    monkeypatch.setattr(manager_module, "manager", room)
+    observer = MockWebSocket()
+    recipient = session_for(backup, granted_role=INTERPRETER, user_id=7)
+    room.add(observer, recipient)
+    requester = MockWebSocket()
+    coordinator = session_for(None, granted_role=ROOM_COORDINATOR)
+    room.add(requester, coordinator)
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    def pause_once(call):
+        async def delayed(*args):
+            if not started.is_set():
+                started.set()
+                await resume.wait()
+            return await call(*args)
+
+        return delayed
+
+    async def membership(_booth_id, users):
+        return users
+
+    if wait_for in {"kick", "reply"}:
+        if wait_for == "kick":
+            monkeypatch.setattr(booth_publish, "_kick_session", pause_once(booth_publish._kick_session))
+        else:
+            # The booth heard the first selection, but the direct reply still awaits listener delivery.
+            listeners = manager_module.listener_manager
+            monkeypatch.setattr(listeners, "broadcast_booth_state", pause_once(listeners.broadcast_booth_state))
+        first = _handle_set_active(requester, coordinator, {"target_id": backup})
+    else:
+        await _handle_initiate_handoff(MockWebSocket(), socket_session(active), {})
+        if wait_for == "send":
+            monkeypatch.setattr(observer, "send_text", pause_once(observer.send_text))
+        else:
+            room.set_membership_checker(pause_once(membership))
+        first = _handle_accept_handoff(observer, recipient, {})
+    monkeypatch.setattr(manager_module, "broadcast_booth_state", broadcast_booth_state)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        tasks.create_task(first)
+        await started.wait()
+        second = tasks.create_task(
+            _handle_set_active(
+                MockWebSocket(),
+                session_for(None, granted_role=ROOM_COORDINATOR),
+                {"target_id": active, "expected_active_id": backup},
+            )
+        )
+        if wait_for == "send":
+            await asyncio.sleep(0)  # The new state must queue behind the in-flight send.
+        else:
+            await second  # Neither MediaMTX nor membership I/O should hold up another assignment.
+        assert booths.get_booth_sync(BOOTH_ID).active_interpreter_id == active
+        resume.set()
+
+    latest = await booths.get_booth(BOOTH_ID)
+    assert observer.sent[-1]["state"] == latest
+    assert requester.sent[-1]["state"] == latest
+    if wait_for in {"kick", "reply"}:
+        assert len(requester.sent) > len(observer.sent)  # The first coordinator also got its direct reply.
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("invalidate", ["remove", "revoke_session", "delete"])
+async def test_assignment_withholds_state_after_access_or_booth_disappears(booth, monkeypatch, invalidate):
+    _, (_, backup) = booth
+    room = ConnectionManager()
+    monkeypatch.setattr(manager_module, "manager", room)
+    ws = MockWebSocket()
+    coordinator = session_for(None, granted_role=ROOM_COORDINATOR, user_id=7)
+    room.add(ws, coordinator)
+
+    async def check_membership(_booth_id, users):
+        if invalidate == "delete":
+            await booths.remove_booth(EVENT, ROOM, "en")
+        else:
+            getattr(room, invalidate)(ws)
+        return users
+
+    room.set_membership_checker(check_membership)
+    await _handle_set_active(ws, coordinator, {"target_id": backup})
+    assert ws.sent == []
+    if invalidate == "delete":
+        assert booths.get_booth_sync(BOOTH_ID) is None
+
+
+@pytest.mark.anyio
+async def test_late_assignment_requests_do_not_recreate_a_deleted_booth(booth):
+    _, (active, backup) = booth
+    session = socket_session(active)
+    await booths.remove_booth(EVENT, ROOM, "en")
+    await _handle_set_active(MockWebSocket(), session, {"target_id": backup})
+    await _handle_accept_handoff(MockWebSocket(), session, {})
+    assert booths.get_booth_sync(BOOTH_ID) is None
 
 
 @pytest.mark.anyio
