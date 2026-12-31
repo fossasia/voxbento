@@ -171,7 +171,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | GET | `/admin/events/{event_id}/usage/export` | CSV | Owner-only usage CSV, one row per UTC day, room, service, provider, model and language, honouring the same dates; formula cells neutralized |
 | GET | `/admin/events/{event_id}/api-settings/` | `admin/api_settings.html` | View encrypted API keys |
 | POST | `/admin/events/{event_id}/api-settings` | — | Update transcription API keys (Fernet-encrypted) |
-| POST | `/admin/events/{event_id}/delete` | — | Cascade-deletes event |
+| POST | `/admin/events/{event_id}/delete` | — | Cascade-deletes event; refused (`303` with `?error=live_booth_active`) while any booth in the event is live |
 | GET | `/admin/events/{event_id}/rooms/` | `admin/room_list.html` | Supports optional `search` query parameter to filter rooms server-side against `Room.display_name` (case-insensitive `ilike` match with SQL wildcard escaping for `%`, `_`, and `\\`). |
 | POST | `/admin/events/{event_id}/rooms/` | — | Creates room; auto-generates Jitsi URL |
 | GET/POST | `/admin/events/{event_id}/rooms/new` | `admin/room_setup.html` | Guided room creation: spoken/listener languages, interpreter/AI delivery, captions and voice; owner-only, POST requires same origin; `?from=setup` returns to the Rooms & languages wizard step |
@@ -188,13 +188,13 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/upload` | — | Upload CSV glossary entries for room AI interpretation |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/export` | — | Export room AI interpretation glossary as CSV |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/delete` | — | Delete specific entry or clear all room glossary entries |
-| POST | `/admin/events/{event_id}/rooms/{room_id}/delete` | — | Deletes room and dependent data only if room belongs to path event; 404 on missing/mismatched room |
+| POST | `/admin/events/{event_id}/rooms/{room_id}/delete` | — | Deletes room and dependent data only if room belongs to path event; 404 on missing/mismatched room; refused (`303` with `?error=live_booth_active`) while any booth in the room is live |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/booths/` | `admin/booth_list.html` | — |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/booths/` | — | Creates DBBooth |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/booths/{booth_id}/` | `admin/booth_detail.html` | DB + live state, tokens, members |
 | POST | `…/booths/{booth_id}/members/` | — | Upserts `BoothMembership` by email + role |
 | POST | `…/booths/{booth_id}/members/{membership_id}/delete` | — | Removes membership |
-| POST | `…/booths/{booth_id}/delete` | — | Deletes DBBooth (cascade) |
+| POST | `…/booths/{booth_id}/delete` | — | Deletes DBBooth (cascade); refused (`303` with `?error=live_booth_active`) while the booth is live |
 | POST | `…/booths/{booth_id}/transcription-settings` | — | Updates provider/model; starts/stops worker |
 | POST | `…/booths/{booth_id}/tokens/` | — | Creates InviteToken with optional expiry |
 | POST | `…/booths/{booth_id}/tokens/{token_id}/revoke` | — | Marks token as used (revokes) |

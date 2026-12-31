@@ -3590,7 +3590,10 @@ def _has_live_booth(booth_keys: Iterable[tuple[str, int, str]]) -> bool:
 def _live_delete_redirect(request: Request, *, list_rel: str, detail_rel: str) -> RedirectResponse:
     """Redirect back to the detail or list page that started the delete with the live-booth error."""
     detail_url = management_url(request, detail_rel)
-    referer_path = urllib.parse.urlparse(request.headers.get("referer", "")).path.rstrip("/")
+    try:
+        referer_path = urllib.parse.urlparse(request.headers.get("referer", "")).path.rstrip("/")
+    except ValueError:
+        referer_path = ""
     target = detail_url if referer_path == detail_url.rstrip("/") else management_url(request, list_rel)
     return safe_redirect(
         url=f"{target}?error={LIVE_BOOTH_DELETE_ERROR}",

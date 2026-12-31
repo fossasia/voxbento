@@ -215,6 +215,27 @@ async def test_idle_booth_room_and_event_still_delete(world):
         assert (await s.execute(select(Event).where(Event.id == world["main"]))).scalar_one_or_none() is None
 
 
+async def test_delete_live_booth_malformed_referer_falls_back_to_list(world):
+    booth_id = await _connect_booth("main", world["hall"], "hi")
+    list_path = f"/admin/events/{world['main']}/rooms/{world['hall']}/booths/"
+    detail_path = f"{list_path}{world['hi']}/"
+
+    async with _client() as c:
+        resp = await c.post(
+            f"{detail_path}delete",
+            cookies=world["admin_cookies"],
+            headers={**ORIGIN, "referer": "http://["},
+        )
+
+    assert resp.status_code == 303
+    assert resp.headers["location"] == f"{list_path}?error={LIVE_BOOTH_DELETE_ERROR}"
+    async with get_session() as s:
+        row = (await s.execute(select(DBBooth).where(DBBooth.id == world["hi"]))).scalar_one_or_none()
+        assert row is not None
+    mem = booths.get_booth_sync(booth_id)
+    assert mem is not None and mem.ingest_status == "connected"
+
+
 async def test_error_banner_renders_on_delete_pages(world):
     pages = [
         f"/admin/events/?error={LIVE_BOOTH_DELETE_ERROR}",
