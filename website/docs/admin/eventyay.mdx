@@ -18,6 +18,8 @@ By default, create the event in VoxBento with the same slug and give the person 
 
 Only an operator who trusts the eventyay server to check ownership of **every event slug** should add a confidential client to [`OAUTH_TRUSTED_CLIENT_IDS`](../configuration/environment-variables.mdx). Such a client can also create events and grant ownership. Keep test and production clients separate.
 
+If you change that setting, restart the portal with the updated environment. For Docker Compose, recreate the portal container so it picks up the new value.
+
 ## Connect an event
 
 1. In eventyay, switch on the **Interpretation** plugin for the event.
