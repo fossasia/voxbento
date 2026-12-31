@@ -25,6 +25,7 @@ const state = {
   peerConnection: null,
   whipResourceUrl: null,
   micMuted: true,
+  micMutedByUser: false,
   /** The device itself is muted (keyboard key, OS input mute, headset button), as the browser reports it. */
   micDeviceMuted: false,
   ingestConnected: false,
@@ -203,6 +204,9 @@ function connectWebSocket() {
       state.wsConnected = false
       state.ws = null
       state.joined = false
+      // An established peer can survive the grace period. A pending start needs
+      // a ticket from the socket that still owns this seat.
+      if (state.ingestStarting) closeRelayPeer()
       render()
       if (state.stopReconnecting) return
       const finalMessage = finalCloseMessage(event.code)
@@ -257,6 +261,9 @@ function scheduleReconnect(delayMs) {
 function reconcileIngestAfterRejoin() {
   if (!state.ingestConnected || state.relayingOut) return
   if (state.activeInterpreterId === state.participantId && state.broadcastUnlocked) {
+    // The media connection may have failed while the booth socket was down.
+    if (state.peerConnection) handleRelayConnectionChange(state.peerConnection)
+    if (!state.ingestConnected) return
     wsSend({ type: 'booth:update-state', mic_active: currentMicActive(), ingest_connected: true })
     // A restarted server has lost the caption worker too. Starting a running one changes nothing.
     startTranscription()
@@ -469,6 +476,7 @@ function bindEventHandlers() {
 
   window.addEventListener('beforeunload', () => {
     state.stopReconnecting = true
+    closeRelayPeer()
     if (state.joined && state.participantId) {
       wsSend({ type: 'booth:leave' })
     }
@@ -566,6 +574,7 @@ async function fetchIngestReachability() {
 
 function applyBoothState(payload, { skipAutoStart = false } = {}) {
   const previousActiveInterpreterId = state.activeInterpreterId
+  const previousHandoff = state.handoffState
 
   state.participants = payload.participants || []
   state.activeInterpreterId = payload.active_interpreter_id || null
@@ -573,6 +582,16 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
   state.handoffState = payload.handoff_state || 'idle'
   state.handoffInitiatorId = payload.handoff_initiator_id || null
   state.broadcastUnlocked = payload.broadcast_unlocked || false
+
+  // Allow one automatic replacement per turn or new handoff. Repeated state
+  // messages after a failure must never trigger a fresh microphone request.
+  if (
+    !state.broadcastUnlocked ||
+    state.activeInterpreterId !== state.participantId ||
+    (state.ingestConnected && previousHandoff === 'idle' && state.handoffState !== 'idle')
+  ) {
+    relayRecovery = 'available'
+  }
 
   // Ensure non-active interpreters are always muted locally
   if (state.participantId && state.activeInterpreterId !== state.participantId) {
@@ -583,12 +602,6 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
       }
     }
   }
-
-  const lostActivePublisher =
-    state.ingestConnected &&
-    state.participantId &&
-    previousActiveInterpreterId === state.participantId &&
-    state.activeInterpreterId !== state.participantId
 
   const becameActive =
     state.joined &&
@@ -602,55 +615,25 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
     state.activeInterpreterId !== state.participantId &&
     previousActiveInterpreterId === state.participantId
 
-  // Level-triggered: while broadcast is locked, an active interpreter that is
-  // still publishing must stop — regardless of whether we observed the exact
-  // off→on transition. This makes Mission Control's "Stop" reliable even if a
-  // lock-transition state message was missed or arrived out of order.
-  const lockedWhilePublishing =
-    !state.broadcastUnlocked &&
-    state.ingestConnected &&
-    state.activeInterpreterId === state.participantId
-
-  const lostPublishingRights = lostActivePublisher || lockedWhilePublishing
+  // Stop a pending handshake as well as an established peer, even if we missed
+  // the transition that locked the booth or moved the mic to someone else.
+  const lostPublishingRights =
+    (state.ingestConnected || state.ingestStarting) &&
+    (!state.broadcastUnlocked || state.activeInterpreterId !== state.participantId)
 
   if (lostPublishingRights) {
     state.relayingOut = true
     if (state.micStream) {
       state.micStream.getAudioTracks().forEach((t) => { t.enabled = false })
     }
-    stopLiveIngest().catch(() => {}).then(() => {
+    stopLiveIngest().catch((error) => console.warn('Could not stop booth audio:', error)).finally(() => {
       state.relayingOut = false
-      if (state.micStream) {
-        state.micStream.getAudioTracks().forEach((t) => { t.enabled = !state.micMuted })
-      }
+      // A new Go Live may have arrived while the previous session was stopping.
+      if (!skipAutoStart) startIngestIfReady()
     })
   }
 
-  // Level-triggered: the active interpreter publishes whenever Mission Control
-  // has broadcast unlocked (On). This keeps the booth in lock-step with the
-  // Go Live / Stop toggle without a page reload, and covers every ordering —
-  // already present when unlocked, joining after unlock, or becoming active
-  // while unlocked. The ingestStarting guard prevents overlapping starts when
-  // several state messages arrive during the WHIP handshake.
-  const shouldStartIngest =
-    state.joined &&
-    state.participantId &&
-    state.activeInterpreterId === state.participantId &&
-    state.broadcastUnlocked &&
-    !state.ingestConnected &&
-    !state.ingestStarting
-
-  if (!skipAutoStart && shouldStartIngest) {
-    state.ingestStarting = true
-    if (state.micMuted) {
-      state.micMuted = false
-      if (state.micStream) {
-        state.micStream.getAudioTracks().forEach((t) => { t.enabled = true })
-      }
-      renderMicControls()
-    }
-    attemptRelayStart(0)
-  }
+  if (!skipAutoStart) startIngestIfReady()
 
   // Booth Audio volume defaults: Active=0%, Passive=80%
   if (becameActive) {
@@ -1185,6 +1168,7 @@ function stopLoopbackTest() {
 async function toggleMicMute() {
   // Flip state and update UI immediately for instant visual feedback.
   state.micMuted = !state.micMuted
+  state.micMutedByUser = state.micMuted
   renderMicControls()
   // Then acquire the mic stream if not yet open (may take a moment).
   if (!state.micStream) {
@@ -1238,10 +1222,28 @@ function settlePublishTicket(data) {
   else reject(new Error(data.error || 'Publish ticket refused'))
 }
 
-/** POST the local SDP offer to MediaMTX with a fresh publish ticket and apply the answer. */
+function canPublish() {
+  return state.joined && state.wsConnected && state.ws?.readyState === WebSocket.OPEN &&
+    !state.stopReconnecting && !state.relayingOut && state.broadcastUnlocked &&
+    state.participantId && state.activeInterpreterId === state.participantId
+}
+
+// Stop, a new assignment or a socket replacement can invalidate a pending offer.
+function isCurrentRelay(pc) {
+  return state.peerConnection === pc && canPublish()
+}
+
+function releaseWhipResource(url) {
+  if (url) fetch(url, { method: 'DELETE' }).catch((error) => console.warn('WHIP release failed:', error))
+}
+
+/** POST the local SDP offer to MediaMTX with a fresh publish ticket and apply the answer.
+ * @throws {Error} If the ticket, WHIP offer or answer is refused.
+ */
 async function doWhipIngest(peerConnection) {
   const whipUrl = `${state.whipBase}/${encodeURIComponent(state.channelId)}/whip`
   const ticket = await requestPublishTicket()
+  if (!isCurrentRelay(peerConnection)) return
   const response = await fetch(whipUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/sdp', Authorization: `Bearer ${ticket}` },
@@ -1252,10 +1254,14 @@ async function doWhipIngest(peerConnection) {
     throw new Error(`WHIP error ${response.status}: ${detail}`)
   }
   const location = response.headers.get('Location')
-  if (location) {
-    state.whipResourceUrl = new URL(location, whipUrl).href
+  const resource = location ? new URL(location, whipUrl).href : null
+  if (!isCurrentRelay(peerConnection)) {
+    releaseWhipResource(resource)
+    return
   }
+  state.whipResourceUrl = resource
   const answerSdp = await response.text()
+  if (!isCurrentRelay(peerConnection)) return
   await peerConnection.setRemoteDescription({ type: 'answer', sdp: answerSdp })
 }
 
@@ -1270,19 +1276,27 @@ async function startTranscription() {
   }
 }
 
+const DISCONNECT_GRACE_MS = 4000
+let relayStartTimer = null
+let disconnectTimer = null
+// An interrupted replacement stays pending until an authorized socket rejoins.
+let relayRecovery = 'available' // available | pending | spent
+
+function closeRelayPeer() {
+  clearTimeout(relayStartTimer)
+  clearTimeout(disconnectTimer)
+  const pc = state.peerConnection
+  state.peerConnection = null
+  state.ingestConnected = false
+  state.ingestStarting = false
+  pc?.close()
+  releaseWhipResource(state.whipResourceUrl)
+  state.whipResourceUrl = null
+  if (pendingPublishTicket) settlePublishTicket({ error: 'Relay stopped' })
+}
+
 async function stopLiveIngest() {
-  if (state.ingestConnected || state.whipResourceUrl) {
-    const deleteUrl = state.whipResourceUrl
-      || (state.whipBase && state.channelId
-          ? `${state.whipBase}/${encodeURIComponent(state.channelId)}/whip`
-          : null)
-    state.whipResourceUrl = null
-    if (deleteUrl) fetch(deleteUrl, { method: 'DELETE' }).catch(() => {})
-  }
-  if (state.peerConnection) {
-    state.peerConnection.close()
-    state.peerConnection = null
-  }
+  closeRelayPeer()
   if (!micTestStream && !state.micStream) {
     stopMicMeter()
   }
@@ -1304,9 +1318,48 @@ async function stopLiveIngest() {
       }
     }
   }
-  state.ingestConnected = false
-  state.ingestStarting = false
   renderMicControls()
+}
+
+function startIngestIfReady() {
+  if (!canPublish() || state.ingestConnected || state.ingestStarting || relayRecovery === 'spent') return
+  if (relayRecovery === 'available' && state.micMuted && !state.micMutedByUser) {
+    state.micMuted = false
+    state.micStream?.getAudioTracks().forEach((track) => { track.enabled = true })
+    renderMicControls()
+  }
+  attemptRelayStart(0)
+}
+
+// A handoff kick can land after Mission Control has already selected us again.
+// There may be no further booth message to tell us the old peer is gone.
+function handleRelayConnectionChange(pc) {
+  if (!isCurrentRelay(pc) || !state.ingestConnected) return
+  clearTimeout(disconnectTimer)
+  if (pc.connectionState === 'connected') {
+    setBadge(elements.ingestStatus, 'Ingest connected', 'success')
+  } else if (pc.connectionState === 'disconnected') {
+    // Brief ICE interruptions can recover without replacing a live session.
+    disconnectTimer = window.setTimeout(() => {
+      if (pc.connectionState === 'disconnected') recoverRelay(pc)
+    }, DISCONNECT_GRACE_MS)
+  } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+    recoverRelay(pc)
+  }
+}
+
+function recoverRelay(pc) {
+  if (!isCurrentRelay(pc)) return
+  closeRelayPeer()
+  wsSend({ type: 'booth:update-state', mic_active: false, ingest_connected: false })
+  if (relayRecovery === 'spent') {
+    showError('Audio connection lost. Rejoin the booth to try again.')
+    renderMicControls()
+    return
+  }
+  relayRecovery = 'pending'
+  setBadge(elements.ingestStatus, 'Ingest reconnecting', 'warning')
+  attemptRelayStart(0)
 }
 
 // Retry intervals for WHIP on relay handoff (ms from previous attempt).
@@ -1315,57 +1368,51 @@ const _RELAY_MAX_ATTEMPTS = 8
 
 function attemptRelayStart(attempt) {
   if (attempt >= _RELAY_MAX_ATTEMPTS) { state.ingestStarting = false; return }
-  window.setTimeout(async () => {
-    if (!state.joined || !state.participantId) { state.ingestStarting = false; return }
-    if (state.activeInterpreterId !== state.participantId) { state.ingestStarting = false; return }
-    // Broadcast must be unlocked by Mission Control before any ingest can start.
-    if (!state.broadcastUnlocked) { state.ingestStarting = false; return }
-    if (state.ingestConnected) { state.ingestStarting = false; return }
+  state.ingestStarting = true
+  relayStartTimer = window.setTimeout(async () => {
+    if (!canPublish() || state.ingestConnected) { state.ingestStarting = false; return }
+    let pc = null
     try {
-      await ensureMicStream()
-      if (state.micStream) {
-        state.micStream.getAudioTracks().forEach((t) => { t.enabled = !state.micMuted })
-      }
-      if (state.peerConnection) {
-        state.peerConnection.close()
-        state.peerConnection = null
-      }
-      const pc = new RTCPeerConnection({ iceServers: [] })
+      pc = new RTCPeerConnection({ iceServers: [] })
       state.peerConnection = pc
-      state.micStream.getAudioTracks().forEach((t) => pc.addTrack(t, state.micStream))
-      pc.addEventListener('connectionstatechange', () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-          setBadge(elements.ingestStatus, 'Ingest reconnecting', 'warning')
+      if (relayRecovery === 'pending') {
+        // Reuse the current track exactly as muted by the user. Never open a
+        // microphone as a side effect of a network failure.
+        if (!state.micStream?.getAudioTracks().some((track) => track.readyState === 'live')) {
+          throw new Error('Microphone is no longer available')
         }
-        if (pc.connectionState === 'connected') {
-          setBadge(elements.ingestStatus, 'Ingest connected', 'success')
-        }
-      })
+      } else {
+        await ensureMicStream()
+        if (!isCurrentRelay(pc)) return
+        state.micStream.getAudioTracks().forEach((track) => { track.enabled = !state.micMuted })
+      }
+      state.micStream.getAudioTracks().forEach((track) => pc.addTrack(track, state.micStream))
       const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false })
       await pc.setLocalDescription(offer)
       await waitForIceGathering(pc)
+      if (!isCurrentRelay(pc)) return
       if (!state.whipBase) throw new Error('MEDIAMTX_WHIP_BASE is not configured')
       await doWhipIngest(pc)
+      if (!isCurrentRelay(pc)) return
+      if (relayRecovery === 'pending') relayRecovery = 'spent'
       state.ingestConnected = true
       state.ingestStarting = false
-      // Start backend transcription worker now that WHIP ingest is live
-      if (portal.dataset.eventSlug && portal.dataset.languageCode) {
-        await startTranscription()
-      }
-
+      pc.addEventListener('connectionstatechange', () => handleRelayConnectionChange(pc))
+      handleRelayConnectionChange(pc)
+      if (!isCurrentRelay(pc)) return
       wsSend({ type: 'booth:update-state', mic_active: currentMicActive(), ingest_connected: true })
+      // As on rejoin, reporting live audio must not wait for the caption worker.
+      if (portal.dataset.eventSlug && portal.dataset.languageCode) startTranscription()
       showError('')
     } catch (error) {
-      if (state.peerConnection) {
-        state.peerConnection.close()
-        state.peerConnection = null
-      }
-      state.whipResourceUrl = null
+      if (state.peerConnection !== pc) return
+      closeRelayPeer()
+      if (!canPublish()) return
       if (error.message.includes('409') && attempt < _RELAY_MAX_ATTEMPTS - 1) {
         attemptRelayStart(attempt + 1)
         return
       }
-      state.ingestStarting = false
+      if (relayRecovery === 'pending') relayRecovery = 'spent'
       showError(`Could not start relay: ${error.message}`)
     }
     renderMicControls()
