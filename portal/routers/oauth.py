@@ -129,6 +129,19 @@ async def get_effective_scopes(
     return sorted(set(requested_scopes) & allowed & set(client.scopes_requested))
 
 
+def _unavailable_event(request: Request, client: OAuthClient):
+    headers = {"Cache-Control": "no-store"}
+    if "text/html" not in request.headers.get("accept", ""):
+        raise HTTPException(status_code=404, detail="Event not found.", headers=headers)
+    return templates.TemplateResponse(
+        request,
+        "oauth/access_denied.html",
+        {"app_name": client.name, "event_unavailable": True},
+        status_code=404,
+        headers=headers,
+    )
+
+
 @router.get("/oauth/authorize", include_in_schema=False)
 async def authorize_get(
     request: Request,
@@ -218,6 +231,9 @@ async def authorize_get(
             if not evt:
                 raise HTTPException(status_code=500, detail="Failed to create or fetch event.")
 
+    if evt.deleted_at is not None:
+        return _unavailable_event(request, client)
+
     return templates.TemplateResponse(
         request=request,
         name="oauth/consent.html",
@@ -239,6 +255,7 @@ async def authorize_get(
 
 @router.post("/oauth/authorize", include_in_schema=False)
 async def authorize_post(
+    request: Request,
     client_id: Annotated[str, Form()],
     redirect_uri: Annotated[str, Form()],
     state: Annotated[str, Form()],
@@ -270,10 +287,10 @@ async def authorize_post(
         error_url = urllib.parse.urlunparse(parsed_redirect._replace(query=error_query))
         return RedirectResponse(url=error_url, status_code=303)
 
-    # Ensure event exists
-    event_result = await db.execute(select(Event).where(Event.id == event_id))
-    if not event_result.scalars().first():
-        raise HTTPException(status_code=404, detail="Event not found.")
+    # The event may have been deleted while the consent page was open.
+    event = await db.get(Event, event_id)
+    if event is None or event.deleted_at is not None:
+        return _unavailable_event(request, client)
 
     # Re-validate scopes live
     requested = scope.split()
@@ -383,7 +400,9 @@ async def _handle_authorization_code_grant(
             content={"error": "invalid_request", "error_description": "Missing 'event' parameter"},
         )
     code_event = await db.get(Event, auth_code.event_id)
-    if code_event is None or (event is not None and event != code_event.slug):
+    if code_event is None or code_event.deleted_at is not None:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
+    if event is not None and event != code_event.slug:
         return JSONResponse(
             status_code=400,
             content={"error": "invalid_grant", "error_description": "Code was issued for another event"},
@@ -535,6 +554,9 @@ async def _handle_refresh_token_grant(
         return JSONResponse(
             status_code=400, content={"error": "invalid_grant", "error_description": "Token reuse detected"}
         )
+
+    if token_record.event is None or token_record.event.deleted_at is not None:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
     # Revoke the old token
     token_record.revoked = True
