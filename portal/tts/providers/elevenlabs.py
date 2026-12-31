@@ -22,9 +22,9 @@ MODELS = ("eleven_v4_turbo", "eleven_v4")
 _REJECTED_STATUSES = {400, 422}
 # Synthesis of one translated phrase; the translation worker sets its own, shorter deadline.
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
-
-# Models this server's key was refused for, so later phrases go straight to one that speaks.
-_refused_models: set[str] = set()
+# Models each API key was refused for, so later phrases go straight to one that speaks. Kept here
+# because providers are rebuilt when settings reload, and by hash so a removed key is not retained.
+_refused_by_key: dict[int, set[str]] = {}
 
 
 class ElevenLabsTTSProvider(TTSProvider):
@@ -37,6 +37,7 @@ class ElevenLabsTTSProvider(TTSProvider):
     def __init__(self, api_key: str, voice_id: str = ELEVENLABS_DEFAULT_VOICE_ID):
         self.api_key = api_key
         self.voice_id = voice_id
+        self._refused_models = _refused_by_key.setdefault(hash(api_key), set())
 
     def voice_for(self, voice: str, language_code: str) -> str:
         # ElevenLabs speaks with its own voice id; the room's voice field does not apply.
@@ -54,16 +55,22 @@ class ElevenLabsTTSProvider(TTSProvider):
         if not text:
             return
         language = language_code.split("-")[0].lower()
+        refused: list[str] = []
         for model in MODELS:
-            if model in _refused_models and model != MODELS[-1]:
+            if model in self._refused_models:
                 continue
-            refused = await self._stream(model, text, language, on_audio)
-            if not refused:
+            outcome = await self._stream(model, text, language, on_audio)
+            if outcome is not True:
+                # Remembered only once another model works: if all refuse, the phrase was the problem.
+                if outcome is False:
+                    self._refused_models.update(refused)
                 return
-            _refused_models.add(model)
+            refused.append(model)
 
-    async def _stream(self, model: str, text: str, language: str, on_audio: AudioCallback) -> bool:
+    async def _stream(self, model: str, text: str, language: str, on_audio: AudioCallback) -> bool | None:
         """Stream one phrase's audio. True when the API refused this model, so the next can try.
+
+        False when the model spoke, None when the request failed for another reason.
 
         Raises ``httpx.HTTPError`` when the stream breaks after audio was sent.
         """
@@ -102,6 +109,7 @@ class ElevenLabsTTSProvider(TTSProvider):
                     if usable:
                         emitted = True
                         await on_audio(data[:usable])
+                return False
         except httpx.HTTPStatusError as e:
             logger.error("[TTS] ElevenLabs error for lang %s: HTTP %s", language, e.response.status_code)
         except httpx.HTTPError as e:
@@ -110,4 +118,4 @@ class ElevenLabsTTSProvider(TTSProvider):
                 # partial audio, instead of playing half a sentence as if it were complete.
                 raise
             logger.error("[TTS] ElevenLabs request failed for lang %s: %s", language, type(e).__name__)
-        return False
+        return None
