@@ -20,7 +20,7 @@ import logging
 import secrets
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 import httpx
@@ -53,6 +53,8 @@ class Publisher:
     participant_id: str
     path: str
     session_id: str
+    # Keep one original ID across repeated retries, never a chain of old records.
+    evicted_session_id: str | None = None
 
 
 # Keyed by SHA-256 of the ticket so raw secrets never sit in memory.
@@ -140,7 +142,10 @@ def _remember(publisher: Publisher, *, failed_kick: bool = False) -> None:
     # authorization and make the new live source look unowned.
     sessions.move_to_end(publisher.session_id, last=not failed_kick)
     while len(sessions) > MAX_SESSIONS_PER_BOOTH:
-        sessions.popitem(last=False)
+        _, evicted = sessions.popitem(last=False)
+        if not failed_kick and evicted.participant_id == publisher.participant_id and publisher.session_id in sessions:
+            original_id = evicted.evicted_session_id or evicted.session_id
+            sessions[publisher.session_id] = replace(publisher, evicted_session_id=original_id)
 
 
 def take_departed_publishers(booth_id: str, state: dict) -> list[Publisher]:
@@ -247,39 +252,48 @@ async def end_publishers(
     for such a source. Only handoff protects an ambiguous incoming session:
     departure and revocation must still end an unknown live source.
     """
+    if not publishers:
+        return
+    if handoff and any(p.evicted_session_id for p in publishers):
+        # Find the outgoing live ID before waiting on kicks of failed offers.
+        # By then the incoming interpreter may also have overflowed the store.
+        await _end_unowned_source(publishers, only_while_locked=only_while_locked, handoff=True, before_kicks=True)
     for publisher in publishers:
         try:
             await _kick_session(publisher.path, "webRTCSession", publisher.session_id)
         except (httpx.HTTPError, HTTPException, ValueError) as exc:
             logger.warning("Could not end the publisher of booth %s (%s)", publisher.booth_id, type(exc).__name__)
             _remember(publisher, failed_kick=True)
-    if publishers:
-        await _end_unowned_source(
-            publishers[0].booth_id, publishers[0].path, only_while_locked=only_while_locked, handoff=handoff
-        )
+    await _end_unowned_source(publishers, only_while_locked=only_while_locked, handoff=handoff)
 
 
-async def _end_unowned_source(booth_id: str, path: str, *, only_while_locked: bool, handoff: bool) -> None:
+async def _end_unowned_source(
+    publishers: list[Publisher], *, only_while_locked: bool, handoff: bool, before_kicks: bool = False
+) -> None:
     from portal import program_ingest  # circular import, see _kick_session
 
+    booth_id, path = publishers[0].booth_id, publishers[0].path
     try:
         current = await program_ingest.media_path(path)
         source = current.source if current else None
         sessions = _publishers.get(booth_id, {})
         if source is None or source.id in sessions:
             return
+        if before_kicks and any(p.session_id == source.id for p in publishers):
+            return  # Already claimed and about to be kicked by ID.
         booth = booths.get_booth_sync(booth_id)
         if booth is not None and booth.broadcast_unlocked:
             if only_while_locked:
                 return
-            # If the active interpreter filled the store with retries during the
-            # kick, the missing ID could be their own live session.
-            if (
-                handoff
-                and len(sessions) >= MAX_SESSIONS_PER_BOOTH
-                and all(p.participant_id == booth.active_interpreter_id for p in sessions.values())
-            ):
-                return
+            # Both sides can retry during the lookup. Protect a possible incoming
+            # eviction unless we know this ID belonged to the outgoing side.
+            if handoff:
+                known_outgoing = any(source.id in (p.session_id, p.evicted_session_id) for p in publishers)
+                incoming_evicted = any(
+                    p.evicted_session_id and p.participant_id == booth.active_interpreter_id for p in sessions.values()
+                )
+                if incoming_evicted and not known_outgoing:
+                    return
         await _kick_session(path, source.type, source.id)
     except (httpx.HTTPError, HTTPException, ValueError) as exc:
         logger.warning("Could not check the source of booth %s (%s)", booth_id, type(exc).__name__)

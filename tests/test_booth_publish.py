@@ -665,7 +665,8 @@ async def test_revocation_ends_unknown_source_even_when_backup_retries(media, mo
 
     async def backup_retries(path, source_type, session_id):
         if not kicks:
-            assert await publish(client, token=(await request_ticket(backup))["ticket"]) == 204
+            for _ in range(2):
+                assert await publish(client, token=(await request_ticket(backup))["ticket"]) == 204
         await real_kick(path, source_type, session_id)
 
     monkeypatch.setattr(booth_publish, "_kick_session", backup_retries)
@@ -858,6 +859,10 @@ async def test_assignment_withholds_state_after_access_or_booth_disappears(booth
     ws = MockWebSocket()
     coordinator = session_for(None, granted_role=ROOM_COORDINATOR, user_id=7)
     room.add(ws, coordinator)
+    listeners = manager_module.ListenerConnectionManager()
+    monkeypatch.setattr(manager_module, "listener_manager", listeners)
+    listener = MockWebSocket()
+    listeners.add(listener, BOOTH_ID)
 
     async def check_membership(_booth_id, users):
         if invalidate == "delete":
@@ -871,6 +876,21 @@ async def test_assignment_withholds_state_after_access_or_booth_disappears(booth
     assert ws.sent == []
     if invalidate == "delete":
         assert booths.get_booth_sync(BOOTH_ID) is None
+        assert listener.sent == []
+
+
+@pytest.mark.anyio
+async def test_listener_waiting_for_earlier_send_drops_deleted_booth_state(booth):
+    listeners = manager_module.ListenerConnectionManager()
+    listener = MockWebSocket()
+    listeners.add(listener, BOOTH_ID)
+    state = await booths.get_booth(BOOTH_ID)
+    async with listeners._state_lock(BOOTH_ID):
+        pending = asyncio.create_task(listeners.broadcast_booth_state(BOOTH_ID, state))
+        await asyncio.sleep(0)
+        await booths.remove_booth(EVENT, ROOM, "en")
+    await pending
+    assert listener.sent == []
 
 
 @pytest.mark.anyio
@@ -885,9 +905,15 @@ async def test_late_assignment_requests_do_not_recreate_a_deleted_booth(booth):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("direction", ["offered", "requested"])
-async def test_accepting_handoff_ends_the_outgoing_session(media, direction):
+@pytest.mark.parametrize("after_retry", [False, True])
+async def test_accepting_handoff_ends_the_outgoing_session(media, monkeypatch, direction, after_retry):
     """Whether the mic was offered or requested, only the outgoing interpreter loses their session."""
     client, (active, backup), paths, kicks, _ = media
+    if after_retry:
+        # The source lookup must leave a recorded live ID for the normal kick, exactly once.
+        monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 1)
+        reply = await request_ticket(active)
+        assert await publish(client, token=reply["ticket"]) == 204
     session_id = await go_live(client, active, paths)
     initiator, acceptor = (active, backup) if direction == "offered" else (backup, active)
 
@@ -968,6 +994,50 @@ async def test_handoff_kick_spares_a_new_incoming_session(media, monkeypatch, ev
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("pause_at", "incoming_live", "attempts"),
+    [("kick", False, 3), ("lookup", False, 2), ("lookup", False, 3), ("lookup", True, 2), ("lookup-error", False, 3)],
+)
+async def test_handoff_handles_retries_by_both_interpreters(media, monkeypatch, pause_at, incoming_live, attempts):
+    """The incoming interpreter's failed offers can fill the store while the old audio is still live."""
+    client, (active, backup), paths, kicks, _ = media
+    monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 2)
+
+    async def retry(participant_id, count):
+        for _ in range(count):
+            reply = await request_ticket(participant_id)
+            assert await publish(client, token=reply["ticket"]) == 204
+
+    older = await go_live(client, active, paths)
+    await retry(active, 4)  # Two complete turnovers of the bounded store.
+    assert older not in booth_publish._publishers[BOOTH_ID]
+    await _handle_initiate_handoff(MockWebSocket(), socket_session(backup), {})
+    owner, name = (booth_publish, "_kick_session") if pause_at == "kick" else (ingest, "media_path")
+    original = getattr(owner, name)
+    newer = None
+
+    async def backup_retries(*args):
+        nonlocal newer
+        monkeypatch.setattr(owner, name, original)
+        if incoming_live:
+            newer = await go_live(client, backup, paths)
+        await retry(backup, attempts)
+        if pause_at == "lookup-error":
+            raise httpx.ConnectError("First lookup failed")
+        return await original(*args)
+
+    monkeypatch.setattr(owner, name, backup_retries)
+    await _handle_accept_handoff(MockWebSocket(), socket_session(active), {})
+    assert len(booth_publish._publishers[BOOTH_ID]) == 2
+    if incoming_live:
+        assert newer not in kicks
+        assert paths[PATH]["source"]["id"] == newer
+    else:
+        assert older in kicks
+        assert PATH not in paths
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("publish_before_kick", [True, False])
 async def test_accepting_handoff_suppresses_stale_broadcast_when_superseded(media, monkeypatch, publish_before_kick):
     """Mission Control reselects the outgoing interpreter before the old session is kicked."""
@@ -1006,9 +1076,13 @@ async def test_accepting_handoff_suppresses_stale_broadcast_on_concurrent_stop(m
 
 @pytest.mark.anyio
 async def test_accepting_handoff_suppresses_stale_broadcast_on_deletion(media, monkeypatch):
+    _, (_, backup), *_ = media
+    closing = socket_session(backup)
     async with handoff_during_kick(media, monkeypatch) as broadcasts:
         await booths.remove_booth(EVENT, ROOM, "en")
 
+    await release_participant(closing, immediate=True)
+    assert booths.get_booth_sync(BOOTH_ID) is None
     assert broadcasts == []
 
 

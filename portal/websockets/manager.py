@@ -509,7 +509,7 @@ def listener_booth_state(state: dict) -> dict:
 
 
 def _current_listener_state(booth_id: str, fallback: dict | None = None) -> dict | None:
-    """Listener-safe status read from the registry now, or from ``fallback`` if the booth is gone."""
+    """Read live listener status, using a fallback only for broadcasts started outside the registry."""
     booth = booths.get_booth_sync(booth_id)
     if booth is not None:
         return listener_booth_state(booth.as_public_dict())
@@ -602,17 +602,18 @@ class ListenerConnectionManager:
         for ws in dead:
             self.remove(ws, booth_id)
 
-    async def broadcast_booth_state(self, booth_id: str, state: dict) -> None:
+    async def broadcast_booth_state(self, booth_id: str, state: dict | None) -> None:
         """Send listeners the booth's live/locked status if it changed since the last send.
 
-        ``state`` is only used if the booth has left the registry; otherwise the
-        newest status is read under the booth's lock.
+        A booth removed while waiting for another send must not be announced
+        again from its old snapshot.
         """
+        fallback = state if booths.get_booth_sync(booth_id) is None else None
         async with self._state_lock(booth_id):
             if not self.has_listeners(booth_id):
                 return
-            listener_state = _current_listener_state(booth_id, state)
-            if self._last_state.get(booth_id) == listener_state:
+            listener_state = _current_listener_state(booth_id, fallback)
+            if listener_state is None or self._last_state.get(booth_id) == listener_state:
                 return
             self._last_state[booth_id] = listener_state
             await self.broadcast(booth_id, {"type": "booth:state", "state": listener_state})
@@ -750,8 +751,11 @@ tts_manager = TTSConnectionManager()
 
 async def broadcast_booth_state(booth_id: str, state: dict) -> None:
     """Send the full state to the booth and the listener-safe status to its listeners."""
+    # Membership checks below can outlive the booth. Only a broadcast that
+    # started without a registry entry may fall back to its supplied snapshot.
+    fallback = state if booths.get_booth_sync(booth_id) is None else None
     await manager.broadcast(booth_id, {"type": "booth:state", "state": state})
-    await listener_manager.broadcast_booth_state(booth_id, state)
+    await listener_manager.broadcast_booth_state(booth_id, fallback)
 
 
 async def broadcast_transcription(booth_id: str, payload: str | dict):
@@ -959,6 +963,10 @@ async def release_participant(session: Session, *, immediate: bool) -> None:
     session.participant_id = None
     grace = settings.booth_reconnect_grace_seconds
     if immediate or grace <= 0:
+        # A socket closed during a handoff can unwind after booth deletion.
+        # leave_participant would otherwise recreate an empty booth.
+        if booths.get_booth_sync(session.booth_id) is None:
+            return
         state = await booths.leave_participant(
             session.booth_id, participant_id, session.language, session.channel_id, connection_id=session.connection_id
         )
