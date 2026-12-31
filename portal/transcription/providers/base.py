@@ -110,11 +110,12 @@ class TranscriptionProvider:
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         chunk_size_bytes = self.sample_rate * 2 * 3  # 3 seconds
-        queue = asyncio.Queue(maxsize=2)
+        queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
         booth_state = BoothTranscriptionState(booth_id=booth_id)
 
-        async def audio_reader_task():
-            while process.returncode is None:
+        async def audio_reader_task() -> bool:
+            """Report whether stdout reached EOF. FFmpeg can exit with audio still buffered."""
+            while True:
                 try:
                     chunk = await process.stdout.readexactly(chunk_size_bytes)
                 except asyncio.IncompleteReadError as e:
@@ -122,48 +123,46 @@ class TranscriptionProvider:
                     if chunk:
                         # The last words before the stream ended: wait for room rather than drop them.
                         await queue.put(chunk)
-                    break
+                    return True
                 except Exception as e:
-                    logger.error(f"[{booth_id}] Reader error: {e}")
-                    break
+                    logger.error("[%s] Reader error: %s", booth_id, e)
+                    return False
 
                 if not chunk:
-                    break
+                    return True
 
-                if queue.full():
-                    try:
-                        queue.get_nowait()
-                        booth_state.chunks_dropped_total += 1
-                        booth_state.consecutive_drops += 1
-                        logger.warning(
-                            f"[{booth_id}] Inference lagging: dropped oldest audio chunk. Total dropped: {booth_state.chunks_dropped_total}"
-                        )
-                    except asyncio.QueueEmpty:
-                        pass
+                # Drop old audio only to keep up with a live source. Drain an exited process in order.
+                if queue.full() and process.returncode is None:
+                    queue.get_nowait()
+                    booth_state.chunks_dropped_total += 1
+                    booth_state.consecutive_drops += 1
+                    logger.warning(
+                        "[%s] Inference lagging: dropped oldest audio chunk. Total dropped: %s",
+                        booth_id,
+                        booth_state.chunks_dropped_total,
+                    )
+                await queue.put(chunk)
 
-                try:
-                    queue.put_nowait(chunk)
-                except asyncio.QueueFull:
-                    pass
-
-            await queue.put(None)
-
-        async def inference_task():
+        reader = asyncio.create_task(audio_reader_task())
+        # Graceful shutdown drains queued audio and cannot be discarded by the overload purge.
+        reader.add_done_callback(lambda _: queue.shutdown())
+        try:
             consecutive_errors = 0
             while True:
-                chunk = await queue.get()
-                if chunk is None:
+                try:
+                    chunk = await queue.get()
+                except asyncio.QueueShutDown:
+                    reached_eof = reader.result()
+                    if reached_eof:
+                        await aggregator.handle_clear(booth_id, broadcast_if_empty=False)
                     break
 
                 if booth_state.consecutive_drops > 3:
-                    logger.error(f"[{booth_id}] Overload Protection triggered. Pausing inference for 10s.")
+                    logger.error("[%s] Overload protection triggered. Pausing inference for up to 10s.", booth_id)
                     while not queue.empty():
-                        try:
-                            queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
+                        queue.get_nowait()
                     await broadcast_callback(booth_id, "[Server overloaded - transcription temporarily paused]")
-                    await asyncio.sleep(10)
+                    await asyncio.wait([reader], timeout=10)
                     booth_state.consecutive_drops = 0
                     consecutive_errors = 0
                     continue
@@ -198,18 +197,9 @@ class TranscriptionProvider:
 
                     if latency > 3000:
                         logger.warning(f"[{booth_id}] Inference slow: {latency:.0f}ms")
-
-        reader = asyncio.create_task(audio_reader_task())
-        inference = asyncio.create_task(inference_task())
-
-        done, _ = await asyncio.wait([reader, inference], return_when=asyncio.FIRST_COMPLETED)
-        if reader in done and not inference.done():
-            # The audio ended. The reader queued its end marker last, so let the chunks still
-            # waiting be transcribed instead of dropping the last few seconds of speech.
-            await inference
-
-        reader.cancel()
-        inference.cancel()
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
 
 
 @dataclass(frozen=True)
