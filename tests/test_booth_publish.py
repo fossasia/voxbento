@@ -396,6 +396,13 @@ async def go_live(client, participant_id: str, paths: dict) -> str:
     return session_id
 
 
+async def failed_offers(client, participant_id: str, count: int) -> None:
+    """Authorize offers that never finish negotiating or replace the live source."""
+    for _ in range(count):
+        reply = await request_ticket(participant_id)
+        assert await publish(client, token=reply["ticket"]) == 204
+
+
 def participant_ids() -> list[str]:
     return list(booths.get_booth_sync(BOOTH_ID).participants)
 
@@ -642,9 +649,7 @@ async def test_live_session_evicted_by_failed_retries_is_still_ended(media, monk
     client, (active, _), paths, kicks, _ = media
     monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 2)
     live = await go_live(client, active, paths)
-    for _ in range(3):
-        reply = await request_ticket(active)
-        assert await publish(client, token=reply["ticket"], id=str(uuid4())) == 204
+    await failed_offers(client, active, 3)
     assert live not in booth_publish._publishers[BOOTH_ID]
 
     await release_participant(socket_session(active), immediate=True)
@@ -655,21 +660,20 @@ async def test_live_session_evicted_by_failed_retries_is_still_ended(media, monk
 
 @pytest.mark.anyio
 async def test_revocation_ends_unknown_source_even_when_backup_retries(media, monkeypatch):
-    """A full set of backup authorizations is no proof that the revoked interpreter left the path."""
+    """Even if both interpreters lose session IDs, revocation must end an unknown source."""
     client, (active, backup), paths, kicks, _ = media
     monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 1)
+    await failed_offers(client, active, 1)
     live = await go_live(client, active, paths)
-    # Both interpreters get through auth but fail negotiation, leaving the first session live.
-    assert await publish(client, token=(await request_ticket(active))["ticket"]) == 204
-    real_kick = booth_publish._kick_session
+    await failed_offers(client, active, 1)
+    media_path = ingest.media_path
 
-    async def backup_retries(path, source_type, session_id):
-        if not kicks:
-            for _ in range(2):
-                assert await publish(client, token=(await request_ticket(backup))["ticket"]) == 204
-        await real_kick(path, source_type, session_id)
+    async def backup_retries(path):
+        monkeypatch.setattr(ingest, "media_path", media_path)
+        await failed_offers(client, backup, 3)
+        return await media_path(path)
 
-    monkeypatch.setattr(booth_publish, "_kick_session", backup_retries)
+    monkeypatch.setattr(ingest, "media_path", backup_retries)
     await release_participant(socket_session(active), immediate=True)
 
     assert kicks[-1] == live
@@ -777,6 +781,42 @@ async def test_the_new_live_interpreters_session_is_kept(media):
     # Choosing the interpreter who is already live changes nothing.
     await _handle_set_active(MockWebSocket(), requester, {"type": "booth:set-active", "target_id": backup})
 
+    assert kicks == [older]
+    assert paths[PATH]["source"]["id"] == newer
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reselect", [False, True])
+async def test_assignment_spares_a_new_live_session_evicted_during_the_kick(media, monkeypatch, reselect):
+    """A delayed Mission Control assignment can outlive another selection and fresh WHIP offers."""
+    client, (active, backup), paths, kicks, _ = media
+    monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 1)
+    older = await go_live(client, active, paths)
+    current = active if reselect else backup
+    newer = None
+    real_kick = booth_publish._kick_session
+
+    async def publish_during_kick(*args):
+        nonlocal newer
+        monkeypatch.setattr(booth_publish, "_kick_session", real_kick)
+        if reselect:
+            await _handle_set_active(
+                MockWebSocket(), session_for(None, granted_role=ROOM_COORDINATOR), {"target_id": active}
+            )
+        newer = await go_live(client, current, paths)
+        await failed_offers(client, current, 1)
+        await real_kick(*args)
+
+    monkeypatch.setattr(booth_publish, "_kick_session", publish_during_kick)
+    ws = MockWebSocket()
+    requester = session_for(None, granted_role=ROOM_COORDINATOR)
+    manager.add(ws, requester)
+    try:
+        await _handle_set_active(ws, requester, {"target_id": backup})
+    finally:
+        manager.remove(ws)
+
+    assert ws.sent[-1]["state"]["active_interpreter_id"] == current
     assert kicks == [older]
     assert paths[PATH]["source"]["id"] == newer
 
@@ -894,12 +934,14 @@ async def test_listener_waiting_for_earlier_send_drops_deleted_booth_state(booth
 
 
 @pytest.mark.anyio
-async def test_late_assignment_requests_do_not_recreate_a_deleted_booth(booth):
+async def test_late_assignment_and_leave_do_not_recreate_a_deleted_booth(booth):
     _, (active, backup) = booth
     session = socket_session(active)
     await booths.remove_booth(EVENT, ROOM, "en")
     await _handle_set_active(MockWebSocket(), session, {"target_id": backup})
     await _handle_accept_handoff(MockWebSocket(), session, {})
+    await _handle_leave(session)
+    assert session.participant_id is None
     assert booths.get_booth_sync(BOOTH_ID) is None
 
 
@@ -912,8 +954,7 @@ async def test_accepting_handoff_ends_the_outgoing_session(media, monkeypatch, d
     if after_retry:
         # The source lookup must leave a recorded live ID for the normal kick, exactly once.
         monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 1)
-        reply = await request_ticket(active)
-        assert await publish(client, token=reply["ticket"]) == 204
+        await failed_offers(client, active, 2)
     session_id = await go_live(client, active, paths)
     initiator, acceptor = (active, backup) if direction == "offered" else (backup, active)
 
@@ -984,9 +1025,7 @@ async def test_handoff_kick_spares_a_new_incoming_session(media, monkeypatch, ev
         newer = await go_live(client, backup, paths)
         if evict_new_session:
             # Authorizations whose negotiation never finishes can crowd out the live session.
-            for _ in range(booth_publish.MAX_SESSIONS_PER_BOOTH):
-                reply = await request_ticket(backup)
-                assert await publish(client, token=reply["ticket"]) == 204
+            await failed_offers(client, backup, booth_publish.MAX_SESSIONS_PER_BOOTH)
             assert newer not in booth_publish._publishers[BOOTH_ID]
 
     assert kicks == [older]
@@ -995,21 +1034,29 @@ async def test_handoff_kick_spares_a_new_incoming_session(media, monkeypatch, ev
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("pause_at", "incoming_live", "attempts"),
-    [("kick", False, 3), ("lookup", False, 2), ("lookup", False, 3), ("lookup", True, 2), ("lookup-error", False, 3)],
+    ("pause_at", "early_failures", "incoming_live", "attempts"),
+    [
+        ("kick", 0, False, 3),
+        ("kick", 2, False, 5),  # The first lookup identifies the source before both sides lose IDs.
+        ("lookup", 0, False, 2),
+        ("lookup", 0, False, 3),
+        ("lookup", 0, False, 5),  # A known outgoing ID still ends if incoming history is incomplete.
+        ("lookup", 0, True, 2),
+        ("lookup", 2, False, 3),  # Only the outgoing side has lost track of its middle ID.
+        ("lookup", 2, True, 2),  # Both sides have lost IDs. Spare the new live source.
+        ("lookup-error", 0, False, 3),
+    ],
 )
-async def test_handoff_handles_retries_by_both_interpreters(media, monkeypatch, pause_at, incoming_live, attempts):
+async def test_handoff_handles_retries_by_both_interpreters(
+    media, monkeypatch, pause_at, early_failures, incoming_live, attempts
+):
     """The incoming interpreter's failed offers can fill the store while the old audio is still live."""
     client, (active, backup), paths, kicks, _ = media
     monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 2)
 
-    async def retry(participant_id, count):
-        for _ in range(count):
-            reply = await request_ticket(participant_id)
-            assert await publish(client, token=reply["ticket"]) == 204
-
+    await failed_offers(client, active, early_failures)
     older = await go_live(client, active, paths)
-    await retry(active, 4)  # Two complete turnovers of the bounded store.
+    await failed_offers(client, active, 4 - early_failures)
     assert older not in booth_publish._publishers[BOOTH_ID]
     await _handle_initiate_handoff(MockWebSocket(), socket_session(backup), {})
     owner, name = (booth_publish, "_kick_session") if pause_at == "kick" else (ingest, "media_path")
@@ -1020,8 +1067,9 @@ async def test_handoff_handles_retries_by_both_interpreters(media, monkeypatch, 
         nonlocal newer
         monkeypatch.setattr(owner, name, original)
         if incoming_live:
+            await failed_offers(client, backup, early_failures)
             newer = await go_live(client, backup, paths)
-        await retry(backup, attempts)
+        await failed_offers(client, backup, attempts)
         if pause_at == "lookup-error":
             raise httpx.ConnectError("First lookup failed")
         return await original(*args)

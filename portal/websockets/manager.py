@@ -903,19 +903,7 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
 
 
 async def _handle_leave(session: Session) -> None:
-    if not session.participant_id:
-        return
-    state = await booths.leave_participant(
-        session.booth_id,
-        session.participant_id,
-        session.language,
-        session.channel_id,
-        connection_id=session.connection_id,
-    )
-    session.participant_id = None
-    departed = take_departed_publishers(session.booth_id, state)
-    await end_publishers(departed)
-    await broadcast_booth_state(session.booth_id, state)
+    await release_participant(session, immediate=True)
 
 
 async def _remove_retained_participants(removal: Awaitable[list[tuple[str, dict]]]) -> None:
@@ -954,7 +942,7 @@ async def release_participant(session: Session, *, immediate: bool) -> None:
     A dropped connection keeps the participant, and the active slot they hold,
     for ``booth_reconnect_grace_seconds`` so the same session can reclaim them;
     their WHIP audio goes to MediaMTX directly and keeps playing meanwhile.
-    *immediate* (access revoked or changed) removes them at once and ends the
+    *immediate* (explicit leave or access change) removes them at once and ends the
     WHIP session they opened, whatever state their browser is in (#1285).
     """
     participant_id = session.participant_id
@@ -1041,7 +1029,7 @@ async def _handle_set_active(ws: WebSocket, session: Session, data: dict) -> Non
         return
     # End the audio of whoever was taken off air, even if their socket is down.
     replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
-    await end_publishers(replaced)
+    await end_publishers(replaced, protect_incoming=True)
     if booth is None or booths.get_booth_sync(session.booth_id) is not booth:
         return
     # Broadcast first so a dropped requester cannot prevent delivery. Membership
@@ -1188,7 +1176,7 @@ async def _handle_accept_handoff(ws: WebSocket, session: Session, _data: dict) -
     # The outgoing interpreter may miss the handoff broadcast. Claim their sessions
     # before yielding, just as Mission Control does when it chooses who is live.
     replaced = take_replaced_publishers(session.booth_id, state.get("active_interpreter_id"))
-    await end_publishers(replaced, handoff=True)
+    await end_publishers(replaced, protect_incoming=True)
     # Stop, deletion or reassignment can supersede the handoff during the kick.
     # Otherwise include any participant or chat updates that arrived meanwhile.
     if (
