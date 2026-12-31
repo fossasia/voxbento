@@ -886,8 +886,9 @@ async function run() {
   assert(newRows() === expectedRows, 'late originals reuse the two rows, got ' + newRows());
 
   useFakeTimers();
+  const delayed = { source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 };
   const sendDelayedSpeech = (seq) => ttsSocket().onmessage({
-    data: ttsFrame({ seq, source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 }, true),
+    data: ttsFrame({ seq, ...delayed }, true),
   });
   const floorStream = whepOpts;
   const frenchFeed = ttsSocket();
@@ -909,6 +910,41 @@ async function run() {
     frenchFeed.readyState === 3 && whepOpts === floorStream && !floorStream.audioEl.muted,
     'choosing Original closes the voice feed and unmutes the same floor stream',
   );
+
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  const voiceFeed = ttsSocket();
+  choose(captionModeSelect, 'original');
+  for (const stage of ['text', 'audio']) sendFloorSegment(36, 's36', 'Sixth', 'Sixième', stage);
+  assert(order() === '[36]' && floorStream.audioEl.muted && ttsSocket() === voiceFeed,
+    'Show Original keeps the selected French voice playing on the same feed');
+  choose(captionModeSelect, 'stacked');
+  assert(ttsSocket() === voiceFeed && activeSpeech.size === 1, 'changing the display mode keeps scheduled speech');
+  choose(captionModeSelect, 'original');
+  ttsToggle.checked = false;
+  ttsToggle.dispatchEvent(new Event('change'));
+  choose(captionModeSelect, 'translated');
+  const textFeed = ttsSocket();
+  sendFloorSegment(37, 's37', 'Seventh', 'Septième', 'text');
+  choose(captionModeSelect, 'stacked');
+  assert(
+    textFeed.readyState === 1 && ttsSocket() === textFeed && historyBox.textContent.includes('Septième') &&
+      activeSpeech.size === 0 && !floorStream.audioEl.muted,
+    'returning to translated captions after disabling voice restores text and keeps floor audio',
+  );
+
+  timeline = [];
+  ttsToggle.checked = true;
+  ttsToggle.dispatchEvent(new Event('change'));
+  sendFloorSegment(38, 's38', 'Eighth', 'Huitième', 'text');
+  ttsSocket().onmessage({ data: ttsFrame({
+    seq: 39, segment_id: 's39', caption: 'Ninth', translation: 'Neuvième', audio_pending: true, ...delayed,
+  }, false) });
+  sendFloorSegment(39, 's39', 'Ninth', 'Neuvième', 'audio');
+  runTimers(3000);
+  sendFloorSegment(38, 's38', 'Eighth', 'Huitième', 'audio');
+  runTimers(30);
+  assert(order() === '[38,39]' && gapless(), 'late text preserves audio buffered behind an earlier sentence');
 
   for (const code of [4001, 4003]) {
     choose(translationLangSelect, 'fr');
@@ -961,7 +997,6 @@ async function run() {
   console.log('\n── Caption history across program delays and booth replacement ──');
 
   choose(languageSelect, 'http://mtx/floor2/whep');
-  const delayed = { source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 };
   const draft = { type: 'caption', status: 'partial', segment_id: 'a', text: 'Starting' };
   receive(draft);
   receive({ ...draft, status: 'final', seq: 18, text: 'First', ...delayed });

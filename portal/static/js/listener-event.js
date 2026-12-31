@@ -555,8 +555,15 @@ function openTtsWs(roomId, langCode, boothId) {
         }
         if (seq < expectedSeq) return; // Late stage-2 audio must not replay an expired segment.
 
+        // Program delays can present the pending-text frame after its PCM
+        // arrived, while this sentence is still waiting for an earlier one.
+        const queued = segmentStore[seq];
+        const sameUtterance = frame.header.segment_id && queued?.segmentId === frame.header.segment_id;
+        if (sameUtterance && queued.audioBuffer && frame.header.audio_pending) return;
+
         segmentStore[seq] = {
           seq: seq,
+          segmentId: frame.header.segment_id,
           caption: frame.header.caption || "",
           translation: frame.header.translation || "",
           error: frame.header.error || (frame.header.audio_pending === false && !frame.audioBytes.byteLength ? 'no_audio' : null),
@@ -566,7 +573,7 @@ function openTtsWs(roomId, langCode, boothId) {
             !frame.header.translation &&
             (frame.header.error === 'stale' || (!frame.header.error && frame.header.audio_pending === false)),
           audioBuffer: null,
-          receivedAt: segmentStore[seq]?.receivedAt || Date.now(),
+          receivedAt: sameUtterance ? queued.receivedAt : Date.now(),
         };
 
         if (
@@ -895,13 +902,7 @@ function pumpSegmentQueue() {
 
   isSegmentPlaying = true;
 
-  var mode = captionModeSelect ? captionModeSelect.value : "original";
-  var isTtsActive =
-    ttsSyncEnabled &&
-    Boolean(translationLangSelect.value) &&
-    mode !== "original";
-
-  if (isTtsActive && !nextSeg.error && audioCtx) {
+  if (wantsSpokenTranslation() && !nextSeg.error && audioCtx) {
     if (nextSeg.audioBuffer) {
       try {
         // Use the AudioScheduler for jitter-buffered, gapless playback.
@@ -1105,6 +1106,14 @@ function applyCaptionBlockMode(block, mode) {
 
 captionModeSelect.addEventListener("change", function () {
   applyCaptionMode();
+  // Turning off voice while showing originals closes the unused translation
+  // feed. Reopen it when needed, leaving active speech and retries alone.
+  if (
+    this.value !== "original" && translationLangSelect.value && languageSelect.value &&
+    !ttsWs && !ttsRetryTimer && !ttsStatusHeld
+  ) {
+    applyTtsOverlay();
+  }
   if (followLatest) scrollCaptionsToLatest();
 });
 
@@ -1307,18 +1316,17 @@ languageSelect.addEventListener("change", function () {
   applyTtsOverlay();
 });
 
+function wantsSpokenTranslation() {
+  const target = translationLangSelect.options[translationLangSelect.selectedIndex];
+  return ttsSyncEnabled && Boolean(target?.value) && target.dataset.voice !== "0";
+}
+
 function applyTtsOverlay() {
   var selectedOpt = languageSelect.options[languageSelect.selectedIndex];
   var languageCode = selectedOpt ? selectedOpt.dataset.languageCode : null;
   var roomId = parseInt(roomSelect.value, 10);
   var rData = roomsData.find((r) => r.id.toString() === roomId.toString());
-  var targetOpt =
-    translationLangSelect.options[translationLangSelect.selectedIndex];
-  var canSyncTts =
-    languageCode === "floor" &&
-    rData &&
-    rData.floor_tts_enabled &&
-    !(targetOpt && targetOpt.dataset.voice === "0");
+  var canSyncTts = languageCode === "floor" && rData && rData.floor_tts_enabled;
   var targetLangValue = translationLangSelect.value;
   var boothObjId = selectedOpt ? selectedOpt.dataset.boothObjId : null;
   var boothId = selectedOpt ? selectedOpt.dataset.boothId : null;
@@ -1332,7 +1340,7 @@ function applyTtsOverlay() {
   // We need the TTS stream if we want synchronized TTS audio OR if we want translation text
   var mode = captionModeSelect ? captionModeSelect.value : "original";
   var wantsTranslationText = Boolean(targetLangValue) && mode !== "original";
-  var wantsTtsAudio = ttsSyncEnabled && Boolean(targetLangValue) && canSyncTts;
+  var wantsTtsAudio = canSyncTts && wantsSpokenTranslation();
 
   if (wantsTranslationText || wantsTtsAudio) {
     startTtsWs(roomId, targetLangValue, boothId, selectedAudioDelayMs);
