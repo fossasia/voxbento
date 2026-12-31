@@ -28,6 +28,14 @@ REALTIME_TRANSCRIPTION_URL = "wss://api.openai.com/v1/realtime?intent=transcript
 LANGUAGES_LIST_MODELS = frozenset({"gpt-live-transcribe"})
 
 
+def _normalize_language(language_code: str | None) -> str | None:
+    """Return a stripped explicit language code, or None when unset."""
+    code = (language_code or "").strip()
+    if not code or code == "floor":
+        return None
+    return code
+
+
 class OpenAIProvider(TranscriptionProvider):
     # The realtime API takes 24 kHz PCM
     sample_rate = 24000
@@ -47,7 +55,10 @@ class OpenAIProvider(TranscriptionProvider):
         wav_data = pcm_to_wav(chunk, sample_rate=self.sample_rate)
         headers = {"Authorization": f"Bearer {api_key}"}
         files = {"file": ("audio.wav", wav_data, "audio/wav")}
-        data = {"model": model_variant, "language": language_code}
+        base_data = {"model": model_variant}
+        if language := _normalize_language(language_code):
+            base_data["language"] = language
+        data = dict(base_data)
         if config.terms:
             data["prompt"] = ", ".join(config.terms)
         client = get_http_client()
@@ -62,7 +73,7 @@ class OpenAIProvider(TranscriptionProvider):
                         "https://api.openai.com/v1/audio/transcriptions", headers=headers, files=files, data=data
                     )
                     if "prompt" in data and resp.status_code in (400, 422):
-                        data = {"model": model_variant, "language": language_code}
+                        data = dict(base_data)
                         resp = await client.post(
                             "https://api.openai.com/v1/audio/transcriptions", headers=headers, files=files, data=data
                         )
@@ -93,10 +104,13 @@ class OpenAIProvider(TranscriptionProvider):
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         model_variant = RETIRED_OPENAI_REALTIME_MODELS.get(model_variant, model_variant)
-        if model_variant in LANGUAGES_LIST_MODELS:
-            language = {"languages": [language_code]}
+        normalized_language = _normalize_language(language_code)
+        if not normalized_language:
+            language = {}
+        elif model_variant in LANGUAGES_LIST_MODELS:
+            language = {"languages": [normalized_language]}
         else:
-            language = {"language": language_code}
+            language = {"language": normalized_language}
         api_key = config.get_key()
         if not api_key:
             logger.error("OpenAI API key missing")
