@@ -256,13 +256,19 @@ function scheduleReconnect(delayMs) {
 }
 
 /**
- * The WHIP publish to MediaMTX does not depend on the booth socket, so it can
- * survive a reconnect. The server forgot this interpreter's ingest when the
- * socket dropped: report it again if they are still active, or stop publishing
- * if the booth moved on to another interpreter while they were away.
+ * WHIP can outlive the booth socket, so the server retains live flags during
+ * reconnect grace. Correct our own stale flags once on rejoin, before a
+ * replacement needs a ticket that may never arrive.
  */
 function reconcileIngestAfterRejoin() {
-  if (!state.ingestConnected || state.relayingOut) return
+  if (state.relayingOut) return
+  if (!state.ingestConnected) {
+    const self = state.participants.find((p) => p.participant_id === state.participantId)
+    if (canPublish() && (self?.ingest_connected || self?.mic_active)) {
+      wsSend({ type: 'booth:update-state', mic_active: false, ingest_connected: false })
+    }
+    return
+  }
   if (state.activeInterpreterId === state.participantId && state.broadcastUnlocked) {
     // The media connection may have failed while the booth socket was down.
     if (state.peerConnection) handleRelayConnectionChange(state.peerConnection)

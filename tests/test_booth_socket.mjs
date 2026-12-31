@@ -540,6 +540,43 @@ for (const flag of ['stopReconnecting', 'relayingOut']) {
   assert.equal(b.timers.size, 0, 'no recovery while leaving or stopping')
 }
 
+// The server retains live flags through socket grace. Correct them on rejoin
+// even if the dead peer cannot be replaced, without echoing booth:state.
+for (const outcome of ['refused', 'timeout', 'spent', 'healthy', 'reassigned']) {
+  const b = await publishingBooth()
+  let peer = b.old
+  if (outcome === 'spent') {
+    peer.change('failed')
+    peer = await b.publish('replacement')
+  }
+  b.ws.close()
+  const healthy = outcome === 'healthy'
+  if (!healthy) peer.change('failed')
+  await b.fireTimer()
+  const ws = b.sockets.at(-1)
+  ws.open()
+  const active = outcome === 'reassigned' ? 'B' : 'A'
+  const state = {
+    active_interpreter_id: active, broadcast_unlocked: true, ingest_status: 'connected',
+    participants: [{ participant_id: active, mic_active: true, ingest_connected: true }],
+  }
+  ws.message({ type: 'booth:joined', participant_id: 'A', state })
+  const updates = () => ws.sent.filter((message) => message.type === 'booth:update-state')
+  const expected = active === 'A' ? [{ type: 'booth:update-state', mic_active: healthy, ingest_connected: healthy }] : []
+  assert.deepEqual(updates(), expected, outcome)
+  if (outcome === 'refused' || outcome === 'timeout') {
+    const replacement = b.fireTimer()
+    await new Promise(setImmediate)
+    assert.equal(ws.sent.at(-1).type, 'booth:request-publish-ticket')
+    if (outcome === 'timeout') b.fireTimer()
+    else ws.message({ type: 'booth:publish-ticket', error: 'Publish ticket refused' })
+    await replacement
+  }
+  ws.message({ type: 'booth:state', state })
+  assert.deepEqual(updates(), expected, outcome)
+  assert.equal(b.timers.size, 0)
+}
+
 for (const failedBeforeSocketLoss of [false, true]) {
   const b = await publishingBooth()
   await b.toggleMicMute()
