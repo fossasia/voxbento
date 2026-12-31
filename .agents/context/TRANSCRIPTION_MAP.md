@@ -120,6 +120,12 @@ API keys are stored encrypted on the `events` table (`encrypted_*_api_key` colum
 
 External provider use requires `event.transcription_api_enabled = True`.
 
+**OpenAI language handling:**
+- `None`, `""`, whitespace-only strings, and the internal `"floor"` sentinel are treated as unset.
+- Chunked transcription (`process_chunk()`) omits the optional `language` parameter when unset (including on prompt-retry fallback).
+- Realtime transcription (`run_stream()`) omits both `language` and `languages` from `session.update` when unset.
+- Explicit language codes are stripped and preserved: `gpt-live-transcribe` uses `languages: [code]`, while other OpenAI models use `language: code`.
+
 ---
 
 ## Worker Lifecycle
