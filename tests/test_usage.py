@@ -1307,6 +1307,19 @@ async def test_a_mediamtx_error_does_not_stop_sampling(meter, clock, monkeypatch
 
 
 @pytest.mark.anyio
+async def test_a_malformed_mediamtx_url_does_not_stop_sampling(meter, clock, monkeypatch, caplog):
+    # httpx raises InvalidURL, which is not an httpx.HTTPError, while building the request.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"pageCount": 0, "items": []})
+
+    monkeypatch.setattr(usage, "get_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(usage.settings, "mediamtx_api_base", "http://mediamtx:abc")
+    with caplog.at_level(logging.WARNING, logger="portal.usage"):
+        await usage.ListeningSampler(meter, clock=clock).sample()
+    assert "usage_listening_sample_failed" in caplog.text
+
+
+@pytest.mark.anyio
 async def test_the_sampler_loop_reads_the_ai_translation_sockets(meter, monkeypatch):
     calls = []
     sampler = usage.ListeningSampler(meter)

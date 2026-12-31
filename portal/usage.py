@@ -640,7 +640,7 @@ class ListeningSampler:
     async def _sample_webrtc(self, now: datetime) -> None:
         try:
             items = await whep_sessions()
-        except (httpx.HTTPError, ValueError, TypeError):
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError):
             # Sessions keep their last sample: one still there next time was connected throughout.
             self._outage.failed()
             logger.debug("Listening sample failed", exc_info=True)
