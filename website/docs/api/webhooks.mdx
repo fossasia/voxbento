@@ -52,9 +52,15 @@ The `room.*`, `event.deleted` and `connection.revoked` types go only to apps tha
 }
 ```
 
-A delivery can arrive twice or after a newer one. Treat a `room.updated` as a hint and read the current state from `GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}`. It returns the same settings that `PUT` accepts, and `is_live` for the room and each booth.
+A delivery can arrive twice or after a newer one. When `room.updated` includes a linked `eventyay_room_id`, read the current state with `GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` (`rooms:read` or `rooms:write`). It returns the same settings that `PUT` accepts, and `is_live` for the room and each booth. If the link is `null`, reconcile the room first. Its internal VoxBento ID may identify another room in that path.
 
-To find rooms created before you connected or while deliveries were interrupted, list `GET /api/v1/events/{event_slug}/rooms`. Each entry has a VoxBento `id` and a separate `eventyay_room_id`. Only an explicit `null` means the room is available to link. For example, if the VoxBento ID is 7, send a `PUT` with your own ID in the path and `"room_id": 7` in the body. Older servers may omit the field. Skip those entries to avoid creating duplicates.
+### Recover missed rooms
+
+Listing rooms requires `events:read` or `rooms:read`. Linking requires `rooms:write` and permission to manage the event. A token with only `webhooks:manage` cannot perform either step.
+
+1. List `GET /api/v1/events/{event_slug}/rooms` to find rooms created before you connected or while deliveries were interrupted. Each entry has a VoxBento `id` and a separate `eventyay_room_id`. Only an explicit `null` means the room is available to link. Skip entries that omit the field on older servers.
+2. Check that the external ID you plan to use is still free. For VoxBento room 7, send `PUT /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` with `{"room_id": 7}` to link without changing settings.
+3. Check that the response's `room_id` is 7 before saving the link. If another room already uses that external ID, the request can succeed for the existing room. In that case, refresh the list and reconcile the IDs.
 
 ## Check the signature
 

@@ -115,6 +115,7 @@ async def test_list_rooms_returns_the_events_rooms(seeded_event_with_room):
 
     assert response.status_code == 200, response.text
     rooms = response.json()
+    assert len(rooms) == 2
     assert {room["display_name"]: room["eventyay_room_id"] for room in rooms} == {
         seeded_event_with_room["room_name"]: None,
         "Studio": "external-71",
