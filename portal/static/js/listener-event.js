@@ -449,7 +449,6 @@ function normalizeAudioDelayMs(value) {
 
 function stopCurrentStream() {
   captionDelivery.reset();
-  speechDelivery.reset();
   WhepListener.stop();
   stopTtsWs();
   pendingBoothId = null;
@@ -461,23 +460,6 @@ function stopCurrentStream() {
   lastBroadcastUnlocked = null;
   currentRoomId = null;
   currentSourceType = null;
-
-  // Clear all queued segments and timers
-  if (seqWaitTimer) {
-    clearTimeout(seqWaitTimer);
-    seqWaitTimer = null;
-  }
-  if (fallbackQueueTimer) {
-    clearTimeout(fallbackQueueTimer);
-    fallbackQueueTimer = null;
-  }
-  segmentStore = Object.create(null);
-  expectedSeq = null;
-  isSegmentPlaying = false;
-  if (audioScheduler) {
-    audioScheduler.reset();
-    audioScheduler = null;
-  }
 
   if (captionsRetryTimer) {
     clearTimeout(captionsRetryTimer);
@@ -499,7 +481,6 @@ function stopCurrentStream() {
 }
 
 function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
-  speechDelivery.reset();
   stopTtsWs();
   if (!audioCtx) {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -510,9 +491,6 @@ function startTtsWs(roomId, langCode, boothId, audioDelayMs) {
   }
 
   // Create jitter-buffered audio scheduler for gapless playback
-  if (audioScheduler) {
-    audioScheduler.reset();
-  }
   audioScheduler = window.AudioScheduler.create(audioCtx, {
     jitterBufferSec: 0.25,
     comfortNoiseEnabled: false,
@@ -644,6 +622,7 @@ function openTtsWs(roomId, langCode, boothId) {
     ttsWs = null;
     updateTapToListen();
     if (event.code === 4001 || event.code === 4003) {
+      stopTtsWs();
       ttsStatusHeld = true;
       setStatus("Access ended. Reload the page to join again.", "error");
       return;
@@ -657,7 +636,6 @@ function openTtsWs(roomId, langCode, boothId) {
       // Segments sent while the socket was down never arrive, and a restarted
       // server numbers a booth's segments again from the start, so the queue
       // starts over from the first segment the new socket gets.
-      speechDelivery.reset();
       resetSegmentQueue();
       openTtsWs(roomId, langCode, boothId);
     }, ttsRetryDelayMs);
@@ -666,6 +644,7 @@ function openTtsWs(roomId, langCode, boothId) {
 }
 
 function resetSegmentQueue() {
+  speechDelivery.reset();
   if (seqWaitTimer) {
     clearTimeout(seqWaitTimer);
     seqWaitTimer = null;
@@ -676,10 +655,16 @@ function resetSegmentQueue() {
   }
   segmentStore = Object.create(null);
   expectedSeq = null;
+  firstQueuedSeq = null;
   isSegmentPlaying = false;
 }
 
 function stopTtsWs() {
+  resetSegmentQueue();
+  if (audioScheduler) {
+    audioScheduler.reset();
+    audioScheduler = null;
+  }
   ttsLiveStatus = null;
   ttsStatusHeld = false;
   if (ttsRetryTimer) {
@@ -689,6 +674,7 @@ function stopTtsWs() {
   if (ttsWs) {
     ttsWs.close();
     ttsWs = null;
+    updateTapToListen();
   }
 }
 
@@ -852,6 +838,12 @@ function renderItem(data) {
 
 function pumpSegmentQueue() {
   if (isSegmentPlaying) return;
+
+  // A new frame can advance the queue before the scheduled callback runs.
+  if (fallbackQueueTimer) {
+    clearTimeout(fallbackQueueTimer);
+    fallbackQueueTimer = null;
+  }
 
   var nextSeg = segmentStore[expectedSeq];
   if (!nextSeg) {
@@ -1235,7 +1227,6 @@ if (ttsSyncToggle) {
 }
 
 translationLangSelect.addEventListener("change", function () {
-  speechDelivery.reset();
   if (this.value) {
     if (captionModeSelect.value === "original") {
       captionModeSelect.value = "stacked";
@@ -1244,18 +1235,6 @@ translationLangSelect.addEventListener("change", function () {
     captionModeSelect.value = "original";
   }
   applyCaptionMode();
-
-  if (fallbackQueueTimer) {
-    clearTimeout(fallbackQueueTimer);
-    fallbackQueueTimer = null;
-  }
-  if (isSegmentPlaying) {
-    isSegmentPlaying = false;
-  }
-
-  // Completely clear segment store and reset expected sequence
-  segmentStore = {};
-  expectedSeq = null;
 
   console.log(
     "Language switched to:",
@@ -1410,8 +1389,6 @@ function applyTtsOverlay() {
     sourceData ? sourceData.audio_delay_ms : 0,
   );
 
-  stopTtsWs(); // Stop any existing TTS stream
-
   // We need the TTS stream if we want synchronized TTS audio OR if we want translation text
   var mode = captionModeSelect ? captionModeSelect.value : "original";
   var wantsTranslationText = Boolean(targetLangValue) && mode !== "original";
@@ -1434,6 +1411,7 @@ function applyTtsOverlay() {
       }
     }
   } else {
+    stopTtsWs();
     audioEl.muted = false;
     // If WHEP audio is already playing, refresh the badge to WebRTC
     if (whepAudioLive) {
