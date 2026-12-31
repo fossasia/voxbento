@@ -534,6 +534,62 @@ function tone(ctx, seconds) {
     assert(ctx.sources.at(-1).buffer === buffer && timing.endTime === timing.startTime + buffer.duration,
       'Speech plays unmodified for ' + reason);
   }
+
+  const warn = console.warn;
+  const failure = new RangeError('AudioBuffer allocation failed');
+  let logged;
+  try {
+    console.warn = (message, error) => { logged = error; };
+    ctx.createBuffer = () => { throw failure; };
+    const timing = scheduler.scheduleBuffer(long);
+    assert(logged === failure && ctx.sources.at(-1).buffer === long &&
+      timing.endTime === timing.startTime + long.duration, 'Allocation failure keeps the original speech and timing');
+  } finally {
+    console.warn = warn;
+  }
+  scheduler.reset();
+}
+
+{
+  console.log('\nTest 13: Short attacks survive catch-up without fading or echoing (#1756)');
+  const ctx = new MockAudioContext();
+  const scheduler = createAudioScheduler(ctx, { comfortNoiseEnabled: false });
+  scheduler.scheduleBuffer(tone(ctx, 5));
+  for (const ms of [1, 5, 10]) {
+    const speech = ctx.createBuffer(1, 28800, 24000);
+    const input = speech.getChannelData(0);
+    const width = ms * 24;
+    // Six isolated attacks, 200 ms apart. The original splice split the
+    // 484–489 ms attack in two and reduced its peak by nearly 15 dB.
+    let seed = 11;
+    const onset = n => (84 + n * 200) * 24;
+    for (let n = 0; n < 6; n++) {
+      for (let i = 0; i < width; i++) {
+        seed = (seed * 16807) % 2147483647;
+        input[onset(n) + i] = seed / 2147483647 - 0.5;
+      }
+    }
+    scheduler.scheduleBuffer(speech);
+    const output = ctx.sources.at(-1).buffer.getChannelData(0);
+    const starts = [];
+    for (let i = 0; i < output.length; i++) {
+      if (output[i] && !output[i - 1]) starts.push(i);
+    }
+    assert(starts.length === 6 && starts.every((start, n) => output[start + width] === 0 &&
+      input.subarray(onset(n), onset(n) + width).every((value, i) => value === output[start + i])),
+      ms + ' ms attacks each play once, intact and in order');
+    assert(input.length / output.length > 1.2 && input.length / output.length <= 1.25,
+      'Safe joins still recover time between ' + ms + ' ms attacks');
+  }
+
+  const pulses = ctx.createBuffer(1, 24000, 24000);
+  const samples = pulses.getChannelData(0);
+  // Alternating clicks defer several joins in a row, then a regular pulse
+  // train offers close matches despite the quiet intervals.
+  for (let n = 0; n < 6; n++) samples[n * 480 + 240] = n % 2 ? -0.5 : 0.5;
+  for (let i = 6 * 480; i < samples.length; i += 240) samples.fill(0.5, i, i + 48);
+  scheduler.scheduleBuffer(pulses);
+  assert(ctx.sources.at(-1).buffer.duration < 0.85, 'Catch-up resumes at matching pulses after deferred joins');
   scheduler.reset();
 }
 

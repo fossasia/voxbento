@@ -73,7 +73,10 @@ function createAudioScheduler(audioCtx, opts) {
   function matchingShift(samples, start, target, remaining) {
     let best = 0;
     let bestError = Infinity;
-    const limit = Math.min(target + searchRadius, remaining, windowSize);
+    // After a deferred join, keep the whole search within one window.
+    // Clamping just the upper bound can leave no candidates for the rest of the clip.
+    target = Math.min(target, windowSize - searchRadius);
+    const limit = Math.min(target + searchRadius, remaining);
     for (let shift = target - searchRadius; shift <= limit; shift++) {
       // Sample every fourth point and abandon poor matches early. Squared
       // differences also work on silence without normalizing by signal energy.
@@ -90,6 +93,30 @@ function createAudioScheduler(audioCtx, opts) {
       }
     }
     return best;
+  }
+
+  function wouldSmearAttack(samples, start, shift) {
+    // A short consonant amid silence can score well over 20 ms yet fade
+    // into two weak copies. Check the peaks of both windows in 5 ms slices.
+    const sliceSize = 120;
+    let quietest = Infinity;
+    let loudest = 0;
+    let mismatch = 0;
+    for (let block = start; block < start + windowSize; block += sliceSize) {
+      let firstPeak = 0;
+      let secondPeak = 0;
+      for (let i = block; i < block + sliceSize; i++) {
+        const a = samples[i];
+        const b = samples[i + shift];
+        firstPeak = Math.max(firstPeak, Math.abs(a));
+        secondPeak = Math.max(secondPeak, Math.abs(b));
+        mismatch = Math.max(mismatch, Math.abs(a - b));
+      }
+      quietest = Math.min(quietest, firstPeak, secondPeak);
+      loudest = Math.max(loudest, firstPeak, secondPeak);
+    }
+    // Protect a 12 dB change in level unless the waveforms line up closely.
+    return loudest > 4 * quietest && mismatch > loudest / 4;
   }
 
   function shortenSpeech(buffer, excessSec) {
@@ -114,7 +141,9 @@ function createAudioScheduler(audioCtx, opts) {
       const target = Math.round(maxReduction * step / steps) - removed;
       if (target <= searchRadius) continue;
       const position = step * windowSize;
-      const shift = matchingShift(samples, position + removed, target, maxReduction - removed);
+      const start = position + removed;
+      const shift = matchingShift(samples, start, target, maxReduction - removed);
+      if (wouldSmearAttack(samples, start, shift)) continue;
       joins.push({ position, shift });
       removed += shift;
     }
