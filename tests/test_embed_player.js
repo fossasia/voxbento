@@ -274,6 +274,7 @@ async function runTests() {
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Hallo Welt' }) });
     assert(doc.getElementById('embed-caption-history').children.length === 1, 'Renders translated_caption without language_code');
     assert(doc.getElementById('embed-caption-history').children[0].textContent === 'Hallo Welt', 'Rendered text matches');
+    assert(doc.getElementById('embed-caption-history').children[0].dir === 'auto', 'The text sets the direction of a finished line');
     assert(
       doc.getElementById('embed-caption-scroll').scrollTop === 100,
       'Scrolls inner embed-caption-scroll container to bottom on final caption'

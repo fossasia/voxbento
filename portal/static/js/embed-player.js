@@ -588,6 +588,7 @@ export function initEmbedPlayer(env = {}) {
       } else if (status === 'final') {
         if (text) {
           const p = doc.createElement('div');
+          p.dir = 'auto';
           p.textContent = text;
           historyEl.appendChild(p);
           while (historyEl.children.length > maxHistoryDOM) {

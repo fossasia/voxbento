@@ -326,7 +326,7 @@
 }
 .caption-history-block .lang-label {
     display: inline-block;
-    margin-right: 0.5rem;
+    margin-inline-end: 0.5rem;
     padding: 0.0625rem 0.375rem;
     border: 1px solid currentColor;
     border-radius: 4px;

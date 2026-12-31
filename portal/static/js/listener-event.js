@@ -255,10 +255,14 @@ function resetCaptions() {
 }
 
 // Writes "<label> text" into a caption line; text stays untrusted (textContent only).
+// The text sets the direction of the line: dir="auto" skips the <bdi> in the label.
 function fillCaptionLine(div, langName, text) {
+  div.dir = "auto";
   div.innerHTML =
     '<span class="lang-label"></span><span class="untrusted-text"></span>';
-  div.querySelector(".lang-label").textContent = langName;
+  var label = document.createElement("bdi");
+  label.textContent = langName;
+  div.querySelector(".lang-label").appendChild(label);
   div.querySelector(".untrusted-text").textContent = text;
 }
 
