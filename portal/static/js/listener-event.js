@@ -247,6 +247,7 @@ document.getElementById("live-captions").addEventListener(
 jumpToLatestBtn.addEventListener("click", scrollCaptionsToLatest);
 
 function resetCaptions() {
+  lastOriginalSeq = 0;
   document.getElementById("caption-history").innerHTML = "";
   document.getElementById("caption-current").innerHTML = "";
   var waitingText = document.getElementById("waiting-text");
@@ -339,6 +340,9 @@ var whepPlaybackBlocked = false;
 var captionsWs = null;
 var captionsRetryTimer = null;
 var captionsRetryDelayMs = 1000;
+var lastOriginalSeq = 0;
+var captionRevision = 0;
+var displayedRevision = 0;
 
 var ttsWs = null;
 var ttsRetryTimer = null;
@@ -730,7 +734,9 @@ function openCaptionsWs(boothId) {
     wsProto + "//" + window.location.host + "/ws/captions/" + boothId,
   );
   captionsWs = ws;
-  ws.onmessage = handleCaptionsMessage;
+  ws.onmessage = function (event) {
+    if (ws === captionsWs) handleCaptionsMessage(event);
+  };
   ws.onopen = function () {
     captionsRetryDelayMs = 1000;
   };
@@ -747,6 +753,39 @@ function openCaptionsWs(boothId) {
     }, captionsRetryDelayMs);
     captionsRetryDelayMs = Math.min(captionsRetryDelayMs * 2, 15000);
   };
+}
+
+// Originals are sent in sequence order. Check them before program delays can
+// reorder delivery. A booth recreated at the same address has a new counter,
+// even if the listener socket survived. Translations can arrive out of order.
+function noteOriginalSequence({ seq, segment_id: segmentId }) {
+  if (!seq) return;
+  if (segmentId && seq <= lastOriginalSeq) {
+    const history = document.getElementById("caption-history");
+    const oldest = Array.from(history.children).find((row) => row.dataset.seq);
+    const existing = document.getElementById("segment-seq-" + seq);
+    const previousId = existing?.dataset.status === "final" && existing.dataset.segmentId;
+    if (seq < Number(oldest?.dataset.seq) || (previousId && previousId !== segmentId)) {
+      captionDelivery.reset();
+      resetCaptions();
+    }
+  }
+  lastOriginalSeq = seq;
+}
+
+function placeCaptionRow(history, block, seq, original) {
+  if (!seq) {
+    history.appendChild(block);
+    return;
+  }
+  const rows = Array.from(history.children);
+  const index = rows.indexOf(block);
+  const earlier = rows.findLastIndex((row) => Number(row.dataset.seq) < seq);
+  const later = rows.findIndex((row) => Number(row.dataset.seq) > seq);
+  // A partial already anchors the utterance relative to unnumbered neighbours.
+  if (index > earlier && (later === -1 || index < later)) return;
+  const draft = !original && rows.slice(earlier + 1).find((row) => row.dataset.status === "partial");
+  history.insertBefore(block, rows[later] || draft || null);
 }
 
 function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, status }) {
@@ -766,8 +805,7 @@ function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, st
     block.className = "caption-history-block";
     if (key) block.id = "segment-" + key;
     if (seq) block.dataset.seq = String(seq);
-    const next = seq && Array.from(historyBox.children).find((row) => Number(row.dataset.seq) > seq);
-    historyBox.insertBefore(block, next || null);
+    placeCaptionRow(historyBox, block, seq, status === "final");
     while (historyBox.children.length > 50) historyBox.removeChild(historyBox.firstChild);
     if (!block.parentNode) return; // Older than the retained history.
   }
@@ -776,18 +814,18 @@ function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, st
   // audio bundle for the same sentence must not undo that correction.
   let source = block.querySelector(".caption-src-text");
   const sameSegment = !segmentId || block.dataset.segmentId === segmentId;
-  if (caption && (status === "final" || !source?.dataset.final || !sameSegment)) {
+  if (caption && (status === "final" || block.dataset.status !== "final" || !sameSegment)) {
     if (!source) {
       source = document.createElement("div");
       source.className = "caption-src-text";
       block.insertBefore(source, block.firstChild);
     }
     source.id = "src-" + key;
-    if (seq) source.dataset.final = "true";
+    block.dataset.status = status || (seq ? "final" : "partial");
     const language = languageSelect.options[languageSelect.selectedIndex];
     fillCaptionLine(source, language ? language.text : "Source", caption);
   }
-  if (seq && segmentId && (caption || !block.dataset.segmentId)) block.dataset.segmentId = segmentId;
+  if (segmentId && (caption || !block.dataset.segmentId)) block.dataset.segmentId = segmentId;
 
   if (translation) {
     let target = block.querySelector(".translation-text");
@@ -947,7 +985,14 @@ function handleCaptionsMessage(event) {
   try {
     var data = JSON.parse(event.data);
     if (!event.programDelivered && ['caption', 'translation', 'translated_caption'].includes(data.type)) {
-      captionDelivery.schedule(data, () => handleCaptionsMessage({data: event.data, programDelivered: true}));
+      const revision = data.type === "caption" ? ++captionRevision : 0;
+      if (revision && data.status === "final") noteOriginalSequence(data);
+      captionDelivery.schedule(data, () => {
+        // A delayed draft can outlive even the history row that superseded it.
+        if (revision && data.status === "partial" && revision < displayedRevision) return;
+        displayedRevision = Math.max(displayedRevision, revision);
+        handleCaptionsMessage({ data: event.data, programDelivered: true });
+      });
       return;
     }
     if (data.type === "booth:state") {

@@ -958,6 +958,42 @@ async function run() {
     'late updates outside the 50 most recent rows cannot displace a newer sentence',
   );
 
+  console.log('\n── Caption history across program delays and booth replacement ──');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  const delayed = { source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 };
+  const draft = { type: 'caption', status: 'partial', segment_id: 'a', text: 'Starting' };
+  receive(draft);
+  receive({ ...draft, status: 'final', seq: 18, text: 'First', ...delayed });
+  receive({ ...draft, segment_id: 'b', text: 'Draft', ...delayed });
+  receive({ ...draft, status: 'final', segment_id: 'b', text: 'Second' });
+  runTimers(3000);
+  assert(
+    JSON.stringify(captionRows()) === '[["segment-seq-18","First"],["segment-b","Second"]]',
+    'a delayed final keeps its place and a delayed partial cannot undo an unnumbered final',
+  );
+
+  choose(roomSelect, '1');
+  choose(languageSelect, 'http://mtx/es/whep');
+  const reconnectCaptions = () => {
+    captionsSocket().onclose({ code: 1006 });
+    runTimers(1000);
+    captionsSocket().onopen();
+  };
+  receive({ ...draft, segment_id: 'old109', ...delayed });
+  for (let seq = 109; seq <= 159; seq++) receive({ ...draft, status: 'final', segment_id: 'old' + seq, seq });
+  runTimers(3000);
+  assert(historyBox.firstChild.id === 'segment-seq-110', 'a queued partial stays gone after its final leaves history');
+  reconnectCaptions();
+  receive({ ...draft, status: 'final', seq: 160, segment_id: 'old160', text: 'Recovered' });
+  assert(historyBox.children.length === 50 && historyBox.children.at(-1).id === 'segment-seq-160',
+    'a routine reconnect keeps the preceding sentences');
+  reconnectCaptions();
+  receive(draft);
+  receive({ ...draft, status: 'final', seq: 1, text: 'Recreated' });
+  assert(historyBox.children.at(-1).textContent.includes('Recreated'),
+    'a replacement booth at the same address can start its sequence again');
+
   console.log('\n── Empty translations (#1184) ──');
 
   await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'tts-parser.js')).href);
