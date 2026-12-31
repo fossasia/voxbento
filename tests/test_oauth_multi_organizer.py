@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from html import unescape
+from urllib.parse import parse_qs, urlsplit
 
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
@@ -21,6 +23,8 @@ from portal.models import (
     OAuthToken,
     User,
 )
+from portal.rate_limit import InMemoryRateLimiter
+from portal.roles import ROOM_COORDINATOR
 from portal.routers.oauth import hash_token, is_trusted_client
 
 
@@ -38,6 +42,7 @@ async def setup_db():
 def trust_confidential_client(monkeypatch):
     """The confidential client here plays Eventyay, which the operator trusts (#925)."""
     monkeypatch.setattr(settings, "oauth_trusted_client_ids", "test_confidential_client")
+    monkeypatch.setattr("portal.routers.oauth.auth_rate_limiter", InMemoryRateLimiter(10, 60))
 
 
 def _client():
@@ -764,6 +769,91 @@ async def test_developer_app_cannot_name_someone_elses_event(setup_oauth_clients
     assert page.status_code == 403
     assert allow.status_code == 403
     assert await _role(attacker.id, event.id) is None
+
+
+def authorization_query(client, slug):
+    return {
+        "client_id": client.client_id,
+        "redirect_uri": client.redirect_uris[0],
+        "response_type": "code",
+        "code_challenge": "challenge",
+        "code_challenge_method": "S256",
+        "scope": "events:write events:read",
+        "event": slug,
+        "state": "attempt+one&two",
+        "login_hint": "owner+demo@example.org",
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("slug", ["owned-event", "new-event"])
+async def test_browser_denial_offers_account_switch_without_disclosing_the_event(
+    setup_oauth_clients, developer_app, slug
+):
+    user = setup_oauth_clients["unrelated_user"]
+    params = authorization_query(developer_app, slug)
+    async with _client() as c:
+        c.cookies.set("user_token", create_user_token(user_id=user.id, email=user.email))
+        page = await c.get("/oauth/authorize", params=params, headers={"Accept": "text/html"})
+        assert page.status_code == 403
+        assert user.email in page.text and slug in page.text and "Event owner" in page.text
+        assert "Owned Event" not in page.text and 'name="event_id"' not in page.text
+        assert "Switch account" in page.text
+        link = unescape(page.text.split('href="/login?', 1)[1].split('"', 1)[0])
+        query = parse_qs(link)
+        assert query["switch"] == ["1"]
+        assert query["email"] == [params["login_hint"]]
+        retry = urlsplit(query["next"][0])
+        assert not retry.netloc and retry.path == "/oauth/authorize"
+        assert parse_qs(retry.query) == {k: [v] for k, v in params.items()}
+        assert (await c.get(f"/login?{link}")).status_code == 200
+    async with get_session() as db:
+        assert await db.scalar(select(Event.id).where(Event.slug == "new-event")) is None
+        assert await db.scalar(select(OAuthAuthorizationCode.id)) is None
+
+
+@pytest.mark.anyio
+async def test_app_registration_failure_does_not_send_the_owner_to_switch_accounts(setup_oauth_clients, developer_app):
+    owner = setup_oauth_clients["user"]
+    params = {**authorization_query(developer_app, "owned-event"), "scope": "webhooks:manage"}
+    async with _client() as c:
+        c.cookies.set("user_token", create_user_token(user_id=owner.id, email=owner.email))
+        response = await c.get("/oauth/authorize", params=params, headers={"Accept": "text/html"})
+        assert response.status_code == 403
+        assert "app administrator" in response.text
+        assert "Switch account" not in response.text
+        api = await c.get("/oauth/authorize", params=params)
+        assert api.status_code == 403
+        assert api.json() == {"detail": "You do not have permission to grant the requested scopes for this event."}
+
+
+@pytest.mark.anyio
+async def test_app_can_require_all_scopes_without_changing_partial_consent(setup_oauth_clients, developer_app):
+    user = setup_oauth_clients["unrelated_user"]
+    event = setup_oauth_clients["event"]
+    async with get_session() as db:
+        db.add(EventMembership(user_id=user.id, event_id=event.id, role=ROOM_COORDINATOR))
+        client = await db.get(OAuthClient, developer_app.id)
+        client.scopes_requested = ["rooms:read", "events:write"]
+    params = {**authorization_query(developer_app, event.slug), "scope": "rooms:read events:write"}
+    async with _client() as c:
+        c.cookies.set("user_token", create_user_token(user_id=user.id, email=user.email))
+        partial = await c.get("/oauth/authorize", params=params)
+        assert partial.status_code == 200
+        assert 'name="scope" value="rooms:read"' in partial.text
+        denied = await c.get(
+            "/oauth/authorize", params={**params, "require_all_scopes": "true"}, headers={"Accept": "text/html"}
+        )
+        assert denied.status_code == 403 and "Switch account" in denied.text
+        # Permissions can change between loading a consent form and submitting it.
+        form = {**_allow_form(developer_app, event.id), "scope": params["scope"], "require_all_scopes": "true"}
+        assert (await c.post("/oauth/authorize", data=form)).status_code == 403
+        owner = setup_oauth_clients["user"]
+        c.cookies.set("user_token", create_user_token(user_id=owner.id, email=owner.email))
+        consent = await c.get("/oauth/authorize", params={**params, "require_all_scopes": "true"})
+        assert consent.status_code == 200
+        assert 'name="require_all_scopes" value="true"' in consent.text
+        assert (await c.post("/oauth/authorize", data=form)).status_code == 303
 
 
 @pytest.mark.anyio

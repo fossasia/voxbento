@@ -12,15 +12,21 @@ You need an administrator on both sides.
 
 1. In VoxBento, open `/developer`, apply for developer access, and have an administrator approve it.
 2. Choose **Create New App**. As the redirect URI enter your eventyay address followed by `/interpretation/voxbento/oauth/callback/`, for example `https://eventyay.example.com/interpretation/voxbento/oauth/callback/`. Copy the client ID and the client secret.
-3. Add the client ID to [`OAUTH_TRUSTED_CLIENT_IDS`](../configuration/environment-variables.mdx) and restart VoxBento. Without it, only people who already own the event in VoxBento can connect it.
-4. In eventyay, open the admin **Global settings** and enter the VoxBento base URL, the client ID and the client secret.
+3. In eventyay, open the admin **Global settings** and enter the VoxBento base URL, the client ID and the client secret.
+
+By default, create the event in VoxBento with the same slug and give the person connecting it the **Event owner** role for the whole event under [Team](./members-and-roles.mdx). A Room coordinator can’t grant all the permissions needed for sync.
+
+Only an operator who trusts the eventyay server to check ownership of **every event slug** should add a confidential client to [`OAUTH_TRUSTED_CLIENT_IDS`](../configuration/environment-variables.mdx). Such a client can also create events and grant ownership. Keep test and production clients separate.
 
 ## Connect an event
 
 1. In eventyay, switch on the **Interpretation** plugin for the event.
-2. Open the event's **Interpretation** page, choose **Connect** next to VoxBento, sign in and approve.
+2. Review the eventyay teams that can change this event’s settings. When setting up the event, eventyay sends their active members’ email addresses to VoxBento to add them as Event owners. Removing a person from eventyay later does not remove their VoxBento role.
+3. Open **Video → Interpretation → Services**, choose **Connect** next to VoxBento and check the event and account shown before you authorize.
 
-That is all. VoxBento gets the event with its rooms, and the languages appear in the video rooms.
+If the wrong account is signed in, choose **Switch account** and sign in with an Event owner account. If VoxBento asks for an app administrator, check the app’s registered permissions. Switching accounts can’t add permissions to the app.
+
+After authorization, eventyay sets up the event, rooms and webhook in the background. Check the rooms and languages on both sides before going live.
 
 ## Go on air
 
