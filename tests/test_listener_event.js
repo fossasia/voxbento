@@ -57,6 +57,7 @@ class FakeElement {
   }
 
   set id(value) {
+    if (elementsById.get(this._id) === this) elementsById.delete(this._id);
     this._id = value;
     elementsById.set(value, this);
   }
@@ -117,6 +118,17 @@ class FakeElement {
     child.parentNode = this;
     this.children.push(child);
     if (this.tagName === 'SELECT' && this._selectedIndex === -1) this._selectedIndex = 0;
+    return child;
+  }
+
+  insertBefore(child, reference) {
+    if (reference === null) return this.appendChild(child);
+    if (child === reference) return child;
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const index = this.children.indexOf(reference);
+    if (index === -1) throw new Error('Missing reference child');
+    child.parentNode = this;
+    this.children.splice(index, 0, child);
     return child;
   }
 
@@ -269,7 +281,7 @@ roomSelect.innerHTML =
   '<option value="">-- Select Room --</option><option value="1">Main Hall</option><option value="2">Recovery Hall</option>';
 const captionModeSelect = document.getElementById('caption-mode-select');
 captionModeSelect.innerHTML =
-  '<option value="original">Original</option><option value="translated">Translated</option>';
+  '<option value="original">Original</option><option value="translated">Translated</option><option value="stacked">Stacked</option>';
 document.getElementById('waiting-text').className = 'absolute inset-0 flex';
 
 document.body = new FakeElement('body');
@@ -436,6 +448,12 @@ const languageSelect = document.getElementById('language-select');
 
 function statusText() {
   return document.getElementById('status').textContent;
+}
+
+function captionRows(start = 0) {
+  return historyBox.children.slice(start).map((row) => [
+    row.id, ...row.children.map((line) => line.querySelector('.untrusted-text').textContent),
+  ]);
 }
 
 function choose(select, value) {
@@ -851,13 +869,21 @@ async function run() {
   // The feed's first two sentences arrive out of order: none is scheduled yet, so the earlier one goes first.
   timeline = [];
   choose(translationLangSelect, 'fr');
+  const priorRows = historyBox.children.length;
+  const expectedRows = JSON.stringify([['segment-seq-31', 'First', 'Premier'], ['segment-seq-32', 'Second', 'Deuxième']]);
+  const newRows = () => JSON.stringify(captionRows(priorRows));
   sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'text');
   sendFloorSegment(31, 's31', 'First', 'Premier', 'text');
+  assert(newRows() === expectedRows, 'the text bundles alone show two ordered, paired rows, got ' + newRows());
   sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'audio');
   sendFloorSegment(31, 's31', 'First', 'Premier', 'audio');
   await waitFor(() => timeline.length >= 2);
   assert(order() === '[31,32]', 'the feed plays its first two sentences in order, got ' + order());
   assert(gapless(), 'back to back');
+  assert(newRows() === expectedRows, 'the audio frames leave the same two rows, got ' + newRows());
+  sendFloorSegment(31, 's31', 'First', 'Premier', 'caption');
+  sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'caption');
+  assert(newRows() === expectedRows, 'late originals reuse the two rows, got ' + newRows());
 
   useFakeTimers();
   const sendDelayedSpeech = (seq) => ttsSocket().onmessage({
@@ -893,6 +919,44 @@ async function run() {
     assert(activeSpeech.size === 0 && pendingTimers(3000) === 0, 'a ' + code + ' close cancels scheduled and held speech');
   }
   window.AudioScheduler = stubScheduler;
+
+  console.log('\n── Translations before source captions ──');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  const receive = (message) => captionsSocket().onmessage({ data: JSON.stringify(message) });
+  const target = { type: 'translated_caption', language_code: 'fr', status: 'final' };
+  sendFloorSegment(10, 's10', '', 'Dix', 'text');
+  assert(
+    waitingText.classList.contains('listener-hidden') && JSON.stringify(captionRows()) === '[["segment-seq-10","Dix"]]',
+    'a translation-only bundle replaces the waiting message immediately',
+  );
+  receive({ ...target, seq: 10, text: 'Dix' });
+  receive({ ...target, seq: 10, language_code: 'de', text: 'Zehn' });
+  assert(
+    JSON.stringify(captionRows()) === '[["segment-seq-10","Dix"]]',
+    'a second copy on the captions feed reuses the row and other languages stay out',
+  );
+  choose(captionModeSelect, 'original');
+  receive({ type: 'caption', status: 'final', seq: 10, text: 'Ten' });
+  assert(
+    !historyBox.firstChild.classList.contains('listener-hidden') &&
+      historyBox.firstChild.querySelector('.translation-text').classList.contains('listener-hidden'),
+    'the late source reveals the row in Original mode while its translation stays hidden',
+  );
+  choose(captionModeSelect, 'stacked');
+  receive({ type: 'caption', status: 'partial', segment_id: 'p9', text: 'Ni' });
+  receive({ ...target, seq: 9, text: 'Neuf' });
+  receive({ type: 'caption', status: 'final', segment_id: 'p9', seq: 9, text: 'Nine' });
+  assert(
+    JSON.stringify(captionRows()) === '[["segment-seq-9","Nine","Neuf"],["segment-seq-10","Ten","Dix"]]',
+    'the final merges the partial and translation rows in numeric order, got ' + JSON.stringify(captionRows()),
+  );
+  for (let seq = 11; seq <= 59; seq++) receive({ ...target, seq, text: String(seq) });
+  receive({ ...target, seq: 9, text: 'Late copy' });
+  assert(
+    historyBox.children.length === 50 && historyBox.firstChild.id === 'segment-seq-10' && !historyBox.textContent.includes('Late copy'),
+    'late updates outside the 50 most recent rows cannot displace a newer sentence',
+  );
 
   console.log('\n── Empty translations (#1184) ──');
 
