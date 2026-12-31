@@ -342,7 +342,7 @@ function micTrack() {
   return Object.assign(new EventTarget(), { readyState: 'live', enabled: true, stop() { this.readyState = 'ended' } })
 }
 
-async function joinedBooth({ holdReplacement, getUserMedia } = {}) {
+async function joinedBooth({ holdReplacement, getUserMedia, participants = [] } = {}) {
   class Peer {
     iceGatheringState = 'complete'
     connectionState = 'new'
@@ -378,7 +378,7 @@ async function joinedBooth({ holdReplacement, getUserMedia } = {}) {
   const ws = booth.sockets[0]
   ws.open()
   await opening
-  const active = { active_interpreter_id: 'A', broadcast_unlocked: true }
+  const active = { active_interpreter_id: 'A', broadcast_unlocked: true, participants }
   ws.message({ type: 'booth:joined', participant_id: 'A', state: active })
   function fireTimer() {
     assert.equal(timers.size, 1, 'expected one pending relay timer')
@@ -538,6 +538,27 @@ for (const flag of ['stopReconnecting', 'relayingOut']) {
   b.state[flag] = true
   b.old.change('failed')
   assert.equal(b.timers.size, 0, 'no recovery while leaving or stopping')
+}
+
+// A reload has no previous participant ID, but the session can reclaim a live seat.
+{
+  const track = micTrack()
+  let opens = 0
+  const b = await joinedBooth({
+    participants: [{ participant_id: 'A', mic_active: true, ingest_connected: true }],
+    getUserMedia: async () => { opens++; return { getAudioTracks: () => [track] } },
+  })
+  assert.equal(b.ws.sent[0].participant_id, null)
+  b.update()
+  const start = b.fireTimer()
+  await new Promise(setImmediate)
+  b.ws.message({ type: 'booth:publish-ticket', error: 'Publish ticket refused' })
+  await start
+  assert.deepEqual(b.ws.sent.slice(1), [
+    { type: 'booth:update-state', mic_active: false, ingest_connected: false },
+    { type: 'booth:request-publish-ticket' },
+  ])
+  assert.equal(opens, 1)
 }
 
 // The server retains live flags through socket grace. Correct them on rejoin

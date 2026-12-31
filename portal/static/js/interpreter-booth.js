@@ -257,10 +257,10 @@ function scheduleReconnect(delayMs) {
 
 /**
  * WHIP can outlive the booth socket, so the server retains live flags during
- * reconnect grace. Correct our own stale flags once on rejoin, before a
- * replacement needs a ticket that may never arrive.
+ * reconnect grace. A reload can reclaim those flags on its first join too.
+ * Correct them before requesting a replacement ticket.
  */
-function reconcileIngestAfterRejoin() {
+function reconcileIngestAfterJoin() {
   if (state.relayingOut) return
   if (!state.ingestConnected) {
     const self = state.participants.find((p) => p.participant_id === state.participantId)
@@ -286,7 +286,6 @@ function handleServerMessage(data) {
   if (type === 'booth:joined') {
     reconnectBackoff.reset()
     setBadge(elements.connectionStatus, 'Connected', 'success')
-    const rejoined = state.monitoringStarted
     state.participantId = data.participant_id
     state.joined = true
     // Re-sync to Mission Control's current broadcast state. If a coordinator
@@ -295,9 +294,8 @@ function handleServerMessage(data) {
     // being unlocked from Mission Control — never by the act of joining itself,
     // because a booth defaults to locked (Off) until a coordinator turns it on.
     applyBoothState(data.state)
-    if (rejoined) {
-      reconcileIngestAfterRejoin()
-    } else {
+    reconcileIngestAfterJoin()
+    if (!state.monitoringStarted) {
       state.monitoringStarted = true
       joinMonitoringFeed()
     }
