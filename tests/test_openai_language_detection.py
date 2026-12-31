@@ -15,7 +15,7 @@ from portal.transcription.providers.base import ProviderConfig
 
 
 class _FakeOpenAISocket:
-    def __init__(self, sent_messages: list[dict]) -> None:
+    def __init__(self, sent_messages: list[dict[str, object]]) -> None:
         self._sent_messages = sent_messages
 
     async def __aenter__(self):
@@ -37,7 +37,7 @@ class _FakeOpenAISocket:
 @pytest.mark.anyio
 @pytest.mark.parametrize("language", [None, "", "   ", "floor"])
 async def test_openai_process_chunk_omits_unset_language(monkeypatch, language):
-    sent_payloads: list[dict] = []
+    sent_payloads: list[dict[str, object]] = []
 
     async def fake_post(_url, *, headers=None, files=None, data=None):
         sent_payloads.append(dict(data))
@@ -64,7 +64,7 @@ async def test_openai_process_chunk_omits_unset_language(monkeypatch, language):
 
 @pytest.mark.anyio
 async def test_openai_process_chunk_preserves_explicit_language(monkeypatch):
-    sent_payloads: list[dict] = []
+    sent_payloads: list[dict[str, object]] = []
 
     async def fake_post(_url, *, headers=None, files=None, data=None):
         sent_payloads.append(dict(data))
@@ -101,7 +101,7 @@ async def test_openai_process_chunk_preserves_explicit_language(monkeypatch):
     ],
 )
 async def test_openai_process_chunk_prompt_retry_preserves_language_handling(monkeypatch, language, expected_language):
-    sent_payloads: list[dict] = []
+    sent_payloads: list[dict[str, object]] = []
 
     async def fake_post(_url, *, headers=None, files=None, data=None):
         sent_payloads.append(dict(data))
@@ -153,7 +153,7 @@ async def test_openai_process_chunk_prompt_retry_preserves_language_handling(mon
     ],
 )
 async def test_openai_run_stream_realtime_language_payload(monkeypatch, model, language, expected_transcription):
-    sent_messages: list[dict] = []
+    sent_messages: list[dict[str, object]] = []
 
     def fake_connect(_url, **_kwargs):
         return _FakeOpenAISocket(sent_messages)
