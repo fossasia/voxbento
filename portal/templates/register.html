@@ -27,7 +27,9 @@
     </div>
     {% endif %}
 
-    <form method="post" action="/register" class="login-form">
+    {% set next_url = request.query_params.get('next', '') %}
+    {% set next_query = '?next=' ~ (next_url|urlencode) if next_url else '' %}
+    <form method="post" action="/register{{ next_query }}" class="login-form">
       <label for="email">Email</label>
       <input type="email" id="email" name="email" placeholder="you@example.com" value="{{ email|default(request.query_params.get('email', ''), true) }}" required autofocus />
 
@@ -76,7 +78,7 @@
     </form>
     
     <div class="login-footer">
-      <span>Already have an account? <a href="/login">Sign in</a></span>
+      <span>Already have an account? <a href="/login{{ next_query }}">Sign in</a></span>
       <a href="/">← Back to Portal Home</a>
     </div>
   </div>
