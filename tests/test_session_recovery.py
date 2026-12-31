@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import jwt
 import pytest
@@ -31,7 +33,13 @@ from portal.database import (
     remove_event_membership,
     set_event_membership,
 )
-from portal.join_code_limit import JOIN_CODE_RATE_LIMIT, JoinCodeThrottled, _join_code_attempts, verify_join_code
+from portal.join_code_limit import (
+    JOIN_CODE_RATE_LIMIT,
+    JOIN_CODE_RATE_WINDOW_SECONDS,
+    JoinCodeThrottled,
+    _join_code_attempts,
+    verify_join_code,
+)
 from portal.models import Event, Room, User
 from portal.roles import EVENT_OWNER, INTERPRETER
 from portal.user_admin import set_user_access
@@ -318,6 +326,7 @@ def test_revoked_user_cookie_does_not_override_valid_listener_code(recovery):
 @pytest.mark.parametrize("verified_before_limit", [False, True])
 def test_tts_checks_budget_on_first_code_use_after_membership_loss(recovery, monkeypatch, verified_before_limit):
     client, (_, target, event, room, _) = recovery
+    monkeypatch.setattr("portal.join_code_limit._join_code_attempts", OrderedDict())
 
     async def prepare() -> int:
         async with get_session() as db:
@@ -343,14 +352,27 @@ def test_tts_checks_budget_on_first_code_use_after_membership_loss(recovery, mon
             broadcast(client, room)
             assert socket.receive_bytes().endswith(b"private-pcm")
 
-        monkeypatch.setitem(_join_code_attempts, "testclient", (JOIN_CODE_RATE_LIMIT, time.monotonic()))
+        for _ in range(JOIN_CODE_RATE_LIMIT):
+            assert not verify_join_code("testclient", "wrong-guess", "venue-listener-code")
         broadcast(client, room)
         if verified_before_limit:
             assert socket.receive_bytes().endswith(b"private-pcm")
-        else:
-            with pytest.raises(WebSocketDisconnect) as exc:
-                socket.receive_bytes()
-            assert exc.value.code == 4003
+            return
+        with pytest.raises(WebSocketDisconnect) as exc:
+            _expect_refusal(socket)
+        assert exc.value.code == 1008
+        assert not tts_manager.has_listeners(room.id, "en", f"recovery-test-{room.id}-en")
+
+    with client.websocket_connect(tts_path(room)) as retry:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            _expect_refusal(retry)
+        assert exc.value.code == 1008
+
+    after_window = time.monotonic() + JOIN_CODE_RATE_WINDOW_SECONDS
+    monkeypatch.setattr("portal.join_code_limit.time", SimpleNamespace(monotonic=lambda: after_window))
+    with client.websocket_connect(tts_path(room)) as reconnected:
+        broadcast(client, room)
+        assert reconnected.receive_bytes().endswith(b"private-pcm")
 
 
 @pytest.mark.parametrize("event_code", ["venue-listener-code", None])
