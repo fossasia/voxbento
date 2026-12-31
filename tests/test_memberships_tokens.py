@@ -16,11 +16,13 @@ import os
 
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 
 from portal.auth import create_user_token, decode_token, generate_admin_csrf_token, hash_password
+from portal.database import create_invite_token, get_session, redeem_invite_token, revoke_invite_token
+from portal.roles import INTERPRETER
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -219,6 +221,70 @@ class TestTokenDB:
         assert revoked is not None
         assert revoked.used_at is not None
         assert revoked.is_used is True
+
+    @pytest.mark.anyio
+    async def test_revoke_unredeemed_invite_token_sets_revoked_at_and_used_at(self, setup_db):
+        _, _, booth = await _seed_event_room_booth()
+        async with get_session() as s:
+            tok = await create_invite_token(s, booth_id=booth.id, role=INTERPRETER)
+            token_str = tok.token
+
+        async with get_session() as s:
+            first = await revoke_invite_token(s, token_str)
+        assert first is not None
+        assert first.revoked_at is not None
+        assert first.is_revoked is True
+        assert first.used_at is not None
+        first_revoked_at = first.revoked_at.replace(tzinfo=timezone.utc) if first.revoked_at.tzinfo is None else first.revoked_at
+        first_used_at = first.used_at.replace(tzinfo=timezone.utc) if first.used_at.tzinfo is None else first.used_at
+
+        async with get_session() as s:
+            second = await revoke_invite_token(s, token_str)
+        assert second is not None
+        second_revoked_at = second.revoked_at.replace(tzinfo=timezone.utc) if second.revoked_at.tzinfo is None else second.revoked_at
+        second_used_at = second.used_at.replace(tzinfo=timezone.utc) if second.used_at.tzinfo is None else second.used_at
+        assert second_revoked_at == first_revoked_at
+        assert second_used_at == first_used_at
+
+    @pytest.mark.anyio
+    async def test_revoke_redeemed_invite_token_sets_revoked_at_and_preserves_used_at(self, setup_db):
+        _, _, booth = await _seed_event_room_booth()
+        async with get_session() as s:
+            tok = await create_invite_token(s, booth_id=booth.id, role=INTERPRETER)
+            token_str = tok.token
+        async with get_session() as s:
+            redeemed = await redeem_invite_token(s, token_str)
+        assert redeemed is not None and redeemed.used_at is not None
+        original_used_at = (
+            redeemed.used_at.replace(tzinfo=timezone.utc) if redeemed.used_at.tzinfo is None else redeemed.used_at
+        )
+
+        async with get_session() as s:
+            revoked = await revoke_invite_token(s, token_str)
+        assert revoked is not None
+        assert revoked.revoked_at is not None
+        assert revoked.is_revoked is True
+        revoked_used_at = (
+            revoked.used_at.replace(tzinfo=timezone.utc) if revoked.used_at.tzinfo is None else revoked.used_at
+        )
+        assert revoked_used_at == original_used_at
+        first_revoked_at = (
+            revoked.revoked_at.replace(tzinfo=timezone.utc)
+            if revoked.revoked_at.tzinfo is None
+            else revoked.revoked_at
+        )
+
+        async with get_session() as s:
+            second = await revoke_invite_token(s, token_str)
+        assert second is not None
+        second_revoked_at = (
+            second.revoked_at.replace(tzinfo=timezone.utc) if second.revoked_at.tzinfo is None else second.revoked_at
+        )
+        second_used_at = (
+            second.used_at.replace(tzinfo=timezone.utc) if second.used_at.tzinfo is None else second.used_at
+        )
+        assert second_revoked_at == first_revoked_at
+        assert second_used_at == original_used_at
 
     @pytest.mark.anyio
     async def test_revoke_nonexistent_token(self, setup_db):

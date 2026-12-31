@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+from contextlib import closing
+from datetime import timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+import portal.auth as auth_mod
 from fastapi_app import app
 from portal.auth import (
     create_user_token,
     decode_token,
     generate_admin_csrf_token,
     hash_password,
+    invalidate_token_revocation_cache,
+    is_invite_token_revoked,
 )
+from portal.config import settings
 from portal.database import (
     configure,
     create_booth,
@@ -30,7 +37,7 @@ from portal.database import (
     set_event_membership,
     set_room_membership,
 )
-from portal.models import BoothMembership, EventMembership, InviteToken, RoomMembership
+from portal.models import BoothMembership, EventMembership, InviteToken, RoomMembership, utc_now
 from portal.roles import EVENT_OWNER, INTERPRETER, ROOM_COORDINATOR
 
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
@@ -597,3 +604,284 @@ async def test_revocation_cache_failure_still_commits_and_closes_sockets(event, 
         assert (await s.get(InviteToken, token.token)).revoked_at is not None
     assert "Could not invalidate invite revocation cache (RuntimeError)" in caplog.text
     assert "private token details" not in caplog.text
+
+
+def _utc(dt):
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+@pytest.mark.anyio
+async def test_redeemed_invite_link_stays_visible_and_revocable_on_team_page(event):
+    invalidate_token_revocation_cache()
+    try:
+        async with client() as http:
+            await post(
+                http,
+                event,
+                "links",
+                {"booth": f"booth:{event['booth']}", "link_role": INTERPRETER, "label": "Active Maria", "expires_hours": "48"},
+            )
+            async with get_session() as s:
+                token = (await s.execute(select(InviteToken))).scalar_one()
+
+            join_res = await http.get(f"/join/{token.token}", follow_redirects=False)
+            assert join_res.status_code == 303
+            assert "session_token" in join_res.cookies
+
+            async with get_session() as s:
+                redeemed = await s.get(InviteToken, token.token)
+                assert redeemed is not None and redeemed.used_at is not None
+                original_used_at = _utc(redeemed.used_at)
+
+            page = await http.get(f"{event['base']}/", cookies=event["owner_cookies"])
+            assert page.status_code == 200
+            assert "Active Maria" in page.text
+            assert '<span class="badge badge-valid">In use</span>' in page.text
+            assert f"/join/{token.token}" not in page.text
+            assert "data-copy-target" not in page.text
+            assert f'value="{token.token}"' in page.text
+            assert "Revoke" in page.text
+
+            invalidate_token_revocation_cache()
+            assert await is_invite_token_revoked(token.public_id) is False
+
+            with patch("portal.team.manager.close_token_sessions", new_callable=AsyncMock) as close_sockets:
+                revoked_res = await post(http, event, "links/revoke", {"token": token.token})
+
+            assert revoked_res.status_code == 303
+            assert revoked_res.headers["location"].endswith("?notice=link_revoked")
+            close_sockets.assert_awaited_once_with(token.public_id, booth_id=f"summit-{event['room']}-de")
+
+            async with get_session() as s:
+                tok = await s.get(InviteToken, token.token)
+                assert tok is not None
+                assert tok.revoked_at is not None
+                assert _utc(tok.used_at) == original_used_at
+
+            assert await is_invite_token_revoked(token.public_id) is True
+
+            after = await http.get(f"{event['base']}/", cookies=event["owner_cookies"])
+            assert "Active Maria" not in after.text
+    finally:
+        invalidate_token_revocation_cache()
+
+
+@pytest.mark.anyio
+async def test_redeemed_invite_link_visibility_follows_session_ttl_not_link_expiry(event):
+    now = utc_now()
+    async with get_session() as s:
+        expired_link_active_session = InviteToken(
+            booth_id=event["booth"],
+            role=INTERPRETER,
+            label="Expired Link Active Session",
+            expires_at=now - timedelta(hours=2),
+            used_at=now - timedelta(minutes=30),
+        )
+        stale_redeemed = InviteToken(
+            booth_id=event["booth"],
+            role=INTERPRETER,
+            label="Stale Redeemed Session",
+            expires_at=None,
+            used_at=now - timedelta(seconds=settings.jwt_expiry_seconds + 60),
+        )
+        expired_unredeemed = InviteToken(
+            booth_id=event["booth"],
+            role=INTERPRETER,
+            label="Expired Unredeemed",
+            expires_at=now - timedelta(hours=1),
+            used_at=None,
+        )
+        s.add_all([expired_link_active_session, stale_redeemed, expired_unredeemed])
+        await s.flush()
+        active_token_str = expired_link_active_session.token
+
+    async with client() as http:
+        page = await http.get(f"{event['base']}/", cookies=event["owner_cookies"])
+        assert page.status_code == 200
+        assert "Expired Link Active Session" in page.text
+        assert "In use" in page.text
+        assert "Stale Redeemed Session" not in page.text
+        assert "Expired Unredeemed" not in page.text
+
+        with patch("portal.team.manager.close_token_sessions", new_callable=AsyncMock):
+            res = await post(http, event, "links/revoke", {"token": active_token_str})
+        assert res.status_code == 303
+        assert res.headers["location"].endswith("?notice=link_revoked")
+
+    async with get_session() as s:
+        tok = await s.get(InviteToken, active_token_str)
+        assert tok is not None and tok.revoked_at is not None
+
+
+@pytest.mark.anyio
+async def test_team_revoke_commits_before_cache_invalidation_and_socket_close(tmp_path):
+    invalidate_token_revocation_cache()
+    real_invalidate = auth_mod.invalidate_token_revocation_cache
+    db_path = tmp_path / "team_race.db"
+    await dispose()
+    configure(f"sqlite+aiosqlite:///{db_path}")
+    await init_db()
+    try:
+        async with get_session() as s:
+            owner = await make_user(s, "race-owner@example.org")
+            ev = await create_event(s, slug="summit", display_name="Summit")
+            room = await create_room(s, event_id=ev.id, display_name="Room 1")
+            booth = await create_booth(s, event_id=ev.id, room_id=room.id, language_code="de", language_name="Deutsch")
+            await set_event_membership(s, user_id=owner.id, event_id=ev.id, role=EVENT_OWNER)
+            tok = InviteToken(booth_id=booth.id, role=INTERPRETER, label="Live Race", used_at=utc_now())
+            s.add(tok)
+            await s.flush()
+            tok_token, tok_public_id, ev_id, owner_id = tok.token, tok.public_id, ev.id, owner.id
+
+        owner_jwt = create_user_token(user_id=owner_id, email="race-owner@example.org")
+        owner_cookies = {
+            "user_token": owner_jwt,
+            "admin_csrf": generate_admin_csrf_token(str(decode_token(owner_jwt)["jti"])),
+        }
+
+        assert await is_invite_token_revoked(tok_public_id) is False
+
+        call_order: list[str] = []
+        revoked_at_at_invalidate: str | None = None
+        seen_during_close: bool | None = None
+
+        def spy_invalidate(token_str=None):
+            nonlocal revoked_at_at_invalidate
+            call_order.append("invalidate")
+            with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
+                row = conn.execute(
+                    "SELECT revoked_at FROM invite_tokens WHERE public_id = ?",
+                    (tok_public_id,),
+                ).fetchone()
+                revoked_at_at_invalidate = row[0] if row else None
+            real_invalidate(token_str)
+
+        async def spy_close(public_id, booth_id=None):
+            nonlocal seen_during_close
+            call_order.append("close_sockets")
+            seen_during_close = await is_invite_token_revoked(public_id)
+
+        async with client() as http:
+            with (
+                patch("portal.auth.invalidate_token_revocation_cache", side_effect=spy_invalidate),
+                patch("portal.team.manager.close_token_sessions", side_effect=spy_close),
+            ):
+                res = await http.post(
+                    f"/workspace/events/{ev_id}/team/links/revoke",
+                    data={"token": tok_token},
+                    headers={**ORIGIN, "X-CSRF-Token": owner_cookies["admin_csrf"]},
+                    cookies=owner_cookies,
+                    follow_redirects=False,
+                )
+
+        assert res.status_code == 303
+        assert res.headers["location"].endswith("?notice=link_revoked")
+        assert call_order == ["invalidate", "close_sockets"]
+        assert revoked_at_at_invalidate is not None
+        assert seen_during_close is True
+        assert await is_invite_token_revoked(tok_public_id) is True
+    finally:
+        invalidate_token_revocation_cache()
+
+
+@pytest.mark.anyio
+async def test_direct_booth_token_revoke_revokes_redeemed_post_commit_and_is_idempotent(tmp_path):
+    invalidate_token_revocation_cache()
+    real_invalidate = auth_mod.invalidate_token_revocation_cache
+    db_path = tmp_path / "direct_race.db"
+    await dispose()
+    configure(f"sqlite+aiosqlite:///{db_path}")
+    await init_db()
+    try:
+        original_used_at = utc_now() - timedelta(minutes=5)
+        async with get_session() as s:
+            owner = await make_user(s, "direct-owner@example.org")
+            ev = await create_event(s, slug="summit", display_name="Summit")
+            room = await create_room(s, event_id=ev.id, display_name="Room 1")
+            booth = await create_booth(s, event_id=ev.id, room_id=room.id, language_code="de", language_name="Deutsch")
+            await set_event_membership(s, user_id=owner.id, event_id=ev.id, role=EVENT_OWNER)
+            tok = InviteToken(booth_id=booth.id, role=INTERPRETER, label="Direct Live", used_at=original_used_at)
+            s.add(tok)
+            await s.flush()
+            ids = {
+                "token": tok.token,
+                "public_id": tok.public_id,
+                "event": ev.id,
+                "room": room.id,
+                "booth": booth.id,
+                "owner": owner.id,
+            }
+            saved_used_at = _utc(tok.used_at)
+
+        owner_jwt = create_user_token(user_id=ids["owner"], email="direct-owner@example.org")
+        owner_cookies = {
+            "user_token": owner_jwt,
+            "admin_csrf": generate_admin_csrf_token(str(decode_token(owner_jwt)["jti"])),
+        }
+        revoke_url = f"/workspace/events/{ids['event']}/rooms/{ids['room']}/booths/{ids['booth']}/tokens/{ids['token']}/revoke"
+
+        assert await is_invite_token_revoked(ids["public_id"]) is False
+
+        call_order: list[str] = []
+        close_args: list[tuple[str, str | None]] = []
+        revoked_at_at_invalidate: str | None = None
+        seen_during_close: bool | None = None
+
+        def spy_invalidate(token_str=None):
+            nonlocal revoked_at_at_invalidate
+            call_order.append("invalidate")
+            with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
+                row = conn.execute(
+                    "SELECT revoked_at FROM invite_tokens WHERE public_id = ?",
+                    (ids["public_id"],),
+                ).fetchone()
+                revoked_at_at_invalidate = row[0] if row else None
+            real_invalidate(token_str)
+
+        async def spy_close(public_id, booth_id=None):
+            nonlocal seen_during_close
+            call_order.append("close_sockets")
+            close_args.append((public_id, booth_id))
+            seen_during_close = await is_invite_token_revoked(public_id)
+
+        async with client() as http:
+            with (
+                patch("portal.auth.invalidate_token_revocation_cache", side_effect=spy_invalidate),
+                patch("portal.team.manager.close_token_sessions", side_effect=spy_close),
+            ):
+                res = await http.post(
+                    revoke_url,
+                    headers={**ORIGIN, "X-CSRF-Token": owner_cookies["admin_csrf"]},
+                    cookies=owner_cookies,
+                    follow_redirects=False,
+                )
+
+            assert res.status_code == 303
+            assert call_order == ["invalidate", "close_sockets"]
+            assert revoked_at_at_invalidate is not None
+            assert seen_during_close is True
+            assert close_args == [(ids["public_id"], f"summit-{ids['room']}-de")]
+
+            async with get_session() as s:
+                row = await s.get(InviteToken, ids["token"])
+                assert row is not None
+                assert row.revoked_at is not None
+                assert _utc(row.used_at) == saved_used_at
+                first_revoked_at = _utc(row.revoked_at)
+
+            with patch("portal.team.manager.close_token_sessions", new_callable=AsyncMock):
+                res2 = await http.post(
+                    revoke_url,
+                    headers={**ORIGIN, "X-CSRF-Token": owner_cookies["admin_csrf"]},
+                    cookies=owner_cookies,
+                    follow_redirects=False,
+                )
+            assert res2.status_code == 303
+
+            async with get_session() as s:
+                row2 = await s.get(InviteToken, ids["token"])
+                assert row2 is not None
+                assert _utc(row2.revoked_at) == first_revoked_at
+                assert _utc(row2.used_at) == saved_used_at
+    finally:
+        invalidate_token_revocation_cache()
