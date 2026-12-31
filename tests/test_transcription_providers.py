@@ -4,6 +4,7 @@ import asyncio
 import gc
 import json
 import logging
+import queue
 import sys
 import threading
 import time
@@ -792,6 +793,65 @@ async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monke
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("read_error", [False, True])
+@pytest.mark.parametrize("reader_exited", [False, True])
+async def test_nvidia_end_of_input_with_a_full_queue(monkeypatch, read_error, reader_exited):
+    """Only the event loop can release the delayed reader. An exited reader never frees a slot."""
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.current_thread()
+    release = threading.Event()
+
+    class CheckedQueue(queue.Queue):
+        def put(self, item, block=True, timeout=None):
+            # Fail safely even if a regression would prevent asyncio's own timeout from firing.
+            if block and self.full() and threading.current_thread() is loop_thread:
+                pytest.fail("blocking the event loop on a full audio queue")
+            return super().put(item, block, timeout)
+
+    monkeypatch.setattr(queue, "Queue", CheckedQueue)
+    received = bytearray()
+    client = _riva(received, [("Last words.", True)])
+    respond = client.ASRService.streaming_response_generator
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        if not reader_exited and release.wait(5):
+            yield from respond(self, audio_chunks, streaming_config)
+
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    pipe = AudioPipe()
+    audio = b"".join(bytes([i]) * 4096 for i in range(100))
+    pipe.write(audio)
+    pipe.close()
+    read = pipe.stdout.read
+
+    async def read_to_end(size):
+        chunk = await read(size)
+        if not chunk:
+            loop.call_soon(release.set)
+            if read_error:
+                raise OSError("audio pipe closed")
+        return chunk
+
+    monkeypatch.setattr(pipe.stdout, "read", read_to_end)
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    try:
+        await asyncio.wait_for(
+            NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b"), 5
+        )
+    finally:
+        release.set()
+    assert received == (b"" if reader_exited else audio)
+    assert _finals(captions) == ([] if reader_exited else ["Last words."])
+
+
+@pytest.mark.anyio
 async def test_an_empty_nvidia_final_ends_the_segment(monkeypatch):
     """After a cut, an empty final must reset the count, or the next segment's words are taken as already sent."""
     words = " ".join(f"w{i}" for i in range(50))
@@ -853,22 +913,28 @@ async def test_a_result_from_a_replaced_nvidia_stream_is_not_published(monkeypat
 async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch):
     """A caption stuck on a listener that stopped reading must not hold the booth's stop up."""
     client = _riva(bytearray(), [])
+    reader_stopped = threading.Event()
 
     def streaming_response_generator(self, audio_chunks, streaming_config):
         alternative = SimpleNamespace(transcript="first.")
         yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
         for _ in audio_chunks:
             pass
+        reader_stopped.set()
 
     monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
     monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
     monkeypatch.setitem(sys.modules, "riva.client", client)
     monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
     sending = asyncio.Event()
+    stopped = asyncio.Event()
 
     async def broadcast(booth_id, message):
         sending.set()
-        await asyncio.Event().wait()  # never delivered
+        try:
+            await asyncio.Event().wait()  # never delivered
+        finally:
+            stopped.set()
 
     pipe = AudioPipe()
     pipe.write(b"\0" * 4096 * 20)
@@ -880,6 +946,8 @@ async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch)
         run.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(run, 2)
+        await asyncio.wait_for(stopped.wait(), 2)
+        assert await asyncio.to_thread(reader_stopped.wait, 2)
     finally:
         pipe.close()
 
