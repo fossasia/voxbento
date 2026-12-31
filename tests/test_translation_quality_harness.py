@@ -193,6 +193,8 @@ async def test_repetition_is_reported_separately_without_changing_outputs(tmp_pa
 
     assert result.failed == 1
     assert result.extra_text == 0
+    assert isinstance(result.repetitive_rows, frozenset)
+    assert result.repetitive_rows == {0}
     assert result.chrf == corpus_chrf([loop, "OK", ""], [ref for _, ref in pairs])
     table = render([result], ENGLISH, THAI, len(pairs)).splitlines()
     assert table[2].endswith("| Repetitive |")

@@ -279,7 +279,7 @@ class Result:
     chrf: float = 0.0
     failed: int = 0
     extra_text: int = 0
-    repetitive_rows: set[int] = field(default_factory=set)
+    repetitive_rows: frozenset[int] = frozenset()
 
 
 async def _timed(call: Awaitable[str | None], timeout: float) -> tuple[str | None, float]:
@@ -321,7 +321,9 @@ async def evaluate(
         for output, reference in zip(result.outputs, references, strict=True)
         if output and has_extra_text(output, reference)
     )
-    result.repetitive_rows = {i for i, output in enumerate(result.outputs) if output and has_repetition(output)}
+    result.repetitive_rows = frozenset(
+        i for i, output in enumerate(result.outputs) if output and has_repetition(output)
+    )
     result.chrf = corpus_chrf([output or "" for output in result.outputs], references)
     if glossary:
         for term, sentence in GLOSSARY_PROBES:
