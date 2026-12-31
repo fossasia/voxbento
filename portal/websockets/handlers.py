@@ -347,7 +347,7 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
 async def _authorize_tts(
     websocket: WebSocket, room_id: int, language_code: str, booth_id: str, *, recheck: bool = False
 ) -> None:
-    """Authorize a TTS WebSocket subscription before accept.
+    """Authorize a TTS WebSocket subscription at admission and during delivery.
 
     The subscription key is (room_id, target language, source booth_id).
     The target language may differ from the source booth language for
@@ -449,6 +449,8 @@ async def _authorize_tts(
 
     # 2. JWT in cookie. A session without access here is skipped, not refused: the same browser
     # may also hold the event's join code.
+    ev = None
+    event_checked = False
     for payload in get_booth_sessions(websocket).values():
         if payload.get("user"):
             user = await resolve_session_user(payload)
@@ -459,10 +461,14 @@ async def _authorize_tts(
             # Any role in the event is enough to listen. A role looked up by booth would miss
             # the floor, which has no booth row.
             async with get_session() as db_session:
-                ev = await get_event_by_slug(db_session, event_slug)
+                if not event_checked:
+                    ev = await get_event_by_slug(db_session, event_slug)
+                    event_checked = True
+                if ev is None:
+                    continue
                 scope = await load_membership_scope(db_session, user.id)
             event_ids = scope["owned_event_ids"] | scope["coordinated_event_ids"] | scope["interpreting_event_ids"]
-            if ev and ev.id in event_ids:
+            if ev.id in event_ids:
                 return
             continue
 
@@ -484,13 +490,14 @@ async def _authorize_tts(
     # 3. Listener code cookie
     cookie_code = websocket.cookies.get(f"listener_code_{event_slug}")
     if cookie_code:
-        async with get_session() as db_session:
-            ev = await get_event_by_slug(db_session, event_slug)
-            if not ev or not ev.listener_join_code:
-                raise WSAuthError("Invalid listener join code.")
-        if recheck:
-            # The connection was accepted with this code, so a recheck only confirms it is still the
-            # event's code. It is not a guess: other clients' bad guesses from the same IP must not close it.
+        if not event_checked:
+            async with get_session() as db_session:
+                ev = await get_event_by_slug(db_session, event_slug)
+        if not ev or not ev.listener_join_code:
+            raise WSAuthError("Invalid listener join code.")
+        # The handshake cookie is fixed, but we may first need it after a session or invite lapses.
+        # Once verified, only check for rotation so other guesses from this IP cannot interrupt playback.
+        if websocket.state.tts_code_verified:
             if not join_codes_match(cookie_code, ev.listener_join_code):
                 raise WSAuthError("Invalid listener join code.")
             return
@@ -502,6 +509,7 @@ async def _authorize_tts(
             raise WSAuthError("Too many join attempts.") from exc
         if not is_valid:
             raise WSAuthError("Invalid listener join code.")
+        websocket.state.tts_code_verified = True
         return
 
     raise WSAuthError("Unauthorized.")
@@ -510,6 +518,7 @@ async def _authorize_tts(
 @router.websocket("/ws/tts/{room_id}/{language_code}/{booth_id}")
 async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_id: str) -> None:
     """TTS WebSocket endpoint with pre-accept authorization."""
+    websocket.state.tts_code_verified = False
     try:
         await _authorize_tts(websocket, room_id, language_code, booth_id)
     except WSAuthError as exc:
