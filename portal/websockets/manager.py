@@ -30,6 +30,7 @@ from portal.booth_publish import (
 from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
 from portal.globals import booths
+from portal.join_code_limit import JoinCodeThrottled
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
@@ -702,10 +703,12 @@ class TTSConnectionManager:
                 if ws not in self._rooms.get(key, set()):
                     return
                 await ws.send_bytes(frame)
-            except WSAuthError:
+            except WSAuthError as exc:
                 self.remove(ws, room_id, language_code, booth_id)
+                # Match admission so listeners can retry when the shared join-code budget resets.
+                close_code = 1008 if isinstance(exc.__cause__, JoinCodeThrottled) else WS_CLOSE_REVOKED
                 try:
-                    await asyncio.wait_for(ws.close(code=WS_CLOSE_REVOKED), timeout=2.0)
+                    await asyncio.wait_for(ws.close(code=close_code), timeout=2.0)
                 except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
                     pass
             except SQLAlchemyError:
