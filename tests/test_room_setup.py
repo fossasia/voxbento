@@ -769,7 +769,7 @@ async def test_editing_keeps_a_fine_tuned_model_for_the_same_provider(admin_cook
         ("local", "madlad400-3b-mt", "local", "es", 303, "madlad400-3b-mt"),
         ("local", "removed-model", "local", "ak", 303, "nllb-200-distilled-600M"),
         ("openai", "gpt-4o-mini", "local", "ak", 303, "nllb-200-distilled-600M"),
-        ("local", "m2m100_418M", "openai", "ak", 303, "gpt-4o-mini"),
+        ("local", "m2m100_418M", "openai", "ak", 303, "gpt-6-luna"),
     ],
 )
 async def test_guided_edit_checks_the_model_it_saves(
@@ -1626,3 +1626,11 @@ class _PageTree(HTMLParser):
 
 
 _VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+
+def test_guided_translation_defaults_are_offered_and_not_retired():
+    from portal.translations.constants import RETIRED_TRANSLATION_MODELS, TRANSLATION_MODELS
+
+    for provider, model, _label, _key in room_setup._TRANSLATION_ENGINES:
+        assert model in TRANSLATION_MODELS[provider], (provider, model)
+        assert model not in RETIRED_TRANSLATION_MODELS, (provider, model)

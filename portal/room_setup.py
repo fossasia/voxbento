@@ -201,9 +201,9 @@ _SPEECH_ENGINES = (
     ("nvidia", "parakeet-rnnt", "NVIDIA Parakeet", "encrypted_nvidia_api_key"),
 )
 _TRANSLATION_ENGINES = (
-    ("openai", "gpt-4o-mini", "OpenAI", "encrypted_translation_openai_api_key"),
-    ("anthropic", "claude-3-5-haiku-20241022", "Anthropic Claude", "encrypted_anthropic_api_key"),
-    ("gemini", "gemini-2.5-flash", "Google Gemini", "encrypted_gemini_api_key"),
+    ("openai", "gpt-6-luna", "OpenAI", "encrypted_translation_openai_api_key"),
+    ("anthropic", "claude-haiku-4-5-20251001", "Anthropic Claude", "encrypted_anthropic_api_key"),
+    ("gemini", "gemini-3.5-flash-lite", "Google Gemini", "encrypted_gemini_api_key"),
     ("groq", "openai/gpt-oss-120b", "Groq", "encrypted_groq_api_key"),
     ("openrouter", "meta-llama/llama-3.3-70b-instruct", "OpenRouter", "encrypted_openrouter_api_key"),
 )

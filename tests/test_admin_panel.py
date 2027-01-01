@@ -3032,6 +3032,22 @@ class TestBoothCRUD:
         assert "gpt-4-turbo has been retired and no longer translates" in refused.text
 
     @pytest.mark.anyio
+    async def test_a_retired_claude_model_cannot_be_saved(self, admin_cookie, seed_event):
+        event, room, booth = seed_event
+        url = f"/admin/events/{event.id}/rooms/{room.id}/booths/{booth.id}/translation-settings"
+        data = {"translation_enabled": "on", "translation_provider": "anthropic"}
+        async with _client() as c:
+            refused = await c.post(
+                url,
+                data={**data, "translation_model": "claude-3-5-haiku-20241022"},
+                headers={"accept": "text/html"},
+                cookies=admin_cookie,
+                follow_redirects=False,
+            )
+        assert refused.status_code == 400
+        assert "claude-3-5-haiku-20241022 has been retired and no longer translates" in refused.text
+
+    @pytest.mark.anyio
     async def test_saving_a_tab_returns_to_it_with_a_notice(self, admin_cookie, seed_event):
         event, room, booth = seed_event
         url = f"/admin/events/{event.id}/rooms/{room.id}/booths/{booth.id}/"

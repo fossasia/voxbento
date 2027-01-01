@@ -23,17 +23,25 @@ class TranslationProviderEnum(str, Enum):
 LIBRETRANSLATE_MODEL_ID = "libretranslate"
 
 
-RETIRED_TRANSLATION_MODELS = frozenset({"gpt-4-turbo", "gpt-4-turbo-2024-04-09", "gpt-4o-mini-realtime-preview"})
+RETIRED_TRANSLATION_MODELS = frozenset(
+    {
+        "gpt-4-turbo",
+        "gpt-4-turbo-2024-04-09",
+        "gpt-4o-mini-realtime-preview",
+        "claude-3-5-haiku-20241022",
+        "claude-3-5-sonnet-20241022",
+    }
+)
 
 TRANSLATION_MODELS: Dict[str, List[str]] = {
-    TranslationProviderEnum.OPENAI.value: ["gpt-4o", "gpt-4o-mini"],
+    TranslationProviderEnum.OPENAI.value: ["gpt-6-luna"],
     TranslationProviderEnum.OPENROUTER.value: [
         "meta-llama/llama-3.3-70b-instruct",
         "google/gemini-flash-1.5",
         "anthropic/claude-3.5-sonnet",
     ],
-    TranslationProviderEnum.GEMINI.value: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-flash"],
-    TranslationProviderEnum.ANTHROPIC.value: ["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022"],
+    TranslationProviderEnum.GEMINI.value: ["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+    TranslationProviderEnum.ANTHROPIC.value: ["claude-haiku-4-5-20251001", "claude-sonnet-5-5"],
     TranslationProviderEnum.GROQ.value: ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "groq/compound-mini"],
     # Self-hosted models are described in the registry; this is only their names.
     TranslationProviderEnum.LOCAL.value: list(LOCAL_TRANSLATION_MODELS),

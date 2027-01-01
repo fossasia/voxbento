@@ -3201,7 +3201,7 @@ async def admin_booth_translation_settings(
     booth_id: int,
     translation_enabled: bool | None = Form(False),
     translation_provider: str = Form("openai"),
-    translation_model: str = Form("gpt-4o-mini"),
+    translation_model: str = Form("gpt-6-luna"),
     translation_languages: list[str] = Form([]),
 ):
     """Save supported translation settings or return the validation error to the form."""
