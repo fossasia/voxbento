@@ -70,6 +70,28 @@
 .app-area--booths { background: #fef3c7; color: #92400e; }
 .app-area--mission-control { background: #fee2e2; color: #991b1b; }
 
+.app-nav-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--ah-border-strong);
+  border-radius: 10px;
+  background: var(--ah-surface);
+  color: var(--ah-icon);
+  cursor: pointer;
+}
+.app-nav-toggle:hover { background: var(--ah-hover); }
+.app-nav-toggle:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.25); }
+.app-nav-toggle[aria-expanded="true"] { background: var(--ah-primary-subtle); border-color: var(--ah-primary-border); }
+.app-nav-toggle-icon { width: 22px; height: 22px; }
+.app-nav-toggle-icon--close,
+.app-nav-toggle[aria-expanded="true"] .app-nav-toggle-icon--open { display: none; }
+.app-nav-toggle[aria-expanded="true"] .app-nav-toggle-icon--close { display: block; }
+
 .app-header-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; padding: 4px 0; }
 .app-header-nav a {
   display: inline-flex;
@@ -165,14 +187,30 @@
 .app-user-item--logout .app-menu-icon { color: var(--ah-danger); }
 .app-user-item--logout:hover { background: #fef3f2; color: var(--ah-danger); }
 
-@media (max-width: 1100px) {
-  .app-header-inner { gap: 24px; }
+@media (max-width: 1400px) {
+  .app-header-inner { flex-wrap: wrap; gap: 8px 12px; padding: 8px 0; }
+  .app-header-left { min-width: 0; }
+  /* Before JavaScript runs, keep every page link reachable in a horizontal strip. */
+  .app-header-nav { order: 4; flex-basis: 100%; flex-wrap: nowrap; overflow-x: auto; padding: 0 0 2px; }
+  .app-header.is-nav-ready .app-nav-toggle { display: inline-flex; margin-left: auto; }
+  .app-header.is-nav-ready .app-user { margin-left: 0; }
+  .app-header.is-nav-ready .app-header-nav {
+    display: none;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    width: 100%;
+    padding: 8px 0 2px;
+    border-top: 1px solid var(--ah-border);
+    overflow: visible;
+  }
+  .app-header.is-nav-ready .app-header-nav.is-open { display: flex; }
+  .app-header.is-nav-ready .app-header-nav a { width: 100%; padding: 12px 14px; }
 }
 
 @media (max-width: 767px) {
   .app-header { --ah-gutter: 16px; }
-  .app-header-inner { flex-wrap: wrap; gap: 8px 12px; padding: 10px 0; }
-  .app-header-nav { order: 3; flex-basis: 100%; flex-wrap: nowrap; overflow-x: auto; padding: 0 0 2px; }
+  .app-header-inner { padding: 10px 0; }
   /* Icon only on phones; the button keeps its accessible name. */
   .app-user-name {
     position: absolute; width: 1px; height: 1px; overflow: hidden;
@@ -180,4 +218,8 @@
   }
   .app-user-button { width: 44px; padding: 0; justify-content: center; }
   .app-user-chevron { display: none; }
+}
+
+@media (max-width: 380px) {
+  .app-area { display: none; }
 }
