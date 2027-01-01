@@ -505,7 +505,7 @@ async def test_video_only_and_two_room_isolation(environment):
 
 
 @pytest.mark.anyio
-async def test_program_final_pipeline_preserves_timing_and_multiple_languages(environment, monkeypatch):
+async def test_program_final_pipeline_preserves_timing_and_multiple_languages(room_has_voice, environment, monkeypatch):
     client, event, rooms, *_ = environment
     room = rooms[0]
     await enable(client, event, room)

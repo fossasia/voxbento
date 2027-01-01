@@ -505,7 +505,7 @@ def test_a_loaded_local_model_skips_the_download_lookup(monkeypatch):
     assert worker_module._inference_timeout("local", "nllb-200-distilled-600M") == 60.0
 
 
-async def test_a_segment_leaves_its_language_queue_before_its_speech_is_made(monkeypatch):
+async def test_a_segment_leaves_its_language_queue_before_its_speech_is_made(room_has_voice, monkeypatch):
     """Slow speech synthesis must not count against the language's 15 admitted segments."""
     engine = SlowEngine(max_concurrency=1)
 
@@ -532,6 +532,7 @@ async def test_a_segment_leaves_its_language_queue_before_its_speech_is_made(mon
         await finish_speaking.wait()
         return b"audio"
 
+    monkeypatch.setattr("portal.websockets.manager.tts_manager.has_audio_listeners", lambda room_id, lang, booth_id: True)
     monkeypatch.setattr("portal.tts.worker.synthesize", slow_synthesize)
 
     task = asyncio.create_task(
@@ -551,7 +552,7 @@ async def test_a_segment_leaves_its_language_queue_before_its_speech_is_made(mon
     stored.add.assert_called_once()
 
 
-async def test_a_segment_counts_in_its_language_queue_until_its_text_is_delivered(monkeypatch):
+async def test_a_segment_counts_in_its_language_queue_until_its_text_is_delivered(room_has_voice, monkeypatch):
     """A slow save frees the engine for others but still counts against the language's 15 segments."""
     engine = SlowEngine(max_concurrency=1)
 
@@ -578,6 +579,7 @@ async def test_a_segment_counts_in_its_language_queue_until_its_text_is_delivere
     monkeypatch.setattr("portal.websockets.manager.tts_manager.broadcast_bundle", bundle)
     monkeypatch.setattr("portal.websockets.manager.listener_manager.broadcast", AsyncMock())
     monkeypatch.setattr(worker_module.youtube_captions, "offer", MagicMock())
+    monkeypatch.setattr("portal.websockets.manager.tts_manager.has_audio_listeners", lambda room_id, lang, booth_id: True)
     monkeypatch.setattr("portal.tts.worker.synthesize", AsyncMock(return_value=b"audio"))
 
     task = asyncio.create_task(

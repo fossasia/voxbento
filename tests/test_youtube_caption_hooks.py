@@ -128,20 +128,30 @@ async def room_with_languages(setup_db):
         return {"room": room, "event": event, "segment": segment}
 
 
-async def translate(data, booth_id_str: str) -> list[str]:
-    """Run the translation worker for the segment; returns the language names that were actually translated."""
+async def translate(data, booth_id_str: str, while_translating=None, while_sending=None) -> list[str]:
+    """Run the translation worker for the segment; returns the language names that were actually translated.
+
+    ``while_translating`` runs inside each engine call and ``while_sending`` inside each bundle broadcast
+    (with the broadcast's arguments), to change who is listening at that moment.
+    """
     worker = TranslationWorker(AsyncMock())
     translated: list[str] = []
     synth = data["synth"] = AsyncMock(return_value=b"audio")
 
     async def fake_llm(provider, model, api_key, text, lang_name, source_lang_name, **kwargs):
+        if while_translating is not None:
+            while_translating()
         translated.append(lang_name)
         return f"[{lang_name}] {text}"
 
     with (
         patch.object(worker, "_call_llm", new=fake_llm),
         patch("portal.tts.worker.synthesize", new=synth),
-        patch("portal.websockets.manager.TTSConnectionManager.broadcast_bundle", new_callable=AsyncMock) as bundle,
+        patch(
+            "portal.websockets.manager.TTSConnectionManager.broadcast_bundle",
+            new_callable=AsyncMock,
+            side_effect=while_sending,
+        ) as bundle,
     ):
         data["bundle"] = bundle
         await worker.handle_translation(
@@ -203,10 +213,10 @@ async def test_a_language_only_youtube_needs_gets_no_speech_synthesis(room_with_
 
 
 @pytest.mark.anyio
-async def test_a_language_with_a_tts_listener_still_gets_speech(room_with_languages, offered):
+async def test_a_language_with_a_tts_listener_still_gets_speech(room_has_voice, room_with_languages, offered):
     data = room_with_languages
     booth = f"{data['event'].slug}-{data['room'].id}-floor"
-    with patch("portal.websockets.manager.TTSConnectionManager.has_listeners", return_value=True):
+    with patch("portal.websockets.manager.TTSConnectionManager.has_audio_listeners", return_value=True):
         assert sorted(await translate(data, booth)) == ["French", "Spanish"]
     assert data["synth"].await_count == 2
     # Each text bundle says speech follows.
@@ -216,6 +226,138 @@ async def test_a_language_with_a_tts_listener_still_gets_speech(room_with_langua
         if call.args[1] in ("fr", "es") and "audio_pending" in call.kwargs
     ]
     assert [call.kwargs["audio_pending"] for call in text_bundles] == [True, True]
+
+
+@pytest.mark.anyio
+async def test_a_room_without_ai_voice_makes_no_speech_for_audio_listeners(room_with_languages, offered):
+    """With the room's AI voice off, nothing is synthesized and no empty speech stage is sent (#1411)."""
+    from portal.tts.worker import invalidate_config
+
+    data = room_with_languages
+    invalidate_config(data["room"].id)  # the fixture room has floor_tts_enabled off
+    booth = f"{data['event'].slug}-{data['room'].id}-floor"
+    with patch("portal.websockets.manager.TTSConnectionManager.has_audio_listeners", return_value=True):
+        assert sorted(await translate(data, booth)) == ["French", "Spanish"]
+    data["synth"].assert_not_awaited()
+    fr_es = [call for call in data["bundle"].await_args_list if call.args[1] in ("fr", "es")]
+    # Only the text stage, saying no speech follows: no "tts_unavailable" speech stage.
+    assert len(fr_es) == 2
+    assert [call.kwargs.get("audio_pending") for call in fr_es] == [False, False]
+
+
+@pytest.mark.anyio
+async def test_voice_settings_that_fail_to_load_still_deliver_the_captions(room_with_languages, offered):
+    """A voice that cannot be loaded (say its key no longer decrypts) makes no speech, but the text goes out (#1411)."""
+    data = room_with_languages
+    booth = f"{data['event'].slug}-{data['room'].id}-floor"
+    with (
+        patch("portal.websockets.manager.TTSConnectionManager.has_audio_listeners", return_value=True),
+        patch("portal.tts.worker.speaks", new=AsyncMock(side_effect=ValueError("cannot decrypt"))),
+    ):
+        assert sorted(await translate(data, booth)) == ["French", "Spanish"]
+    data["synth"].assert_not_awaited()
+    fr_es = [call for call in data["bundle"].await_args_list if call.args[1] in ("fr", "es")]
+    assert sorted(call.args[7] for call in fr_es) == ["[French] Hello world", "[Spanish] Hello world"]
+    assert [call.kwargs.get("audio_pending") for call in fr_es] == [False, False]
+    assert all(call.args[8] is None for call in fr_es)  # no "pipeline_failed"
+
+
+@pytest.mark.anyio
+async def test_no_speech_is_made_when_its_listeners_leave_while_the_text_is_sent(
+    room_has_voice, room_with_languages, offered
+):
+    """The last audio listener left during the text broadcast: nobody would hear the speech (#1411)."""
+    data = room_with_languages
+    booth = f"{data['event'].slug}-{data['room'].id}-floor"
+    hearers = {"present": True}
+
+    def leave(*args, **kwargs):
+        if args[1] in ("fr", "es") and args[7]:  # a translated language's text stage
+            hearers["present"] = False
+
+    with patch(
+        "portal.websockets.manager.TTSConnectionManager.has_audio_listeners",
+        side_effect=lambda *args: hearers["present"],
+    ):
+        assert sorted(await translate(data, booth, while_sending=leave)) == ["French", "Spanish"]
+    data["synth"].assert_not_awaited()
+    # The text stage still went out first, announcing speech while someone wanted it.
+    text_bundles = [call for call in data["bundle"].await_args_list if call.args[1] in ("fr", "es")]
+    assert any(call.kwargs.get("audio_pending") for call in text_bundles)
+
+
+@pytest.mark.anyio
+async def test_speaks_follows_the_room_and_language_voice_settings(room_with_languages):
+    from sqlalchemy import update
+
+    from portal.tts.worker import invalidate_config, speaks
+
+    room_id = room_with_languages["room"].id
+    invalidate_config(room_id)
+    assert not await speaks(room_id, "fr")  # the room's AI voice is off
+
+    async with get_session() as s:
+        await s.execute(
+            update(Room).where(Room.id == room_id).values(floor_tts_enabled=True, floor_tts_provider="supertonic")
+        )
+        await s.execute(
+            update(RoomTranslationLanguage)
+            .where(RoomTranslationLanguage.room_id == room_id, RoomTranslationLanguage.language_code == "es")
+            .values(tts_enabled=False)
+        )
+    invalidate_config(room_id)
+    assert await speaks(room_id, "fr")
+    assert not await speaks(room_id, "es")  # set to AI text: translated, never spoken
+    assert not await speaks(room_id, "de")  # not a language of this room
+    invalidate_config(room_id)
+
+
+@pytest.mark.anyio
+async def test_text_only_tts_listeners_get_translations_but_no_speech(room_with_languages, offered):
+    """Listeners with captions on and AI voice off read the translation; nothing is spoken (#1411)."""
+    data = room_with_languages
+    booth = f"{data['event'].slug}-{data['room'].id}-floor"
+    with (
+        patch("portal.websockets.manager.TTSConnectionManager.has_listeners", return_value=True),
+        patch("portal.websockets.manager.TTSConnectionManager.has_audio_listeners", return_value=False),
+    ):
+        assert sorted(await translate(data, booth)) == ["French", "Spanish"]
+    data["synth"].assert_not_awaited()
+    text_bundles = [
+        call
+        for call in data["bundle"].await_args_list
+        if call.args[1] in ("fr", "es") and "audio_pending" in call.kwargs
+    ]
+    # Each text bundle carries the translation and says no speech follows, so the page does not wait for any.
+    assert sorted(call.args[7] for call in text_bundles) == ["[French] Hello world", "[Spanish] Hello world"]
+    assert [call.kwargs["audio_pending"] for call in text_bundles] == [False, False]
+
+
+@pytest.mark.anyio
+async def test_no_speech_is_made_when_its_listeners_leave_during_translation(room_with_languages, offered):
+    """Whoever wanted speech turned AI voice off or left while the engine ran: nobody would hear it (#1411)."""
+    data = room_with_languages
+    booth = f"{data['event'].slug}-{data['room'].id}-floor"
+    hearers = {"present": True}
+
+    def leave():
+        hearers["present"] = False
+
+    with (
+        patch("portal.websockets.manager.TTSConnectionManager.has_listeners", return_value=True),
+        patch(
+            "portal.websockets.manager.TTSConnectionManager.has_audio_listeners",
+            side_effect=lambda *args: hearers["present"],
+        ),
+    ):
+        assert sorted(await translate(data, booth, while_translating=leave)) == ["French", "Spanish"]
+    data["synth"].assert_not_awaited()
+    text_bundles = [
+        call
+        for call in data["bundle"].await_args_list
+        if call.args[1] in ("fr", "es") and "audio_pending" in call.kwargs
+    ]
+    assert [call.kwargs["audio_pending"] for call in text_bundles] == [False, False]
 
 
 @pytest.mark.anyio

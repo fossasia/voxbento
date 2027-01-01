@@ -285,7 +285,7 @@ async def test_booth_renamed_during_allocation_does_not_advance_its_counter(sequ
 
 
 @pytest.mark.anyio
-async def test_delayed_batch_retains_original_counter_after_booth_recreation(sequence_db, monkeypatch):
+async def test_delayed_batch_retains_original_counter_after_booth_recreation(sequence_db, monkeypatch, room_has_voice):
     """An old translation may finish after the replacement's audio, even with the same SQLite key and seq."""
     event, room = await make_booths("late-batch")
     booth_id = f"{event.slug}-{room.id}-de"
