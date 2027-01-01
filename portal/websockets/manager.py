@@ -30,6 +30,7 @@ from portal.booth_publish import (
 from portal.booth_state import ANY_ACTIVE
 from portal.config import settings
 from portal.globals import booths
+from portal.join_code_limit import JoinCodeThrottled
 from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
@@ -742,23 +743,23 @@ class TTSConnectionManager:
                 await ws.send_bytes(frame)
 
             try:
-                # Small/control frames and chunked streaming frames must be bounded
-                # tightly so a stalled subscriber cannot hold segment finality or
-                # worker admission. Legacy clients receive one atomic PCM bundle;
-                # large bundles need a separate transfer budget or healthy clients
-                # can be disconnected merely because the payload takes longer to write.
+                # Bound each subscriber independently so a stalled socket cannot
+                # hold segment finality or translation-worker admission. Large
+                # atomic legacy bundles get a longer transfer budget so healthy
+                # listeners are not dropped merely because the payload is large.
                 timeout = TTS_STREAM_SEND_SECONDS
                 if streaming_only is False and len(audio_bytes) >= TTS_LEGACY_AUDIO_LARGE_BYTES:
                     timeout = max(timeout, TTS_LEGACY_AUDIO_SEND_SECONDS)
                 async with asyncio.timeout(timeout):
                     await write()
             except asyncio.CancelledError:
-                # A cancelled ASGI write has unknown wire state. Never reuse the
-                # socket for a later frame and leave a listener waiting for finality.
+                # A cancelled ASGI write has unknown wire state. Do not reuse it.
                 await close(ws, 1011)
                 raise
-            except WSAuthError:
-                await close(ws, WS_CLOSE_REVOKED)
+            except WSAuthError as exc:
+                # A throttled join code is temporary; let the listener retry.
+                close_code = 1008 if isinstance(exc.__cause__, JoinCodeThrottled) else WS_CLOSE_REVOKED
+                await close(ws, close_code)
             except SQLAlchemyError:
                 # Withhold this bundle but keep the socket, as the booth channel does: a database
                 # blip must not disconnect the whole audience. The next bundle rechecks.

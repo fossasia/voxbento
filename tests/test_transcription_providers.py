@@ -16,12 +16,13 @@ import httpx
 import numpy as np
 import pytest
 import websockets
+from tenacity import RetryError, wait_none
 
 import portal.globals as pg
 from portal.live_demo import AudioPipe
 from portal.transcription import aggregator as aggregator_module
 from portal.transcription.aggregator import CaptionAggregator
-from portal.transcription.providers import elevenlabs
+from portal.transcription.providers import elevenlabs, openai
 from portal.transcription.providers.base import ProviderConfig, TranscriptionProvider, pcm_to_wav
 from portal.transcription.providers.local import LocalProvider
 from portal.transcription.providers.nvidia import NVIDIAProvider
@@ -457,23 +458,22 @@ class TestTranscriptionProviders:
         # 3 seconds of 16-bit mono audio at OpenAI's 24 kHz
         assert read_sizes[0] == 24000 * 2 * 3 == 144000
 
-    async def test_openai_process_chunk_returns_empty_on_api_error(self):
-        from portal.transcription.providers.openai import OpenAIProvider
-
-        provider = OpenAIProvider()
+    async def test_openai_process_chunk_retries_connection_error_then_raises(self) -> None:
+        provider = openai.OpenAIProvider()
         config = ProviderConfig(api_key="fake")
-
+        error = httpx.ConnectError("Connection error")
         mock_client = MagicMock()
-        mock_client.is_closed = False
-        mock_client.post = AsyncMock(side_effect=httpx.ConnectError("Connection error"))
+        mock_client.post = AsyncMock(side_effect=error)
 
-        pg.shared_http_client = mock_client
+        with (
+            patch.object(openai, "get_http_client", return_value=mock_client),
+            patch.object(openai, "wait_exponential", return_value=wait_none()),
+            pytest.raises(RetryError) as exc,
+        ):
+            await provider.process_chunk(b"\x00" * 3200, "en", "whisper-1", config)
 
-        try:
-            with pytest.raises(Exception):
-                await provider.process_chunk(b"\x00" * 3200, "en", "whisper-1", config)
-        finally:
-            pg.shared_http_client = None
+        assert mock_client.post.await_count == 3
+        assert exc.value.last_attempt.exception() is error
 
     async def test_openai_process_chunk_raises_on_auth_error_without_retry(self):
         from portal.transcription.providers.openai import OpenAIProvider
