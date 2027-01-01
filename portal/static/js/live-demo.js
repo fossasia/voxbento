@@ -601,7 +601,7 @@ function onMessage(r, raw) {
       break;
     case 'done':
       r.ended = true;
-      setStatus(doneMessage(msg.reason, config.max_seconds));
+      setStatus(doneMessage(msg.reason, config.max_seconds, msg.incomplete === true));
       break;
     default:
       break;

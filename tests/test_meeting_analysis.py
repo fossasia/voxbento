@@ -1327,17 +1327,34 @@ async def test_an_earlier_session_can_be_picked_and_unknown_ones_are_refused(wor
 
 
 @pytest.mark.anyio
-async def test_a_session_too_long_to_fit_says_which_part_was_covered(world, monkeypatch):
+@pytest.mark.parametrize("shared_timestamp", [False, True], ids=["distinct-times", "shared-time"])
+async def test_a_session_too_long_to_fit_says_which_part_was_covered(world, monkeypatch, shared_timestamp):
     from portal.meeting_analysis import prompts
 
     await _enable(world)
-    monkeypatch.setattr(worker, "build_transcript", lambda lines: prompts.build_transcript(lines, limit=40))
-    monkeypatch.setattr(worker, "get_provider", lambda name: FakeProvider())
+    monkeypatch.setattr(worker, "build_transcript", lambda lines: prompts.build_transcript(lines, limit=48))
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
     report_id = await _report(world)
     async with get_session() as s:
         segments = (await s.scalars(select(TranscriptSegment).order_by(TranscriptSegment.created_at))).all()
+        kept, omitted = segments
+        earlier = kept.created_at - timedelta(seconds=2)
+        if shared_timestamp:
+            omitted.created_at = kept.created_at
+        s.add_all(
+            [
+                TranscriptSegment(room_id=world["room"], language_code="floor", text="Start.", created_at=earlier),
+                TranscriptSegment(
+                    room_id=world["room"],
+                    language_code="floor",
+                    text="  ",
+                    created_at=earlier + timedelta(seconds=1),
+                ),
+            ]
+        )
         report = await s.get(MeetingReport, report_id)
-        report.session_started_at, report.session_ended_at = segments[0].created_at, segments[-1].created_at
+        report.session_started_at, report.session_ended_at = earlier, omitted.created_at
     await worker.run_analysis(report_id)
     report = await _load(report_id)
     assert report.truncated and report.covered_until == segments[0].created_at
@@ -1346,7 +1363,99 @@ async def test_a_session_too_long_to_fit_says_which_part_was_covered(world, monk
             f"/admin/events/{world['event']}/rooms/{world['room']}/analysis/{report_id}/", cookies=world["admin"]
         )
     assert "the session was too long to fit" in detail.text
-    assert "Welcome to the summit." in detail.text and "We will ship captions" not in detail.text
+    assert "Start." in fake.calls[0]["user"]
+    assert "Welcome to the summit." in fake.calls[0]["user"]
+    assert "We will ship captions" not in fake.calls[0]["user"]
+    assert "Start." in detail.text
+    assert "Welcome to the summit." in detail.text
+    assert "We will ship captions" not in detail.text
+    assert report.last_segment_id == omitted.id
+    assert report.transcript_row_ids[-1] == kept.row_key
+    assert omitted.row_key not in report.transcript_row_ids
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_legacy_cutoff_keeps_higher_ids_at_covered_until(world, shared):
+    async with get_session() as s:
+        first, last = (await s.scalars(select(TranscriptSegment).order_by(TranscriptSegment.id))).all()
+        # The last row in time was inserted before a covered row.
+        cutoff = first.created_at
+        extra = TranscriptSegment(room_id=world["room"], language_code="floor", text="Covered", created_at=cutoff)
+        if not shared:
+            first.created_at -= timedelta(seconds=1)
+        s.add(extra)
+        await s.flush()
+        expected = [first.id, extra.id]
+    report_id = await _report(
+        world,
+        status="done",
+        truncated=True,
+        last_segment_id=last.id,
+        covered_until=cutoff,
+        session_started_at=first.created_at,
+        session_ended_at=last.created_at,
+    )
+    async with get_session() as s:
+        report = await s.get(MeetingReport, report_id)
+        lines = await worker.report_lines(s, report, covered_only=True)
+    assert [line.id for line in lines] == expected
+
+
+@pytest.mark.anyio
+async def test_legacy_report_without_segment_ids_uses_covered_time(world):
+    async with get_session() as s:
+        first = await s.scalar(select(TranscriptSegment).order_by(TranscriptSegment.created_at))
+    report_id = await _report(world, status="done", covered_until=first.created_at)
+    async with get_session() as s:
+        lines = await worker.report_lines(s, await s.get(MeetingReport, report_id), covered_only=True)
+    assert [line.id for line in lines] == [first.id]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("language", [None, "fr"])
+async def test_regenerated_report_has_its_own_shared_timestamp_cutoff(world, monkeypatch, language):
+    async with get_session() as s:
+        rows = list((await s.scalars(select(TranscriptSegment).order_by(TranscriptSegment.id))).all())
+        timestamp = rows[0].created_at
+        for _ in range(58):
+            rows.append(TranscriptSegment(room_id=world["room"], language_code="floor", text=""))
+        for number, row in enumerate(rows, 1):
+            row.created_at = timestamp
+            row.text = f"Line {number:02}" if number < 60 else "FIRST OMITTED"
+        s.add_all(rows)
+    if language:
+        await _translate_floor(world, language)
+    fake = FakeProvider()
+    monkeypatch.setattr(worker, "get_provider", lambda name: fake)
+    limit = 59 * len("[00:00] " + ("[fr] " if language else "") + "Line 01\n")
+    monkeypatch.setattr(worker, "build_transcript", lambda lines: build_transcript(lines, limit=limit))
+    original = await _report(world, transcript_language=language)
+    await worker.run_analysis(original)
+    assert fake.calls[0]["user"].count("[00:00]") == 59
+    assert "FIRST OMITTED" not in fake.calls[0]["user"]
+
+    monkeypatch.setattr(worker, "build_transcript", build_transcript)
+    regenerated = await _report(world, transcript_language=language)
+    await worker.run_analysis(regenerated)
+    assert "FIRST OMITTED" in fake.calls[1]["user"]
+    async with get_session() as s:
+        for report_id, count in ((original, 59), (regenerated, 60)):
+            report = await s.get(MeetingReport, report_id)
+            assert report.truncated == (count == 59)
+            assert report.last_segment_id == rows[-1].id
+            assert len(report.transcript_row_ids) == count
+            lines = await worker.report_lines(s, report, covered_only=True)
+            assert [line.id for line in lines] == [row.id for row in rows[:count]]
+
+
+@pytest.mark.anyio
+async def test_empty_transcript_does_not_set_a_cutoff(world):
+    report_id = await _report(world, session_started_at=utc_now() + timedelta(hours=1))
+    await worker.run_analysis(report_id)
+    report = await _load(report_id)
+    assert report.status == "failed"
+    assert report.last_segment_id is report.transcript_row_ids is report.covered_until is None
 
 
 # ── Phase 2: glossary, reports from translations, automatic reports, Mission Control ──
