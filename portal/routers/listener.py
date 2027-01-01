@@ -20,7 +20,7 @@ from portal.auth import (
     is_cookie_secure,
     is_listener_token,
 )
-from portal.booth_identity import make_booth_id, make_mediamtx_path, validate_booth_language_code
+from portal.booth_identity import make_booth_id, make_mediamtx_path
 from portal.config import settings
 from portal.database import (
     get_event_by_slug,
@@ -478,15 +478,14 @@ async def _embed_listener_impl(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token is not valid for this room.")
         channel = await _resolve_embed_channel(session, ev, event_slug, room, language_code)
 
-    clean_source_lang = language_code.strip().lower()
-    clean_target_lang = target_lang.strip().lower() if target_lang and target_lang.strip() else None
-    caption_booth_id = channel.booth_id
-    if clean_target_lang and clean_target_lang != clean_source_lang:
-        try:
-            validated_target = validate_booth_language_code(clean_target_lang)
-            caption_booth_id = make_booth_id(ev.slug, room.id, validated_target)
-        except ValueError:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid target language code.")
+        clean_source_lang = language_code.strip().lower()
+        clean_target_lang = target_lang.strip().lower() if target_lang and target_lang.strip() else None
+        caption_booth_id = channel.booth_id
+        resolved_target_lang = clean_source_lang
+        if clean_target_lang and clean_target_lang not in {clean_source_lang, "original"}:
+            target_channel = await _resolve_embed_channel(session, ev, event_slug, room, clean_target_lang)
+            caption_booth_id = target_channel.booth_id
+            resolved_target_lang = clean_target_lang
 
     whep_url = f"{settings.mediamtx_whip_base}/{channel.channel_id}/whep" if channel.audio_mode == "whep" else ""
     host = settings.public_base_url.replace("https://", "").replace("http://", "")
@@ -522,7 +521,7 @@ async def _embed_listener_impl(
         safe_font=safe_font,
         captions=captions_effective,
         safe_custom_css=safe_custom_css,
-        target_lang=target_lang,
+        target_lang=resolved_target_lang,
         headless=headless,
         postmessage_target_origin=postmessage_target_origin,
         allowed_origins_list=allowed_origins_list,

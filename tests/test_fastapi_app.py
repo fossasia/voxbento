@@ -2983,7 +2983,7 @@ def test_embed_postmessage_target_origin_multi(monkeypatch):
 
 def test_embed_target_lang_routes_captions_to_target_booth():
     """When targetLang differs from the audio language, caption_url must target the translation booth."""
-    _seed_embed_event("test-event", "en")
+    _seed_embed_event("test-event", "es")
     token = _embed_listener_token(event_slug="test-event")
 
     res = client.get(
@@ -3009,8 +3009,20 @@ def test_embed_invalid_target_lang_returns_404():
     assert res.status_code == 404
 
 
-def test_embed_target_lang_floor_returns_404():
-    """Requesting targetLang=floor for a non-floor audio source must return 404."""
+def test_embed_unconfigured_target_lang_returns_404():
+    """Requesting a valid targetLang not offered in the room must return 404 like the audio path."""
+    _seed_embed_event("test-event", "en")
+    token = _embed_listener_token(event_slug="test-event")
+
+    res = client.get(
+        f"/embed/test-event/floor?token={token}&captions=true&targetLang=de",
+        headers={"accept": "text/html"},
+    )
+    assert res.status_code == 404
+
+
+def test_embed_target_lang_floor_routes_to_floor_captions():
+    """Requesting targetLang=floor for booth audio keeps audio and routes captions to floor."""
     _seed_embed_event("test-event", "en")
     token = _embed_listener_token(event_slug="test-event")
 
@@ -3018,7 +3030,24 @@ def test_embed_target_lang_floor_returns_404():
         f"/embed/test-event/en?token={token}&captions=true&targetLang=floor",
         headers={"accept": "text/html"},
     )
-    assert res.status_code == 404
+    assert res.status_code == 200, res.text
+    assert "test-event/1/en/whep" in res.text
+    assert "/ws/captions/test-event-1-floor" in res.text
+    assert '"target_lang_code": "floor"' in res.text
+
+
+def test_embed_target_lang_original_falls_back_to_audio_language():
+    """Requesting targetLang=original falls back to the audio language's captions."""
+    _seed_embed_event("test-event", "en")
+    token = _embed_listener_token(event_slug="test-event")
+
+    res = client.get(
+        f"/embed/test-event/en?token={token}&captions=true&targetLang=original",
+        headers={"accept": "text/html"},
+    )
+    assert res.status_code == 200, res.text
+    assert "/ws/captions/test-event-1-en" in res.text
+    assert '"target_lang_code": "en"' in res.text
 
 
 def test_embed_uppercase_language_normalizes_for_embed_config():
