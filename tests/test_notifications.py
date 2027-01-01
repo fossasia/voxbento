@@ -456,14 +456,21 @@ async def test_password_set_change_and_removal_each_send_a_notice():
     from portal.auth import create_user_token, hash_password
 
     async with get_session() as session:
-        user = await create_user(session, email="me@example.com", display_name="Me")
+        user = await create_user(session, email="me@example.com", display_name="Me", email_verified=True)
         user_id = user.id
     cookies = {"user_token": create_user_token(user_id=user_id, email="me@example.com")}
     async with _client() as http:
+        http.headers["origin"] = str(http.base_url).rstrip("/")
         assert (await http.post("/api/auth/set-password", json={"password": "first-password"}, cookies=cookies)).status_code == 200
+        login = await http.post("/login", data={"email": "me@example.com", "password": "first-password"})
+        assert login.status_code == 303
+        cookies = dict(login.cookies)
         changed = await http.post(
             "/api/auth/set-password", json={"password": "second-password", "current_password": "first-password"}, cookies=cookies
         )
+        login = await http.post("/login", data={"email": "me@example.com", "password": "second-password"})
+        assert login.status_code == 303
+        cookies = dict(login.cookies)
         removed = await http.post("/api/auth/remove-password", json={"password": "second-password"}, cookies=cookies)
     assert changed.status_code == 200 and removed.status_code == 200
     texts = [await _html_of(d.id) for d in await _deliveries("account_access")]

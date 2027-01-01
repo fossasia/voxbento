@@ -1465,7 +1465,7 @@ class TestAdminUserManagement:
             resp = await c.post(
                 f"/admin/users/{user.id}/toggle-active",
                 cookies=admin_cookie,
-                headers={"origin": "http://test", "X-CSRF-Token": admin_cookie["admin_csrf"]},
+                headers={"origin": "https://test", "X-CSRF-Token": admin_cookie["admin_csrf"]},
                 follow_redirects=False,
             )
         assert resp.status_code == 303
@@ -1483,7 +1483,7 @@ class TestAdminUserManagement:
                 f"/admin/users/{user.id}/delete",
                 data={"confirm_email": user.email},
                 cookies=admin_cookie,
-                headers={"origin": "http://test", "X-CSRF-Token": admin_cookie["admin_csrf"]},
+                headers={"origin": "https://test", "X-CSRF-Token": admin_cookie["admin_csrf"]},
                 follow_redirects=False,
             )
         assert resp.status_code == 303

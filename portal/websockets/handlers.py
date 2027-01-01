@@ -5,6 +5,7 @@ import logging
 import time
 from datetime import datetime, timezone
 
+import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from jwt import InvalidTokenError
 from sqlalchemy.exc import SQLAlchemyError
@@ -44,6 +45,7 @@ from portal.websockets.manager import (
     _handle_update_state,
     listener_manager,
     manager,
+    persisted_session_is_valid,
     release_participant,
     tts_manager,
     utc_now,
@@ -94,6 +96,7 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
             token_id = str(tid)
 
     revocation_epoch = (0, 0)
+    cutoff_epoch = manager.cutoff_revocation_epoch
     user = None
     if user_id is not None:
         # Snapshot before the authorization read: a read that precedes the
@@ -118,6 +121,18 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
     await websocket.accept()
 
     language_name = await get_booth_language_name(booth_id)
+
+    if user_id is not None:
+        try:
+            # Cleanup may finish while either the original read or a refresh is in flight.
+            while manager.cutoff_revocation_epoch != cutoff_epoch:
+                cutoff_epoch = manager.cutoff_revocation_epoch
+                async with get_session() as db_session:
+                    user = await get_user_by_id(db_session, user_id)
+        except SQLAlchemyError:
+            _log.exception("Failed to refresh WebSocket authorization after cutoff cleanup")
+            await websocket.close(code=1011)
+            return
 
     issued_at = token_issued_at(payload)
     if user_id is not None and not user_session_is_valid(user, payload):
@@ -159,6 +174,13 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
     try:
         while True:
             raw = await websocket.receive_text()
+            if not session.revoked:
+                try:
+                    valid_session = await persisted_session_is_valid(session)
+                except SQLAlchemyError:
+                    _log.exception("Failed to check persisted WebSocket authorization; closing for retry")
+                    await websocket.close(code=1011)
+                    break
             if session.revoked:
                 reason = REASON_INVITE_REVOKED if session.invite_token_id is not None else REASON_AUTH_REVOKED
                 try:
@@ -170,6 +192,11 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
                     # close_user_sessions() may already have closed this socket.
                     _log.debug("Revoked booth socket was already closing", exc_info=True)
                 access_ended = True
+                break
+
+            if not valid_session:
+                access_ended = True
+                await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED)
                 break
 
             now = _monotonic()
@@ -231,7 +258,10 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         pass
     finally:
         manager.remove(websocket)
-        await release_participant(session, immediate=access_ended or session.revoked)
+        # Finish removal and the handoff broadcast even when the ASGI task is
+        # cancelled on disconnect; other interpreters are still listening.
+        with anyio.CancelScope(shield=True):
+            await release_participant(session, immediate=access_ended or session.revoked)
 
 
 @router.websocket("/ws/captions/{booth_id}")
@@ -239,6 +269,8 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
     """WebSocket endpoint for live captions. Listener tokens are limited to their own event"""
     token = websocket.query_params.get("token", "")
     is_anonymous = not bool(token)
+    account_user_id: int | None = None
+    account_auth_payload: dict | None = None
 
     booth_event: str | None = None
     booth_room: int | None = None
@@ -257,8 +289,12 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
         try:
             payload = decode_token(token)
             if payload.get("user"):
-                if await resolve_session_user(payload) is None:
+                user = await resolve_session_user(payload)
+                if user is None:
                     reject_code = 4001
+                else:
+                    account_user_id = user.id
+                    account_auth_payload = payload
             elif is_listener_token(payload):
                 token_room = payload.get("room_id")
                 if not payload.get("event_slug") or booth_event != payload["event_slug"]:
@@ -295,16 +331,37 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
                 sessions = get_booth_sessions(websocket)
                 user_sess = sessions.get("user_token")
                 invite_sess = sessions.get("session_token")
-                is_authorized = bool(
-                    user_sess and user_sess.get("user") and await resolve_session_user(user_sess) is not None
+                submitted = websocket.query_params.get("code") or websocket.cookies.get(
+                    f"listener_code_{booth_event}"
                 )
-                if not is_authorized and invite_sess:
-                    is_authorized = bool(await resolve_booth_role(invite_sess, booth_id))
+                user = (
+                    await resolve_session_user(user_sess)
+                    if user_sess and user_sess.get("user")
+                    else None
+                )
+                invite_authorized = bool(invite_sess and await resolve_booth_role(invite_sess, booth_id))
+                is_authorized = user is not None or invite_authorized
+                if user is not None and not invite_authorized:
+                    # Only treat a matching join code as independent authorization when it is not throttled.
+                    join_code_ok = False
+                    if submitted and join_codes_match(submitted, ev.listener_join_code):
+                        try:
+                            join_code_ok = verify_join_code(
+                                websocket.client.host if websocket.client else "unknown",
+                                submitted,
+                                ev.listener_join_code,
+                            )
+                        except JoinCodeThrottled:
+                            join_code_ok = False
+                    if not join_code_ok:
+                        account_user_id = user.id
+                        account_auth_payload = user_sess
                 reject_code = 4001
                 if not is_authorized:
-                    submitted = websocket.query_params.get("code") or websocket.cookies.get(f"listener_code_{booth_event}")
                     try:
-                        is_authorized = verify_join_code(websocket.client.host if websocket.client else "unknown", submitted, ev.listener_join_code)
+                        is_authorized = verify_join_code(
+                            websocket.client.host if websocket.client else "unknown", submitted, ev.listener_join_code
+                        )
                     except JoinCodeThrottled:
                         reject_code = 1008
                 if not is_authorized:
@@ -330,7 +387,13 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
         if not accepted and is_anonymous:
             listener_manager.cancel_reservation(websocket, booth_id)
 
-    listener_manager.add(websocket, booth_id, is_anonymous=is_anonymous)
+    listener_manager.add(
+        websocket,
+        booth_id,
+        is_anonymous=is_anonymous,
+        user_id=account_user_id,
+        auth_payload=account_auth_payload,
+    )
 
     try:
         # Tell a newly connected listener whether the booth is already live, so
@@ -338,7 +401,21 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
         await listener_manager.send_booth_state(websocket, booth_id)
         while True:
             await websocket.receive_text()
-    except WebSocketDisconnect:
+            if account_user_id is not None:
+                listener_session = listener_manager.get_session(websocket)
+                if listener_session is None or listener_session.revoked:
+                    await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED)
+                    break
+                try:
+                    if not await persisted_session_is_valid(listener_session):
+                        listener_session.revoked = True
+                        await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED)
+                        break
+                except SQLAlchemyError:
+                    _log.exception("Failed to check persisted caption authorization; closing for retry")
+                    await websocket.close(code=1011)
+                    break
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         listener_manager.remove(websocket, booth_id)
@@ -346,7 +423,7 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
 
 async def _authorize_tts(
     websocket: WebSocket, room_id: int, language_code: str, booth_id: str, *, recheck: bool = False
-) -> None:
+) -> tuple[int | None, dict | None]:
     """Authorize a TTS WebSocket subscription at admission and during delivery.
 
     The subscription key is (room_id, target language, source booth_id).
@@ -402,7 +479,7 @@ async def _authorize_tts(
             if user is None:
                 raise WSAuthError("User session has been revoked.")
             if user.is_admin:
-                return
+                return (user.id, payload)
 
         token_event = payload.get("event_slug", "")
         if is_listener_token(payload):
@@ -411,12 +488,14 @@ async def _authorize_tts(
             token_room = payload.get("room_id")
             if token_room is not None and str(token_room) != str(actual_room):
                 raise WSAuthError("Listener token room_id does not match.")
-            return
+            return (None, None)
 
         token_lang = payload.get("language_code", "")
         token_room = payload.get("room_id")
         if token_event and token_lang:
-            if payload.get("token_id") is not None and await is_invite_token_revoked(str(payload["token_id"]), ttl=0, raise_on_error=True):
+            if payload.get("token_id") is not None and await is_invite_token_revoked(
+                str(payload["token_id"]), ttl=0, raise_on_error=True
+            ):
                 raise WSAuthError("Invitation revoked.")
             if (
                 token_event != event_slug
@@ -424,7 +503,7 @@ async def _authorize_tts(
                 or (token_lang != actual_lang and token_lang != target_lang)
             ):
                 raise WSAuthError("Participant token scope does not match.")
-            return
+            return (None, None)
 
         raise WSAuthError("Token scope is required.")
 
@@ -457,7 +536,7 @@ async def _authorize_tts(
             if user is None:
                 continue
             if user.is_admin:
-                return
+                return (user.id, payload)
             # Any role in the event is enough to listen. A role looked up by booth would miss
             # the floor, which has no booth row.
             async with get_session() as db_session:
@@ -469,7 +548,7 @@ async def _authorize_tts(
                 scope = await load_membership_scope(db_session, user.id)
             event_ids = scope["owned_event_ids"] | scope["coordinated_event_ids"] | scope["interpreting_event_ids"]
             if ev.id in event_ids:
-                return
+                return (user.id, payload)
             continue
 
         token_event = payload.get("event_slug", "")
@@ -477,7 +556,7 @@ async def _authorize_tts(
         if token_event != event_slug or (token_room is not None and str(token_room) != str(actual_room)):
             continue
         if is_listener_token(payload):
-            return
+            return (None, None)
 
         if payload.get("language_code", "") not in (actual_lang, target_lang):
             continue
@@ -485,7 +564,7 @@ async def _authorize_tts(
             str(payload["token_id"]), ttl=0, raise_on_error=True
         ):
             continue
-        return
+        return (None, None)
 
     # 3. Listener code cookie
     cookie_code = websocket.cookies.get(f"listener_code_{event_slug}")
@@ -500,7 +579,7 @@ async def _authorize_tts(
         if websocket.state.tts_code_verified:
             if not join_codes_match(cookie_code, ev.listener_join_code):
                 raise WSAuthError("Invalid listener join code.")
-            return
+            return (None, None)
         try:
             is_valid = verify_join_code(
                 websocket.client.host if websocket.client else "unknown", cookie_code, ev.listener_join_code
@@ -510,7 +589,7 @@ async def _authorize_tts(
         if not is_valid:
             raise WSAuthError("Invalid listener join code.")
         websocket.state.tts_code_verified = True
-        return
+        return (None, None)
 
     raise WSAuthError("Unauthorized.")
 
@@ -520,7 +599,7 @@ async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_i
     """TTS WebSocket endpoint with pre-accept authorization."""
     websocket.state.tts_code_verified = False
     try:
-        await _authorize_tts(websocket, room_id, language_code, booth_id)
+        user_id, auth_payload = await _authorize_tts(websocket, room_id, language_code, booth_id)
     except WSAuthError as exc:
         # Accept before closing: a close before accept() becomes an HTTP 403 and
         # browsers only report 1006, so the listener could not tell a refusal
@@ -548,11 +627,30 @@ async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_i
         await _authorize_tts(websocket, room_id, language_code, booth_id, recheck=True)
 
     await websocket.accept()
-    tts_manager.add(websocket, room_id, language_code, booth_id, authorize=authorize)
+    tts_manager.add(
+        websocket,
+        room_id,
+        language_code,
+        booth_id,
+        authorize=authorize,
+        user_id=user_id,
+        auth_payload=auth_payload,
+    )
     try:
+        if user_id is not None:
+            tts_session = tts_manager.get_user_session(websocket)
+            if tts_session is not None:
+                try:
+                    if not await persisted_session_is_valid(tts_session):
+                        await websocket.close(code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED)
+                        return
+                except SQLAlchemyError:
+                    _log.exception("Failed to recheck TTS authorization after accept; closing for retry")
+                    await websocket.close(code=1011)
+                    return
         while True:
             await websocket.receive_text()
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         tts_manager.remove(websocket, room_id, language_code, booth_id)
