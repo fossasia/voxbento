@@ -20,6 +20,7 @@
 }
 
 .error-card {
+  overflow-wrap: anywhere;
   width: 100%;
   max-width: 500px;
   padding: 3rem;

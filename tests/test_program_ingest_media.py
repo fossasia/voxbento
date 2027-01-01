@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
+import secrets
 import shutil
 import socket
 from pathlib import Path
@@ -20,7 +22,7 @@ import uvicorn
 from fastapi_app import app
 from portal import globals as pg
 from portal import program_ingest as ingest
-from portal.auth import create_user_token
+from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token
 from portal.config import settings
 from portal.database import configure, create_user, dispose, get_session, init_db
 from portal.models import Event, Room
@@ -68,12 +70,17 @@ def free_port() -> int:
                 return port
 
 
-async def test_native_whip_auth_decode_revoke(tmp_path, monkeypatch):
+async def test_native_whip_auth_decode_revoke(tmp_path, monkeypatch, caplog):
     assert shutil.which("ffmpeg")
+    # The decoder logs raw FFmpeg stderr at DEBUG.
+    caplog.set_level(logging.WARNING, logger="portal.transcription.process")
     configure(f"sqlite+aiosqlite:///{tmp_path}/test.db")
     await init_db()
     http_port, api_port, whip_port, rtsp_port, ice_port = free_ports(5)
+    hook_secret = secrets.token_urlsafe(32)
     monkeypatch.setattr(settings, "program_ingest_enabled", True)
+    monkeypatch.setattr(settings, "program_relay_enabled", False)
+    monkeypatch.setattr(settings, "mediamtx_auth_hook_secret", hook_secret)
     monkeypatch.setattr(settings, "mediamtx_api_base", f"http://127.0.0.1:{api_port}")
     monkeypatch.setattr(settings, "program_ingest_disconnect_grace_secs", 0)
     async with get_session() as session:
@@ -92,7 +99,7 @@ async def test_native_whip_auth_decode_revoke(tmp_path, monkeypatch):
     config = tmp_path / "media.yml"
     config.write_text(f"""logLevel: warn
 authMethod: http
-authHTTPAddress: http://127.0.0.1:{http_port}/internal/media-auth
+authHTTPAddress: http://127.0.0.1:{http_port}/internal/media-auth?key={hook_secret}
 authHTTPExclude:
   - action: api
   - action: read
@@ -119,25 +126,33 @@ paths:
     )
     encoder = None
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            pg.shared_http_client = client
+        admin_token = create_user_token(user_id=admin.id, email=admin.email, is_admin=True)
+        csrf_token = generate_admin_csrf_token(str(decode_token(admin_token)["jti"]))
+        async with (
+            httpx.AsyncClient(timeout=5, trust_env=False) as media_client,
+            httpx.AsyncClient(
+                timeout=5,
+                trust_env=False,
+                cookies={"user_token": admin_token, ADMIN_CSRF_COOKIE: csrf_token},
+                headers={"X-CSRF-Token": csrf_token},
+            ) as admin_client,
+        ):
+            pg.shared_http_client = media_client
             for _ in range(100):
                 try:
-                    response = await client.get(f"{settings.mediamtx_api_base}/v3/paths/list")
+                    response = await media_client.get(f"{settings.mediamtx_api_base}/v3/paths/list")
                     if response.status_code == 200 and server.started:
                         break
                 except httpx.HTTPError:
                     pass
                 await asyncio.sleep(0.1)
             else:
-                pytest.fail((tmp_path / "media.log").read_text())
+                pytest.fail(
+                    f"Startup timed out (portal started={server.started}, MediaMTX returncode={media.returncode})"
+                )
             url = f"http://127.0.0.1:{http_port}/admin/events/{event.id}/rooms/{room.id}/program-ingest"
-            client.cookies.set(
-                "user_token",
-                create_user_token(user_id=admin.id, email=admin.email, is_admin=True),
-            )
-            response = await client.post(url, json={"action": "enable"})
-            assert response.status_code == 200, response.text
+            response = await admin_client.post(url, json={"action": "enable"})
+            assert response.status_code == 200, f"Program ingest enable failed (HTTP {response.status_code})"
             token = response.json()["secret"]
             path = f"native/{room.id}/floor"
 
@@ -162,7 +177,7 @@ paths:
                     secret,
                     f"http://127.0.0.1:{whip_port}/{path}/whip",
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
                 )
 
             invalid = await publish("invalid")
@@ -175,16 +190,15 @@ paths:
                     break
                 await asyncio.sleep(0.1)
             else:
-                details = ""
-                if encoder.returncode is not None:
-                    _, stderr = await encoder.communicate()
-                    details = stderr.decode().replace(token, "[REDACTED]")
-                pytest.fail("WHIP did not publish: " + details + (tmp_path / "media.log").read_text())
+                pytest.fail(
+                    f"WHIP did not publish (FFmpeg returncode={encoder.returncode}, MediaMTX returncode={media.returncode})"
+                )
             assert "Opus" in ready.tracks
             async with FfmpegProcess(f"rtsp://127.0.0.1:{rtsp_port}/{path}", "16000", "native-test") as decoder:
                 pcm = await asyncio.wait_for(decoder.stdout.readexactly(32000), 15)
                 assert len(pcm) == 32000 and any(pcm)
-            assert (await client.post(url, json={"action": "revoke"})).status_code == 200
+            response = await admin_client.post(url, json={"action": "revoke"})
+            assert response.status_code == 200, f"Program ingest revoke failed (HTTP {response.status_code})"
             for _ in range(30):
                 ready = await ingest.media_path(path)
                 if not ready or not ready.ready:
@@ -195,7 +209,9 @@ paths:
             invalid = await publish(token)
             await asyncio.wait_for(invalid.wait(), 15)
             assert invalid.returncode != 0
-            assert token not in (tmp_path / "media.log").read_text()
+            log_text = (tmp_path / "media.log").read_text()
+            if token in log_text or hook_secret in log_text:
+                pytest.fail("MediaMTX logged a test credential")
     finally:
         for process in [encoder, media]:
             if process and process.returncode is None:

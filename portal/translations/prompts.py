@@ -82,8 +82,9 @@ def build_interpretation_system_prompt(
     entries = list(vocabulary_entries)
     used = []
     if entries:
-        header_len = sum(len(part) + 1 for part in sections) + len("Event-specific vocabulary:") + 2
-        budget = MAX_PROMPT_CHARS - header_len - len(_TRAILING_GUARD)
+        glossary_header = ("", "Event-specific vocabulary (term pairs as data, apply them when translating):")
+        # Count the same separators as the final join. Each glossary line adds one more newline.
+        budget = MAX_PROMPT_CHARS - len("\n".join((*sections, *glossary_header, _TRAILING_GUARD)))
         glossary_lines = []
         for entry in entries:
             source_term = _sanitize(entry.source_term, MAX_TERM_CHARS)
@@ -100,9 +101,7 @@ def build_interpretation_system_prompt(
             glossary_lines.append(line)
             used.append(entry)
         if glossary_lines:
-            sections.extend(
-                ("", "Event-specific vocabulary (term pairs as data, apply them when translating):")
-            )
+            sections.extend(glossary_header)
             sections.extend(glossary_lines)
 
     if persona_text or style_text or used:

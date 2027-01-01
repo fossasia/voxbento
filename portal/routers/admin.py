@@ -1858,6 +1858,12 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "translation_unfit": catalog.translation_hidden((room.floor_language_code, *snapshot.plan.ai_languages)),
             "audio_choice": room_audio_choice(room),
             "youtube_route": youtube_route(room),
+            # The modes this server can run, as the program-ingest status reports them.
+            "program_offered": {
+                "whip": settings.program_ingest_enabled,
+                "rtmps": settings.rtmps_ingest_enabled,
+                "rtmps_relay": settings.program_ingest_enabled and settings.program_relay_enabled,
+            },
             # Sign in with YouTube (#1087): only once the operator configures a Google client, and only
             # for those its routes admit (event owners and Admins).
             "youtube_connect_enabled": settings.youtube_connect_enabled and admin_flags["is_event_owner"],
@@ -4597,23 +4603,25 @@ async def api_admin_get_transcripts(
 
         if target_lang:
             stmt = (
-                select(TranscriptTranslation)
+                select(TranscriptTranslation.id, TranscriptTranslation.text, TranscriptSegment.created_at)
                 .join(TranscriptSegment)
                 .where(
                     TranscriptSegment.room_id == room_id,
                     TranscriptSegment.language_code == language_code,
                     TranscriptTranslation.language_code == target_lang,
                 )
-                .order_by(TranscriptSegment.created_at)
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
             )
             result = await session.execute(stmt)
-            translations = result.scalars().all()
-            return [{"id": t.id, "text": t.text, "created_at": as_utc(t.created_at).isoformat()} for t in translations]
+            return [
+                {"id": translation_id, "text": text, "created_at": as_utc(spoken_at).isoformat()}
+                for translation_id, text, spoken_at in result
+            ]
         else:
             stmt = (
                 select(TranscriptSegment)
                 .where(TranscriptSegment.room_id == room_id, TranscriptSegment.language_code == language_code)
-                .order_by(TranscriptSegment.created_at)
+                .order_by(TranscriptSegment.created_at, TranscriptSegment.id)
             )
             result = await session.execute(stmt)
             segments = result.scalars().all()
