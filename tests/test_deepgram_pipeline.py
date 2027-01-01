@@ -11,7 +11,7 @@ import pytest
 from portal.config import settings
 from portal.database import get_session
 from portal.models import AIVocabularyEntry, DBBooth, Event, Room
-from portal.transcription.aggregator import CaptionAggregator
+from portal.transcription.aggregator import CaptionAggregator, CaptionAllocation
 from portal.transcription.providers import base
 from portal.transcription.providers import deepgram as stt
 from portal.translations.vocabulary import MAX_KEYTERM_TOKENS, speech_keyterms
@@ -196,7 +196,7 @@ async def test_streaming_reconnect_discards_interim_but_keeps_settled_words(monk
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     aggregator = CaptionAggregator(AsyncMock(), room_id=1)
     aggregator.partial_timing = AsyncMock(return_value={})
-    aggregator._allocate_floor_sequence = AsyncMock(return_value=(1, None))
+    aggregator._allocate_floor_sequence = AsyncMock(return_value=CaptionAllocation(1))
     aggregator.publish_final = AsyncMock()
     monkeypatch.setattr(stt, "CaptionAggregator", lambda *args, **kwargs: aggregator)
     monkeypatch.setattr(stt, "load_keyterms", AsyncMock(return_value=[]))

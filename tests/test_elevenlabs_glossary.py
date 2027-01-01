@@ -17,7 +17,7 @@ from portal.config import settings
 from portal.database import configure, dispose, get_session, init_db
 from portal.live_demo import AudioPipe
 from portal.models import AIVocabularyEntry, Event, Room
-from portal.transcription.aggregator import CaptionAggregator
+from portal.transcription.aggregator import CaptionAggregator, CaptionAllocation
 from portal.transcription.providers import elevenlabs as stt
 from portal.transcription.providers.base import ProviderConfig
 from portal.translations.vocabulary import speech_keyterms
@@ -178,10 +178,10 @@ async def test_eof_clears_unconfirmed_preview_after_joining_receiver(monkeypatch
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     aggregator = CaptionAggregator(AsyncMock(), room_id=1)
     aggregator.partial_timing = AsyncMock(return_value={})
-    aggregator._allocate_floor_sequence = AsyncMock(return_value=(1, None))
+    aggregator._allocate_floor_sequence = AsyncMock(return_value=CaptionAllocation(1))
     aggregator.publish_final = AsyncMock()
     await aggregator.handle_chunk("booth", "Settled words")
-    aggregator._allocate_booth_sequence = AsyncMock(return_value=(1, None))
+    aggregator._allocate_booth_sequence = AsyncMock(return_value=CaptionAllocation(1))
     monkeypatch.setattr(stt, "CaptionAggregator", lambda *args, **kwargs: aggregator)
     monkeypatch.setattr(stt, "load_keyterms", AsyncMock(return_value=[]))
     received, stopped = asyncio.Event(), asyncio.Event()

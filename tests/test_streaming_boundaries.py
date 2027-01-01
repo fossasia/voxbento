@@ -6,7 +6,7 @@ import queue
 import httpx
 import pytest
 
-from portal.transcription.providers.nvidia import finish_audio
+from portal.transcription.providers.nvidia import audio_chunks, finish_audio
 from portal.translations.engine import TranslationEngineError
 from portal.translations.stream_http import MAX_EVENT_CHARS, sse_events
 from portal.tts.text_stream import phrase_end, spoken_phrases
@@ -105,7 +105,7 @@ async def test_riva_eof_does_not_block_the_loop_and_drains_queued_audio():
 
     def riva():
         asyncio.run_coroutine_threadsafe(caption(), loop).result(timeout=1)
-        while (chunk := audio.get(timeout=1)) is not None:
+        for chunk in audio_chunks(audio):
             consumed.append(chunk)
 
     worker = loop.run_in_executor(None, riva)

@@ -8,7 +8,7 @@ import pytest
 
 from portal.config import settings
 from portal.transcription import aggregator as aggregator_module
-from portal.transcription.aggregator import CaptionAggregator, booth_caption_lock, floor_caption_lock
+from portal.transcription.aggregator import CaptionAggregator, CaptionAllocation, booth_caption_lock, floor_caption_lock
 from portal.transcription.providers import nvidia
 from portal.transcription.realtime_turns import RealtimeTurns
 from portal.transcription.stable_prefix import MAX_HYPOTHESIS_CHARS, StablePrefixBuffer
@@ -24,7 +24,7 @@ def aggregate(monkeypatch):
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     aggregator = CaptionAggregator(AsyncMock(), room_id=1)
     aggregator.partial_timing = AsyncMock(return_value={})
-    aggregator._allocate_floor_sequence = AsyncMock(return_value=(1, None))
+    aggregator._allocate_floor_sequence = AsyncMock(return_value=CaptionAllocation(1))
     aggregator.publish_final = AsyncMock()
     return aggregator
 
@@ -230,7 +230,7 @@ async def test_close_cancels_deadlines_and_late_callbacks(aggregate, monkeypatch
 @pytest.mark.parametrize("booth", ["room-1-floor", "room-1-en"])
 async def test_close_joins_finals_waiting_for_a_shared_sequence_lock(aggregate, booth):
     lock = floor_caption_lock(1) if booth.endswith("-floor") else booth_caption_lock(booth)
-    aggregate._allocate_booth_sequence = AsyncMock(return_value=(1, None))
+    aggregate._allocate_booth_sequence = AsyncMock(return_value=CaptionAllocation(1))
     await lock.acquire()
     task = asyncio.create_task(aggregate.handle_final(booth, "Must not publish after close."))
     await asyncio.sleep(0)

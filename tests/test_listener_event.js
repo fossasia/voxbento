@@ -57,6 +57,7 @@ class FakeElement {
   }
 
   set id(value) {
+    if (elementsById.get(this._id) === this) elementsById.delete(this._id);
     this._id = value;
     elementsById.set(value, this);
   }
@@ -117,6 +118,17 @@ class FakeElement {
     child.parentNode = this;
     this.children.push(child);
     if (this.tagName === 'SELECT' && this._selectedIndex === -1) this._selectedIndex = 0;
+    return child;
+  }
+
+  insertBefore(child, reference) {
+    if (reference === null) return this.appendChild(child);
+    if (child === reference) return child;
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const index = this.children.indexOf(reference);
+    if (index === -1) throw new Error('Missing reference child');
+    child.parentNode = this;
+    this.children.splice(index, 0, child);
     return child;
   }
 
@@ -269,7 +281,7 @@ roomSelect.innerHTML =
   '<option value="">-- Select Room --</option><option value="1">Main Hall</option><option value="2">Recovery Hall</option>';
 const captionModeSelect = document.getElementById('caption-mode-select');
 captionModeSelect.innerHTML =
-  '<option value="original">Original</option><option value="translated">Translated</option>';
+  '<option value="original">Original</option><option value="translated">Translated</option><option value="stacked">Stacked</option>';
 document.getElementById('waiting-text').className = 'absolute inset-0 flex';
 
 document.body = new FakeElement('body');
@@ -315,7 +327,11 @@ listenerData.textContent = JSON.stringify({
   rooms: [{ id: 1, floor_tts_enabled: true }, { id: 2, floor_tts_enabled: true }],
   booths: [
     { id: 'floor_1', room_id: 1, language_code: 'floor', language_name: 'Floor Audio', whep_url: 'http://mtx/floor/whep', audio_delay_ms: 0 },
-    { id: 2, room_id: 1, language_code: 'es', language_name: 'Spanish', whep_url: 'http://mtx/es/whep', audio_delay_ms: 0 },
+    {
+      id: 2, room_id: 1, language_code: 'es', language_name: 'Spanish', whep_url: 'http://mtx/es/whep', audio_delay_ms: 0,
+      translation_enabled: true,
+      translation_languages: [{ code: 'fr', name: 'French' }],
+    },
     {
       id: 'floor_2',
       room_id: 2,
@@ -439,6 +455,12 @@ function statusText() {
   return document.getElementById('status').textContent;
 }
 
+function captionRows(start = 0) {
+  return historyBox.children.slice(start).map((row) => [
+    row.id, ...row.children.map((line) => line.querySelector('.untrusted-text').textContent),
+  ]);
+}
+
 function choose(select, value) {
   select.value = value;
   select.dispatchEvent(new Event('change'));
@@ -508,16 +530,14 @@ function ttsFrame(header, withAudio) {
 
 // The floor pipeline sends each final sentence on the captions feed and then
 // as two TTS bundles: text-ready (audio pending) and audio-ready.
-function sendFloorSegment(seq, segmentId, text, translation, stage) {
-  const header = { seq, segment_id: segmentId, caption: text, translation, error: null };
+function sendFloorSegment(seq, segmentId, text, translation, stage, metadata = {}) {
+  const header = { seq, segment_id: segmentId, caption: text, translation, error: null, ...metadata };
   if (stage === 'caption') {
     captionsSocket().onmessage({
-      data: JSON.stringify({ type: 'caption', status: 'final', seq, segment_id: segmentId, text }),
+      data: JSON.stringify({ type: 'caption', status: 'final', seq, segment_id: segmentId, text, ...metadata }),
     });
-  } else if (stage === 'text') {
-    ttsSocket().onmessage({ data: ttsFrame({ ...header, audio_pending: true }, false) });
   } else {
-    ttsSocket().onmessage({ data: ttsFrame({ ...header, audio_pending: false }, true) });
+    ttsSocket().onmessage({ data: ttsFrame({ ...header, audio_pending: stage === 'text' }, stage === 'audio') });
   }
 }
 
@@ -853,22 +873,36 @@ async function run() {
   // The feed's first two sentences arrive out of order: none is scheduled yet, so the earlier one goes first.
   timeline = [];
   choose(translationLangSelect, 'fr');
+  const priorRows = historyBox.children.length;
+  const expectedRows = JSON.stringify([['segment-seq-31', 'First', 'Premier'], ['segment-seq-32', 'Second', 'Deuxième']]);
+  const newRows = () => JSON.stringify(captionRows(priorRows));
   sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'text');
   sendFloorSegment(31, 's31', 'First', 'Premier', 'text');
+  assert(newRows() === expectedRows, 'the text bundles alone show two ordered, paired rows, got ' + newRows());
   sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'audio');
   sendFloorSegment(31, 's31', 'First', 'Premier', 'audio');
   await waitFor(() => timeline.length >= 2);
   assert(order() === '[31,32]', 'the feed plays its first two sentences in order, got ' + order());
   assert(gapless(), 'back to back');
+  assert(newRows() === expectedRows, 'the audio frames leave the same two rows, got ' + newRows());
+  sendFloorSegment(31, 's31', 'First', 'Premier', 'caption');
+  sendFloorSegment(32, 's32', 'Second', 'Deuxième', 'caption');
+  assert(newRows() === expectedRows, 'late originals reuse the two rows, got ' + newRows());
 
   console.log('\n── AI voice continues after a failed segment (#415) ──');
+  // Each scenario reuses sequence numbers. Changing only the translation
+  // language preserves the source counter and its previous segment IDs.
+  function freshFloorFeed(language) {
+    choose(languageSelect, 'http://mtx/floor2/whep');
+    choose(translationLangSelect, language);
+  }
 
   useFakeTimers();
   try {
     for (const error of ['tts_error', 'tts_timeout', 'tts_unavailable', null]) {
       timeline = [];
       historyBox.innerHTML = '';
-      choose(translationLangSelect, 'fr');
+      freshFloorFeed('fr');
       const outcome = error || 'no_audio';
       const caption = 'Failed sentence: ' + outcome;
       const translated = 'Phrase indisponible: ' + outcome;
@@ -893,7 +927,7 @@ async function run() {
     for (const error of ['pipeline_failed', 'unrecognized_error']) {
       timeline = [];
       historyBox.innerHTML = '';
-      choose(translationLangSelect, 'fr');
+      freshFloorFeed('fr');
       ttsSocket().onmessage({data: bundleFrame({seq: 1, caption: 'Translation failure ' + error,
         translation: '', error, audio_pending: false})});
       sendFloorSegment(2, 'after-' + error, 'After ' + error, 'Suite ' + error, 'audio');
@@ -907,7 +941,7 @@ async function run() {
     for (const error of ['tts_error', 'pipeline_failed', null]) {
       timeline = [];
       historyBox.innerHTML = '';
-      choose(translationLangSelect, 'de');
+      freshFloorFeed('de');
       const outcome = error || 'text_only';
       assert(ttsToggle.checked, outcome + ': the saved voice toggle is still enabled');
       assert(new URL(ttsSocket().url).searchParams.get('streaming') !== '1', outcome + ': text-only languages do not request streaming speech');
@@ -922,7 +956,7 @@ async function run() {
       assert(historyBox.textContent.includes('Read second ' + outcome), outcome + ': its next caption appears after reading');
       assert(order() === '[]', outcome + ': caption-only delivery never schedules speech');
     }
-    choose(translationLangSelect, 'fr');
+    freshFloorFeed('fr');
 
     // Both scheduler errors and fallback AudioBufferSourceNode.start errors are terminal.
     const timelineScheduler = window.AudioScheduler;
@@ -950,7 +984,7 @@ async function run() {
           },
         };
       };
-      choose(translationLangSelect, 'fr');
+      freshFloorFeed('fr');
       sendFloorSegment(1, path + '-failed', 'Playback failed ' + path, 'Lecture échouée ' + path, 'audio');
       sendFloorSegment(2, path + '-ready', 'Ready after ' + path, 'Prêt après ' + path, 'audio');
       assert(JSON.stringify(attempted) === '[1,2]', path + ': playback failure releases ready speech immediately');
@@ -962,10 +996,10 @@ async function run() {
     }
     delete FakeAudioContext.prototype.createBufferSource;
     window.AudioScheduler = timelineScheduler;
-    choose(translationLangSelect, 'fr');
+    freshFloorFeed('fr');
 
     timeline = [];
-    choose(translationLangSelect, 'fr');
+    freshFloorFeed('fr');
     for (const seq of [1, 2]) {
       ttsSocket().onmessage({
         data: bundleFrame({ seq, segment_id: 'unavailable-' + seq, caption: 'Unavailable ' + seq,
@@ -976,7 +1010,7 @@ async function run() {
     assert(order() === '[3]', 'consecutive synthesis failures do not accumulate reading pauses');
 
     timeline = [];
-    choose(translationLangSelect, 'fr');
+    freshFloorFeed('fr');
     sendFloorSegment(1, 'pending-1', 'Pending', 'En attente.', 'text');
     sendFloorSegment(2, 'ready-2', 'Ready', 'Prête.', 'audio');
     assert(order() === '[]', 'a segment still awaiting audio is not skipped');
@@ -988,7 +1022,7 @@ async function run() {
     // Caption-only listeners keep their reading time even when voice synthesis failed.
     ttsToggle.checked = false;
     ttsToggle.dispatchEvent(new Event('change'));
-    choose(translationLangSelect, 'fr');
+    freshFloorFeed('fr');
     assert(new URL(ttsSocket().url).searchParams.get('streaming') !== '1', 'text-only listeners retain atomic translation delivery');
     ttsSocket().onmessage({
       data: bundleFrame({ seq: 1, segment_id: 'reading-1', caption: 'Reading control first',
@@ -1003,7 +1037,7 @@ async function run() {
     runTimers(2500);
     assert(historyBox.textContent.includes('Reading control second'), 'text-only mode advances after the normal reading delay');
   } finally {
-    choose(translationLangSelect, 'fr');
+    freshFloorFeed('fr');
     fakeTimers.clear();
     globalThis.setTimeout = realSetTimeout;
     globalThis.clearTimeout = realClearTimeout;
@@ -1013,7 +1047,7 @@ async function run() {
 
   console.log('\n── Streaming translated speech (#415) ──');
   timeline = [];
-  choose(translationLangSelect, 'fr');
+  freshFloorFeed('fr');
   const streamFrame = (seq, index, final, audio = false, error = null) => {
     ttsSocket().onmessage({data: ttsFrame({
       seq, segment_id: 'stream-' + seq, caption: 'Source ' + seq,
@@ -1056,7 +1090,7 @@ async function run() {
 
   for (const missing of ['first', 'last']) {
     timeline = [];
-    choose(translationLangSelect, 'fr');
+    freshFloorFeed('fr');
     streamFrame(1, missing === 'first' ? 1 : 0, false, true);
     streamFrame(2, 0, false, true);
     streamFrame(2, 1, true);
@@ -1067,7 +1101,7 @@ async function run() {
   }
 
   timeline = [];
-  choose(translationLangSelect, 'fr');
+  freshFloorFeed('fr');
   streamFrame(1, 0, false, true);
   streamFrame(2, 1, false, true);
   streamFrame(2, 2, false, true);
@@ -1079,7 +1113,7 @@ async function run() {
   assert(order() === '[1,3]', 'later PCM and a final marker cannot clear an earlier missing-chunk failure');
 
   timeline = [];
-  choose(translationLangSelect, 'fr');
+  freshFloorFeed('fr');
   ttsSocket().onmessage({data: ttsFrame({seq: 1, caption: 'Empty streamed translation',
     translation: '', error: null, audio_pending: false, audio_chunk_index: 0, audio_final: true}, false)});
   streamFrame(2, 0, false, true);
@@ -1088,7 +1122,7 @@ async function run() {
   assert(order() === '[2]', 'an empty successful stream advances without a generic no-audio reading pause');
 
   timeline = [];
-  choose(translationLangSelect, 'fr');
+  freshFloorFeed('fr');
   streamFrame(5, 0, false, true);
   const oldStreamSocket = ttsSocket();
   choose(translationLangSelect, 'fr');
@@ -1096,8 +1130,9 @@ async function run() {
   assert(timeline.length === 1, 'an obsolete socket must not schedule audio after a channel reset');
 
   useFakeTimers();
+  const delayed = { source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 };
   const sendDelayedSpeech = (seq) => ttsSocket().onmessage({
-    data: ttsFrame({ seq, source_received_at_ms: 1000, server_sent_at_ms: 1000, sync_offset_ms: 3000 }, true),
+    data: ttsFrame({ seq, ...delayed }, true),
   });
   const floorStream = whepOpts;
   const frenchFeed = ttsSocket();
@@ -1124,6 +1159,42 @@ async function run() {
     'choosing Original closes the voice feed and unmutes the same floor stream',
   );
 
+  timeline = [];
+  choose(translationLangSelect, 'fr');
+  const voiceFeed = ttsSocket();
+  choose(captionModeSelect, 'original');
+  for (const stage of ['text', 'audio']) sendFloorSegment(36, 's36', 'Sixth', 'Sixième', stage);
+  assert(order() === '[36]' && floorStream.audioEl.muted && ttsSocket() === voiceFeed,
+    'Show Original keeps the selected French voice playing on the same feed');
+  choose(captionModeSelect, 'stacked');
+  assert(ttsSocket() === voiceFeed && activeSpeech.size === 1, 'changing the display mode keeps scheduled speech');
+  choose(captionModeSelect, 'original');
+  ttsToggle.checked = false;
+  ttsToggle.dispatchEvent(new Event('change'));
+  choose(captionModeSelect, 'translated');
+  const textFeed = ttsSocket();
+  sendFloorSegment(37, 's37', 'Seventh', 'Septième', 'text');
+  choose(captionModeSelect, 'stacked');
+  assert(
+    textFeed.readyState === 1 && ttsSocket() === textFeed && historyBox.textContent.includes('Septième') &&
+      activeSpeech.size === 0 && !floorStream.audioEl.muted,
+    'returning to translated captions after disabling voice restores text and keeps floor audio',
+  );
+
+  timeline = [];
+  ttsToggle.checked = true;
+  ttsToggle.dispatchEvent(new Event('change'));
+  sendFloorSegment(38, 's38', 'Eighth', 'Huitième', 'text');
+  ttsSocket().onmessage({ data: ttsFrame({
+    seq: 39, segment_id: 's39', caption: 'Ninth', translation: 'Neuvième', audio_pending: true, ...delayed,
+  }, false) });
+  sendFloorSegment(39, 's39', 'Ninth', 'Neuvième', 'audio');
+  runTimers(3000);
+  sendFloorSegment(38, 's38', 'Eighth', 'Huitième', 'audio');
+  runTimers(30);
+  assert(order() === '[38,39]' && gapless(), 'late text preserves audio buffered behind an earlier sentence');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
   for (const code of [4001, 4003]) {
     choose(translationLangSelect, 'fr');
     sendFloorSegment(1, 'spoken', 'One', 'Un', 'audio');
@@ -1132,7 +1203,330 @@ async function run() {
     ttsSocket().onclose({ code });
     assert(activeSpeech.size === 0 && pendingTimers(3000) === 0, 'a ' + code + ' close cancels scheduled and held speech');
   }
+
+  console.log('\n── Delayed speech and replacement sources ──');
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  sendFloorSegment(1, 'one', 'One', 'Un', 'text');
+  const secondHeader = { seq: 2, segment_id: 'two', caption: 'Two', translation: 'Deux' };
+  ttsSocket().onmessage({ data: bundleFrame({ ...secondHeader, audio_pending: true, ...delayed }) });
+  ttsSocket().onmessage({ data: bundleFrame({ ...secondHeader, audio_pending: false, error: 'tts_unavailable' }) });
+  sendFloorSegment(3, 'three', 'Three', 'Trois', 'audio');
+  runTimers(3000);
+  sendFloorSegment(1, 'one', 'One', 'Un', 'audio');
+  runTimers(30);
+  runTimers(2500);
+  assert(order() === '[1,3]', 'delayed pending text cannot reopen a failed synthesis behind an earlier sentence');
+
+  const receive = (message) => captionsSocket().onmessage({ data: JSON.stringify(message) });
+  const oldId = '32ff405d-91cc-4100-b607-f5a8bd6a7d1a';
+  const newId = 'c0eea34d-e26a-4d0d-b46f-1f7e057ae677';
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  const liveFeed = ttsSocket();
+  for (const stage of ['caption', 'text', 'audio']) sendFloorSegment(1, oldId, 'Old', 'Avant', stage);
+  sendFloorSegment(2, 'pending', 'Waiting', 'En attente', 'text');
+  receive({ type: 'caption', status: 'final', seq: 3, segment_id: 'held', text: 'Held', ...delayed });
+  sendDelayedSpeech(3);
+  assert(activeSpeech.size === 1 && pendingTimers(3000) === 2, 'old speech is scheduled and both feeds have delayed updates');
+  sendFloorSegment(1, newId, 'Fresh', 'Nouveau', 'caption');
+  assert(activeSpeech.size === 0 && pendingTimers(3000) === 0 && ttsSocket() === liveFeed,
+    'a confirmed new counter cancels old audio and both delivery queues on the existing feed');
+  sendFloorSegment(1, newId, 'Repeated', 'Nouveau', 'text');
+  sendFloorSegment(2, 'pending', 'Waiting', 'En attente', 'audio');
+  sendFloorSegment(1, newId, 'Repeated', 'Nouveau', 'audio');
+  runTimers(30);
+  assert(order() === '[1,1]' && activeSpeech.size === 1 &&
+    JSON.stringify(captionRows()) === '[["segment-seq-1","Fresh","Nouveau"]]',
+    'new speech starts immediately, retains its confirmed original and excludes late audio from the old counter');
+  sendFloorSegment(1, 'early', 'Next', 'Suite', 'audio');
+  assert(order() === '[1,1]' && historyBox.textContent.includes('Nouveau'),
+    'a conflicting speech frame cannot displace a confirmed sentence on its own');
+  sendFloorSegment(1, 'early', 'Next', 'Suite', 'caption');
+  assert(order() === '[1,1,1]' && activeSpeech.size === 1 &&
+    JSON.stringify(captionRows()) === '[["segment-seq-1","Next","Suite"]]',
+    'the matching original recovers an early speech frame exactly once');
+  captionsSocket().onclose({ code: 1006 });
+  ttsSocket().onclose({ code: 1006 });
+  runTimers(1000);
+  sendFloorSegment(1, 'reconnected', 'After', 'Après', 'audio');
+  sendFloorSegment(1, 'reconnected', 'After', 'Après', 'caption');
+  assert(order() === '[1,1,1,1]' && activeSpeech.size === 1,
+    'a replacement bundle arriving first after both sockets reconnect stops only the old scheduled speech');
+
+  for (const [count, first] of [[1, 1], [49, 2], [50, 1]]) {
+    timeline = [];
+    choose(languageSelect, 'http://mtx/floor2/whep');
+    for (let seq = 200 - count; seq <= 199; seq++) sendFloorSegment(seq, 'old-' + seq, 'Old', 'Avant', 'caption');
+    sendFloorSegment(199, 'old-199', 'Old', 'Avant', 'audio');
+    if (count > 1) {
+      captionsSocket().onclose({ code: 1006 });
+      ttsSocket().onclose({ code: 1006 });
+      runTimers(1000);
+      captionsSocket().onopen();
+    }
+    sendFloorSegment(first, newId, 'Fresh', 'Nouveau', 'audio');
+    assert(order() === '[199]' && activeSpeech.size === 1,
+      'an early bundle alone cannot stop speech after ' + count + ' higher originals');
+    sendFloorSegment(first, newId, 'Fresh', 'Nouveau', 'caption');
+    sendFloorSegment(199, 'old-199', 'Old', 'Avant', 'audio');
+    assert(order() === JSON.stringify([199, first]) && activeSpeech.size === 1 &&
+      JSON.stringify(captionRows()) === JSON.stringify([['segment-seq-' + first, 'Fresh', 'Nouveau']]),
+      'confirmation keeps bundle ' + first + ' and clears the previous ' + count + ' rows');
+  }
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  sendFloorSegment(1, oldId, 'Old', 'Avant', 'audio');
+  ttsSocket().onclose({ code: 1006 });
+  runTimers(1000);
+  assert(activeSpeech.size === 1, 'a routine speech reconnect leaves the scheduled voice alone');
+  sendFloorSegment(1, newId, 'Fresh', 'Nouveau', 'audio');
+  assert(order() === '[1,1]' && activeSpeech.size === 1,
+    'a different UUID replacing a bundle-only row stops speech scheduled before that reconnect');
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  for (const stage of ['caption', 'audio']) sendFloorSegment(32, 'later', 'Later', 'Après', stage);
+  captionsSocket().onclose({ code: 1006 });
+  runTimers(1000);
+  sendFloorSegment(31, 'earlier', 'Earlier', 'Avant', 'audio');
+  sendFloorSegment(33, 'next', 'Next', '', 'caption');
+  assert(order() === '[32]' && activeSpeech.size === 1 &&
+    JSON.stringify(captionRows()) === '[["segment-seq-31","Earlier","Avant"],["segment-seq-32","Later","Après"],["segment-seq-33","Next"]]',
+    'a continuing counter restores a late row without replaying expired speech');
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  receive({ type: 'caption', status: 'partial', segment_id: 'draft', text: 'Ear' });
+  sendFloorSegment(2, 'later', 'Later', 'Après', 'caption');
+  sendFloorSegment(1, 'draft', 'Earlier', 'Avant', 'audio');
+  assert(order() === '[1]' && JSON.stringify(captionRows()) === '[["segment-seq-1","Earlier","Avant"],["segment-seq-2","Later"]]',
+    'a draft seen before the second original lets a late first bundle settle immediately');
+
+  console.log('\n── Numbered speech across automatic retries and source changes ──');
+
+  const sendNumbered = (counter, seq, orderUs, stage = 'audio', extra = {}) => {
+    const label = counter + seq;
+    sendFloorSegment(seq, label, label, 'FR ' + label, stage, {
+      counter_id: counter, source_order_us: 1_800_000_000_000_000 + orderUs, ...extra,
+    });
+  };
+  freshFloorFeed('fr');
+  timeline = [];
+  const numberedChunk = (index, final = false) => sendNumbered('stream', 1, 1,
+    final ? 'text' : 'audio', { audio_chunk_index: index, audio_final: final, audio_pending: !final });
+  numberedChunk(0);
+  numberedChunk(1);
+  numberedChunk(2, true);
+  sendNumbered('stream', 2, 2);
+  numberedChunk(1);
+  assert(order() === '[1,1,2]', 'the counter admits every chunk until final and excludes late replays');
+
+  const retrySpeech = () => {
+    ttsSocket().onclose({ code: 1006 });
+    runTimers(1000);
+  };
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  sendNumbered('A', 32, 132, 'caption');
+  sendNumbered('A', 32, 132);
+  retrySpeech();
+  sendNumbered('A', 31, 131, 'text');
+  sendNumbered('A', 31, 131);
+  sendNumbered('A', 32, 132);
+  assert(order() === '[32]' && activeSpeech.size === 1 &&
+    JSON.stringify(captionRows()) === '[["segment-seq-31","A31","FR A31"],["segment-seq-32","A32","FR A32"]]',
+    'a retry keeps late and duplicate text paired without replaying scheduled speech or earlier audio');
+  sendNumbered('A', 33, 133);
+  assert(order() === '[32,33]' && gapless(), 'the next live sentence plays immediately after a retry');
+
+  for (const first of [32, 2]) {
+    timeline = [];
+    choose(languageSelect, 'http://mtx/floor2/whep');
+    sendNumbered('A', 32, 132);
+    retrySpeech();
+    sendNumbered('B', first, 200);
+    assert(order() === JSON.stringify([32, first]) && activeSpeech.size === 1 &&
+      JSON.stringify(captionRows()) === JSON.stringify([['segment-seq-' + first, 'B' + first, 'FR B' + first]]),
+      'a replacement can start with speech alone at ' + first + ' without waiting for a first original');
+  }
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  sendNumbered('A', 32, 132);
+  sendNumbered('B', 2, 200);
+  sendNumbered('B', 3, 210, 'caption', delayed);
+  sendNumbered('B', 3, 210, 'audio', delayed);
+  sendNumbered('B', 1, 190, 'caption');
+  sendNumbered('C', 42, 205, 'error', { error: 'pipeline_failed', ...delayed });
+  sendNumbered('A', 33, 133, 'caption', delayed);
+  sendNumbered('A', 33, 133);
+  assert(pendingTimers(3000) === 2 && activeSpeech.size === 1 && order() === '[32,2]' &&
+    JSON.stringify(captionRows()) === '[["segment-seq-1","B1"],["segment-seq-2","B2","FR B2"]]',
+    'older originals on the same counter keep their text without admitting stale speech, errors or originals');
+  sendNumbered('B', 3, 210, 'text');
+  sendNumbered('A', 34, 220, 'caption', delayed);
+  assert(pendingTimers(3000) === 1 && activeSpeech.size === 0 && historyBox.children.length === 0,
+    'a renamed-back source cancels pending, scheduled and delayed work before its original is presented');
+  sendNumbered('A', 33, 133, 'caption');
+  sendNumbered('A', 33, 133);
+  assert(order() === '[32,2]' && historyBox.children.length === 0,
+    'an old sentence from before the rename stays excluded even after its counter returns');
+  sendNumbered('A', 34, 220);
+  runTimers(3000);
+  assert(order() === '[32,2,34]' && JSON.stringify(captionRows()) === '[["segment-seq-34","A34","FR A34"]]',
+    'the returning source starts immediately and pairs its delayed original with speech');
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  sendNumbered('A', 32, 132, 'text');
+  retrySpeech();
+  for (const seq of [32, 31]) sendNumbered('A', seq, 100 + seq, 'text');
+  for (const seq of [32, 31]) sendNumbered('A', seq, 100 + seq);
+  runTimers(30);
+  assert(order() === '[31,32]' && gapless(), 'pending text sets no playback cutoff and earlier queued speech goes first');
+  choose(translationLangSelect, '');
+  choose(translationLangSelect, 'fr');
+  sendNumbered('A', 31, 131);
+  assert(order() === '[31,32,31]' && activeSpeech.size === 1, 'reselecting voice starts a fresh playback queue');
+
+  for (const first of ['caption', 'text', 'audio']) {
+    timeline = [];
+    choose(languageSelect, 'http://mtx/floor2/whep');
+    for (const stage of ['caption', 'audio']) sendFloorSegment(5, 'old5', 'Old', 'Avant', stage);
+    sendNumbered('B', 1, 200, first);
+    const switched = activeSpeech.size === (first === 'audio' ? 1 : 0) && !historyBox.textContent.includes('Old');
+    if (first !== 'audio') sendNumbered('B', 1, 200);
+    assert(switched && order() === '[5,1]' && activeSpeech.size === 1 &&
+      JSON.stringify(captionRows()) === '[["segment-seq-1","B1","FR B1"]]',
+      'a first tagged ' + first + ' replaces legacy captions and scheduled speech after source selection');
+    retrySpeech();
+    for (const stage of ['caption', 'audio']) sendFloorSegment(1, 'old1', 'Old', 'Avant', stage);
+    sendFloorSegment(2, 'old2', 'Old', 'Avant', 'text', delayed);
+    sendNumbered('B', 2, 201);
+    assert(order() === '[5,1,2]' && pendingTimers(3000) === 0 && activeSpeech.size === 2 &&
+      JSON.stringify(captionRows()) === '[["segment-seq-1","B1","FR B1"],["segment-seq-2","B2","FR B2"]]',
+      'late legacy frames on either socket stay excluded after a tagged ' + first + ' and retry');
+  }
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  receive({ type: 'caption', status: 'final', seq: 11, text: 'Old', ...delayed });
+  sendDelayedSpeech(11);
+  sendNumbered('B', 1, 200);
+  assert(pendingTimers(3000) === 0, 'the first tagged bundle cancels even unpresented legacy frames without UUIDs');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  receive({ type: 'caption', status: 'final', segment_id: 'fallback', text: 'Fallback' });
+  sendNumbered('B', 1, 200);
+  receive({ type: 'caption', status: 'partial', segment_id: 'draft2', text: 'Draft' });
+  receive({ type: 'caption', status: 'final', segment_id: 'fallback2', text: 'Fallback 2' });
+  assert(JSON.stringify(captionRows()) ===
+    '[["segment-fallback","Fallback"],["segment-seq-1","B1","FR B1"],["segment-draft2","Draft"],["segment-fallback2","Fallback 2"]]',
+    'unnumbered fallback captions and drafts remain available across the first tagged frame');
   window.AudioScheduler = stubScheduler;
+
+  console.log('\n── Translations before source captions ──');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  const target = { type: 'translated_caption', language_code: 'fr', status: 'final' };
+  sendFloorSegment(10, 's10', '', 'Dix', 'text');
+  assert(
+    waitingText.classList.contains('listener-hidden') && JSON.stringify(captionRows()) === '[["segment-seq-10","Dix"]]',
+    'a translation-only bundle replaces the waiting message immediately',
+  );
+  receive({ ...target, seq: 10, text: 'Dix' });
+  receive({ ...target, seq: 10, language_code: 'de', text: 'Zehn' });
+  assert(
+    JSON.stringify(captionRows()) === '[["segment-seq-10","Dix"]]',
+    'a second copy on the captions feed reuses the row and other languages stay out',
+  );
+  choose(captionModeSelect, 'original');
+  receive({ type: 'caption', status: 'final', seq: 10, text: 'Ten' });
+  assert(
+    !historyBox.firstChild.classList.contains('listener-hidden') &&
+      historyBox.firstChild.querySelector('.translation-text').classList.contains('listener-hidden'),
+    'the late source reveals the row in Original mode while its translation stays hidden',
+  );
+  choose(captionModeSelect, 'stacked');
+  receive({ type: 'caption', status: 'partial', segment_id: 'p9', text: 'Ni' });
+  receive({ ...target, seq: 9, text: 'Neuf' });
+  receive({ type: 'caption', status: 'final', segment_id: 'p9', seq: 9, text: 'Nine' });
+  assert(
+    JSON.stringify(captionRows()) === '[["segment-seq-9","Nine","Neuf"],["segment-seq-10","Ten","Dix"]]',
+    'the final merges the partial and translation rows in numeric order, got ' + JSON.stringify(captionRows()),
+  );
+  for (let seq = 11; seq <= 59; seq++) receive({ ...target, seq, text: String(seq) });
+  receive({ ...target, seq: 9, text: 'Late copy' });
+  assert(
+    historyBox.children.length === 50 && historyBox.firstChild.id === 'segment-seq-10' && !historyBox.textContent.includes('Late copy'),
+    'late updates outside the 50 most recent rows cannot displace a newer sentence',
+  );
+
+  console.log('\n── Caption history across program delays and booth replacement ──');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  const draft = { type: 'caption', status: 'partial', segment_id: 'a', text: 'Starting' };
+  receive(draft);
+  receive({ ...draft, status: 'final', seq: 18, text: 'First', ...delayed });
+  receive({ ...draft, segment_id: 'b', text: 'Draft', ...delayed });
+  receive({ ...draft, status: 'final', segment_id: 'b', text: 'Second' });
+  runTimers(3000);
+  assert(
+    JSON.stringify(captionRows()) === '[["segment-seq-18","First"],["segment-b","Second"]]',
+    'a delayed final keeps its place and a delayed partial cannot undo an unnumbered final',
+  );
+
+  choose(roomSelect, '1');
+  choose(languageSelect, 'http://mtx/es/whep');
+  const reconnectCaptions = () => {
+    captionsSocket().onclose({ code: 1006 });
+    runTimers(1000);
+    captionsSocket().onopen();
+  };
+  receive({ ...draft, segment_id: 'old109', ...delayed });
+  for (let seq = 109; seq <= 159; seq++) receive({ ...draft, status: 'final', segment_id: 'old' + seq, seq });
+  runTimers(3000);
+  assert(historyBox.firstChild.id === 'segment-seq-110', 'a queued partial stays gone after its final leaves history');
+  reconnectCaptions();
+  receive({ ...draft, status: 'final', seq: 160, segment_id: 'old160', text: 'Recovered' });
+  assert(historyBox.children.length === 50 && historyBox.children.at(-1).id === 'segment-seq-160',
+    'a routine reconnect keeps the preceding sentences');
+  reconnectCaptions();
+  receive(draft);
+  receive({ ...draft, status: 'final', seq: 1, text: 'Recreated' });
+  assert(historyBox.children.at(-1).textContent.includes('Recreated'),
+    'a replacement booth at the same address can start its sequence again');
+
+  choose(translationSelect, 'fr');
+  sendFloorSegment(1, oldId, 'Old', 'Avant', 'caption');
+  sendFloorSegment(1, oldId, 'Old', 'Avant', 'text');
+  ttsSocket().onclose({ code: 1006 });
+  reconnectCaptions();
+  for (const stage of ['caption', 'text', 'audio']) sendFloorSegment(1, newId, 'Fresh', 'Nouveau', stage);
+  sendFloorSegment(1, oldId, 'Old', 'Avant', 'audio');
+  assert(JSON.stringify(captionRows()) === '[["segment-seq-1","Fresh","Nouveau"]]',
+    'late synthesis on a reconnected feed cannot overwrite a confirmed replacement');
+
+  captionsSocket().onclose({ code: 1006 });
+  ttsSocket().onmessage({ data: bundleFrame({
+    seq: 1, segment_id: 'another', caption: 'Another', translation: '', audio_pending: false,
+  }) });
+  assert(JSON.stringify(captionRows()) === '[["segment-seq-1","Another"]]',
+    'a replacement heard only on the translation feed does not inherit an earlier translation');
+  choose(languageSelect, 'http://mtx/es/whep');
+  choose(translationSelect, 'fr');
+  captionsSocket().onclose({ code: 1006 });
+  for (let seq = 1; seq <= 51; seq++) {
+    ttsSocket().onmessage({ data: bundleFrame({
+      seq, segment_id: 'bundle-' + seq, caption: 'Bundle ' + seq, translation: '', audio_pending: false,
+    }) });
+  }
+  runTimers(1000);
+  sendFloorSegment(1, 'replacement', 'New speaker', '', 'caption');
+  assert(JSON.stringify(captionRows()) === '[["segment-seq-1","New speaker"]]',
+    'a new ordered source can start at one after an entire history supplied by bundles');
 
   console.log('\n── Empty translations (#1184) ──');
 

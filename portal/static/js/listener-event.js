@@ -248,6 +248,11 @@ document.getElementById("live-captions").addEventListener(
 jumpToLatestBtn.addEventListener("click", scrollCaptionsToLatest);
 
 function resetCaptions() {
+  sourceCounter = null;
+  hasLegacySegments = false;
+  lastOriginalSeq = 0;
+  captionsInterrupted = false;
+  recentSegments.clear();
   document.getElementById("caption-history").innerHTML = "";
   document.getElementById("caption-current").innerHTML = "";
   var waitingText = document.getElementById("waiting-text");
@@ -340,6 +345,16 @@ var whepPlaybackBlocked = false;
 var captionsWs = null;
 var captionsRetryTimer = null;
 var captionsRetryDelayMs = 1000;
+const HISTORY_LIMIT = 50;
+let sourceCounter = null;
+let hasLegacySegments = false;
+const recentSegments = new Map();
+let retiredSegmentIds = new Set();
+let captionsInterrupted = false;
+let earlySpeech = null;
+var lastOriginalSeq = 0;
+var captionRevision = 0;
+var displayedRevision = 0;
 
 var ttsWs = null;
 var ttsRetryTimer = null;
@@ -477,6 +492,7 @@ function stopCurrentStream() {
   audioEl.muted = false;
   whepPlaybackBlocked = false;
   updateTapToListen();
+  retiredSegmentIds.clear();
   resetCaptions();
 
   setStatus("Waiting for selection...", "waiting");
@@ -523,21 +539,39 @@ function openTtsWs(roomId, langCode, boothId) {
   updateTapToListen();
 
   ws.onmessage = function (event) {
-    if (ttsWs !== ws) return;
+    if (ttsWs !== ws || langCode !== translationLangSelect.value) return;
     // Reset on data rather than on open: a refused socket opens before it closes.
     ttsRetryDelayMs = 1000;
     if (event.data instanceof ArrayBuffer) {
       try {
         var frame = window.TTSParser.parseFrame(event.data);
         if (!event.programDelivered) {
-          speechDelivery.schedule(frame.header, () => {
-            if (ttsWs) ttsWs.onmessage({data: event.data, programDelivered: true});
+          const schedule = () => speechDelivery.schedule(frame.header, () => {
+            ws.onmessage({data: event.data, programDelivered: true});
           });
+          if (noteSegment(frame.header, schedule)) schedule();
           return;
         }
         var seq = frame.header.seq;
         if (!seq) return;
         var streaming = Number.isInteger(frame.header.audio_chunk_index);
+
+        // A delayed pending frame can arrive after synthesis has finished,
+        // including a terminal failure waiting behind another sentence.
+        const queued = segmentStore[seq];
+        const sameUtterance = frame.header.segment_id && queued?.segmentId === frame.header.segment_id;
+        if (sameUtterance && frame.header.audio_pending && (queued.audioBuffer || queued.error)) return;
+
+        // Both stages can carry text, even when the captions socket missed the
+        // original. Show it at presentation time independently of audio order.
+        // Preserve an active reading pause, but allow corrections to earlier rows.
+        const deferText = isSegmentPlaying && fallbackQueueTimer && seq > expectedSeq;
+        if (!deferText) renderCaptionRow(frame.header);
+
+        // A retry forgets gaps, but the scheduler still owns the previous audio.
+        const counter = frame.header.counter_id ? sourceCounter : null;
+        if (counter && seq <= counter.scheduledSeq &&
+            !(streaming && queued?.streaming && seq === counter.scheduledSeq)) return;
 
         // The queue starts at the first segment this feed sends. Translations can
         // finish out of order, so an earlier one goes first until one is scheduled.
@@ -548,16 +582,7 @@ function openTtsWs(roomId, langCode, boothId) {
         ) {
           expectedSeq = firstQueuedSeq = seq;
         }
-        if (seq < expectedSeq) {
-          // Speech can fail before translation finishes. Keep a later completed
-          // translation in its existing history row without reviving the audio.
-          if (streaming && frame.header.audio_final && frame.header.translation &&
-              document.getElementById('segment-seq-' + seq)) {
-            renderItem({type: 'translation', status: 'final', text: frame.header.translation,
-              language_code: langCode, segment_id: 'seq-' + seq});
-          }
-          return;
-        }
+        if (seq < expectedSeq) return;
 
         var previous = segmentStore[seq];
         if (!streaming && previous?.streaming && frame.header.audio_pending === true && !frame.audioBytes.byteLength) {
@@ -565,6 +590,8 @@ function openTtsWs(roomId, langCode, boothId) {
         }
         var segment = streaming && previous ? previous : {
           seq: seq,
+          counter,
+          segmentId: frame.header.segment_id,
           caption: frame.header.caption || "",
           translation: frame.header.translation || "",
           error: frame.header.error || (!streaming && frame.header.audio_pending === false && !frame.audioBytes.byteLength ? 'no_audio' : null),
@@ -574,7 +601,7 @@ function openTtsWs(roomId, langCode, boothId) {
             !frame.header.translation &&
             (frame.header.error === 'stale' || (!frame.header.error && frame.header.audio_pending === false)),
           audioBuffer: null,
-          receivedAt: segmentStore[seq]?.receivedAt || Date.now(),
+          receivedAt: sameUtterance ? queued.receivedAt : Date.now(),
         };
         if (streaming) {
           if (!segment.streaming) {
@@ -598,13 +625,8 @@ function openTtsWs(roomId, langCode, boothId) {
           }
           segment.empty = segment.audioFinal && !segment.translation && (!segment.error || segment.error === 'stale');
         }
+        segment.deferredText = Boolean(deferText);
         segmentStore[seq] = segment;
-
-        if (frame.header.translation && seq === expectedSeq &&
-            document.getElementById("segment-seq-" + seq)) {
-          renderItem({type: 'translation', status: 'final', text: frame.header.translation,
-            language_code: langCode, segment_id: 'seq-' + seq});
-        }
 
         if (
           !segment.error &&
@@ -676,9 +698,7 @@ function openTtsWs(roomId, langCode, boothId) {
     }
     ttsRetryTimer = setTimeout(function () {
       ttsRetryTimer = null;
-      // Segments sent while the socket was down never arrive, and a restarted
-      // server numbers a booth's segments again from the start, so the queue
-      // starts over from the first segment the new socket gets.
+      // Skip gaps from the outage. Keep the current counter's scheduled cutoff.
       resetSegmentQueue();
       openTtsWs(roomId, langCode, boothId);
     }, ttsRetryDelayMs);
@@ -688,6 +708,7 @@ function openTtsWs(roomId, langCode, boothId) {
 
 function resetSegmentQueue() {
   speechDelivery.reset();
+  earlySpeech = null;
   if (seqWaitTimer) {
     clearTimeout(seqWaitTimer);
     seqWaitTimer = null;
@@ -705,6 +726,7 @@ function resetSegmentQueue() {
 
 function stopTtsWs() {
   resetSegmentQueue();
+  if (sourceCounter) sourceCounter.scheduledSeq = 0;
   if (audioScheduler) {
     audioScheduler.reset();
     audioScheduler = null;
@@ -774,7 +796,9 @@ function openCaptionsWs(boothId) {
     wsProto + "//" + window.location.host + "/ws/captions/" + boothId,
   );
   captionsWs = ws;
-  ws.onmessage = handleCaptionsMessage;
+  ws.onmessage = function (event) {
+    if (ws === captionsWs) handleCaptionsMessage(event);
+  };
   ws.onopen = function () {
     captionsRetryDelayMs = 1000;
   };
@@ -785,6 +809,7 @@ function openCaptionsWs(boothId) {
     // are auth rejections, which retrying won't fix.
     if (captionsWs !== ws || event.code === 4001 || event.code === 4003) return;
     captionsWs = null;
+    captionsInterrupted = true;
     captionsRetryTimer = setTimeout(function () {
       captionsRetryTimer = null;
       openCaptionsWs(boothId);
@@ -793,91 +818,165 @@ function openCaptionsWs(boothId) {
   };
 }
 
-function renderItem(data) {
-  var historyBox = document.getElementById("caption-history");
-  var currentBox = document.getElementById("caption-current");
-  var mode = captionModeSelect ? captionModeSelect.value : "original";
+function rememberSegment(seq, id, original) {
+  recentSegments.set(seq, { id, original });
+  if (recentSegments.size > HISTORY_LIMIT) recentSegments.delete(Math.min(...recentSegments.keys()));
+}
 
-  if (data.type === "caption") {
-    if (data.status === "partial" || data.status === "final") {
-      if (data.text) {
-        var existingBlock = data.segment_id
-          ? document.getElementById("segment-" + data.segment_id)
-          : null;
-        var srcLangOpt = languageSelect.options[languageSelect.selectedIndex];
-        var srcLangName = srcLangOpt ? srcLangOpt.text : "Source";
+function resetCaptionCounter() {
+  captionDelivery.reset();
+  if (wantsSpokenTranslation()) audioScheduler?.reset();
+  resetSegmentQueue();
+  resetCaptions();
+}
 
-        if (!existingBlock) {
-          var block = document.createElement("div");
-          block.className =
-            "caption-history-block";
-          if (data.segment_id) {
-            block.id = "segment-" + data.segment_id;
-          }
-
-          var srcDiv = document.createElement("div");
-          srcDiv.id = "src-" + data.segment_id;
-          srcDiv.className = "caption-src-text";
-          fillCaptionLine(srcDiv, srcLangName, data.text);
-
-          if (mode === "translated") {
-            srcDiv.classList.add("listener-hidden");
-          }
-
-          block.appendChild(srcDiv);
-          historyBox.appendChild(block);
-          while (historyBox.children.length > 50)
-            historyBox.removeChild(historyBox.firstChild);
-        } else {
-          var srcDiv = existingBlock.querySelector(".caption-src-text");
-          if (srcDiv) fillCaptionLine(srcDiv, srcLangName, data.text);
-        }
-      }
-      if (data.status === "final") {
-        currentBox.textContent = "";
-      }
-    } else if (data.status === "clear") {
-      currentBox.textContent = "";
-    }
-    onCaptionsChanged();
-  } else if (data.type === "translation") {
-    if (data.language_code === translationLangSelect.value) {
-      var tgtLangOpt =
-        translationLangSelect.options[translationLangSelect.selectedIndex];
-      var tgtLangName = tgtLangOpt ? tgtLangOpt.text : "Translation";
-
-      var tDiv = document.createElement("div");
-      tDiv.className = "translation-text caption-tgt-text";
-      fillCaptionLine(tDiv, tgtLangName, data.text);
-
-      if (mode === "original") {
-        tDiv.classList.add("listener-hidden");
-      }
-
-      var block = data.segment_id
-        ? document.getElementById("segment-" + data.segment_id)
-        : null;
-      if (block) {
-        var existingTDiv = block.querySelector(".translation-text");
-        if (existingTDiv) {
-          fillCaptionLine(existingTDiv, tgtLangName, data.text);
-        } else {
-          block.appendChild(tDiv);
-          applyCaptionMode();
-        }
-      } else {
-        // Fallback if we missed the original caption
-        block = document.createElement("div");
-        block.className =
-          "caption-history-block";
-        block.appendChild(tDiv);
-        historyBox.appendChild(block);
-        while (historyBox.children.length > 50)
-          historyBox.removeChild(historyBox.firstChild);
-      }
-      onCaptionsChanged();
-    }
+// Both sockets carry the original's allocation order, even for slow synthesis.
+// Decide on receipt, before program delays can reorder presentation.
+function noteSegment(data, schedule = null) {
+  if (!data.seq) return true;
+  const { counter_id: id, source_order_us: order } = data;
+  if (id == null && order == null) {
+    // After an upgrade, late untagged frames cannot identify the active source.
+    if (sourceCounter || !noteLegacySegment(data, schedule)) return false;
+    hasLegacySegments = true;
+    return true;
   }
+  if (typeof id !== "string" || !id || !Number.isSafeInteger(order)) return false;
+
+  if (sourceCounter?.id === id) {
+    // A booth can be renamed back to this address. Allow out-of-order text
+    // from its current visit, but nothing predating the intervening counter.
+    if (order <= sourceCounter.previousOrder) return false;
+    sourceCounter.latestOrder = Math.max(sourceCounter.latestOrder, order);
+  } else {
+    const previousOrder = sourceCounter?.latestOrder ?? 0;
+    if (order <= previousOrder) return false;
+    if (sourceCounter || hasLegacySegments) resetCaptionCounter();
+    sourceCounter = { id, previousOrder, latestOrder: order, scheduledSeq: 0 };
+  }
+  return true;
+}
+
+// Legacy feeds have only segment IDs. A lower speech sequence can simply be late.
+function noteLegacySegment({ seq, segment_id: id }, schedule) {
+  if (!id) return true;
+  const original = !schedule;
+  const known = recentSegments.get(seq);
+  const conflict = known && known.id !== id;
+  if (schedule && retiredSegmentIds.has(id)) return false;
+
+  // A replacement's first bundle can beat its original on the other socket.
+  // Hold at most one such frame until the next original settles its identity.
+  const conflictsWithOriginal = conflict && known.original && !captionsInterrupted;
+  const belowOriginals = !known && seq < lastOriginalSeq;
+  const outsideHistory = !known && seq === 1 && recentSegments.size === HISTORY_LIMIT;
+  const possibleRestart = outsideHistory || (belowOriginals && (seq === 1 || captionsInterrupted));
+  // A matching draft already seen before the higher original belongs to
+  // this history, even if its own final never arrived on the captions feed.
+  const earlierDraft = possibleRestart && Number(document.getElementById("segment-" + id)?.dataset.afterSeq) < seq;
+  if (schedule && (conflictsWithOriginal || (possibleRestart && !earlierDraft))) {
+    earlySpeech = { seq, id, schedule };
+    return false;
+  }
+
+  // A booth recreated at the same address reuses numbers. While captions
+  // were down, even the entire visible history may have come from speech.
+  const firstAfterGap = !known && seq === 1 && captionsInterrupted && recentSegments.size > 0;
+  const restarted = original && (belowOriginals || outsideHistory || firstAfterGap);
+  const held = original && earlySpeech;
+  if (restarted || conflict) {
+    // Synthesis can finish on the new socket after both feeds reconnect.
+    retiredSegmentIds = new Set(Array.from(recentSegments.values(), (segment) => segment.id));
+    resetCaptionCounter();
+  } else if (held && seq > lastOriginalSeq && !recentSegments.has(held.seq)) {
+    // The counter continued. Keep a previously unseen late sentence, subject
+    // to the usual playback cutoff if a later sentence is already scheduled.
+    rememberSegment(held.seq, held.id, false);
+  }
+  if (original) {
+    lastOriginalSeq = seq;
+    captionsInterrupted = false;
+    earlySpeech = null;
+  }
+  if (original || !known || conflict) rememberSegment(seq, id, original);
+  if (held && recentSegments.get(held.seq)?.id === held.id) held.schedule();
+  return true;
+}
+
+function placeCaptionRow(history, block, seq, original) {
+  if (!seq) {
+    history.appendChild(block);
+    return;
+  }
+  const rows = Array.from(history.children);
+  const index = rows.indexOf(block);
+  const earlier = rows.findLastIndex((row) => Number(row.dataset.seq) < seq);
+  const later = rows.findIndex((row) => Number(row.dataset.seq) > seq);
+  // A partial already anchors the utterance relative to unnumbered neighbours.
+  if (index > earlier && (later === -1 || index < later)) return;
+  const draft = !original && rows.slice(earlier + 1).find((row) => row.dataset.status === "partial");
+  history.insertBefore(block, rows[later] || draft || null);
+}
+
+function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, status }) {
+  if (!caption && !translation) return;
+  const historyBox = document.getElementById("caption-history");
+  const key = seq ? "seq-" + seq : segmentId || (caption && "legacy-" + Date.now());
+  let block = key && document.getElementById("segment-" + key);
+  if (segmentId && block?.dataset.segmentId && block.dataset.segmentId !== segmentId) {
+    if (!caption) return;
+    historyBox.removeChild(block);
+    block = null;
+  }
+
+  // Partials have only a UUID. Either feed can be first to supply the sequence.
+  if (!seq && segmentId && !block) {
+    block = Array.from(historyBox.children).find((row) => row.dataset.segmentId === segmentId);
+  }
+  const partial = seq && segmentId && document.getElementById("segment-" + segmentId);
+  if (block && partial && partial !== block && caption) historyBox.removeChild(partial);
+  if (!block) {
+    block = partial || document.createElement("div");
+    block.className = "caption-history-block";
+    if (key) block.id = "segment-" + key;
+    if (seq) block.dataset.seq = String(seq);
+    else if (!status) block.dataset.afterSeq = String(lastOriginalSeq);
+    placeCaptionRow(historyBox, block, seq, status === "final");
+    while (historyBox.children.length > HISTORY_LIMIT) historyBox.removeChild(historyBox.firstChild);
+    if (!block.parentNode) return; // Older than the retained history.
+  }
+
+  // A final original supersedes bundle text. A delayed partial or repeat
+  // audio bundle for the same sentence must not undo that correction.
+  let source = block.querySelector(".caption-src-text");
+  if (caption && (status === "final" || block.dataset.status !== "final")) {
+    if (!source) {
+      source = document.createElement("div");
+      source.className = "caption-src-text";
+      block.insertBefore(source, block.firstChild);
+    }
+    source.id = "src-" + key;
+    block.dataset.status = status || (seq ? "final" : "partial");
+    const language = languageSelect.options[languageSelect.selectedIndex];
+    fillCaptionLine(source, language ? language.text : "Source", caption);
+  }
+  if (segmentId && (caption || !block.dataset.segmentId)) block.dataset.segmentId = segmentId;
+
+  if (translation) {
+    let target = block.querySelector(".translation-text");
+    if (!target) {
+      target = document.createElement("div");
+      target.className = "translation-text caption-tgt-text";
+      block.appendChild(target);
+    }
+    const language = translationLangSelect.options[translationLangSelect.selectedIndex];
+    fillCaptionLine(target, language ? language.text : "Translation", translation);
+  }
+
+  applyCaptionBlockMode(block, captionModeSelect.value);
+  const waitingText = document.getElementById("waiting-text");
+  if (waitingText) waitingText.classList.add("listener-hidden");
+  onCaptionsChanged();
 }
 
 function pumpSegmentQueue() {
@@ -931,35 +1030,11 @@ function pumpSegmentQueue() {
 
   isSegmentPlaying = true;
 
-  // 1. Render Caption (Original)
-  if (nextSeg.caption) {
-    renderItem({
-      type: "caption",
-      status: "final",
-      text: nextSeg.caption,
-      segment_id: "seq-" + expectedSeq,
-    });
+  if (nextSeg.deferredText) {
+    renderCaptionRow({ ...nextSeg, segment_id: nextSeg.segmentId });
+    nextSeg.deferredText = false;
   }
 
-  // 2. Render Translation
-  var mode = captionModeSelect ? captionModeSelect.value : "original";
-  var isTranslationActive =
-    Boolean(translationLangSelect.value) && mode !== "original";
-  if (isTranslationActive) {
-    // Failed, pending or downloading translations show nothing; only real text renders.
-    var tText = nextSeg.translation;
-    if (tText) {
-      var fakeData = {
-        type: "translation",
-        language_code: translationLangSelect.value,
-        text: tText,
-        segment_id: "seq-" + expectedSeq,
-      };
-      renderItem(fakeData);
-    }
-  }
-
-  // 3. Play audio or timeout
   var isTtsActive = isTtsAudioActive();
 
   if (isTtsActive && !nextSeg.error && audioCtx) {
@@ -968,6 +1043,7 @@ function pumpSegmentQueue() {
         while (nextSeg.audioBuffers.length) {
           audioScheduler.scheduleBuffer(nextSeg.audioBuffers.shift());
           queueHasScheduledSpeech = true;
+          if (nextSeg.counter) nextSeg.counter.scheduledSeq = nextSeg.seq;
         }
       } catch (error) {
         console.error('Streamed audio playback failed for sequence', expectedSeq, error);
@@ -1019,6 +1095,7 @@ function pumpSegmentQueue() {
           };
           source.start(0);
         }
+        if (nextSeg.counter) nextSeg.counter.scheduledSeq = nextSeg.seq;
       } catch (e) {
         console.error("Audio playback failed for sequence", expectedSeq, e);
         nextSeg.error = "playback_error";
@@ -1026,7 +1103,6 @@ function pumpSegmentQueue() {
       }
     } else {
       // Waiting for Stage 2 (Audio Ready).
-      // We have already rendered the text in Steps 1 & 2.
       // Pause the queue and wait for the audio bundle to trigger pumpSegmentQueue again.
       isSegmentPlaying = false;
       if (!seqWaitTimer) {
@@ -1077,11 +1153,16 @@ function handleCaptionsMessage(event) {
   try {
     var data = JSON.parse(event.data);
     if (!event.programDelivered && ['caption', 'translation', 'translated_caption'].includes(data.type)) {
-      captionDelivery.schedule(data, () => handleCaptionsMessage({data: event.data, programDelivered: true}));
+      const revision = data.type === "caption" ? ++captionRevision : 0;
+      if (revision && data.status === "final" && !noteSegment(data)) return;
+      captionDelivery.schedule(data, () => {
+        // A delayed draft can outlive even the history row that superseded it.
+        if (revision && data.status === "partial" && revision < displayedRevision) return;
+        displayedRevision = Math.max(displayedRevision, revision);
+        handleCaptionsMessage({ data: event.data, programDelivered: true });
+      });
       return;
     }
-    var waitingText = document.getElementById("waiting-text");
-
     if (data.type === "booth:state") {
       var bstate = data.state || {};
       // If we were waiting for the broadcast to go live, start WHEP or TTS now.
@@ -1132,56 +1213,24 @@ function handleCaptionsMessage(event) {
     }
 
     if (data.type === "caption") {
-      if (waitingText) waitingText.classList.add("listener-hidden");
-
-      if (data.status === "partial") {
-        var sid = data.segment_id;
-        if (sid) {
-          renderItem({
-            type: "caption",
-            status: "partial",
-            text: data.text,
-            segment_id: sid,
-          });
-        }
+      if (data.status === "partial" && data.segment_id) {
+        renderCaptionRow({ segment_id: data.segment_id, caption: data.text });
       } else if (data.status === "final") {
-        // Only the TTS feed moves the speech queue: a caption's segment may have
-        // been translated before that feed subscribed, and then never arrives on it.
-        var mode = captionModeSelect ? captionModeSelect.value : "original";
-        var isTranslationActive =
-          Boolean(translationLangSelect.value) && mode !== "original";
-
-        var sid = data.seq
-          ? "seq-" + data.seq
-          : data.segment_id || "legacy-" + Date.now();
-
-        // Seamlessly rename the partial block to the seq ID so pumpSegmentQueue can target it
-        if (data.segment_id && data.seq) {
-          var partialBlock = document.getElementById(
-            "segment-" + data.segment_id,
-          );
-          if (partialBlock) {
-            partialBlock.id = "segment-" + sid;
-          }
-        }
-
-        // Immediately render for original mode to prevent UI flicker
-        renderItem({
-          type: "caption",
-          status: "final",
-          text: data.text,
-          segment_id: sid,
+        renderCaptionRow({
+          seq: data.seq,
+          segment_id: data.segment_id,
+          caption: data.text,
+          status: data.status,
         });
-      } else if (data.status === "clear") {
+      }
+      if (data.status === "final" || data.status === "clear") {
         var currentBox = document.getElementById("caption-current");
         if (currentBox) currentBox.textContent = "";
       }
     } else if (data.type === "translation" || data.type === "translated_caption") {
-      // Legacy support: translations should now come via the atomic bundle on ttsWs.
-      // This block is preserved just in case some legacy clients still send it,
-      // but under the new architecture it shouldn't be hit for floor audio.
-      var sid = data.segment_id;
-      renderItem({...data, type: 'translation', segment_id: data.seq ? 'seq-' + data.seq : data.segment_id});
+      if (data.language_code === translationLangSelect.value) {
+        renderCaptionRow({ seq: data.seq, segment_id: data.segment_id, translation: data.text });
+      }
     } else if (data.type === "ping") {
       if (captionsWs && captionsWs.readyState === WebSocket.OPEN) {
         captionsWs.send("pong");
@@ -1208,34 +1257,30 @@ function applyCaptionMode() {
   // Process history blocks
   var blocks = historyBox.children;
   for (var i = 0; i < blocks.length; i++) {
-    var block = blocks[i];
-    var srcDiv =
-      block.querySelector(".caption-src-text") ||
-      block.querySelector(".text-\\[\\#0d0f10\\]");
-    var tgtDiv =
-      block.querySelector(".caption-tgt-text") ||
-      block.querySelector(".translation-text");
-
-    if (srcDiv) {
-      srcDiv.classList.toggle("listener-hidden", mode === "translated");
-    }
-    if (tgtDiv) {
-      tgtDiv.classList.toggle("listener-hidden", mode === "original");
-    }
-
-    // Hide the whole block if it becomes empty
-    var hasVisibleSrc = srcDiv && !srcDiv.classList.contains("listener-hidden");
-    var hasVisibleTgt = tgtDiv && !tgtDiv.classList.contains("listener-hidden");
-    if (!hasVisibleSrc && !hasVisibleTgt) {
-      block.classList.add("listener-hidden");
-    } else {
-      block.classList.remove("listener-hidden");
-    }
+    applyCaptionBlockMode(blocks[i], mode);
   }
+}
+
+function applyCaptionBlockMode(block, mode) {
+  const source = block.querySelector(".caption-src-text") || block.querySelector(".text-\\[\\#0d0f10\\]");
+  const target = block.querySelector(".caption-tgt-text") || block.querySelector(".translation-text");
+  const showSource = source && mode !== "translated";
+  const showTarget = target && mode !== "original";
+  if (source) source.classList.toggle("listener-hidden", !showSource);
+  if (target) target.classList.toggle("listener-hidden", !showTarget);
+  block.classList.toggle("listener-hidden", !showSource && !showTarget);
 }
 
 captionModeSelect.addEventListener("change", function () {
   applyCaptionMode();
+  // Turning off voice while showing originals closes the unused translation
+  // feed. Reopen it when needed, leaving active speech and retries alone.
+  if (
+    this.value !== "original" && translationLangSelect.value && languageSelect.value &&
+    !ttsWs && !ttsRetryTimer && !ttsStatusHeld
+  ) {
+    applyTtsOverlay();
+  }
   if (followLatest) scrollCaptionsToLatest();
 });
 
@@ -1443,15 +1488,17 @@ languageSelect.addEventListener("change", function () {
 // A saved preference is not proof that the selected source/language supplies AI voice.
 function isTtsAudioActive() {
   var selectedOpt = languageSelect.options[languageSelect.selectedIndex];
-  var targetOpt = translationLangSelect.options[translationLangSelect.selectedIndex];
   var roomId = roomSelect.value;
   var room = roomsData.find((entry) => entry.id.toString() === roomId.toString());
-  var mode = captionModeSelect ? captionModeSelect.value : "original";
   return Boolean(
-    ttsSyncEnabled && selectedOpt && selectedOpt.dataset.languageCode === "floor" &&
-    room && room.floor_tts_enabled && translationLangSelect.value &&
-    targetOpt && targetOpt.dataset.voice !== "0" && mode !== "original"
+    wantsSpokenTranslation() && selectedOpt && selectedOpt.dataset.languageCode === "floor" &&
+    room && room.floor_tts_enabled
   );
+}
+
+function wantsSpokenTranslation() {
+  const target = translationLangSelect.options[translationLangSelect.selectedIndex];
+  return ttsSyncEnabled && Boolean(target?.value) && target.dataset.voice !== "0";
 }
 
 function applyTtsOverlay() {

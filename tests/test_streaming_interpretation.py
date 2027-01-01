@@ -16,7 +16,7 @@ import portal.globals as pg
 from portal.config import settings
 from portal.database import configure, dispose, get_session, init_db
 from portal.models import Event, Room, TranscriptSegment, TranscriptTranslation
-from portal.transcription.aggregator import CaptionAggregator
+from portal.transcription.aggregator import CaptionAggregator, CaptionAllocation
 from portal.translations import streaming
 from portal.translations import worker as wm
 from portal.translations.engine import (
@@ -813,7 +813,7 @@ async def test_phrase_deadline_does_not_cancel_a_stalled_token_read():
 async def test_committed_chunks_translate_before_sentence_end(monkeypatch):
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     aggregator = CaptionAggregator(AsyncMock(), room_id=1)
-    aggregator._allocate_floor_sequence = AsyncMock(side_effect=[(1, None), (2, None)])
+    aggregator._allocate_floor_sequence = AsyncMock(side_effect=[CaptionAllocation(1), CaptionAllocation(2)])
     aggregator.partial_timing = AsyncMock(return_value={})
     aggregator.publish_final = AsyncMock()
     words = [f"word{i}" for i in range(16)]
@@ -830,7 +830,7 @@ async def test_committed_chunks_translate_before_sentence_end(monkeypatch):
 async def test_source_time_budget_releases_committed_words(monkeypatch):
     monkeypatch.setattr(settings, "streaming_interpretation_enabled", True)
     aggregator = CaptionAggregator(AsyncMock(), room_id=1)
-    aggregator._allocate_floor_sequence = AsyncMock(return_value=(1, None))
+    aggregator._allocate_floor_sequence = AsyncMock(return_value=CaptionAllocation(1))
     aggregator.partial_timing = AsyncMock(return_value={})
     aggregator.publish_final = AsyncMock()
     await aggregator.handle_chunk("demo-1-floor", "We are discussing")

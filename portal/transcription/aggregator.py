@@ -12,7 +12,7 @@ from functools import wraps
 from typing import Concatenate, ParamSpec, TypeVar
 from weakref import WeakValueDictionary
 
-from sqlalchemy import select, update
+from sqlalchemy import String, cast, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from portal import youtube_captions
@@ -22,7 +22,14 @@ from portal.database import get_session
 from portal.models import DBBooth, Event, Room
 from portal.tasks import track_task
 from portal.transcription.stable_prefix import StablePrefixBuffer, recognition_units
-from portal.transcription.timing import SegmentTiming, segment_timing, timing_metadata
+from portal.transcription.timing import (
+    SegmentCounter,
+    SegmentTiming,
+    new_segment_counter,
+    segment_counter,
+    segment_timing,
+    timing_metadata,
+)
 from portal.transcription.vocabulary import CaptionSpelling, SpeechVocabulary
 from portal.translations.rolling_context import MAX_CONTEXT_CHARS, MAX_LOOKAHEAD_CHARS, SourceWindow, source_window
 
@@ -87,6 +94,13 @@ class CaptionState:
     buffered_since: float | None = None
     current_word_count: int = 0
     segment_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+
+@dataclass(frozen=True)
+class CaptionAllocation:
+    seq: int | None
+    timing: SegmentTiming | None = None
+    counter: SegmentCounter | None = None
 
 
 class RunningTranscript:
@@ -528,7 +542,7 @@ class CaptionAggregator:
         if stream is None:
             # Room-less streams (the home-page demo) have no stored counter.
             self._seq_counter += 1
-            allocation = (self._seq_counter, None)
+            allocation = CaptionAllocation(self._seq_counter)
         else:
             try:
                 if stream == "floor":
@@ -541,25 +555,25 @@ class CaptionAggregator:
                     booth_id,
                     exc_info=True,
                 )
-                allocation = (None, None)
+                allocation = CaptionAllocation(None)
             if allocation is None:
                 self.states[booth_id] = CaptionState(booth_id=booth_id)
                 return
         if self._closed:
             return
-        seq, timing = allocation
-        context_token = segment_timing.set(timing)
+        timing_token = segment_timing.set(allocation.timing)
+        counter_token = segment_counter.set(allocation.counter)
         window_token = source_window.set(
             SourceWindow(self._source_history.get(booth_id, ""), lookahead[:MAX_LOOKAHEAD_CHARS])
             if self.streaming
             else None
         )
-
         try:
-            await self.publish_final(booth_id, final_text, segment_id, seq)
+            await self.publish_final(booth_id, final_text, segment_id, allocation.seq)
         finally:
-            segment_timing.reset(context_token)
             source_window.reset(window_token)
+            segment_counter.reset(counter_token)
+            segment_timing.reset(timing_token)
         if self.streaming:
             previous = self._source_history.get(booth_id, "")
             self._source_history[booth_id] = " ".join(part for part in (previous, final_text) if part)[
@@ -571,18 +585,32 @@ class CaptionAggregator:
         state.current_word_count = 0
         state.segment_id = str(uuid.uuid4())
 
-    async def _allocate_floor_sequence(self, state: CaptionState) -> tuple[int, SegmentTiming | None] | None:
+    async def _allocate_floor_sequence(self, state: CaptionState) -> CaptionAllocation | None:
         """Commit a room sequence, returning no allocation if the floor room was deleted."""
         async with get_session() as session:
-            room = await session.scalar(select(Room).where(Room.id == self.room_id))
+            # Match the database's own representation on UPDATE. Restored SQLite timestamps
+            # may differ from the format SQLAlchemy writes for the same Python datetime.
+            stored_created_at = cast(Room.created_at, String)
+            lookup = await session.execute(
+                select(
+                    Room.id,
+                    Room.event_id,
+                    Room.floor_source,
+                    Room.program_sync_offset_ms,
+                    Room.created_at,
+                    stored_created_at.label("stored_created_at"),
+                ).where(Room.id == self.room_id)
+            )
+            room = lookup.one_or_none()
             if room is None:
                 return None
-            seq = await session.scalar(
+            updated = await session.execute(
                 update(Room)
-                .where(Room.id == room.id)
+                .where(Room.id == room.id, Room.event_id == room.event_id, stored_created_at == room.stored_created_at)
                 .values(floor_caption_seq=Room.floor_caption_seq + 1)
                 .returning(Room.floor_caption_seq)
             )
+            seq = updated.scalar_one_or_none()
             if seq is None:
                 return None
             timing = None
@@ -590,9 +618,9 @@ class CaptionAggregator:
                 timing = SegmentTiming(
                     int((state.utterance_start_time or time.time()) * 1000), room.program_sync_offset_ms
                 )
-        return seq, timing
+        return CaptionAllocation(seq, timing, new_segment_counter("floor", room.id, room.created_at))
 
-    async def _allocate_booth_sequence(self, booth_id: str) -> tuple[int, None] | None:
+    async def _allocate_booth_sequence(self, booth_id: str) -> CaptionAllocation | None:
         """Commit the interpreter booth's next sequence, returning no allocation if the booth was deleted."""
         try:
             event_slug, room_id, language_code = parse_booth_id(booth_id)
@@ -600,22 +628,31 @@ class CaptionAggregator:
             logger.warning("[%s] Final caption for an unrecognised booth ID was discarded.", booth_id)
             return None
         async with get_session() as session:
-            db_booth_id = await session.scalar(
-                select(DBBooth.id)
+            stored_created_at = cast(DBBooth.created_at, String)
+            lookup = await session.execute(
+                select(DBBooth.id, DBBooth.event_id, DBBooth.created_at, stored_created_at.label("stored_created_at"))
                 .join(Event)
                 .where(Event.slug == event_slug, DBBooth.room_id == room_id, DBBooth.language_code == language_code)
             )
-            if db_booth_id is None:
+            booth = lookup.one_or_none()
+            if booth is None:
                 return None
-            seq = await session.scalar(
+            updated = await session.execute(
                 update(DBBooth)
-                .where(DBBooth.id == db_booth_id)
+                .where(
+                    DBBooth.id == booth.id,
+                    stored_created_at == booth.stored_created_at,
+                    DBBooth.event_id == booth.event_id,
+                    DBBooth.room_id == room_id,
+                    DBBooth.language_code == language_code,
+                )
                 .values(caption_seq=DBBooth.caption_seq + 1)
                 .returning(DBBooth.caption_seq)
             )
+            seq = updated.scalar_one_or_none()
             if seq is None:
                 return None
-        return seq, None
+        return CaptionAllocation(seq, counter=new_segment_counter("booth", booth.id, booth.created_at))
 
     async def publish_final(self, booth_id: str, final_text: str, segment_id: str, seq: int | None):
         """Broadcast UUID-identified text; only sequenced captions enter persistence/translation."""
