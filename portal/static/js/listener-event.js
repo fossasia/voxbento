@@ -248,6 +248,8 @@ jumpToLatestBtn.addEventListener("click", scrollCaptionsToLatest);
 
 function resetCaptions() {
   lastOriginalSeq = 0;
+  captionsInterrupted = false;
+  recentSegments.clear();
   document.getElementById("caption-history").innerHTML = "";
   document.getElementById("caption-current").innerHTML = "";
   var waitingText = document.getElementById("waiting-text");
@@ -340,6 +342,11 @@ var whepPlaybackBlocked = false;
 var captionsWs = null;
 var captionsRetryTimer = null;
 var captionsRetryDelayMs = 1000;
+const HISTORY_LIMIT = 50;
+const recentSegments = new Map();
+let retiredSegmentIds = new Set();
+let captionsInterrupted = false;
+let earlySpeech = null;
 var lastOriginalSeq = 0;
 var captionRevision = 0;
 var displayedRevision = 0;
@@ -479,6 +486,7 @@ function stopCurrentStream() {
   audioEl.muted = false;
   whepPlaybackBlocked = false;
   updateTapToListen();
+  retiredSegmentIds.clear();
   resetCaptions();
 
   setStatus("Waiting for selection...", "waiting");
@@ -532,6 +540,7 @@ function openTtsWs(roomId, langCode, boothId) {
       try {
         var frame = window.TTSParser.parseFrame(event.data);
         if (!event.programDelivered) {
+          if (!noteSegment(frame.header, event.data)) return;
           speechDelivery.schedule(frame.header, () => {
             ws.onmessage({data: event.data, programDelivered: true});
           });
@@ -539,6 +548,12 @@ function openTtsWs(roomId, langCode, boothId) {
         }
         var seq = frame.header.seq;
         if (!seq) return;
+
+        // A delayed pending frame can arrive after synthesis has finished,
+        // including a terminal failure waiting behind another sentence.
+        const queued = segmentStore[seq];
+        const sameUtterance = frame.header.segment_id && queued?.segmentId === frame.header.segment_id;
+        if (sameUtterance && frame.header.audio_pending && (queued.audioBuffer || queued.error)) return;
 
         // Both stages can carry text, even when the captions socket missed the
         // original. Show it at presentation time independently of audio order.
@@ -554,12 +569,6 @@ function openTtsWs(roomId, langCode, boothId) {
           expectedSeq = firstQueuedSeq = seq;
         }
         if (seq < expectedSeq) return; // Late stage-2 audio must not replay an expired segment.
-
-        // Program delays can present the pending-text frame after its PCM
-        // arrived, while this sentence is still waiting for an earlier one.
-        const queued = segmentStore[seq];
-        const sameUtterance = frame.header.segment_id && queued?.segmentId === frame.header.segment_id;
-        if (sameUtterance && queued.audioBuffer && frame.header.audio_pending) return;
 
         segmentStore[seq] = {
           seq: seq,
@@ -656,6 +665,7 @@ function openTtsWs(roomId, langCode, boothId) {
 
 function resetSegmentQueue() {
   speechDelivery.reset();
+  earlySpeech = null;
   if (seqWaitTimer) {
     clearTimeout(seqWaitTimer);
     seqWaitTimer = null;
@@ -754,6 +764,7 @@ function openCaptionsWs(boothId) {
     // are auth rejections, which retrying won't fix.
     if (captionsWs !== ws || event.code === 4001 || event.code === 4003) return;
     captionsWs = null;
+    captionsInterrupted = true;
     captionsRetryTimer = setTimeout(function () {
       captionsRetryTimer = null;
       openCaptionsWs(boothId);
@@ -762,22 +773,47 @@ function openCaptionsWs(boothId) {
   };
 }
 
-// Originals are sent in sequence order. Check them before program delays can
-// reorder delivery. A booth recreated at the same address has a new counter,
-// even if the listener socket survived. Translations can arrive out of order.
-function noteOriginalSequence({ seq, segment_id: segmentId }) {
-  if (!seq) return;
-  if (segmentId && seq <= lastOriginalSeq) {
-    const history = document.getElementById("caption-history");
-    const oldest = Array.from(history.children).find((row) => row.dataset.seq);
-    const existing = document.getElementById("segment-seq-" + seq);
-    const previousId = existing?.dataset.status === "final" && existing.dataset.segmentId;
-    if (seq < Number(oldest?.dataset.seq) || (previousId && previousId !== segmentId)) {
-      captionDelivery.reset();
-      resetCaptions();
-    }
+// Check identities on receipt, before program delays can reorder presentation.
+// Only originals arrive in order. A lower speech sequence can simply be late.
+function noteSegment({ seq, segment_id: id }, speech = null) {
+  if (!seq || !id) return true;
+  const original = !speech;
+  const known = recentSegments.get(seq);
+  const conflict = known && known.id !== id;
+  if (speech && retiredSegmentIds.has(id)) return false;
+
+  // A replacement's first bundle can beat its original on the other socket.
+  // Hold at most one such frame until the next original settles its identity.
+  const fullHistory = recentSegments.size === HISTORY_LIMIT;
+  const conflictsWithOriginal = conflict && known.original && !captionsInterrupted;
+  const outsideHistory = seq === 1 && !known && fullHistory;
+  if (speech && (conflictsWithOriginal || (outsideHistory && expectedSeq > 1))) {
+    earlySpeech = { id, speech };
+    return false;
   }
-  lastOriginalSeq = seq;
+
+  // A booth recreated at the same address reuses numbers. While captions
+  // were down, even the entire visible history may have come from speech.
+  const firstAfterGap = seq === 1 && captionsInterrupted && recentSegments.size > 0;
+  const restarted = original && !known && (seq < lastOriginalSeq || outsideHistory || firstAfterGap);
+  const matchingSpeech = original && earlySpeech?.id === id && earlySpeech.speech;
+  if (restarted || conflict) {
+    // Synthesis can finish on the new socket after both feeds reconnect.
+    retiredSegmentIds = new Set(Array.from(recentSegments.values(), (segment) => segment.id));
+    captionDelivery.reset();
+    if (original || captionsInterrupted || expectedSeq !== null) audioScheduler?.reset();
+    resetSegmentQueue();
+    resetCaptions();
+  }
+  if (original) {
+    lastOriginalSeq = seq;
+    captionsInterrupted = false;
+    earlySpeech = null;
+  }
+  if (original || !known || conflict) recentSegments.set(seq, { id, original });
+  if (recentSegments.size > HISTORY_LIMIT) recentSegments.delete(Math.min(...recentSegments.keys()));
+  if (matchingSpeech) ttsWs?.onmessage({ data: matchingSpeech });
+  return true;
 }
 
 function placeCaptionRow(history, block, seq, original) {
@@ -800,6 +836,11 @@ function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, st
   const historyBox = document.getElementById("caption-history");
   const key = seq ? "seq-" + seq : segmentId || (caption && "legacy-" + Date.now());
   let block = key && document.getElementById("segment-" + key);
+  if (segmentId && block?.dataset.segmentId && block.dataset.segmentId !== segmentId) {
+    if (!caption) return;
+    historyBox.removeChild(block);
+    block = null;
+  }
 
   // Partials have only a UUID. Either feed can be first to supply the sequence.
   if (!seq && segmentId && !block) {
@@ -813,15 +854,14 @@ function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, st
     if (key) block.id = "segment-" + key;
     if (seq) block.dataset.seq = String(seq);
     placeCaptionRow(historyBox, block, seq, status === "final");
-    while (historyBox.children.length > 50) historyBox.removeChild(historyBox.firstChild);
+    while (historyBox.children.length > HISTORY_LIMIT) historyBox.removeChild(historyBox.firstChild);
     if (!block.parentNode) return; // Older than the retained history.
   }
 
   // A final original supersedes bundle text. A delayed partial or repeat
   // audio bundle for the same sentence must not undo that correction.
   let source = block.querySelector(".caption-src-text");
-  const sameSegment = !segmentId || block.dataset.segmentId === segmentId;
-  if (caption && (status === "final" || block.dataset.status !== "final" || !sameSegment)) {
+  if (caption && (status === "final" || block.dataset.status !== "final")) {
     if (!source) {
       source = document.createElement("div");
       source.className = "caption-src-text";
@@ -987,7 +1027,7 @@ function handleCaptionsMessage(event) {
     var data = JSON.parse(event.data);
     if (!event.programDelivered && ['caption', 'translation', 'translated_caption'].includes(data.type)) {
       const revision = data.type === "caption" ? ++captionRevision : 0;
-      if (revision && data.status === "final") noteOriginalSequence(data);
+      if (revision && data.status === "final") noteSegment(data);
       captionDelivery.schedule(data, () => {
         // A delayed draft can outlive even the history row that superseded it.
         if (revision && data.status === "partial" && revision < displayedRevision) return;
