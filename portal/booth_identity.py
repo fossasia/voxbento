@@ -22,7 +22,7 @@ BoothInstance = Literal["primary", "backup"]
 # Alphanumeric and hyphens, must start and end with alphanumeric,
 # at least 1 character, no consecutive hyphens.
 _EVENT_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-_EVENT_SLUG_MAX_LENGTH = 64
+EVENT_SLUG_MAX_LENGTH = 64
 
 # ISO 639-1: exactly two lowercase ASCII letters.
 _LANGUAGE_CODE_RE = re.compile(r"^[a-z]{2}$")
@@ -232,8 +232,8 @@ def validate_event_slug(slug: str) -> str:
     normalised = slug.strip().lower()
     if not normalised:
         raise ValueError("Event slug must not be empty.")
-    if len(normalised) > _EVENT_SLUG_MAX_LENGTH:
-        raise ValueError(f"Event slug must not exceed {_EVENT_SLUG_MAX_LENGTH} characters (got {len(normalised)}).")
+    if len(normalised) > EVENT_SLUG_MAX_LENGTH:
+        raise ValueError(f"Event slug must not exceed {EVENT_SLUG_MAX_LENGTH} characters (got {len(normalised)}).")
     if not _EVENT_SLUG_RE.match(normalised):
         raise ValueError(
             "Event slug must contain only lowercase alphanumeric characters and hyphens, "
