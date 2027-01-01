@@ -422,8 +422,8 @@ async def _handle_authorization_code_grant(
                 )
                 membership = membership_result.scalars().first()
                 if membership:
-                    if membership.role != EVENT_OWNER:
-                        membership.role = EVENT_OWNER
+                    membership.role = EVENT_OWNER
+                    membership.managed_by_client_id = membership.previous_role = None
                 else:
                     membership = EventMembership(
                         user_id=auth_code.user_id, event_id=auth_code.event_id, role=EVENT_OWNER
@@ -437,8 +437,9 @@ async def _handle_authorization_code_grant(
                 )
             )
             membership = membership_result.scalars().first()
-            if membership and membership.role != EVENT_OWNER:
+            if membership:
                 membership.role = EVENT_OWNER
+                membership.managed_by_client_id = membership.previous_role = None
 
     token_record = OAuthToken(
         client_id=client.id,

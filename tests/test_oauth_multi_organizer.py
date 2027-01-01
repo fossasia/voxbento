@@ -903,3 +903,21 @@ async def test_is_trusted_client(monkeypatch, configured, client_id, is_confiden
     monkeypatch.setattr(settings, "oauth_trusted_client_ids", configured)
     client = OAuthClient(client_id=client_id, is_confidential=is_confidential)
     assert is_trusted_client(client) is expected
+
+
+@pytest.mark.anyio
+async def test_trusted_connection_protects_an_existing_managed_owner(setup_oauth_clients):
+    client = setup_oauth_clients["confidential_client"]
+    event = setup_oauth_clients["event"]
+    user = setup_oauth_clients["user"]
+    async with get_session() as db:
+        member = await db.scalar(select(EventMembership).filter_by(user_id=user.id, event_id=event.id))
+        member.managed_by_client_id = setup_oauth_clients["public_client"].id
+        member.previous_role = ROOM_COORDINATOR
+    async with _client() as c:
+        code = await _code_for(c, client, user, event.id)
+        token = await c.post("/oauth/token", data={**code, "event": event.slug})
+        assert token.status_code == 200
+    async with get_session() as db:
+        member = await db.scalar(select(EventMembership).filter_by(user_id=user.id, event_id=event.id))
+        assert member.managed_by_client_id is None and member.previous_role is None

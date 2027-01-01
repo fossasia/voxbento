@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -14,7 +15,7 @@ from portal.models import DeveloperAccount, Event, EventMembership, OAuthClient,
 from portal.rate_limit import InMemoryRateLimiter
 from portal.roles import EVENT_OWNER, ROOM_COORDINATOR
 from portal.routers import api_v1
-from portal.team import remove_assignment
+from portal.team import Place, add_member, remove_assignment
 
 ACCESS_TOKEN = "event-upsert-test-token"
 HEADERS = {"Authorization": f"Bearer {ACCESS_TOKEN}"}
@@ -218,3 +219,92 @@ async def test_new_event_creation_preserves_active_organizer_provisioning(access
             select(EventMembership).where(EventMembership.event_id == event.id, EventMembership.user_id == user_id)
         )
         assert membership.role == EVENT_OWNER
+
+
+async def _send_team(emails, *, slug="upsert-event", manage=True):
+    data = {"slug": slug, "name": "Updated", "sync_organizers": manage}
+    if emails is not None:
+        data["organizer_emails"] = emails
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        return await client.post("/api/v1/events/", headers=HEADERS, json=data)
+
+
+async def _roles_for(event_id):
+    async with get_session() as session:
+        result = await session.execute(
+            select(User.email, EventMembership.role).join(EventMembership).where(EventMembership.event_id == event_id)
+        )
+        return dict(result.all())
+
+
+@pytest.mark.anyio
+async def test_team_removal_keeps_the_connector_direct_owners_and_previous_roles(access, monkeypatch):
+    event_id, _, _, _ = access
+    async with get_session() as session:
+        coordinator = User(email="coordinator@example.com", display_name="Coordinator")
+        session.add(coordinator)
+        await session.flush()
+        session.add(EventMembership(user_id=coordinator.id, event_id=event_id, role=ROOM_COORDINATOR))
+    original = await _roles_for(event_id)
+    emails = [*original, "New@example.com", "new@example.com"]
+    for _ in range(2):
+        response = await _send_team(emails)
+        assert response.status_code == 201
+        assert response.json().get("organizers_synced") is True
+    assert await _roles_for(event_id) == {email.lower(): EVENT_OWNER for email in emails}
+    # An upsert that doesn't supply the team is not a removal request.
+    assert (await _send_team(None, manage=False)).status_code == 201
+    assert (await _roles_for(event_id))["new@example.com"] == EVENT_OWNER
+    revoke = AsyncMock()
+    monkeypatch.setattr(api_v1, "revoke_membership_push", revoke)
+    assert (await _send_team([])).status_code == 201
+    assert revoke.await_count == 2
+    assert await _roles_for(event_id) == original
+
+
+@pytest.mark.anyio
+async def test_synchronizing_requires_an_explicit_complete_list_and_the_tokens_event(access):
+    event_id, *_ = access
+    original = await _roles_for(event_id)
+    assert (await _send_team(None)).status_code == 422
+    assert (await _send_team([""])).status_code == 422
+    assert (await _send_team(["wrong@example.com"], slug="unrelated")).status_code == 404
+    async with get_session() as session:
+        assert await session.scalar(select(Event.id).where(Event.slug == "unrelated")) is None
+    assert await _roles_for(event_id) == original
+
+
+@pytest.mark.anyio
+async def test_direct_assignment_survives_a_later_team_removal(access):
+    event_id, *_ = access
+    email = "appointed@example.com"
+    assert (await _send_team([email])).status_code == 201
+    async with get_session() as session:
+        _, changed = await add_member(
+            session, event_id=event_id, email=email, role=EVENT_OWNER, place=Place("event", event_id, "Whole event")
+        )
+        assert changed
+    assert (await _send_team([])).status_code == 201
+    assert (await _roles_for(event_id))[email] == EVENT_OWNER
+
+
+@pytest.mark.anyio
+async def test_team_sync_cannot_withdraw_or_take_over_another_apps_role(access):
+    event_id, user_id, _, _ = access
+    assert (await _send_team(["member@example.com"])).status_code == 201
+    async with get_session() as db:
+        account = await db.scalar(select(DeveloperAccount).where(DeveloperAccount.user_id == user_id))
+        other = OAuthClient(developer_account_id=account.id, client_id="second-client", name="Another app")
+        db.add(other)
+        await db.flush()
+        token = await db.scalar(select(OAuthToken))
+        token.client_id = other.id
+    assert (await _send_team([])).status_code == 201
+    assert (await _send_team(["member@example.com"])).status_code == 409
+    assert (await _roles_for(event_id))["member@example.com"] == EVENT_OWNER
+    assert (await _send_team(["member@example.com"], manage=False)).status_code == 201
+    async with get_session() as db:
+        token = await db.scalar(select(OAuthToken))
+        token.client_id = access[2]
+    assert (await _send_team([])).status_code == 201
+    assert (await _roles_for(event_id))["member@example.com"] == EVENT_OWNER
