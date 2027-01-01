@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 
+from portal.transcription.timing import segment_counter
 from portal.translations.scheduler import QUEUE_LIMIT
 
 Channel = tuple[int, str, str]
@@ -48,6 +49,12 @@ class TranslationDeliveryOrder:
         self.rejections: dict[Channel, int] = {}
 
     def reserve(self, channel: Channel, *, enabled: bool, rejected: bool = False) -> DeliveryTurn | None:
+        counter = segment_counter.get()
+        if counter is not None:
+            # A deleted booth's ID is reused when it is created again. Its captions start a new
+            # counter, so they must not wait for one still being translated for the old booth.
+            room_id, _, name = channel
+            channel = (room_id, counter.counter_id, name)
         # A rejected segment has no scheduler admission keeping its notification bounded.
         # Omit excess rejection notices instead of growing a chain behind a stalled caption.
         if rejected and self.rejections.get(channel, 0) >= self.rejection_limit:

@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from portal.transcription.timing import SegmentCounter, segment_counter
 from portal.translations.delivery import TranslationDeliveryOrder
 
 pytestmark = pytest.mark.anyio
@@ -40,6 +41,31 @@ async def test_unrelated_channels_continue_independently():
     await asyncio.wait_for(other.wait(), 1)
     other.close()
     first.close()
+    assert not order.tails
+
+
+async def test_a_recreated_booth_does_not_wait_for_the_old_one():
+    order = TranslationDeliveryOrder()
+
+    def reserve(counter_id: str):
+        token = segment_counter.set(SegmentCounter(counter_id, 1))
+        try:
+            return order.reserve((1, "booth-de", "fr"), enabled=True)
+        finally:
+            segment_counter.reset(token)
+
+    old = reserve("old")
+    old_next = reserve("old")
+    new = reserve("new")
+    await asyncio.wait_for(new.wait(), 1)
+    new.close()
+
+    waiting = asyncio.create_task(old_next.wait())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    old.close()
+    await asyncio.wait_for(waiting, 1)
+    old_next.close()
     assert not order.tails
 
 
