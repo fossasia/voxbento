@@ -381,20 +381,26 @@ class Feeds:
     """Sends captions and translations from the server, as transcription and TTS do.
 
     Like the real pipeline, each booth numbers its segments, a caption carries its segment's
-    ``seq``, and the translation bundle for that segment reuses it.
+    ``seq`` and ID, and the translations and speech for that segment reuse both.
     """
 
     def __init__(self, ch: Channels) -> None:
         self.ch = ch
         self.seqs: dict[str, int] = {}
+        self.segment_ids: dict[tuple[str, int], str] = {}
         self.sent = 0
 
     def next_seq(self, code: str) -> int:
         self.seqs[code] = self.seqs.get(code, 0) + 1
         return self.seqs[code]
 
+    def segment_id(self, code: str, seq: int) -> str:
+        """The server gives a sentence one ID, shared by its caption, translations and speech."""
+        return self.segment_ids.setdefault((code, seq), uuid.uuid4().hex)
+
     async def caption(self, code: str, text: str, seq: int, delay_ms: int = 0) -> None:
-        message = {"type": "caption", "status": "final", "segment_id": uuid.uuid4().hex, "seq": seq, "text": text}
+        segment_id = self.segment_id(code, seq)
+        message = {"type": "caption", "status": "final", "segment_id": segment_id, "seq": seq, "text": text}
         if delay_ms:
             # Program-stream timing: the page holds the caption back by sync_offset_ms.
             now_ms = int(time.time() * 1000)
@@ -412,7 +418,7 @@ class Feeds:
                 target,
                 self.ch.booth(code),
                 bytes(2 * speech_frames),
-                segment_id=uuid.uuid4().hex,
+                segment_id=self.segment_id(code, seq),
                 seq=seq,
                 translation=text,
                 audio_pending=False,
@@ -425,7 +431,7 @@ class Feeds:
             "type": "translated_caption",
             "status": "final",
             "language_code": target,
-            "segment_id": uuid.uuid4().hex,
+            "segment_id": self.segment_id(code, seq),
             "seq": seq,
             "text": text,
         }
