@@ -45,15 +45,14 @@ The export action downloads the normalized room glossary in the same format.
 
 ## Prompt size and latency
 
-Voxbento does not send the full glossary with every segment. For each target language it:
+VoxBento selects up to 80 glossary entries per segment for each target language.
 
-1. considers entries for that language and entries marked `all`;
-2. prefers booth-specific entries, then room entries, then event-wide entries;
-3. includes terms found in the current transcript segment;
-4. always includes entries with priority 90 or greater; and
-5. limits the final glossary to 80 entries.
+1. It considers entries for that language and entries marked `all`. Terms below priority 90 must appear in the segment.
+2. For duplicate terms, booth entries take precedence over room entries, then event-wide entries. Higher priority wins within a scope.
+3. Entries with priority 90 or higher get the first slots, even when absent from the segment. Within this group, scope comes first, then priority.
+4. If the limit splits a group with the same scope and priority of 90 or higher, whole matches come first. Matches usable only in a prompt, such as a `phrase` match for `AI` inside `OpenAI`, come next. Absent terms come last. Within each group, newer entries come first.
 
-This keeps real-time prompts bounded and reduces provider latency and token cost.
+The 8,000-character system prompt limit applies only to LLMs and can further reduce the number of terms they receive. Built-in models and LibreTranslate use placeholders to protect whole matches. In scripts written without spaces, a term such as `東京` can count as a whole match in `東京で`.
 
 ## Provider behavior
 

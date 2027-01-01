@@ -241,6 +241,20 @@ STT inference and saving are not delayed. Source sequence persists through worke
 restarts. Late speech cannot be made earlier; failed/missing clips are skipped
 after a bounded wait. Buffered updates are discarded on source/language changes.
 
+Numbered floor and interpreter booth finals include two fields for reconnects.
+`counter_id` is an opaque UUID for the room's floor counter or the booth's counter.
+It survives interpreter handoffs, worker changes and portal restarts. Recreating
+the room or booth starts a new counter, even if its path and database key are
+reused. Compare `seq` within one counter.
+
+`source_order_us` records the original final's publication order in Unix
+microseconds. Every translation and speech bundle for that final keeps the
+same value, so a delayed translation from an older counter can be recognized
+even if it arrives first for that counter. Use this value only for ordering.
+Presentation and YouTube synchronization still use the existing receive time.
+The single portal process advances the value through clock ties or backward
+steps. Ordering across restarts assumes a normally advancing system clock.
+
 Before going live, send a visible clap plus spoken count to both destinations.
 Compare YouTube video with VoxBento captions/speech, increase the **program
 caption/TTS delay**, reload the listener, and repeat. The pre-existing room audio

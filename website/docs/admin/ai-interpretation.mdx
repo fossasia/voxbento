@@ -78,21 +78,20 @@ Pull Request,de,Pull Request,Developer term in German,false,phrase,80
 - **`target_language`**: Accepts `all` or a specific ISO 639-1 language code (e.g. `de`, `fr`, `es`).
 - **`case_sensitive`**: Boolean flag (`true`, `false`, `1`, `0`, `yes`, `no`).
 - **`match_type`**: `exact` (matches on word boundaries) or `phrase` (substring/phrase match). The built-in NLLB translator replaces whole words only, even for `phrase` entries.
-- **`priority`**: Integer priority. Entries with priority ≥ 90 are prioritized for prompt inclusion, up to a maximum of 80 matching high-priority entries within the translation prompt's character budget.
+- Set **`priority`** to an integer. A value of 90 or higher makes a term eligible even when the speaker doesn't mention it.
 
 Exporting downloads the normalized glossary in the identical CSV schema. Formula characters (`=`, `+`, `-`, `@`) at the start of text cells are neutralized during export to protect against spreadsheet injection.
 
 ## Prompt Bounding & Latency Optimization
 
-To prevent token bloating and latency spikes during live simultaneous interpretation, Voxbento does not transmit the complete vocabulary with every segment. For each incoming utterance, the vocabulary resolver:
+VoxBento selects up to 80 glossary entries per segment for each target language.
 
-1. Filters entries matching the target language or marked `all`.
-2. Resolves scope hierarchy: booth-specific entries take precedence, followed by room entries, then event-wide entries.
-3. Detects source terms present in the current spoken transcript segment.
-4. Prioritizes matching high-priority terms (priority ≥ 90).
-5. Caps the final prompt glossary at a maximum of 80 entries within the prompt character budget.
+1. It considers entries for that language and entries marked `all`. Terms below priority 90 must appear in the segment.
+2. For duplicate terms, booth entries take precedence over room entries, then event-wide entries. Higher priority wins within a scope.
+3. Entries with priority 90 or higher get the first slots, even when absent from the segment. Within this group, scope comes first, then priority.
+4. If the limit splits a group with the same scope and priority of 90 or higher, whole matches come first. Matches usable only in a prompt, such as a `phrase` match for `AI` inside `OpenAI`, come next. Absent terms come last. Within each group, newer entries come first.
 
-This keeps real-time prompts compact, minimizing LLM inference latency.
+The 8,000-character system prompt limit applies only to LLMs and can further reduce the number of terms they receive. Built-in models and LibreTranslate use placeholders to protect whole matches. In scripts written without spaces, a term such as `東京` can count as a whole match in `東京で`.
 
 ## Glossary in Speech Recognition
 
