@@ -131,6 +131,22 @@ class TestRegistration:
         assert b"Create your account" in resp.content
 
     @pytest.mark.anyio
+    async def test_register_page_renders_password_guidance(self, setup_db):
+        async with _client() as c:
+            resp = await c.get("/register")
+
+        assert resp.status_code == 200
+        content = resp.text
+
+        password = re.search(r'<input\b[^>]*\sid="password"[^>]*>', content)
+        assert password is not None
+        assert 'aria-describedby="password-hint"' in password.group()
+
+        hint = re.search(r'<p\b[^>]*\sid="password-hint"[^>]*>(.*?)</p>', content, re.S)
+        assert hint is not None
+        assert "Use at least 8 characters" in " ".join(hint[1].split())
+
+    @pytest.mark.anyio
     async def test_register_page_renders_accessible_password_toggles(self, setup_db):
         async with _client() as c:
             resp = await c.get("/register")
