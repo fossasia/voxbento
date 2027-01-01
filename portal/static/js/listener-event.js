@@ -247,6 +247,7 @@ document.getElementById("live-captions").addEventListener(
 jumpToLatestBtn.addEventListener("click", scrollCaptionsToLatest);
 
 function resetCaptions() {
+  sourceCounter = null;
   lastOriginalSeq = 0;
   captionsInterrupted = false;
   recentSegments.clear();
@@ -343,6 +344,7 @@ var captionsWs = null;
 var captionsRetryTimer = null;
 var captionsRetryDelayMs = 1000;
 const HISTORY_LIMIT = 50;
+let sourceCounter = null;
 const recentSegments = new Map();
 let retiredSegmentIds = new Set();
 let captionsInterrupted = false;
@@ -559,6 +561,10 @@ function openTtsWs(roomId, langCode, boothId) {
         // original. Show it at presentation time independently of audio order.
         renderCaptionRow(frame.header);
 
+        // A retry forgets gaps, but the scheduler still owns the previous audio.
+        const counter = frame.header.counter_id ? sourceCounter : null;
+        if (counter && seq <= counter.scheduledSeq) return;
+
         // The queue starts at the first segment this feed sends. Translations can
         // finish out of order, so an earlier one goes first until one is scheduled.
         if (
@@ -572,6 +578,7 @@ function openTtsWs(roomId, langCode, boothId) {
 
         segmentStore[seq] = {
           seq: seq,
+          counter,
           segmentId: frame.header.segment_id,
           caption: frame.header.caption || "",
           translation: frame.header.translation || "",
@@ -653,9 +660,7 @@ function openTtsWs(roomId, langCode, boothId) {
     }
     ttsRetryTimer = setTimeout(function () {
       ttsRetryTimer = null;
-      // Segments sent while the socket was down never arrive, and a restarted
-      // server numbers a booth's segments again from the start, so the queue
-      // starts over from the first segment the new socket gets.
+      // Skip gaps from the outage. Keep the current counter's scheduled cutoff.
       resetSegmentQueue();
       openTtsWs(roomId, langCode, boothId);
     }, ttsRetryDelayMs);
@@ -682,6 +687,7 @@ function resetSegmentQueue() {
 
 function stopTtsWs() {
   resetSegmentQueue();
+  if (sourceCounter) sourceCounter.scheduledSeq = 0;
   if (audioScheduler) {
     audioScheduler.reset();
     audioScheduler = null;
@@ -778,10 +784,38 @@ function rememberSegment(seq, id, original) {
   if (recentSegments.size > HISTORY_LIMIT) recentSegments.delete(Math.min(...recentSegments.keys()));
 }
 
-// Check identities on receipt, before program delays can reorder presentation.
-// Only originals arrive in order. A lower speech sequence can simply be late.
-function noteSegment({ seq, segment_id: id }, schedule = null) {
-  if (!seq || !id) return true;
+function resetCaptionCounter() {
+  captionDelivery.reset();
+  if (wantsSpokenTranslation()) audioScheduler?.reset();
+  resetSegmentQueue();
+  resetCaptions();
+}
+
+// Both sockets carry the original's allocation order, even for slow synthesis.
+// Decide on receipt, before program delays can reorder presentation.
+function noteSegment(data, schedule = null) {
+  if (!data.seq) return true;
+  const { counter_id: id, source_order_us: order } = data;
+  if (id == null && order == null) return noteLegacySegment(data, schedule);
+  if (typeof id !== "string" || !id || !Number.isSafeInteger(order)) return false;
+
+  if (sourceCounter?.id === id) {
+    // A booth can be renamed back to this address. Allow out-of-order text
+    // from its current visit, but nothing predating the intervening counter.
+    if (order <= sourceCounter.previousOrder) return false;
+    sourceCounter.latestOrder = Math.max(sourceCounter.latestOrder, order);
+  } else {
+    const previousOrder = sourceCounter?.latestOrder ?? 0;
+    if (order <= previousOrder) return false;
+    if (sourceCounter) resetCaptionCounter();
+    sourceCounter = { id, previousOrder, latestOrder: order, scheduledSeq: 0 };
+  }
+  return true;
+}
+
+// Legacy feeds have only segment IDs. A lower speech sequence can simply be late.
+function noteLegacySegment({ seq, segment_id: id }, schedule) {
+  if (!id) return true;
   const original = !schedule;
   const known = recentSegments.get(seq);
   const conflict = known && known.id !== id;
@@ -809,11 +843,7 @@ function noteSegment({ seq, segment_id: id }, schedule = null) {
   if (restarted || conflict) {
     // Synthesis can finish on the new socket after both feeds reconnect.
     retiredSegmentIds = new Set(Array.from(recentSegments.values(), (segment) => segment.id));
-    captionDelivery.reset();
-    // A reconnect clears the waiting queue but keeps already scheduled audio.
-    if (wantsSpokenTranslation()) audioScheduler?.reset();
-    resetSegmentQueue();
-    resetCaptions();
+    resetCaptionCounter();
   } else if (held && seq > lastOriginalSeq && !recentSegments.has(held.seq)) {
     // The counter continued. Keep a previously unseen late sentence, subject
     // to the usual playback cutoff if a later sentence is already scheduled.
@@ -987,6 +1017,7 @@ function pumpSegmentQueue() {
           };
           source.start(0);
         }
+        if (nextSeg.counter) nextSeg.counter.scheduledSeq = nextSeg.seq;
       } catch (e) {
         console.error("Audio playback error:", e);
         finishSegmentWithDelay(nextSeg, expectedSeq);
@@ -1041,7 +1072,7 @@ function handleCaptionsMessage(event) {
     var data = JSON.parse(event.data);
     if (!event.programDelivered && ['caption', 'translation', 'translated_caption'].includes(data.type)) {
       const revision = data.type === "caption" ? ++captionRevision : 0;
-      if (revision && data.status === "final") noteSegment(data);
+      if (revision && data.status === "final" && !noteSegment(data)) return;
       captionDelivery.schedule(data, () => {
         // A delayed draft can outlive even the history row that superseded it.
         if (revision && data.status === "partial" && revision < displayedRevision) return;
