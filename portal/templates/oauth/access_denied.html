@@ -1,0 +1,20 @@
+{% extends 'error_base.html' %}
+
+{% block error_code %}403{% endblock %}
+{% block error_title %}Couldn’t connect {{ app_name }}{% endblock %}
+{% block error_message %}
+  {% if switch_url %}
+    Your VoxBento account{% if email %} <strong>{{ email }}</strong>{% endif %} can’t grant the permissions
+    this app needs for <strong>{{ slug }}</strong>.<br><br>
+    Switch to an account that owns this event, or ask a VoxBento administrator to add you as an
+    <strong>{{ owner_label }}</strong> for the whole event. Then try connecting again.
+  {% else %}
+    This app isn’t set up for the permissions it requested. Ask the app administrator to check
+    its registered permissions in VoxBento before you try again.
+  {% endif %}
+{% endblock %}
+{% block error_actions %}
+  {% if switch_url %}
+    <a class="btn btn-primary" href="{{ switch_url }}">Switch account</a>
+  {% endif %}
+{% endblock %}
