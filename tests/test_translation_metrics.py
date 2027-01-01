@@ -315,6 +315,36 @@ async def test_a_segment_dropped_from_a_full_queue_is_stale_and_the_room_is_lagg
     assert metrics.room(1, 4.0).state == LAGGING
 
 
+@pytest.mark.anyio
+async def test_a_segment_the_fallback_translates_counts_against_the_primary(monkeypatch, metrics):
+    monkeypatch.setitem(worker_module.ENGINES, "metrics-primary", Engine(None))
+    monkeypatch.setitem(worker_module.ENGINES, "metrics-fallback", Engine("", delay=0.05))
+
+    await TranslationWorker(MagicMock())._translate_and_broadcast(
+        SimpleNamespace(id=1),
+        fake_room(41),
+        "metrics-primary",
+        "m",
+        "key",
+        "fr",
+        "French",
+        "en",
+        "English",
+        1,
+        "Hello",
+        "event-41-floor",
+        "uuid",
+        1,
+        fallback=worker_module.FallbackTranslation("metrics-fallback", "m", "key"),
+    )
+
+    primary, fallback = metrics.recent()
+    assert (primary.provider, primary.kind) == ("metrics-primary", FAILED)
+    assert primary.latency is not None
+    assert (fallback.provider, fallback.kind) == ("metrics-fallback", TRANSLATED)
+    assert fallback.latency >= 0.05
+
+
 # ── Admins and Mission Control ──
 
 
