@@ -62,7 +62,7 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), bo
     renderMicControls = () => {};
     startMicMeter = () => events.push('meter-started');
     stopMicMeter = () => events.push('meter-stopped');
-    globalThis.api = { state, elements, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, toggleMicMute, applyBoothState, stopBoothAudioListening, bindEventHandlers };
+    globalThis.api = { state, elements, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, toggleMicMute, applyBoothState, bindEventHandlers };
   `, context)
   return { ...context.api, document: context.document, timers, sockets, events, fetchCalls, badge }
 }
@@ -356,7 +356,7 @@ async function volumeBooth(activeBeforeJoin) {
   for (const name of ['handoverBtn', 'chatForm', 'toggleMic', 'micDeviceSelect', 'showVirtualDevices', 'micTestBtn', 'preflightRetry']) {
     b.elements[name] = control
   }
-  b.elements.boothVolume = { ...control, value: '0' }
+  b.elements.boothVolume = Object.assign(new EventTarget(), { value: '0' })
   b.elements.boothAudio = {}
   b.elements.boothAudioBlocked = hint
   b.bindEventHandlers()
@@ -420,13 +420,13 @@ async function volumeBooth(activeBeforeJoin) {
   assert.equal(ben.volume(), 80, 'passing the mic')
   assert.deepEqual(ben.player.splice(0), ['stop', 'start'], 'a click while active starts nothing')
 
-  // The slider stops the player at 0.
   ben.elements.boothVolume.value = 0
-  ben.stopBoothAudioListening()
+  ben.elements.boothVolume.dispatchEvent(new Event('input'))
+  assert.deepEqual(ben.player.splice(0), ['stop'], 'moving the slider to 0 stops the sound')
   ben.active('ben')
   ben.active('ana')
   assert.equal(ben.volume(), 80)
-  assert.deepEqual(ben.player.splice(0), ['stop', 'start'], 'the boothmate can be heard again')
+  assert.deepEqual(ben.player.splice(0), ['start'], 'the boothmate can be heard again')
 
   ben.sockets[1].close(4003)
   assert.deepEqual(ben.player, ['stop'], 'losing access to the booth ends the sound')
