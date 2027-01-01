@@ -1178,7 +1178,7 @@ CUSTOM_FORM = {
     **FORM,
     "ai_source": "custom",
     "speech_choice": "deepgram|nova-3",
-    "translation_choice": "openai|gpt-4o-mini",
+    "translation_choice": "openai|gpt-6-luna",
     "voice_provider": "elevenlabs",
     "voice": "Rachel",
     "persona": "Calm",
