@@ -14,7 +14,6 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from portal.auth import get_current_user, load_membership_scope, require_user
 from portal.config import settings
@@ -288,7 +287,7 @@ async def authorize_post(
         return RedirectResponse(url=error_url, status_code=303)
 
     # The event may have been deleted while the consent page was open.
-    event = await db.get(Event, event_id)
+    event = await db.get(Event, event_id, with_for_update=True)
     if event is None or event.deleted_at is not None:
         return _unavailable_event(request, client)
 
@@ -399,7 +398,7 @@ async def _handle_authorization_code_grant(
             status_code=400,
             content={"error": "invalid_request", "error_description": "Missing 'event' parameter"},
         )
-    code_event = await db.get(Event, auth_code.event_id)
+    code_event = await db.get(Event, auth_code.event_id, with_for_update=True)
     if code_event is None or code_event.deleted_at is not None:
         return JSONResponse(status_code=400, content={"error": "invalid_grant"})
     if event is not None and event != code_event.slug:
@@ -501,11 +500,7 @@ async def _handle_refresh_token_grant(
         return JSONResponse(status_code=400, content={"error": "invalid_request"})
 
     refresh_hash = hash_token(refresh_token)
-    token_result = await db.execute(
-        select(OAuthToken)
-        .options(selectinload(OAuthToken.client), selectinload(OAuthToken.event))
-        .where(OAuthToken.refresh_token_hash == refresh_hash)
-    )
+    token_result = await db.execute(select(OAuthToken).where(OAuthToken.refresh_token_hash == refresh_hash))
     token_record = token_result.scalars().first()
 
     if not token_record or token_record.client_id != client.id:
@@ -555,7 +550,8 @@ async def _handle_refresh_token_grant(
             status_code=400, content={"error": "invalid_grant", "error_description": "Token reuse detected"}
         )
 
-    if token_record.event is None or token_record.event.deleted_at is not None:
+    event = await db.get(Event, token_record.event_id, with_for_update=True)
+    if event is None or event.deleted_at is not None:
         return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
     # Revoke the old token
@@ -595,7 +591,7 @@ async def _handle_refresh_token_grant(
         "expires_in": 3600,
         "refresh_token": new_refresh_token_raw,
         "scope": " ".join(token_record.scopes),
-        "event": token_record.event.slug,
+        "event": event.slug,
     }
 
 

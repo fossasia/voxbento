@@ -834,11 +834,14 @@ async def test_deleted_event_cannot_refresh_a_previous_connection(setup_oauth_cl
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("slug", ["owned-event", "new-event"])
+@pytest.mark.parametrize("slug", ["owned-event", "new-event", "deleted-event"])
 async def test_browser_denial_offers_account_switch_without_disclosing_the_event(
     setup_oauth_clients, developer_app, slug
 ):
     user = setup_oauth_clients["unrelated_user"]
+    if slug == "deleted-event":
+        async with get_session() as db:
+            db.add(Event(slug=slug, display_name="Owned Event", deleted_at=datetime.now(timezone.utc)))
     params = authorization_query(developer_app, slug)
     async with _client() as c:
         c.cookies.set("user_token", create_user_token(user_id=user.id, email=user.email))
