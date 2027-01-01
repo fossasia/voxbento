@@ -166,7 +166,7 @@ def validate_vocabulary_entry(row: dict[str, str], row_number: int) -> Vocabular
         raise VocabularyRowError(f"Row {row_number}: {exc}") from exc
 
 
-def parse_vocabulary_csv(file_content: str) -> tuple[list[VocabularyEntryInput], list[str]]:
+def _parse_vocabulary_rows(file_content: str) -> tuple[list[VocabularyEntryInput], list[str]]:
     reader = csv.DictReader(io.StringIO(file_content.lstrip("\ufeff")))
     headers = set(reader.fieldnames or ())
     missing = sorted(REQUIRED_COLUMNS - headers)
@@ -193,6 +193,13 @@ def parse_vocabulary_csv(file_content: str) -> tuple[list[VocabularyEntryInput],
         seen.add(entry)
         entries.append(entry)
     return entries, warnings
+
+
+def parse_vocabulary_csv(file_content: str) -> tuple[list[VocabularyEntryInput], list[str]]:
+    try:
+        return _parse_vocabulary_rows(file_content)
+    except csv.Error as exc:
+        return [], [f"Could not read the CSV file: {exc}"]
 
 
 @lru_cache(maxsize=32)

@@ -559,6 +559,20 @@ WebRTC,zz,WebRTC,false,phrase,90
     assert any("unsupported target_language" in warning for warning in warnings)
 
 
+def test_csv_parser_reports_oversized_field():
+    content = (
+        "source_term,target_language,target_term\n"
+        + "a" * 140_000
+        + ",fr,x\n"
+    )
+
+    entries, warnings = parse_vocabulary_csv(content)
+
+    assert entries == []
+    assert warnings
+    assert warnings[0].startswith("Could not read the CSV file")
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("provider", "response", "system_path"),
