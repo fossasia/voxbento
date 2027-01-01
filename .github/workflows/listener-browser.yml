@@ -9,6 +9,7 @@ on:
     paths:
       - ".github/workflows/listener-browser.yml"
       - "tests/listener_channel_switch_browser.py"
+      - "tests/listener_streaming_browser.py"
       - "tests/browser_harness.py"
       - "portal/routers/listener.py"
       - "portal/booth_identity.py"
@@ -21,10 +22,15 @@ on:
       - "portal/static/js/whep-listener.js"
       - "portal/static/js/listener-event.js"
       - "portal/static/js/program-delivery.js"
+      - "portal/static/js/streaming-delivery.js"
       - "portal/static/js/tts-parser.js"
       - "portal/static/js/audio-scheduler.js"
       - "portal/static/js/brutal-select.js"
       - "portal/websockets/**"
+      - "portal/translations/**"
+      - "portal/tts/**"
+      - "portal/transcription/**"
+      - "portal/config.py"
       - "portal/join_code_limit.py"
       - "portal/auth.py"
       - "pyproject.toml"
@@ -37,6 +43,7 @@ on:
     paths:
       - ".github/workflows/listener-browser.yml"
       - "tests/listener_channel_switch_browser.py"
+      - "tests/listener_streaming_browser.py"
       - "tests/browser_harness.py"
       - "portal/routers/listener.py"
       - "portal/booth_identity.py"
@@ -49,10 +56,15 @@ on:
       - "portal/static/js/whep-listener.js"
       - "portal/static/js/listener-event.js"
       - "portal/static/js/program-delivery.js"
+      - "portal/static/js/streaming-delivery.js"
       - "portal/static/js/tts-parser.js"
       - "portal/static/js/audio-scheduler.js"
       - "portal/static/js/brutal-select.js"
       - "portal/websockets/**"
+      - "portal/translations/**"
+      - "portal/tts/**"
+      - "portal/transcription/**"
+      - "portal/config.py"
       - "portal/join_code_limit.py"
       - "portal/auth.py"
       - "pyproject.toml"
@@ -99,6 +111,11 @@ jobs:
           LISTENER_ARTIFACT_DIR: listener-browser-artifacts
           BROWSER_TEST_RUNS: ${{ inputs.runs || '1' }}
         run: uv run --with playwright==1.58.0 python tests/listener_channel_switch_browser.py
+      - name: Stream interpretation through the real listener with stubbed AI endpoints
+        if: always() && !cancelled()
+        env:
+          PYTHONPATH: .
+        run: uv run --with playwright==1.58.0 python tests/listener_streaming_browser.py
       - name: Upload listener rehearsal recording and screenshots
         if: always()
         uses: actions/upload-artifact@v7.0.2

@@ -56,7 +56,9 @@ class Settings(BaseSettings):
     program_ingest_max_rooms: int = 10
     program_ingest_disconnect_grace_secs: float = 15.0
     program_ingest_stall_secs: float = 30.0
-    program_sender_session_ttl_secs: int = 150  # Browser sender publish window; long enough to negotiate, short enough to expire.
+    program_sender_session_ttl_secs: int = (
+        150  # Browser sender publish window; long enough to negotiate, short enough to expire.
+    )
     # RTMPS ingest with YouTube relay (#749). Off unless the operator deploys docker-compose.relay.yml.
     program_relay_enabled: bool = False
     # RTMPS contribution ingest without relaying (VoxBento as an extra destination).
@@ -209,9 +211,7 @@ class Settings(BaseSettings):
             raise RuntimeError("Set both YOUTUBE_OAUTH_CLIENT_ID and YOUTUBE_OAUTH_CLIENT_SECRET, or neither.")
         # Every outgoing email is encrypted at rest in the outbox, so sign-in links,
         # invitations and password resets cannot be sent without this key.
-        encryption_keys = [
-            key.strip() for key in (self.api_key_encryption_key or "").split(",") if key.strip()
-        ]
+        encryption_keys = [key.strip() for key in (self.api_key_encryption_key or "").split(",") if key.strip()]
         weak_encryption_keys = {"change-this-encryption-key-in-production", "your-secure-32-char-key-here"}
         if not encryption_keys or any(key in weak_encryption_keys or len(key) < 32 for key in encryption_keys):
             raise RuntimeError(
@@ -229,6 +229,8 @@ class Settings(BaseSettings):
     self_hosted_llm_base_url: str = ""
     self_hosted_llm_api_key: str = Field(default="", repr=False)
     self_hosted_llm_models: str = ""
+    # Enable only when chat content excludes unmarked reasoning.
+    self_hosted_llm_streaming: bool = False
     # Translation requests in flight at once: to the self-hosted server across all rooms, and
     # from each event to a hosted provider (OpenAI, Gemini, ...). Further requests
     # wait, with rooms taking turns. Each local model's limit comes from its CPU threads instead.
@@ -237,6 +239,13 @@ class Settings(BaseSettings):
     # Seconds a segment may wait for its translation engine to start. A segment that would wait
     # longer is dropped as stale, so a backed-up language catches up with the speaker. 0 = never.
     translation_max_lag_seconds: float = Field(default=4.0, ge=0)
+
+    # Opt-in while operators validate their provider/model's streaming behaviour.
+    streaming_interpretation_enabled: bool = False
+    streaming_caption_max_words: int = Field(default=12, ge=4, le=50)
+    streaming_caption_max_seconds: float = Field(default=2.0, ge=0.25, le=15.0)
+    streaming_caption_min_words: int = Field(default=4, ge=1, le=12)
+    streaming_caption_holdback_words: int = Field(default=2, ge=1, le=8)
 
     # LibreTranslate: a self-hosted machine-translation server (https://libretranslate.com).
     # Only the operator sets the URL, so event owners can't aim requests at internal addresses.

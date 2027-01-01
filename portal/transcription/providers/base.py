@@ -11,6 +11,7 @@ from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
+from portal.config import settings
 from portal.database import get_session
 from portal.models import Event
 from portal.transcription.constants import ProviderEnum
@@ -109,7 +110,9 @@ class TranscriptionProvider:
         from portal.transcription.aggregator import CaptionAggregator
 
         aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
-        chunk_size_bytes = self.sample_rate * 2 * 3  # 3 seconds
+        chunk_seconds = min(3.0, settings.streaming_caption_max_seconds) if aggregator.streaming else 3.0
+        chunk_size_bytes = int(self.sample_rate * chunk_seconds) * 2
+
         queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
         drain_requested = asyncio.Event()
         booth_state = BoothTranscriptionState(booth_id=booth_id)
@@ -211,6 +214,7 @@ class TranscriptionProvider:
         finally:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
+            await aggregator.close()
 
 
 @dataclass(frozen=True)
