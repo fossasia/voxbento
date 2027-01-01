@@ -121,7 +121,8 @@ async def ws_live_demo(websocket: WebSocket) -> None:
     Protocol: the browser sends one JSON ``start`` message, then binary 16 kHz s16le mono
     frames, optional ``listen`` messages and finally ``stop``. The server answers with
     ``ready``, ``partial``/``final`` captions, ``translation`` rows, ``audio`` headers each
-    followed by one binary 24 kHz PCM frame, and ``done`` before closing.
+    followed by one binary 24 kHz PCM frame, and ``done`` before closing. If the last
+    results time out, ``done`` adds ``incomplete: true`` alongside the original reason.
     """
     if not _origin_allowed(websocket):
         await websocket.close(code=4003)
@@ -186,11 +187,13 @@ async def ws_live_demo(websocket: WebSocket) -> None:
         reason = await _pump(websocket, session, time.monotonic() + max_seconds, demo)
         if reason is None:
             return
+        done: dict[str, str | bool] = {"type": "done", "reason": reason}
         try:
             await asyncio.wait_for(session.finish(), _FINISH_TIMEOUT_SECONDS)
         except TimeoutError:
             logger.warning("[LiveDemo] Session results did not finish in %ss", _FINISH_TIMEOUT_SECONDS)
-        await websocket.send_json({"type": "done", "reason": reason})
+            done["incomplete"] = True
+        await websocket.send_json(done)
         await websocket.close(code=1000)
     except WebSocketDisconnect:
         pass  # the visitor closed the tab

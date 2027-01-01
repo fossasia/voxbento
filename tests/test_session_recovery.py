@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import jwt
 import pytest
@@ -27,7 +30,15 @@ from portal.database import (
     get_session,
     get_user_by_id,
     init_db,
+    remove_event_membership,
     set_event_membership,
+)
+from portal.join_code_limit import (
+    JOIN_CODE_RATE_LIMIT,
+    JOIN_CODE_RATE_WINDOW_SECONDS,
+    JoinCodeThrottled,
+    _join_code_attempts,
+    verify_join_code,
 )
 from portal.models import Event, Room, User
 from portal.roles import EVENT_OWNER, INTERPRETER
@@ -312,10 +323,60 @@ def test_revoked_user_cookie_does_not_override_valid_listener_code(recovery):
         assert socket.receive_bytes().endswith(b"private-pcm")
 
 
+@pytest.mark.parametrize("verified_before_limit", [False, True])
+def test_tts_checks_budget_on_first_code_use_after_membership_loss(recovery, monkeypatch, verified_before_limit):
+    client, (_, target, event, room, _) = recovery
+    monkeypatch.setattr("portal.join_code_limit._join_code_attempts", OrderedDict())
+
+    async def prepare() -> int:
+        async with get_session() as db:
+            user = await get_user_by_id(db, target.id)
+            user.is_admin = False
+            row = await db.get(Event, event.id)
+            row.listener_join_code = "venue-listener-code"
+            membership = await set_event_membership(db, user_id=target.id, event_id=event.id, role=EVENT_OWNER)
+            return membership.id
+
+    async def revoke() -> None:
+        async with get_session() as db:
+            assert await remove_event_membership(db, membership_id)
+
+    membership_id = asyncio.run(prepare())
+    client.cookies.set("user_token", create_user_token(user_id=target.id, email=target.email))
+    client.cookies.set("listener_code_recovery-test", "venue-listener-code")
+    with client.websocket_connect(tts_path(room)) as socket:
+        broadcast(client, room)
+        assert socket.receive_bytes().endswith(b"private-pcm")
+        asyncio.run(revoke())
+        if verified_before_limit:
+            broadcast(client, room)
+            assert socket.receive_bytes().endswith(b"private-pcm")
+
+        for _ in range(JOIN_CODE_RATE_LIMIT):
+            assert not verify_join_code("testclient", "wrong-guess", "venue-listener-code")
+        broadcast(client, room)
+        if verified_before_limit:
+            assert socket.receive_bytes().endswith(b"private-pcm")
+            return
+        with pytest.raises(WebSocketDisconnect) as exc:
+            _expect_refusal(socket)
+        assert exc.value.code == 1008
+        assert not tts_manager.has_listeners(room.id, "en", f"recovery-test-{room.id}-en")
+
+    with client.websocket_connect(tts_path(room)) as retry:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            _expect_refusal(retry)
+        assert exc.value.code == 1008
+
+    after_window = time.monotonic() + JOIN_CODE_RATE_WINDOW_SECONDS
+    monkeypatch.setattr("portal.join_code_limit.time", SimpleNamespace(monotonic=lambda: after_window))
+    with client.websocket_connect(tts_path(room)) as reconnected:
+        broadcast(client, room)
+        assert reconnected.receive_bytes().endswith(b"private-pcm")
+
+
 @pytest.mark.parametrize("event_code", ["venue-listener-code", None])
 def test_tts_rejects_a_listener_code_cookie_the_event_does_not_have(recovery, event_code):
-    from portal.join_code_limit import _join_code_attempts
-
     client, (_, _, event, room, _) = recovery
 
     async def set_code():
@@ -337,8 +398,6 @@ def test_tts_rejects_a_listener_code_cookie_the_event_does_not_have(recovery, ev
 # A regenerated code with non-ASCII characters must close the socket too, not fail the comparison.
 @pytest.mark.parametrize("regenerated_code", ["regenerated-listener-code", "código-nuevo"])
 def test_tts_listener_code_recheck_ignores_other_guesses_but_follows_code_changes(recovery, regenerated_code):
-    from portal.join_code_limit import JOIN_CODE_RATE_LIMIT, JoinCodeThrottled, _join_code_attempts, verify_join_code
-
     client, (_, _, event, room, _) = recovery
 
     async def set_code(code):

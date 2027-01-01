@@ -200,6 +200,22 @@ without a room (the home-page demo) still number captions in memory. Migration
 as with the floor upgrade, a listener page left open across that deploy may
 need one reload before translated speech resumes.
 
+Each database-backed numbered final also carries `counter_id` and `source_order_us`.
+The opaque counter UUID identifies the source row across restarts and handovers.
+It incorporates the source kind, primary key and UTC creation time down to
+microseconds so a recreated room or booth can reuse a SQLite key. After the
+sequence commits, the aggregator stamps the original publication under the source
+lock. This Unix microsecond value increases across clock ties and backsteps in
+the single portal process. Ordering across restarts assumes a normally advancing
+system clock. Compare `seq` within a counter and use publication order to
+recognize late messages from a previous counter.
+
+`transcription/timing.py` keeps `segment_counter` separate from program-only
+`segment_timing`. Asynchronous tasks inherit both. `timing_metadata()` copies the
+same counter and order into translated captions and every TTS header, including
+pending, PCM, empty and error results. Demo, partial, clear and unnumbered
+captions omit both fields.
+
 Every published floor final is also offered to the room's YouTube caption track
 (`youtube_captions.offer`, non-blocking), inside the same per-room lock so posts
 follow allocation order. YouTube numbers its own posts, so a track set to the
