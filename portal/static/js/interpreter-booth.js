@@ -47,8 +47,8 @@ const state = {
   /** Handoff protocol state from server */
   handoffState: 'idle',       // 'idle' | 'offered' | 'requested'
   handoffInitiatorId: null,
-  /** Track whether booth audio WHEP has been auto-started for passive */
-  boothAudioAutoStarted: false,
+  /** Whether the booth volume was last set for the active interpreter; null until the booth is joined. */
+  boothVolumeActive: null,
   /** A booth reconnect keeps the selected floor monitor playing. */
   monitoringStarted: false,
   /** Set when the page is closing or the server ended the session for good. */
@@ -87,6 +87,7 @@ const elements = {
   boothAudio: document.getElementById('booth-audio'),
   boothVolume: document.getElementById('booth-volume'),
   boothVolumeLabel: document.getElementById('booth-volume-label'),
+  boothAudioBlocked: document.getElementById('booth-audio-blocked'),
 
   micDeviceSelect: document.getElementById('mic-device-select'),
   showVirtualDevices: document.getElementById('show-virtual-devices'),
@@ -218,6 +219,7 @@ function connectWebSocket() {
         state.micStream?.getAudioTracks().forEach((track) => track.stop())
         state.micStream = null
         stopLiveIngest().catch((error) => console.warn('Could not finish stopping revoked booth audio:', error))
+        stopBoothAudioListening()
         setBadge(elements.connectionStatus, 'Disconnected', 'danger')
         showError(finalMessage)
         return
@@ -395,6 +397,10 @@ function bindEventHandlers() {
         stopBoothAudioListening()
       }
     })
+    // Browsers can block sound until the first click or key press, e.g. after reloading the page.
+    for (const type of ['click', 'keydown']) {
+      document.addEventListener(type, () => { if (boothListening) boothWhep.resume() })
+    }
   }
 
   if (elements.showVirtualRelayDevices) {
@@ -581,7 +587,6 @@ async function fetchIngestReachability() {
 }
 
 function applyBoothState(payload, { skipAutoStart = false } = {}) {
-  const previousActiveInterpreterId = state.activeInterpreterId
   const previousHandoff = state.handoffState
   const wasUnlocked = state.broadcastUnlocked
 
@@ -607,18 +612,6 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
     relayRecovery = 'available'
   }
 
-  const becameActive =
-    state.joined &&
-    state.participantId &&
-    state.activeInterpreterId === state.participantId &&
-    previousActiveInterpreterId !== state.participantId
-
-  const becamePassive =
-    state.joined &&
-    state.participantId &&
-    state.activeInterpreterId !== state.participantId &&
-    previousActiveInterpreterId === state.participantId
-
   // Stop a pending handshake as well as an established peer, even if we missed
   // the transition that locked the booth or moved the mic to someone else.
   if (!eligible && hasRelay) {
@@ -632,29 +625,14 @@ function applyBoothState(payload, { skipAutoStart = false } = {}) {
 
   if (!skipAutoStart) startIngestIfReady()
 
-  // Booth Audio volume defaults: Active=0%, Passive=80%
-  if (becameActive) {
-    setBoothVolume(0)
-  } else if (becamePassive) {
-    setBoothVolume(80)
-    // Auto-start booth audio WHEP for passive interpreters
-    if (!state.boothAudioAutoStarted) {
-      state.boothAudioAutoStarted = true
-      startBoothAudioListening()
-    }
-  }
-
-  // If just joined as passive, also set default volume
-  if (state.joined && state.participantId && state.activeInterpreterId !== state.participantId && previousActiveInterpreterId === null) {
-    setBoothVolume(80)
-    if (!state.boothAudioAutoStarted) {
-      state.boothAudioAutoStarted = true
-      startBoothAudioListening()
-    }
-  }
-  // If just joined as active, set default volume
-  if (state.joined && state.participantId && state.activeInterpreterId === state.participantId && previousActiveInterpreterId === null) {
-    setBoothVolume(0)
+  // Booth Audio volume defaults: Active=0%, Passive=80%. Set on joining and when the mic changes
+  // hands. Reconnecting in the same role keeps the volume the interpreter picked.
+  const isActive = state.activeInterpreterId === state.participantId
+  if (state.joined && isActive !== state.boothVolumeActive) {
+    state.boothVolumeActive = isActive
+    setBoothVolume(isActive ? 0 : 80)
+    if (isActive) stopBoothAudioListening()
+    else startBoothAudioListening()
   }
 }
 
@@ -914,7 +892,7 @@ function startBoothAudioListening() {
   boothWhep.start({
     whepUrl: whepUrl,
     audioEl: elements.boothAudio,
-    onState: () => {}
+    onState: (st) => elements.boothAudioBlocked?.classList.toggle('hidden', !st.playbackBlocked),
   })
 }
 
