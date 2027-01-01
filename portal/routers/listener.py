@@ -427,7 +427,7 @@ def _build_embed_context(
     """Assemble the Jinja2 context for the embed template."""
     return {
         "event_slug": event_slug,
-        "language_code": language_code,
+        "language_code": language_code.strip().lower(),
         "whep_url": whep_url,
         "caption_url": caption_url,
         "tts_url": tts_url,
@@ -438,7 +438,9 @@ def _build_embed_context(
         "font_family": safe_font.capitalize(),
         "captions_enabled": captions,
         "custom_css_url": safe_custom_css,
-        "target_lang_code": target_lang.lower() if target_lang else language_code.lower(),
+        "target_lang_code": (
+            target_lang.strip().lower() if target_lang and target_lang.strip() else language_code.strip().lower()
+        ),
         "js_version": _JS_CACHE_BUST,
         "headless": headless,
         "postmessage_target_origin": postmessage_target_origin,
@@ -476,9 +478,18 @@ async def _embed_listener_impl(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token is not valid for this room.")
         channel = await _resolve_embed_channel(session, ev, event_slug, room, language_code)
 
+        clean_source_lang = language_code.strip().lower()
+        clean_target_lang = target_lang.strip().lower() if target_lang and target_lang.strip() else None
+        caption_booth_id = channel.booth_id
+        resolved_target_lang = clean_source_lang
+        if clean_target_lang and clean_target_lang not in {clean_source_lang, "original"}:
+            target_channel = await _resolve_embed_channel(session, ev, event_slug, room, clean_target_lang)
+            caption_booth_id = target_channel.booth_id
+            resolved_target_lang = clean_target_lang
+
     whep_url = f"{settings.mediamtx_whip_base}/{channel.channel_id}/whep" if channel.audio_mode == "whep" else ""
     host = settings.public_base_url.replace("https://", "").replace("http://", "")
-    caption_url = f"wss://{host}/ws/captions/{channel.booth_id}"
+    caption_url = f"wss://{host}/ws/captions/{caption_booth_id}"
     tts_url = (
         f"wss://{host}/ws/tts/{room.id}/{channel.tts_language_code}/{channel.tts_booth_id}"
         if channel.audio_mode == "tts"
@@ -510,7 +521,7 @@ async def _embed_listener_impl(
         safe_font=safe_font,
         captions=captions_effective,
         safe_custom_css=safe_custom_css,
-        target_lang=target_lang,
+        target_lang=resolved_target_lang,
         headless=headless,
         postmessage_target_origin=postmessage_target_origin,
         allowed_origins_list=allowed_origins_list,

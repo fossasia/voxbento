@@ -639,6 +639,122 @@ async function runTests() {
     assert(!doc.getElementById('status-dot').className.includes('playing'), 'Dot removes playing class on pause');
   }
 
+  // Test 9: targetLang caption handling, normalization, and headless deduplication
+  console.log('\nTest 9: targetLang caption handling, normalization, and headless deduplication');
+  {
+    const sockets = [];
+    class FakeWS {
+      constructor(url) { this.url = url; sockets.push(this); }
+      close() {}
+    }
+
+    // Visible UI translating mode (floor -> es)
+    const visDoc = makeFakeDoc({
+      audio_mode: 'whep',
+      whep_url: 'http://localhost:8889/demo/1/floor/whep',
+      caption_url: 'wss://example.com/ws/captions/demo-1-es',
+      captions_enabled: true,
+      token: 'tok',
+      source_lang_code: 'floor',
+      target_lang_code: 'es',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    mod.initEmbedPlayer({
+      document: visDoc,
+      window: { location: { protocol: 'https:', host: 'example.com' }, setTimeout, clearTimeout },
+      WebSocket: FakeWS,
+      createWhepClient: () => ({ start() {}, stop() {} }),
+    });
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'Nativo', segment_id: 's0' }) });
+    assert(
+      visDoc.getElementById('embed-caption-history').children.length === 1 &&
+        visDoc.getElementById('embed-caption-history').children[0].textContent === 'Nativo',
+      'Visible translating mode renders native target-booth caption'
+    );
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Nativo', segment_id: 's0' }) });
+    assert(
+      visDoc.getElementById('embed-caption-history').children.length === 1,
+      'Visible translating mode deduplicates matching translated_caption segment_id'
+    );
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Hola', segment_id: 's1' }) });
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'translation', language_code: 'ES', text: 'Mundo', segment_id: 's2' }) });
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'translation', text: 'Sin idioma', segment_id: 's3' }) });
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'translation', language_code: 'fr', text: 'Ignored', segment_id: 's4' }) });
+    assert(visDoc.getElementById('embed-caption-history').children.length === 4, 'Visible translating mode renders native, translated_caption, and valid translation frames');
+
+    // Normalized same-language visible mode (EN vs en)
+    const normDoc = makeFakeDoc({
+      audio_mode: 'whep',
+      whep_url: 'http://localhost:8889/demo/1/en/whep',
+      caption_url: 'wss://example.com/ws/captions/demo-1-en',
+      captions_enabled: true,
+      token: 'tok',
+      source_lang_code: 'EN',
+      target_lang_code: 'en',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    mod.initEmbedPlayer({
+      document: normDoc,
+      window: { location: { protocol: 'https:', host: 'example.com' }, setTimeout, clearTimeout },
+      WebSocket: FakeWS,
+      createWhepClient: () => ({ start() {}, stop() {} }),
+    });
+    sockets[1].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'Normal EN' }) });
+    assert(normDoc.getElementById('embed-caption-history').children.length === 1, 'Case-only source/target preserves source captions');
+
+    // Headless deduplication, seq isolation, clear, and 50-key cap
+    const posted = [];
+    const hlDoc = makeFakeDoc({
+      audio_mode: 'whep',
+      whep_url: 'http://localhost:8889/demo/1/en/whep',
+      caption_url: 'wss://example.com/ws/captions/demo-1-en',
+      captions_enabled: true,
+      token: 'tok',
+      source_lang_code: 'EN',
+      target_lang_code: ' en ',
+      headless: true,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    mod.initEmbedPlayer({
+      document: hlDoc,
+      window: {
+        location: { protocol: 'https:', host: 'example.com' },
+        parent: { postMessage(msg) { posted.push(msg); } },
+        addEventListener() {},
+        setTimeout,
+        clearTimeout,
+      },
+      WebSocket: FakeWS,
+      createWhepClient: () => ({ start() {}, stop() {} }),
+    });
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'First', segment_id: 'a', seq: 1 }) });
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'Second', segment_id: 'b', seq: 2 }) });
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Second', segment_id: 'b', seq: 2 }) });
+    assert(posted.length === 2 && posted[1].payload.text === 'First Second', 'Headless suppresses duplicate final segment_id');
+
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'SeqOnly', seq: 42 }) });
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'SeqOnly', seq: 42 }) });
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'Seg42', segment_id: '42' }) });
+    assert(posted.length === 4 && posted[3].payload.text === 'SeqOnly Seg42', 'Headless isolates seq:42 from segment_id "42"');
+
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'clear', text: '' }) });
+    assert(posted.length === 5 && posted[4].payload.text === '', 'Headless clear resets displayText');
+
+    for (let i = 1; i <= 51; i++) {
+      sockets[2].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: `K${i}`, segment_id: `cap-${i}` }) });
+    }
+    const beforeCap = posted.length;
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'K2', segment_id: 'cap-2' }) });
+    assert(posted.length === beforeCap, 'Key within 50-key cap remains deduplicated');
+    sockets[2].onmessage({ data: JSON.stringify({ type: 'caption', status: 'final', text: 'K1', segment_id: 'cap-1' }) });
+    assert(posted.length === beforeCap + 1, 'Key evicted past 50-key cap is accepted again');
+  }
+
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

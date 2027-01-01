@@ -526,20 +526,34 @@ export function initEmbedPlayer(env = {}) {
     let captionHistoryHeadless = [];
     const maxHistoryHeadless = 2;
 
+    const normSource = (SOURCE_LANG || '').trim().toLowerCase();
+    const normTarget = (TARGET_LANG || '').trim().toLowerCase();
+    const seenFinalSegmentKeys = [];
+    const maxSeenFinalKeys = 50;
+
+    function rememberFinalSegment(msg) {
+      const key = msg.segment_id != null ? String(msg.segment_id) : (msg.seq != null ? `seq:${msg.seq}` : null);
+      if (!key) return false;
+      if (seenFinalSegmentKeys.includes(key)) return true;
+      seenFinalSegmentKeys.push(key);
+      if (seenFinalSegmentKeys.length > maxSeenFinalKeys) {
+        seenFinalSegmentKeys.shift();
+      }
+      return false;
+    }
+
+    function isTranslatedCaptionMsg(msg) {
+      const msgLang = typeof msg.language_code === 'string' ? msg.language_code.trim().toLowerCase() : '';
+      return (
+        (msg.type === 'translated_caption' || msg.type === 'translation') &&
+        (!msgLang || msgLang === normTarget)
+      );
+    }
+
     function isCaptionRelevant(msg) {
-      if (config.headless) {
-        if (msg.type === 'caption') return true;
-        if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
-        if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
-        return false;
-      }
-      const isTranslating = Boolean(TARGET_LANG && TARGET_LANG !== SOURCE_LANG) || AUDIO_MODE !== 'whep';
-      if (isTranslating) {
-        if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
-        if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
-        return false;
-      }
-      return msg.type === 'caption';
+      // The caption socket already connects to the target booth when normTarget is set,
+      // so both native booth captions and translations for normTarget belong to this feed.
+      return msg.type === 'caption' || isTranslatedCaptionMsg(msg);
     }
 
     function handleCaptionMessage(ev) {
@@ -552,9 +566,11 @@ export function initEmbedPlayer(env = {}) {
       }
       if (!isCaptionRelevant(msg)) return;
 
-      const status = (msg.type === 'translation' || msg.type === 'translated_caption')
-        ? 'final'
-        : (msg.status || 'final');
+      const msgLang = typeof msg.language_code === 'string' ? msg.language_code.trim().toLowerCase() : '';
+      const status = msg.status || 'final';
+      if (status === 'final' && rememberFinalSegment(msg)) {
+        return;
+      }
       let text = (msg.text || '').trim();
 
       if (config.headless) {
@@ -573,7 +589,7 @@ export function initEmbedPlayer(env = {}) {
         const displayText = captionHistoryHeadless.concat(text ? [text] : []).join(' ');
         postToParent('subtitle', {
           text: displayText,
-          language: msg.language_code || TARGET_LANG || SOURCE_LANG,
+          language: msgLang || normTarget || normSource,
           msg_type: msg.type,
           raw_status: status,
           raw_text: msg.text,
