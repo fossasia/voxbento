@@ -4,6 +4,7 @@ import asyncio
 import gc
 import json
 import logging
+import queue
 import sys
 import threading
 import time
@@ -702,32 +703,125 @@ async def test_local_whisper_takes_its_prompt_from_the_config():
 
 
 @pytest.mark.anyio
-async def test_chunks_still_queued_when_the_audio_ends_are_transcribed():
-    """The last seconds before the stream ends reach the captions instead of being dropped."""
-    from portal.transcription.providers.base import BoothTranscriptionState
+@pytest.mark.parametrize(("returncode", "full_chunks"), [(None, 2), (0, 3)])
+async def test_chunks_still_queued_when_the_audio_ends_are_transcribed(returncode, full_chunks):
+    """The pipe can still hold full chunks and a short tail after ffmpeg exits."""
 
     class SlowProvider(TranscriptionProvider):
         async def process_chunk(self, chunk, language_code, model_variant, config, booth_state=None):
-            await asyncio.sleep(0.05)  # slower than the reader, so chunks wait in the queue
-            return f"words {len(chunk)}."
-
-    class EndedProcess:
-        def __init__(self, data: bytes) -> None:
-            self.stdout = asyncio.StreamReader()
-            self.stdout.feed_data(data)
-            self.stdout.feed_eof()
-            self.returncode = None
+            await asyncio.sleep(0)  # let the reader finish while inference is still running
+            return f"words {len(chunk)}"
 
     captions = []
 
     async def broadcast(booth_id, message):
-        if isinstance(message, dict) and message.get("status") in ("partial", "final"):
-            captions.append(message["text"])
+        captions.append(message)
 
     three_seconds = 16000 * 2 * 3
-    process = EndedProcess(b"\0" * (three_seconds * 2 + 1000))
+    process = SimpleNamespace(stdout=asyncio.StreamReader(), returncode=returncode)
+    process.stdout.feed_data(bytes(three_seconds * full_chunks + 1000))
+    process.stdout.feed_eof()
     await SlowProvider().run_stream(process, "en", "m", ProviderConfig(None), broadcast, "b")
-    assert any("words 1000." in text for text in captions), captions
+    assert _finals(captions) == ["words 96000 " * full_chunks + "words 1000"]
+    assert captions[-1]["segment_id"] == captions[-2]["segment_id"]
+    assert captions[-1]["seq"] == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "The doors will open soon. Please wait",
+            [("final", "The doors will open soon."), ("partial", "Please wait"), ("final", "Please wait")],
+        ),
+        ("The doors will open soon.", [("final", "The doors will open soon."), ("clear", "")]),
+        ("", [("clear", "")]),
+    ],
+)
+async def test_chunked_eof_only_finalizes_pending_words(text, expected):
+    pipe = AudioPipe()
+    pipe.write(bytes(1000))
+    pipe.close()
+    provider = openai.OpenAIProvider()
+    provider.process_chunk = AsyncMock(return_value=text)
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append((message["status"], message["text"]))
+
+    await provider.run_stream(pipe, "en", "whisper-1", ProviderConfig("fake"), broadcast, "b")
+    assert captions == expected
+
+
+@pytest.mark.anyio
+async def test_chunked_eof_ends_the_overload_pause_and_drains_the_short_tail():
+    pipe = AudioPipe()
+    # Six full chunks trigger four drops. The final short chunk waits for queue space.
+    pipe.write(bytes(16000 * 2 * 3 * 6 + 1000))
+    pipe.close()
+    provider = TranscriptionProvider()
+    provider.process_chunk = AsyncMock(return_value="last words")
+    broadcast = AsyncMock()
+    await asyncio.wait_for(provider.run_stream(pipe, "en", "m", ProviderConfig(None), broadcast, "b"), 1)
+    notice, *captions = [call.args[1] for call in broadcast.await_args_list]
+    assert "overloaded" in notice
+    assert _finals(captions) == ["last words"]
+    provider.process_chunk.assert_awaited_once()
+    assert len(provider.process_chunk.await_args.args[0]) == 1000
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("returncode", "full_chunks"), [(None, 2), (0, 3)])
+async def test_chunked_eof_wakes_paused_inference_when_the_queue_refills(returncode, full_chunks):
+    chunk_size = 16000 * 2 * 3
+    process = SimpleNamespace(stdout=asyncio.StreamReader(), returncode=None)
+    process.stdout.feed_data(bytes(6 * chunk_size))
+    provider = TranscriptionProvider()
+    provider.process_chunk = AsyncMock(side_effect=("we", "are", "ready", "now"))
+    captions = []
+
+    async def broadcast(booth_id, message):
+        if isinstance(message, str):
+            assert "overloaded" in message
+            # The reader runs next, once inference has begun its overload pause.
+            process.returncode = returncode
+            process.stdout.feed_data(bytes(full_chunks * chunk_size + 1000))
+            process.stdout.feed_eof()
+        else:
+            captions.append(message)
+
+    await asyncio.wait_for(provider.run_stream(process, "en", "m", ProviderConfig(None), broadcast, "b"), 1)
+    assert [len(call.args[0]) for call in provider.process_chunk.await_args_list] == [chunk_size] * full_chunks + [1000]
+    assert _finals(captions) == ["we are ready" if full_chunks == 2 else "we are ready now"]
+
+
+@pytest.mark.anyio
+async def test_cancelling_chunked_stream_stops_reader_and_inference_without_finalizing():
+    started = asyncio.Event()
+    delayed = asyncio.get_running_loop().create_future()
+
+    class SlowProvider(TranscriptionProvider):
+        async def process_chunk(self, chunk, language_code, model_variant, config, booth_state=None):
+            if not chunk[0]:
+                return "Please wait"
+            started.set()
+            return await delayed
+
+    pipe = AudioPipe()
+    chunk_size = 16000 * 2 * 3
+    pipe.write(bytes(chunk_size) + b"\x01" * chunk_size)
+    broadcast = AsyncMock()
+    before = asyncio.all_tasks()
+    task = asyncio.create_task(SlowProvider().run_stream(pipe, "en", "m", ProviderConfig(None), broadcast, "b"))
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert delayed.cancelled()
+    assert not (asyncio.all_tasks() - before)
+    broadcast.assert_awaited_once()
+    assert broadcast.await_args.args[1]["status"] == "partial"
 
 
 def _riva(received: bytearray, results: list[tuple[str, bool]]):
@@ -797,6 +891,65 @@ async def test_nvidia_streams_audio_through_the_method_the_riva_client_has(monke
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("read_error", [False, True])
+@pytest.mark.parametrize("reader_exited", [False, True])
+async def test_nvidia_end_of_input_with_a_full_queue(monkeypatch, read_error, reader_exited):
+    """Only the event loop can release the delayed reader. An exited reader never frees a slot."""
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.current_thread()
+    release = threading.Event()
+
+    class CheckedQueue(queue.Queue):
+        def put(self, item, block=True, timeout=None):
+            # Fail safely even if a regression would prevent asyncio's own timeout from firing.
+            if block and self.full() and threading.current_thread() is loop_thread:
+                pytest.fail("blocking the event loop on a full audio queue")
+            return super().put(item, block, timeout)
+
+    monkeypatch.setattr(queue, "Queue", CheckedQueue)
+    received = bytearray()
+    client = _riva(received, [("Last words.", True)])
+    respond = client.ASRService.streaming_response_generator
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        if not reader_exited and release.wait(5):
+            yield from respond(self, audio_chunks, streaming_config)
+
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    pipe = AudioPipe()
+    audio = b"".join(bytes([i]) * 4096 for i in range(100))
+    pipe.write(audio)
+    pipe.close()
+    read = pipe.stdout.read
+
+    async def read_to_end(size):
+        chunk = await read(size)
+        if not chunk:
+            loop.call_soon(release.set)
+            if read_error:
+                raise OSError("audio pipe closed")
+        return chunk
+
+    monkeypatch.setattr(pipe.stdout, "read", read_to_end)
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append(message)
+
+    try:
+        await asyncio.wait_for(
+            NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b"), 5
+        )
+    finally:
+        release.set()
+    assert received == (b"" if reader_exited else audio)
+    assert _finals(captions) == ([] if reader_exited else ["Last words."])
+
+
+@pytest.mark.anyio
 async def test_an_empty_nvidia_final_ends_the_segment(monkeypatch):
     """After a cut, an empty final must reset the count, or the next segment's words are taken as already sent."""
     words = " ".join(f"w{i}" for i in range(50))
@@ -855,25 +1008,80 @@ async def test_a_result_from_a_replaced_nvidia_stream_is_not_published(monkeypat
 
 
 @pytest.mark.anyio
-async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch):
+@pytest.mark.parametrize("eof", [False, True])
+async def test_stopping_nvidia_before_a_queued_caption_starts(monkeypatch, eof):
+    """Stop has been requested when the recognition thread hands a caption to the loop."""
+    client = _riva(bytearray(), [])
+    submit = asyncio.run_coroutine_threadsafe
+    finished = asyncio.Event()
+
+    def streaming_response_generator(self, audio_chunks, streaming_config):
+        alternative = SimpleNamespace(transcript="Too late.")
+        yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
+
+    def stop_before_submit(coro, loop):
+        async def deliver():
+            try:
+                await coro
+            finally:
+                finished.set()
+
+        loop.call_soon_threadsafe(run.cancel)
+        return submit(deliver(), loop)
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", stop_before_submit)
+    monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
+    monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "riva.client", client)
+    monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
+    pipe = AudioPipe()
+    pipe.write(b"\0" * 4096)
+    if eof:
+        pipe.close()
+    broadcast = AsyncMock()
+
+    async def supervise():
+        with pytest.raises(asyncio.CancelledError):
+            await NVIDIAProvider().run_stream(pipe, "en", "parakeet", ProviderConfig(api_key="nvapi-x"), broadcast, "b")
+        # A caller such as asyncio.timeout can clear cancellation and keep running.
+        asyncio.current_task().uncancel()
+        await asyncio.wait_for(finished.wait(), 2)
+
+    run = asyncio.create_task(supervise())
+    await asyncio.wait_for(run, 2)
+    broadcast.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("resume_at", [None, "stop", "stop_during_drain"])
+async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch, resume_at):
     """A caption stuck on a listener that stopped reading must not hold the booth's stop up."""
     client = _riva(bytearray(), [])
+    reader_stopped = threading.Event()
 
     def streaming_response_generator(self, audio_chunks, streaming_config):
         alternative = SimpleNamespace(transcript="first.")
         yield SimpleNamespace(results=[SimpleNamespace(alternatives=[alternative], is_final=True)])
         for _ in audio_chunks:
             pass
+        reader_stopped.set()
 
     monkeypatch.setattr(client.ASRService, "streaming_response_generator", streaming_response_generator)
     monkeypatch.setitem(sys.modules, "riva", SimpleNamespace(client=client))
     monkeypatch.setitem(sys.modules, "riva.client", client)
     monkeypatch.setattr("portal.config.settings.nvidia_function_id", "fn")
     sending = asyncio.Event()
+    stopped = asyncio.Event()
+    resume = asyncio.Event()
+    delivered = []
 
     async def broadcast(booth_id, message):
         sending.set()
-        await asyncio.Event().wait()  # never delivered
+        try:
+            await resume.wait()
+            delivered.append(message)
+        finally:
+            stopped.set()
 
     pipe = AudioPipe()
     pipe.write(b"\0" * 4096 * 20)
@@ -882,9 +1090,27 @@ async def test_stopping_nvidia_does_not_wait_for_a_stalled_listener(monkeypatch)
     )
     try:
         await asyncio.wait_for(sending.wait(), 5)
+        if resume_at == "stop_during_drain":
+            draining = asyncio.Event()
+            wrap_future = asyncio.wrap_future
+
+            def watch_drain(future, *, loop=None):
+                if asyncio.current_task() is run:
+                    draining.set()
+                return wrap_future(future, loop=loop)
+
+            # Cancel after EOF, once the worker starts waiting for the pending caption.
+            monkeypatch.setattr(asyncio, "wrap_future", watch_drain)
+            pipe.close()
+            await asyncio.wait_for(draining.wait(), 2)
         run.cancel()
+        if resume_at is not None:
+            resume.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(run, 2)
+        await asyncio.wait_for(stopped.wait(), 2)
+        assert await asyncio.to_thread(reader_stopped.wait, 2)
+        assert not delivered
     finally:
         pipe.close()
 
@@ -1979,7 +2205,7 @@ async def test_soft_cut_then_64ms_noise_then_silence_or_eof_still_finalizes_for_
         patch.object(local_mod, "get_model", return_value=PriorPhraseModel()),
         patch(
             "portal.transcription.aggregator.CaptionAggregator._allocate_booth_sequence",
-            new=AsyncMock(return_value=(1, None)),
+            new=AsyncMock(return_value=aggregator_module.CaptionAllocation(seq=1)),
         ),
         patch("portal.database.save_transcript_segment", new=AsyncMock(return_value=42)),
         patch("portal.translations.worker.TranslationWorker.handle_translation", new=fake_handle_translation),
@@ -2433,7 +2659,9 @@ async def test_local_cancel_during_preview_replacement(block: str) -> None:
     with (
         patch.object(local_provider, "AcousticSegmenter", return_value=seg),
         patch.object(LocalProvider, "process_chunk", side_effect=["unverified", accepted]),
-        patch.object(CaptionAggregator, "_allocate_booth_sequence", return_value=(1, None)) as allocate,
+        patch.object(
+            CaptionAggregator, "_allocate_booth_sequence", return_value=aggregator_module.CaptionAllocation(seq=1)
+        ) as allocate,
         patch("portal.database.save_transcript_segment", return_value=None) as save,
     ):
         task = asyncio.create_task(

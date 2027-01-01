@@ -31,7 +31,7 @@ from portal.models import (
     User,
 )
 from portal.rate_limit import auth_rate_limiter, token_rate_limiter
-from portal.roles import EVENT_OWNER
+from portal.roles import EVENT_OWNER, role_label
 from portal.utils import safe_redirect
 
 logger = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ COORDINATOR_SCOPES = frozenset(
 
 
 async def get_effective_scopes(
-    db: AsyncSession, user: dict, event_id: int, requested_scopes: list[str], client: OAuthClient
+    db: AsyncSession, user: dict, event_id: int | None, requested_scopes: list[str], client: OAuthClient
 ) -> list[str]:
     """The requested scopes this person may grant the app for this event.
 
@@ -126,7 +126,7 @@ async def get_effective_scopes(
         allowed = set(COORDINATOR_SCOPES)
     else:
         allowed = set()
-    return list(set(requested_scopes) & allowed & set(client.scopes_requested))
+    return sorted(set(requested_scopes) & allowed & set(client.scopes_requested))
 
 
 @router.get("/oauth/authorize", include_in_schema=False)
@@ -141,6 +141,7 @@ async def authorize_get(
     code_challenge_method: str = "",
     event: str = "",
     login_hint: str = "",
+    require_all_scopes: bool = False,
     user: dict | None = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -176,6 +177,32 @@ async def authorize_get(
     # 2. Validate Event
     evt_result = await db.execute(select(Event).where(Event.slug == event))
     evt = evt_result.scalars().first()
+    # Check before creating a stub. A denied request must not reserve the slug.
+    requested = scope.split()
+    effective_scopes = await get_effective_scopes(db, user, evt.id if evt else None, requested, client)
+    switch_url = f"/login?switch=1&next={next_url}" + (f"&email={urllib.parse.quote(login_hint)}" if login_hint else "")
+    if not effective_scopes or (require_all_scopes and set(requested) != set(effective_scopes)):
+        if "text/html" not in request.headers.get("accept", ""):
+            raise HTTPException(
+                status_code=403, detail="You do not have permission to grant the requested scopes for this event."
+            )
+        available = set(requested) & set(client.scopes_requested) & VALID_SCOPES.keys()
+        app_can_connect = bool(available) and (not require_all_scopes or available == set(requested))
+        return templates.TemplateResponse(
+            request,
+            "oauth/access_denied.html",
+            {
+                "app_name": client.name,
+                # Only echo the requested slug, never reveal an inaccessible event's details.
+                "slug": event,
+                "email": user.get("email"),
+                "owner_label": role_label(EVENT_OWNER),
+                "switch_url": switch_url if app_can_connect else None,
+            },
+            status_code=403,
+            headers={"Cache-Control": "no-store"},
+        )
+
     if not evt:
         # Auto-provision a stub event for OAuth flow
         from sqlalchemy.exc import IntegrityError
@@ -191,19 +218,6 @@ async def authorize_get(
             if not evt:
                 raise HTTPException(status_code=500, detail="Failed to create or fetch event.")
 
-    # 3. Calculate Scopes
-    requested_scopes = scope.split(" ") if scope else []
-    effective_scopes = await get_effective_scopes(db, user, evt.id, requested_scopes, client=client)
-
-    if not effective_scopes:
-        raise HTTPException(
-            status_code=403, detail="You do not have permission to grant the requested scopes for this event."
-        )
-
-    # 4. For now, require explicit consent (can auto-approve if consent exists and covers scopes)
-
-    # For now, require explicit consent (can auto-approve if consent exists and covers scopes)
-
     return templates.TemplateResponse(
         request=request,
         name="oauth/consent.html",
@@ -216,9 +230,9 @@ async def authorize_get(
             "code_challenge": code_challenge,
             "code_challenge_method": code_challenge_method,
             "scope_string": " ".join(effective_scopes),
-            "current_user_email": user.get("email", "") if user else "",
-            "switch_url": f"/login?switch=1&next={next_url}"
-            + (f"&email={urllib.parse.quote(login_hint)}" if login_hint else ""),
+            "current_user_email": user.get("email", ""),
+            "switch_url": switch_url,
+            "require_all_scopes": require_all_scopes,
         },
     )
 
@@ -233,6 +247,7 @@ async def authorize_post(
     event_id: Annotated[int, Form()],
     scope: Annotated[str, Form()],
     action: Annotated[str, Form()],
+    require_all_scopes: Annotated[bool, Form()] = False,
     user: dict = Depends(require_user),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -261,7 +276,13 @@ async def authorize_post(
         raise HTTPException(status_code=404, detail="Event not found.")
 
     # Re-validate scopes live
-    effective_scopes = await get_effective_scopes(db, user, event_id, scope.split(" "), client=client)
+    requested = scope.split()
+    effective_scopes = await get_effective_scopes(db, user, event_id, requested, client=client)
+    if require_all_scopes and set(requested) != set(effective_scopes):
+        raise HTTPException(
+            status_code=403,
+            detail="Your permissions changed. Start the connection again with an account that owns this event.",
+        )
     if not effective_scopes:
         raise HTTPException(status_code=403, detail="Forbidden")
 

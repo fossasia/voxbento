@@ -387,14 +387,24 @@ class Feeds:
     def __init__(self, ch: Channels) -> None:
         self.ch = ch
         self.seqs: dict[str, int] = {}
+        self.segment_ids: dict[tuple[str, int], str] = {}
         self.sent = 0
 
     def next_seq(self, code: str) -> int:
-        self.seqs[code] = self.seqs.get(code, 0) + 1
-        return self.seqs[code]
+        seq = self.seqs.get(code, 0) + 1
+        self.seqs[code] = seq
+        # The caption, its translations and speech all share the original's UUID.
+        self.segment_ids[code, seq] = uuid.uuid4().hex
+        return seq
 
     async def caption(self, code: str, text: str, seq: int, delay_ms: int = 0) -> None:
-        message = {"type": "caption", "status": "final", "segment_id": uuid.uuid4().hex, "seq": seq, "text": text}
+        message = {
+            "type": "caption",
+            "status": "final",
+            "segment_id": self.segment_ids[code, seq],
+            "seq": seq,
+            "text": text,
+        }
         if delay_ms:
             # Program-stream timing: the page holds the caption back by sync_offset_ms.
             now_ms = int(time.time() * 1000)
@@ -412,7 +422,7 @@ class Feeds:
                 target,
                 self.ch.booth(code),
                 bytes(2 * speech_frames),
-                segment_id=uuid.uuid4().hex,
+                segment_id=self.segment_ids[code, seq],
                 seq=seq,
                 translation=text,
                 audio_pending=False,
@@ -425,7 +435,7 @@ class Feeds:
             "type": "translated_caption",
             "status": "final",
             "language_code": target,
-            "segment_id": uuid.uuid4().hex,
+            "segment_id": self.segment_ids[code, seq],
             "seq": seq,
             "text": text,
         }
@@ -582,8 +592,8 @@ async def rehearse(browser, origin: str, run: int, artifacts: Path | None) -> No
         assert not leaked, f"feed held for the old channel was shown after the switch: {leaked}"
 
         # Speech already scheduled for the old language stops when the listener switches.
-        # The buffer length tells the segments apart: 4 s of German, 3 s of French at 24 kHz.
-        german, french = 96000, 72000
+        # Distinct buffer lengths tell the three spoken segments apart at 24 kHz.
+        german, french, french_again = 96000, 72000, 120000
         await page.get_by_text("Read translation aloud").click()
         await expect(page.locator("#status")).to_contain_text("German TTS")
         await until(lambda: ch.server_tts_sockets() == {ch.tts_key("floor", "de"): 1}, "TTS socket for read-aloud")
@@ -594,8 +604,19 @@ async def rehearse(browser, origin: str, run: int, artifacts: Path | None) -> No
         await until(lambda: ch.server_tts_sockets() == {ch.tts_key("floor", "fr"): 1}, "TTS socket moved to French")
         await feeds.translation("floor", "fr", f"spoken fr #{run}", feeds.next_seq("floor"), speech_frames=french)
         await until(lambda: speech_playing(page, french), "French speech scheduled")
+        posts_before_original = len(media.posts)
+        await choose(page, "Target Language", "Original")
+        await until(lambda: speech_stopped(page, french), "French speech stopped after choosing Original")
+        await expect_only_channel(page, media, ch, "floor", None)
+        assert len(media.posts) == posts_before_original, "choosing Original restarted floor WHEP"
+        await expect(page.locator("#audio-player")).to_have_js_property("muted", False)
+
+        await choose(page, "Target Language", "French")
+        await expect_only_channel(page, media, ch, "floor", "fr")
+        await feeds.translation("floor", "fr", f"fr again #{run}", feeds.next_seq("floor"), speech_frames=french_again)
+        await until(lambda: speech_playing(page, french_again), "French speech scheduled again")
         await choose(page, "Source Audio", "Spanish")
-        await until(lambda: speech_stopped(page, french), "French speech stopped after switching to Spanish")
+        await until(lambda: speech_stopped(page, french_again), "French speech stopped after switching to Spanish")
         await expect_only_channel(page, media, ch, "es", "fr")
         await choose(page, "Target Language", "German")
         await expect_only_channel(page, media, ch, "es", "de")
