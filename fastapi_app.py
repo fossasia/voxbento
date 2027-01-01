@@ -323,7 +323,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
             from portal.auth import get_current_user
             from portal.utils import safe_redirect
 
-            if not request.url.path.startswith("/embed/"):
+            if not request.url.path.startswith(("/embed/", "/join/")):
                 user = await get_current_user(request)
                 if not user:
                     next_url = request.url.path

@@ -359,6 +359,24 @@ class TestJoinRoute:
             assert "already been used" in resp2.json()["detail"].lower()
 
     @pytest.mark.anyio
+    async def test_used_token_shows_reason_in_browser(self, _seed):
+        """A browser with no account must see why the link failed, not the login page."""
+        _, _, booth = _seed
+        token_str = await self._make_token(booth.id)
+
+        from fastapi_app import app
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await client.get(f"/join/{token_str}", follow_redirects=False)
+            client.cookies.clear()
+            resp = await client.get(f"/join/{token_str}", headers={"accept": "text/html"}, follow_redirects=False)
+
+        assert resp.status_code == 403
+        assert resp.headers["content-type"].startswith("text/html")
+        assert '<h1 class="error-title">Access Denied</h1>' in resp.text
+        assert "already been used" in resp.text
+
+    @pytest.mark.anyio
     async def test_token_with_different_roles(self, _seed):
         _, _, booth = _seed
         # Invite links only give booth roles (#757).
