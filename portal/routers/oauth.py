@@ -288,8 +288,6 @@ async def authorize_post(
 
     # The event may have been deleted while the consent page was open.
     event = await db.get(Event, event_id, with_for_update=True)
-    if event is None or event.deleted_at is not None:
-        return _unavailable_event(request, client)
 
     # Re-validate scopes live
     requested = scope.split()
@@ -301,6 +299,9 @@ async def authorize_post(
         )
     if not effective_scopes:
         raise HTTPException(status_code=403, detail="Forbidden")
+
+    if event is None or event.deleted_at is not None:
+        return _unavailable_event(request, client)
 
     # Save consent — handle race conditions with separate savepoints
     from sqlalchemy.exc import IntegrityError
@@ -554,8 +555,14 @@ async def _handle_refresh_token_grant(
     if event is None or event.deleted_at is not None:
         return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
-    # Revoke the old token
-    token_record.revoked = True
+    # Another refresh can finish while we wait for the event lock. Only one request can rotate the pair.
+    claimed = await db.execute(
+        update(OAuthToken)
+        .where(OAuthToken.id == token_record.id, OAuthToken.revoked.is_(False))
+        .values(revoked=True)
+    )
+    if not claimed.rowcount:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
     # Issue new token pair
     new_access_token_raw = generate_token()

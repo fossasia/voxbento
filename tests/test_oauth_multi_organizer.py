@@ -847,6 +847,11 @@ async def test_browser_denial_offers_account_switch_without_disclosing_the_event
         c.cookies.set("user_token", create_user_token(user_id=user.id, email=user.email))
         page = await c.get("/oauth/authorize", params=params, headers={"Accept": "text/html"})
         assert page.status_code == 403
+        async with get_session() as db:
+            event_id = await db.scalar(select(Event.id).where(Event.slug == slug))
+        if event_id is not None:
+            allow = await c.post("/oauth/authorize", data=_allow_form(developer_app, event_id))
+            assert allow.status_code == 403
         assert user.email in page.text and slug in page.text and "Event owner" in page.text
         assert "Owned Event" not in page.text and 'name="event_id"' not in page.text
         assert "Switch account" in page.text
