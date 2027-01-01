@@ -16,7 +16,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 
 import portal.webhooks.worker as _wh_worker
-from portal.auth import WSAuthError, can_perform_role
+from portal.auth import WSAuthError
 from portal.booth_identity import booth_id_to_mediamtx_path, parse_booth_id
 from portal.booth_publish import (
     TICKET_TTL_SECS,
@@ -779,14 +779,15 @@ async def broadcast_transcription(booth_id: str, payload: str | dict):
 async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
     """Handle a client joining a booth session.
 
-    Validates client role and language parameters, initializes participant state,
-    and broadcasts state updates to listeners.
+    Uses the role resolved from the session cookie, initializes participant
+    state, and broadcasts state updates to listeners. The client-supplied role
+    is intentionally ignored.
     """
     # Tag join rejections so clients can distinguish them from operational booth errors.
     display_name = data.get("display_name", "Interpreter")
-    role = data.get("role", INTERPRETER)
-    # Check these before they are used: a non-string role breaks the role lookup, and a falsy
-    # non-string language (null, 0, false) would be replaced by the booth's language below.
+    # Validate the message shape, but never use the client role for authorization
+    # or participant state. A falsy non-string language would otherwise be
+    # replaced by the booth's language below.
     for name in ("role", "language"):
         if name in data and not isinstance(data[name], str):
             await ws.send_text(
@@ -816,6 +817,7 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
             )
         )
         return
+    role = session.granted_role
     if not can_perform_role(session.granted_role, role):
         await ws.send_text(
             json.dumps(
