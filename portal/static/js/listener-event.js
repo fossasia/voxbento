@@ -248,6 +248,7 @@ jumpToLatestBtn.addEventListener("click", scrollCaptionsToLatest);
 
 function resetCaptions() {
   sourceCounter = null;
+  hasLegacySegments = false;
   lastOriginalSeq = 0;
   captionsInterrupted = false;
   recentSegments.clear();
@@ -345,6 +346,7 @@ var captionsRetryTimer = null;
 var captionsRetryDelayMs = 1000;
 const HISTORY_LIMIT = 50;
 let sourceCounter = null;
+let hasLegacySegments = false;
 const recentSegments = new Map();
 let retiredSegmentIds = new Set();
 let captionsInterrupted = false;
@@ -796,7 +798,12 @@ function resetCaptionCounter() {
 function noteSegment(data, schedule = null) {
   if (!data.seq) return true;
   const { counter_id: id, source_order_us: order } = data;
-  if (id == null && order == null) return noteLegacySegment(data, schedule);
+  if (id == null && order == null) {
+    // After an upgrade, late untagged frames cannot identify the active source.
+    if (sourceCounter || !noteLegacySegment(data, schedule)) return false;
+    hasLegacySegments = true;
+    return true;
+  }
   if (typeof id !== "string" || !id || !Number.isSafeInteger(order)) return false;
 
   if (sourceCounter?.id === id) {
@@ -807,7 +814,7 @@ function noteSegment(data, schedule = null) {
   } else {
     const previousOrder = sourceCounter?.latestOrder ?? 0;
     if (order <= previousOrder) return false;
-    if (sourceCounter) resetCaptionCounter();
+    if (sourceCounter || hasLegacySegments) resetCaptionCounter();
     sourceCounter = { id, previousOrder, latestOrder: order, scheduledSeq: 0 };
   }
   return true;

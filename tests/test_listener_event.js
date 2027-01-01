@@ -1134,6 +1134,40 @@ async function run() {
   choose(translationLangSelect, 'fr');
   sendNumbered('A', 31, 131);
   assert(order() === '[31,32,31]' && activeSpeech.size === 1, 'reselecting voice starts a fresh playback queue');
+
+  for (const first of ['caption', 'text', 'audio']) {
+    timeline = [];
+    choose(languageSelect, 'http://mtx/floor2/whep');
+    for (const stage of ['caption', 'audio']) sendFloorSegment(5, 'old5', 'Old', 'Avant', stage);
+    sendNumbered('B', 1, 200, first);
+    const switched = activeSpeech.size === (first === 'audio' ? 1 : 0) && !historyBox.textContent.includes('Old');
+    if (first !== 'audio') sendNumbered('B', 1, 200);
+    assert(switched && order() === '[5,1]' && activeSpeech.size === 1 &&
+      JSON.stringify(captionRows()) === '[["segment-seq-1","B1","FR B1"]]',
+      'a first tagged ' + first + ' replaces legacy captions and scheduled speech after source selection');
+    retrySpeech();
+    for (const stage of ['caption', 'audio']) sendFloorSegment(1, 'old1', 'Old', 'Avant', stage);
+    sendFloorSegment(2, 'old2', 'Old', 'Avant', 'text', delayed);
+    sendNumbered('B', 2, 201);
+    assert(order() === '[5,1,2]' && pendingTimers(3000) === 0 && activeSpeech.size === 2 &&
+      JSON.stringify(captionRows()) === '[["segment-seq-1","B1","FR B1"],["segment-seq-2","B2","FR B2"]]',
+      'late legacy frames on either socket stay excluded after a tagged ' + first + ' and retry');
+  }
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  receive({ type: 'caption', status: 'final', seq: 11, text: 'Old', ...delayed });
+  sendDelayedSpeech(11);
+  sendNumbered('B', 1, 200);
+  assert(pendingTimers(3000) === 0, 'the first tagged bundle cancels even unpresented legacy frames without UUIDs');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  receive({ type: 'caption', status: 'final', segment_id: 'fallback', text: 'Fallback' });
+  sendNumbered('B', 1, 200);
+  receive({ type: 'caption', status: 'partial', segment_id: 'draft2', text: 'Draft' });
+  receive({ type: 'caption', status: 'final', segment_id: 'fallback2', text: 'Fallback 2' });
+  assert(JSON.stringify(captionRows()) ===
+    '[["segment-fallback","Fallback"],["segment-seq-1","B1","FR B1"],["segment-draft2","Draft"],["segment-fallback2","Fallback 2"]]',
+    'unnumbered fallback captions and drafts remain available across the first tagged frame');
   window.AudioScheduler = stubScheduler;
 
   console.log('\n── Translations before source captions ──');
