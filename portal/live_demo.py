@@ -1101,6 +1101,7 @@ class LiveDemoSession:
         self._pipe = AudioPipe() if self.engines.stream else None
         #: Words a streaming service is still working on, captioned if the audio ends first.
         self._pending_partial = ""
+        self._preview_id: str | None = None
         self._closing = False
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -1185,6 +1186,10 @@ class LiveDemoSession:
                 await self._on_caption(_STREAM, {"status": "final", "text": self._pending_partial})
             await self._captions.put(None)
 
+    async def _withdraw_preview(self, stream: str) -> None:
+        await self._on_caption(stream, {"status": "partial", "text": self._pending_partial})
+        self._preview_id = None
+
     async def _on_stream_message(self, _stream: str, message: Any) -> None:
         """A room service's broadcast: caption messages, or a status line in brackets."""
         if isinstance(message, str):
@@ -1192,14 +1197,29 @@ class LiveDemoSession:
             await self._send({"type": "notice", "message": message.strip("[] ")})
             return
         status = message.get("status")
-        if status in ("partial", "final") and not clean_transcript(message.get("text") or ""):
-            # Whisper's "You" or "Thank you." from silence: not something the visitor said.
-            if status == "final":
+        preview_id = message.get("preview_id")
+        if status == "clear" and preview_id:
+            if preview_id == self._preview_id:
+                await self._withdraw_preview(_stream)
+            return
+        text = message.get("text") or ""
+        if status in ("partial", "final") and not clean_transcript(text):
+            # A filtered commit replaces the preview even though its text is
+            # never shown. Empty interim updates and guesses are not commits.
+            if preview_id or (status == "partial" and not text.strip()):
+                return
+            if self._preview_id:
+                await self._withdraw_preview(_stream)
+            elif status == "final":
                 self._pending_partial = ""
             return
         if status == "partial":
-            self._pending_partial = message.get("text") or ""
+            self._preview_id = preview_id
+            # Only accepted speech can be promoted to a final at EOF.
+            if not preview_id:
+                self._pending_partial = text
         elif status == "final":
+            self._preview_id = None
             self._pending_partial = ""
         await self._on_caption(_stream, message)
 

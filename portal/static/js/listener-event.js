@@ -1,6 +1,8 @@
 import { createDeliveryQueue } from './program-delivery.js';
 
 const captionDelivery = createDeliveryQueue();
+let pendingPreview = null;
+let activePreview = null;
 const speechDelivery = createDeliveryQueue();
 
 var captionsContainer = document.getElementById("captions-container");
@@ -247,6 +249,7 @@ document.getElementById("live-captions").addEventListener(
 jumpToLatestBtn.addEventListener("click", scrollCaptionsToLatest);
 
 function resetCaptions() {
+  pendingPreview = activePreview = null;
   sourceCounter = null;
   hasLegacySegments = false;
   lastOriginalSeq = 0;
@@ -881,11 +884,23 @@ function placeCaptionRow(history, block, seq, original) {
   history.insertBefore(block, rows[later] || draft || null);
 }
 
+function findSegmentRow(history, segmentId) {
+  return document.getElementById("segment-" + segmentId)
+    || Array.from(history.children).find((row) => row.dataset.segmentId === segmentId);
+}
+
 function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, status }) {
   if (!caption && !translation) return;
+  // Either the captions feed or a speech bundle can supply the verified source.
+  if (caption && segmentId) {
+    if (seq && pendingPreview?.segment_id === segmentId) pendingPreview = null;
+    if (activePreview?.segment === segmentId) restorePreview();
+  }
   const historyBox = document.getElementById("caption-history");
   const key = seq ? "seq-" + seq : segmentId || (caption && "legacy-" + Date.now());
-  let block = key && document.getElementById("segment-" + key);
+  let block = !seq && segmentId
+    ? findSegmentRow(historyBox, segmentId)
+    : key && document.getElementById("segment-" + key);
   if (segmentId && block?.dataset.segmentId && block.dataset.segmentId !== segmentId) {
     if (!caption) return;
     historyBox.removeChild(block);
@@ -893,9 +908,6 @@ function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, st
   }
 
   // Partials have only a UUID. Either feed can be first to supply the sequence.
-  if (!seq && segmentId && !block) {
-    block = Array.from(historyBox.children).find((row) => row.dataset.segmentId === segmentId);
-  }
   const partial = seq && segmentId && document.getElementById("segment-" + segmentId);
   if (block && partial && partial !== block && caption) historyBox.removeChild(partial);
   if (!block) {
@@ -1074,13 +1086,46 @@ function finishSegmentWithDelay(seg, seqId) {
   }, readingDelayMs);
 }
 
+function restorePreview() {
+  if (!activePreview) return;
+  activePreview.node.textContent = activePreview.previous;
+  activePreview = null;
+  onCaptionsChanged();
+}
+
+// A local preview includes any accepted prefix. Temporarily replace only its
+// text, or use the live box for a new segment. Never evict a history row for it.
+function showPreview(data) {
+  const block = findSegmentRow(document.getElementById("caption-history"), data.segment_id);
+  if (block?.dataset.status === "final") return;
+  restorePreview();
+  const node = block?.querySelector(".caption-src-text")?.querySelector(".untrusted-text")
+    || document.getElementById("caption-current");
+  document.getElementById("waiting-text")?.classList.add("listener-hidden");
+  activePreview = { id: data.preview_id, segment: data.segment_id, node, previous: node.textContent };
+  node.textContent = data.text;
+  onCaptionsChanged();
+}
+
 function handleCaptionsMessage(event) {
   try {
     var data = JSON.parse(event.data);
     if (!event.programDelivered && ['caption', 'translation', 'translated_caption'].includes(data.type)) {
-      const revision = data.type === "caption" ? ++captionRevision : 0;
+      // A scoped withdrawal supersedes only its own preview, not other delayed drafts.
+      const withdrawal = data.status === "clear" && data.preview_id;
+      const revision = data.type === "caption" && !withdrawal ? ++captionRevision : 0;
       if (revision && data.status === "final" && !noteSegment(data)) return;
+      // A clear or final may have zero delay even while its preview is queued.
+      const preview = data.type === "caption" && data.status === "partial" && data.preview_id;
+      if (preview) {
+        pendingPreview = data;
+      } else if (pendingPreview && data.type === "caption" &&
+        (withdrawal ? data.preview_id === pendingPreview.preview_id : data.segment_id === pendingPreview.segment_id)) {
+        pendingPreview = null;
+      }
       captionDelivery.schedule(data, () => {
+        if (preview && pendingPreview?.preview_id !== data.preview_id) return;
+        if (pendingPreview === data) pendingPreview = null;
         // A delayed draft can outlive even the history row that superseded it.
         if (revision && data.status === "partial" && revision < displayedRevision) return;
         displayedRevision = Math.max(displayedRevision, revision);
@@ -1138,6 +1183,15 @@ function handleCaptionsMessage(event) {
     }
 
     if (data.type === "caption") {
+      if (data.status === "clear" && data.preview_id) {
+        if (activePreview?.id === data.preview_id) restorePreview();
+        return;
+      }
+
+      if (data.status === "partial" && data.preview_id) {
+        showPreview(data);
+        return;
+      }
       if (data.status === "partial" && data.segment_id) {
         renderCaptionRow({ segment_id: data.segment_id, caption: data.text });
       } else if (data.status === "final") {
@@ -1148,7 +1202,8 @@ function handleCaptionsMessage(event) {
           status: data.status,
         });
       }
-      if (data.status === "final" || data.status === "clear") {
+      if (data.status === "clear") restorePreview();
+      if (data.status === "clear" || (data.status === "final" && !activePreview)) {
         var currentBox = document.getElementById("caption-current");
         if (currentBox) currentBox.textContent = "";
       }

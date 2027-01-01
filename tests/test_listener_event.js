@@ -716,6 +716,41 @@ async function run() {
     'translations follow again at the bottom',
   );
 
+  // Through the real socket handler and presentation queue, including a rejected
+  // preview that arrives after an already translated, sequenced final.
+  const sendCaption = (data) => socket.onmessage({ data: JSON.stringify({ type: 'caption', ...data }) });
+  const current = document.getElementById('caption-current');
+  const visible = () => historyBox.textContent + current.textContent;
+  const [preview, clear] = require('./local_preview.json');
+  sendCaption(preview);
+  assert(visible().includes('unverified'), 'preview is live before rejection');
+  sendCaption({ ...clear, preview_id: 'other' });
+  assert(visible().includes('unverified'), 'unrelated clear leaves the current preview alone');
+  sendCaption(clear);
+  assert(!visible().includes('unverified') && !document.getElementById('segment-new'),
+    'rejected preview is absent from current and history');
+  assert(historyBox.textContent.includes('Line 44') && historyBox.textContent.includes('Ligne 44'),
+    'earlier final and translation survive');
+  sendCaption({ status: 'partial', segment_id: 'saved', text: 'settled' });
+  sendCaption({ ...preview, segment_id: 'saved', text: 'settled guess' });
+  sendCaption(clear);
+  assert(document.getElementById('segment-saved').textContent.includes('settled') && !visible().includes('guess'),
+    'clear restores accepted words from the same segment');
+  sendCaption({ status: 'partial', segment_id: 'legacy', text: 'other provider' });
+  sendCaption({ status: 'clear', text: '' });
+  assert(visible().includes('other provider'), 'unscoped clear preserves legacy provider history');
+  sendCaption({ ...preview, segment_id: 'saved' });
+  sendCaption({ status: 'final', segment_id: 'saved', seq: 46, text: 'verified words' });
+  sendCaption({ ...translation, seq: 46, text: 'confirmé' });
+  sendCaption(clear);
+  const accepted = document.getElementById('segment-seq-46');
+  assert(accepted.textContent.includes('verified words') && accepted.textContent.includes('confirmé') &&
+    !visible().includes('unverified'), 'late clear cannot undo sequence rename or translation');
+  sendCaption({ ...preview, source_received_at_ms: 10, server_sent_at_ms: 10, sync_offset_ms: 5 });
+  sendCaption(clear);
+  await new Promise((resolve) => realSetTimeout(resolve, 20));
+  assert(!visible().includes('unverified'), 'a delayed program preview cannot reappear after clear');
+
   captionsBox.scrollTop = 0;
   choose(languageSelect, 'http://mtx/floor/whep');
   for (let seq = 1; seq <= 20; seq++) {
@@ -1208,6 +1243,39 @@ async function run() {
   );
 
   console.log('\n── Caption history across program delays and booth replacement ──');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  receive({ type: 'caption', status: 'final', segment_id: 'earlier', seq: 1, text: 'First', ...delayed });
+  receive(preview);
+  runTimers(3000);
+  assert(current.textContent === preview.text, 'an older delayed final leaves the next live preview visible');
+  receive(preview);
+  sendFloorSegment(2, preview.segment_id, 'Verified', 'Vérifié', 'text');
+  assert(!current.textContent && !visible().includes(preview.text), 'a matching speech bundle retires the live preview');
+  receive(clear);
+  assert(JSON.stringify(captionRows()) === '[["segment-seq-1","First"],["segment-seq-2","Verified","Vérifié"]]',
+    'a late preview clear preserves both original and translation');
+
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  receive({ ...preview, ...delayed });
+  receive({ ...clear, preview_id: 'unrelated', segment_id: preview.segment_id });
+  runTimers(3000);
+  assert(current.textContent === preview.text, 'an unrelated clear does not supersede a queued preview');
+  receive(clear);
+  receive({ type: 'caption', status: 'partial', segment_id: 'paired', text: 'Prefix', ...delayed });
+  receive({ ...preview, segment_id: 'paired', text: 'Prefix guess', ...delayed });
+  receive({ ...target, seq: 3, segment_id: 'paired', text: 'Préfixe' });
+  runTimers(3000);
+  assert(!current.textContent && JSON.stringify(captionRows()) === '[["segment-seq-3","Prefix guess","Préfixe"]]',
+    'a translation arriving first keeps the queued prefix and preview on the same row');
+  receive(clear);
+  assert(JSON.stringify(captionRows()) === '[["segment-seq-3","Prefix","Préfixe"]]',
+    'retracting the preview on a renamed row restores only the source');
+  receive({ ...preview, segment_id: 'paired', ...delayed });
+  sendFloorSegment(3, 'paired', 'Full sentence', 'Phrase', 'text');
+  runTimers(3000);
+  assert(!current.textContent && JSON.stringify(captionRows()) === '[["segment-seq-3","Full sentence","Phrase"]]',
+    'a queued preview cannot replace an original already supplied by speech');
 
   choose(languageSelect, 'http://mtx/floor2/whep');
   const draft = { type: 'caption', status: 'partial', segment_id: 'a', text: 'Starting' };

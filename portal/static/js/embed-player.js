@@ -525,6 +525,9 @@ export function initEmbedPlayer(env = {}) {
     const FOLLOW_THRESHOLD_PX = 40;
     let captionHistoryHeadless = [];
     const maxHistoryHeadless = 2;
+    let previewId = null;
+    let acceptedPartial = '';
+    let headlessPartial = null;
 
     function isCaptionRelevant(msg) {
       if (config.headless) {
@@ -556,9 +559,28 @@ export function initEmbedPlayer(env = {}) {
         ? 'final'
         : (msg.status || 'final');
       let text = (msg.text || '').trim();
+      // A headless embed can receive an older translation between a source
+      // preview and its withdrawal. Keep the current line out of final history.
+      const withdrawPreview = status === 'clear' && msg.preview_id;
+      if (withdrawPreview) {
+        if (msg.preview_id !== previewId) return;
+        previewId = null;
+        text = acceptedPartial;
+        if (headlessPartial) headlessPartial.text = text;
+      } else if (msg.type === 'caption') {
+        previewId = status === 'partial' ? msg.preview_id || null : null;
+        if (!previewId) acceptedPartial = status === 'partial' ? text : '';
+        if (config.headless) {
+          headlessPartial = status === 'partial' && msg.segment_id ? { id: msg.segment_id, text } : null;
+        }
+      } else if (msg.segment_id && msg.segment_id === headlessPartial?.id) {
+        headlessPartial = null;
+        previewId = null;
+        acceptedPartial = '';
+      }
 
       if (config.headless) {
-        if (status === 'clear') {
+        if (status === 'clear' && !withdrawPreview) {
           captionHistoryHeadless = [];
           text = '';
         } else if (status === 'final') {
@@ -568,7 +590,8 @@ export function initEmbedPlayer(env = {}) {
               captionHistoryHeadless.shift();
             }
           }
-          text = '';
+          // A different identified segment cannot finish the active source line.
+          text = msg.segment_id && headlessPartial ? headlessPartial.text : '';
         }
         const displayText = captionHistoryHeadless.concat(text ? [text] : []).join(' ');
         postToParent('subtitle', {
@@ -584,7 +607,7 @@ export function initEmbedPlayer(env = {}) {
       const followLatest =
         captionsScrollEl.scrollHeight - captionsScrollEl.scrollTop - captionsScrollEl.clientHeight <= FOLLOW_THRESHOLD_PX;
       if (status === 'clear') {
-        currentEl.textContent = '';
+        currentEl.textContent = withdrawPreview ? acceptedPartial : '';
       } else if (status === 'final') {
         if (text) {
           const p = doc.createElement('div');

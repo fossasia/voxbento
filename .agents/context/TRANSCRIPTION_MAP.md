@@ -154,7 +154,14 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 - `consecutive_drops >= 3` → sends `[Server overloaded…]` error.
 - Processor task calls `provider.process_chunk(chunk, …)` → text → `CaptionAggregator.handle_chunk(booth_id, text)`.
 
-**`LocalProvider`** extends this with a 1-second overlap buffer (appends last 32000 bytes of previous chunk) and runs inference in `asyncio.to_thread`.
+**`LocalProvider.run_stream`** uses a per-stream Silero VAD and runs Whisper in `asyncio.to_thread`.
+It commits after 416 ms of silence. For continuous speech it prefers a 192 ms gap after 3.07 s
+and forces a cut at 4.10 s. English retains a 160 ms gap after 2.30 s and a 3.07 s ceiling.
+Chinese and Spanish use a 256 ms gap after 3.58 s and a 5.12 s ceiling for more context.
+A forced cut carries up to one second of audio forward
+and holds back the right edge for the next decode, including at EOF. Clean boundaries reset overlap.
+The four-slot queue prioritizes commits. Early previews are best effort, at most once per
+eight seconds of audio per stream. Direct `process_chunk` callers still manage their own chunking.
 
 ---
 
@@ -165,7 +172,12 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 | `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Force-finalizes if ≥50 words or ≥15 seconds in same utterance, and returns whether it did |
 | `handle_final(booth_id, text)` | completed utterance | Broadcasts `{type:"caption", status:"final", text}`; resets state |
 | `handle_chunk(booth_id, text)` | Whisper text chunk | Appends to buffer; splits on sentence boundary (`.?!`, the danda `।`/`॥`, Arabic `؟` and Urdu `۔`); broadcasts `final` for each sentence, `partial` for remainder |
-| `handle_clear(booth_id)` | silence/endpoint | Broadcasts `{type:"caption", status:"clear"}` |
+| `handle_clear(booth_id)` | silence/endpoint | Finalizes accepted text, otherwise optionally broadcasts `{type:"caption", status:"clear"}` |
+
+Local Whisper marks temporary `partial` captions with a `preview_id`. They include the accepted
+prefix for display only. A `clear` with that ID withdraws just the matching preview, restoring
+the accepted prefix. An ordinary partial or final for the segment replaces its preview.
+Consumers must not store preview text as a final at EOF. Other providers can omit this field.
 
 `RunningTranscript` (same module) sits in front of the aggregator for providers whose interim
 text is the whole segment so far (NVIDIA Riva, ElevenLabs): it passes on only the words not yet
