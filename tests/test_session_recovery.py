@@ -1153,7 +1153,7 @@ async def test_tts_authorization_cannot_resume_delivery_after_removal():
 @pytest.mark.parametrize("operation", ["change", "remove"])
 @pytest.mark.parametrize("auth_mode", ["cookie", "token"])
 def test_caption_ws_revoked_after_password_change_and_removal(recovery, operation, auth_mode):
-    from portal.websockets.manager import broadcast_transcription
+    from portal.websockets.manager import broadcast_transcription, listener_manager
 
     client, (_, target, event, room, _) = recovery
 
@@ -1173,16 +1173,48 @@ def test_caption_ws_revoked_after_password_change_and_removal(recovery, operatio
     else:
         account_path = f"/ws/captions/{booth_id}?token={stale_token}"
 
+    def wait_for_listeners(expected: int, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while len(listener_manager._rooms.get(booth_id, ())) < expected:
+            if time.monotonic() >= deadline:
+                pytest.fail(
+                    f"Expected {expected} caption listeners registered, got "
+                    f"{len(listener_manager._rooms.get(booth_id, ()))}"
+                )
+            time.sleep(0.01)
+
+    def recv_text_with_timeout(ws, timeout: float = 5.0) -> str:
+        outcome: list[str | BaseException] = []
+
+        def read() -> None:
+            try:
+                outcome.append(ws.receive_text())
+            except BaseException as exc:  # handed to the test thread below
+                outcome.append(exc)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(timeout)
+        if not outcome:
+            pytest.fail("timed out waiting for WebSocket text frame")
+        result = outcome[0]
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
     def recv_caption(ws) -> str:
         for _ in range(3):
-            msg = json.loads(ws.receive_text())
+            msg = json.loads(recv_text_with_timeout(ws))
             if msg.get("type") == "caption":
                 return msg["text"]
         pytest.fail("Expected caption message")
 
-    with client.websocket_connect(account_path) as account_ws, client.websocket_connect(
-        f"/ws/captions/{booth_id}?token={listener_tok}"
-    ) as listener_ws, client.websocket_connect(f"/ws/captions/{booth_id}?code=SECRET99") as code_ws:
+    with (
+        client.websocket_connect(account_path) as account_ws,
+        client.websocket_connect(f"/ws/captions/{booth_id}?token={listener_tok}") as listener_ws,
+        client.websocket_connect(f"/ws/captions/{booth_id}?code=SECRET99") as code_ws,
+    ):
+        wait_for_listeners(3)
         client.portal.call(broadcast_transcription, booth_id, "First caption")
         assert recv_caption(account_ws) == "First caption"
         assert recv_caption(listener_ws) == "First caption"
@@ -1201,7 +1233,7 @@ def test_caption_ws_revoked_after_password_change_and_removal(recovery, operatio
 
         with pytest.raises(WebSocketDisconnect) as exc:
             for _ in range(3):
-                account_ws.receive_text()
+                recv_text_with_timeout(account_ws)
         assert exc.value.code == 4003
         assert exc.value.reason == REASON_SESSION_EXPIRED
 
@@ -1213,7 +1245,7 @@ def test_caption_ws_revoked_after_password_change_and_removal(recovery, operatio
     # Old account credential cannot reconnect.
     with pytest.raises(WebSocketDisconnect) as exc:
         with client.websocket_connect(account_path) as ws:
-            ws.receive_text()
+            _expect_refusal(ws)
     assert exc.value.code == 4001
 
     # Freshly authenticated account can connect and receive captions.
@@ -1226,6 +1258,7 @@ def test_caption_ws_revoked_after_password_change_and_removal(recovery, operatio
         fresh_path = f"/ws/captions/{booth_id}?token={fresh_token}"
 
     with client.websocket_connect(fresh_path) as fresh_ws:
+        wait_for_listeners(1)
         client.portal.call(broadcast_transcription, booth_id, "Third caption")
         assert recv_caption(fresh_ws) == "Third caption"
 
