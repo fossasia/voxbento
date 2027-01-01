@@ -414,6 +414,7 @@ code { font-family: var(--font-mono); font-size: 0.85em; background: var(--color
 .mc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 14px; }
 
 .mc-captions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mc-captions[hidden] { display: none; }
 .mc-captions [hidden] { display: none; }
 .mc-captions-label { font-size: 0.875rem; font-weight: 600; color: var(--color-text); }
 .mc-captions-reason { flex-basis: 100%; text-align: right; font-size: 0.8125rem; color: var(--color-text-secondary); }

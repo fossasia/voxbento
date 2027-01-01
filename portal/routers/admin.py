@@ -2636,8 +2636,16 @@ async def api_floor_transcription_status(room_id: int):
 
 @router.get("/api/rooms/{room_id}/translation-health", dependencies=[Depends(require_room_event_access)])
 async def api_room_translation_health(room_id: int):
+    async with get_session() as session:
+        room = await get_room_by_id(session, room_id)
+        translates = bool(room and room.floor_translation_enabled) or bool(
+            await session.scalar(
+                select(DBBooth.id).where(DBBooth.room_id == room_id, DBBooth.translation_enabled.is_(True)).limit(1)
+            )
+        )
     health = translation_metrics.room(room_id, settings.translation_max_lag_seconds or None)
     return {
+        "translates": translates,
         "state": health.state,
         "translated": health.translated,
         "failed": health.failed,

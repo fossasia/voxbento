@@ -90,7 +90,7 @@ function init() {
     title.id = `mc-room-title-${room.id}`;
     head.appendChild(title);
     head.appendChild(renderFloorCaptions(room));
-    if (room.translation) head.appendChild(renderTranslationHealth(room));
+    head.appendChild(renderTranslationHealth(room));
     section.appendChild(head);
     if (room.reports) section.appendChild(renderReports(room.reports));
 
@@ -225,6 +225,7 @@ function renderTranslationHealth(room) {
   status.id = `mc-translation-${room.id}`;
   const reason = el('span', 'mc-captions-reason');
   box.append(label, status, reason);
+  box.hidden = !room.translation;
   let checking = false;
 
   async function refresh() {
@@ -234,6 +235,7 @@ function renderTranslationHealth(room) {
       const res = await fetch(`/api/rooms/${room.id}/translation-health`);
       if (!res.ok) throw new Error(String(res.status));
       const data = await res.json();
+      box.hidden = data.translates === false;
       const [text, tone] = TRANSLATION_STATES[data.state] || ['Unknown', 'is-busy'];
       status.textContent = text;
       status.className = `mc-pill ${tone}`;

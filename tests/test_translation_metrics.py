@@ -11,7 +11,7 @@ from fastapi_app import app
 from portal.auth import create_user_token
 from portal.config import settings
 from portal.database import configure, create_booth, create_event, create_room, dispose, get_session, init_db
-from portal.models import Room, User
+from portal.models import DBBooth, Room, User
 from portal.routers import admin as admin_router
 from portal.routers import translation_models as models_router
 from portal.translations import worker as worker_module
@@ -360,6 +360,7 @@ async def test_mission_control_reads_a_rooms_translation_health(monkeypatch, wor
 
     assert lagging.status_code == 200
     assert lagging.json() == {
+        "translates": True,
         "state": LAGGING,
         "translated": 3,
         "failed": 0,
@@ -368,6 +369,34 @@ async def test_mission_control_reads_a_rooms_translation_health(monkeypatch, wor
         "complete": True,
     }
     assert idle.json()["state"] == IDLE
+    assert idle.json()["translates"] is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("turn_on", ["floor", "booth"])
+async def test_the_health_says_when_a_room_starts_and_stops_translating(world, turn_on):
+    async with get_session() as s:
+        quiet = await s.get(Room, world["quiet"])
+        booth = await create_booth(
+            s, event_id=quiet.event_id, room_id=quiet.id, language_code="de", language_name="German"
+        )
+        await s.flush()
+        booth_id = booth.id
+
+    async with client(world["admin"]) as c:
+        before = (await c.get(f"/api/rooms/{world['quiet']}/translation-health")).json()["translates"]
+        async with get_session() as s:
+            if turn_on == "floor":
+                (await s.get(Room, world["quiet"])).floor_translation_enabled = True
+            else:
+                (await s.get(DBBooth, booth_id)).translation_enabled = True
+        during = (await c.get(f"/api/rooms/{world['quiet']}/translation-health")).json()["translates"]
+        async with get_session() as s:
+            (await s.get(Room, world["quiet"])).floor_translation_enabled = False
+            (await s.get(DBBooth, booth_id)).translation_enabled = False
+        after = (await c.get(f"/api/rooms/{world['quiet']}/translation-health")).json()["translates"]
+
+    assert (before, during, after) == (False, True, False)
 
 
 @pytest.mark.anyio
