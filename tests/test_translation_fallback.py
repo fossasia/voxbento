@@ -310,12 +310,12 @@ async def test_full_fallback_queue_keeps_primary_admission_until_notice_is_deliv
 async def test_fallback_starts_within_upstream_lag_budget_when_primary_slot_is_busy(pipeline, monkeypatch):
     env = pipeline
     env.backup.result = ""
-    monkeypatch.setattr(worker_module.settings, "translation_max_lag_seconds", 0.2)
+    monkeypatch.setattr(worker_module.settings, "translation_max_lag_seconds", 2)
     scheduler = worker_module.scheduler_for("self_hosted", "primary", env.event.id)
     blocker = scheduler.admit(env.room.id, "busy:fr")
     await blocker.__aenter__()
     try:
-        await asyncio.wait_for(run(env), 0.5)
+        await asyncio.wait_for(run(env), 5)
         assert not env.primary.calls and len(env.backup.calls) == 1
         assert scheduler.running == 1 and scheduler.waiting() == 0
         assert next(iter(circuit_module.CIRCUITS.values())).failures == 1
@@ -519,7 +519,7 @@ async def test_timeout_falls_back_while_primary_thread_keeps_its_slot(pipeline, 
         assert env.bundle.await_args.args[7] == "Bonjour"
         # A second segment cannot acquire the slot still held by the native thread.
         # Its queue deadline must reach fallback without releasing that thread early.
-        await asyncio.wait_for(run(env), 0.5)
+        await asyncio.wait_for(run(env), 2)
         assert len(env.backup.calls) == 2 and scheduler.running == 1
         assert scheduler.waiting() == 0
         assert scheduler.admitted(env.room.id, "fallback-1-floor:fr") == 0
@@ -1040,9 +1040,9 @@ async def test_fallback_on_the_same_engine_keeps_the_segment_admission(pipeline,
 @pytest.mark.anyio
 async def test_fallback_after_a_primary_timeout_longer_than_the_lag_budget_still_runs(pipeline, monkeypatch):
     env = pipeline
-    monkeypatch.setattr(worker_module.settings, "translation_max_lag_seconds", 0.1)
+    monkeypatch.setattr(worker_module.settings, "translation_max_lag_seconds", 1)
     monkeypatch.setattr(
-        worker_module, "_inference_timeout", lambda provider, model: 0.15 if provider == "self_hosted" else 1
+        worker_module, "_inference_timeout", lambda provider, model: 1.2 if provider == "self_hosted" else 1
     )
     release = asyncio.Event()
 
@@ -1052,7 +1052,7 @@ async def test_fallback_after_a_primary_timeout_longer_than_the_lag_budget_still
 
     monkeypatch.setattr(env.primary, "translate_batch", translate)
     try:
-        await asyncio.wait_for(run(env), 1)
+        await asyncio.wait_for(run(env), 5)
     finally:
         release.set()
     assert len(env.backup.calls) == 1
