@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import importlib
 import logging
 import os
 import threading
 import time
 from collections.abc import Awaitable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -38,6 +40,19 @@ logger = logging.getLogger(__name__)
 
 _download_progress = {}
 _progress_lock = threading.Lock()
+
+
+def _ctranslate2():
+    """Import ``ctranslate2`` lazily so importing this module does not initialize native ML libraries."""
+    return importlib.import_module("ctranslate2")
+
+
+def _huggingface_hub():
+    return importlib.import_module("huggingface_hub")
+
+
+def _transformers():
+    return importlib.import_module("transformers")
 
 
 class ModelDownloadTqdm(tqdm):
@@ -113,11 +128,9 @@ def trigger_download(model_size: str):
         _download_progress[model_size] = {"n": 0, "total": 100, "rate": 0, "status": "downloading"}
 
     try:
-        from huggingface_hub import snapshot_download
-
         hf_repo_id, rev = _hf_source(model_size)
 
-        snapshot_download(repo_id=hf_repo_id, revision=rev, tqdm_class=ScopedTqdm)
+        _huggingface_hub().snapshot_download(repo_id=hf_repo_id, revision=rev, tqdm_class=ScopedTqdm)
         with _progress_lock:
             _download_progress[model_size]["status"] = "completed"
     except Exception as e:
@@ -139,11 +152,9 @@ def get_download_progress(model_size: str):
 
     # If not in active download, check if it exists on disk
     try:
-        from huggingface_hub import snapshot_download
-
         hf_repo_id, rev = _hf_source(model_size)
 
-        snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
+        _huggingface_hub().snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
         return {"status": "completed", "n": 1, "total": 1, "rate": 0}
     except LocalEntryNotFoundError:
         return {}
@@ -157,15 +168,90 @@ class ModelEntry:
     model: ctranslate2.Translator
     tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast
     last_used: float
+    device: str = "cpu"
+    model_path: str = ""
 
 
 #: Translations one loaded model runs at once. Each model's scheduler sends no more than this (#1188).
 CT2_INTER_THREADS = 1
 
-_loaded_models = {}
-_active_translations_per_model = {}
+_loaded_models: dict[str, ModelEntry] = {}
+_active_translations_per_model: dict[str, int] = {}
+_in_flight_translators: dict[int, int] = {}
+_retiring_memory_mb: dict[int, int] = {}
+_refusal_logged: dict[str, float] = {}
+_cpu_fallback_models: set[str] = set()
+_cuda_unavailable = False
+_thread_state = threading.local()
 _model_lock = threading.Lock()
 _load_lock = threading.Lock()
+REFUSAL_LOG_SECS = 300.0
+
+_PER_MODEL_CUDA_MARKERS = (
+    "cublas_status_alloc_failed",
+    "cudnn_status_alloc_failed",
+    "out of memory",
+)
+
+_PROCESS_WIDE_CUDA_MARKERS = (
+    "cublas",
+    "cudnn",
+    "cudart",
+    "libcuda",
+    "cuda driver",
+    "driver version",
+    "no cuda-capable device",
+    "cuda initialization",
+    "cudasetdevice",
+)
+
+
+def _is_process_wide_cuda_error(exc: Exception) -> bool:
+    """Whether a CUDA failure indicates a broken process-wide CUDA runtime rather than a per-model limit."""
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _PER_MODEL_CUDA_MARKERS) or "oom" in msg.split():
+        return False
+    return any(marker in msg for marker in _PROCESS_WIDE_CUDA_MARKERS)
+
+
+def _record_cuda_failure(model_size: str, exc: Exception, *, process_wide: bool = False) -> None:
+    """Fall back to CPU for ``model_size``, and disable CUDA process-wide on broken CUDA runtime/driver errors."""
+    global _cuda_unavailable
+    with _model_lock:
+        _cpu_fallback_models.add(model_size)
+        if process_wide or _is_process_wide_cuda_error(exc):
+            _cuda_unavailable = True
+
+
+def _track_in_flight(translator_id: int) -> None:
+    with _model_lock:
+        _in_flight_translators[translator_id] = _in_flight_translators.get(translator_id, 0) + 1
+
+
+def _register_borrow_claim(translator: object) -> None:
+    """Register a borrower's claim on ``translator`` while holding ``_model_lock``."""
+    claims: list[int] | None = getattr(_thread_state, "borrowed_claims", None)
+    if claims is not None:
+        tid = id(translator)
+        _in_flight_translators[tid] = _in_flight_translators.get(tid, 0) + 1
+        claims.append(tid)
+
+
+def _release_in_flight(translator_id: int) -> None:
+    with _model_lock:
+        remaining = _in_flight_translators.get(translator_id, 0) - 1
+        if remaining <= 0:
+            _in_flight_translators.pop(translator_id, None)
+            _retiring_memory_mb.pop(translator_id, None)
+        else:
+            _in_flight_translators[translator_id] = remaining
+
+
+def _current_thread_device() -> str:
+    try:
+        return _thread_state.device
+    except AttributeError:
+        return "cpu"
 
 
 def increment_model_ref(model_size: str):
@@ -193,68 +279,410 @@ def loaded_model_ids() -> list[str]:
         return sorted(_loaded_models)
 
 
+class ModelMemoryBudgetError(RuntimeError):
+    """A local translation model cannot be loaded without exceeding the configured memory budget."""
+
+
+def log_refused_load(model_size: str, error: ModelMemoryBudgetError) -> None:
+    """Log a budget-refused load as an error once per ``REFUSAL_LOG_SECS`` per model; repeats go to debug."""
+    now = time.monotonic()
+    with _model_lock:
+        last = _refusal_logged.get(model_size)
+        first = last is None or now - last >= REFUSAL_LOG_SECS
+        if first:
+            _refusal_logged[model_size] = now
+    if first:
+        logger.error("[CT2] Cannot load model %s: %s (repeats are logged at debug)", model_size, error)
+    else:
+        logger.debug("[CT2] Cannot load model %s: %s", model_size, error)
+
+
+def model_memory_mb(model_size: str) -> int:
+    """Estimated memory a model takes from its registry entry, or 0 for an unregistered build."""
+    entry = get_translation_model(model_size)
+    return entry.approx_ram_mb if entry else 0
+
+
+def ensure_model_fits_budget(model_size: str) -> tuple[int, int]:
+    """Return ``(budget_mb, model_mb)`` or raise ``ModelMemoryBudgetError`` when ``model_size`` alone exceeds the cap."""
+    budget = settings.local_translation_memory_mb
+    needed = model_memory_mb(model_size)
+    if budget > 0 and needed > budget:
+        raise ModelMemoryBudgetError(
+            f"{model_size} needs about {needed} MB, more than the {budget} MB per-process "
+            "LOCAL_TRANSLATION_MEMORY_MB budget"
+        )
+    return budget, needed
+
+
+def _plan_budget_evictions(
+    model_size: str,
+    *,
+    evict: bool,
+) -> list[tuple[str, str, PreTrainedTokenizer | PreTrainedTokenizerFast, float]]:
+    """Check the per-process memory budget for ``model_size`` and optionally evict idle LRU models.
+
+    Returns ``(name, model_path, tokenizer, last_used)`` metadata (without the C++ translator
+    instance) for each evicted model so callers can garbage-collect the weights before allocating
+    the new translator and restore evicted models if construction of the new translator fails.
+    """
+    budget, needed = ensure_model_fits_budget(model_size)
+    if budget <= 0 or needed <= 0:
+        return []
+
+    with _model_lock:
+        if model_size in _loaded_models:
+            return []
+        used = sum(model_memory_mb(loaded) for loaded in _loaded_models) + sum(_retiring_memory_mb.values())
+        idle_oldest_first = sorted(
+            (
+                name
+                for name in _loaded_models
+                if _active_translations_per_model.get(name, 0) == 0 and model_memory_mb(name) > 0
+            ),
+            key=lambda name: _loaded_models[name].last_used,
+        )
+        to_evict: list[str] = []
+        for name in idle_oldest_first:
+            if used + needed <= budget:
+                break
+            used -= model_memory_mb(name)
+            to_evict.append(name)
+        if used + needed > budget:
+            raise ModelMemoryBudgetError(
+                f"Not enough memory to load {model_size} (about {needed} MB): models in use take about "
+                f"{used} MB of the {budget} MB per-process LOCAL_TRANSLATION_MEMORY_MB budget"
+            )
+        if not evict:
+            return []
+        evicted: list[tuple[str, str, PreTrainedTokenizer | PreTrainedTokenizerFast, float]] = []
+        for name in to_evict:
+            logger.info("Evicting idle translation model %s to make room for %s", name, model_size)
+            removed = _loaded_models.pop(name)
+            evicted.append((name, removed.model_path, removed.tokenizer, removed.last_used))
+            del removed
+    if evicted:
+        gc.collect()
+    return evicted
+
+
+def make_room_for(model_size: str, *, evict: bool = True) -> None:
+    """Evict least-recently-used idle models in this process until ``model_size`` fits the budget, or refuse.
+
+    With ``evict=False``, only checks whether ``model_size`` can fit in this worker process's
+    ``LOCAL_TRANSLATION_MEMORY_MB`` budget without evicting anything yet.
+
+    Models currently translating (active references > 0) are never evicted, and nothing is evicted
+    when freeing every idle model would still not fit ``model_size``. Must not be called while
+    holding ``_model_lock``.
+    """
+    _plan_budget_evictions(model_size, evict=evict)
+
+
+def _restore_evicted(
+    evicted: Sequence[tuple[str, str, PreTrainedTokenizer | PreTrainedTokenizerFast, float]],
+) -> None:
+    """Reload idle models that were evicted for a load whose translator failed to construct."""
+    for name, saved_path, saved_tokenizer, saved_last_used in evicted:
+        with _model_lock:
+            if name in _loaded_models:
+                continue
+        try:
+            path = saved_path or _resolve_local_model_path(name)
+            make_room_for(name, evict=False)
+            restored_model, restored_device = _create_translator(name, path)
+        except (RuntimeError, ValueError, OSError, MemoryError) as exc:
+            logger.warning("Could not restore evicted translation model %s after failed load: %s", name, exc)
+            continue
+        with _model_lock:
+            if name not in _loaded_models:
+                _loaded_models[name] = ModelEntry(
+                    model=restored_model,
+                    tokenizer=saved_tokenizer,
+                    last_used=saved_last_used,
+                    device=restored_device,
+                    model_path=path,
+                )
+
+
+def _resolve_local_model_path(model_size: str) -> str:
+    if os.path.exists(model_size):
+        return model_size
+    # Only an Admin downloads a model (#1191), so a room translating never fetches one.
+    hf_repo_id, rev = _hf_source(model_size)
+    return _huggingface_hub().snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
+
+
+def _create_translator(
+    model_size: str,
+    local_model_path: str,
+    *,
+    force_cpu: bool = False,
+) -> tuple[ctranslate2.Translator, str]:
+    ct2 = _ctranslate2()
+    cpu_count = os.cpu_count() or 4
+    intra_threads = min(cpu_count, 2)
+    with _model_lock:
+        prefer_cpu = force_cpu or _cuda_unavailable or model_size in _cpu_fallback_models
+    use_cuda = False
+    if not prefer_cpu:
+        try:
+            use_cuda = ct2.get_cuda_device_count() > 0
+        except (RuntimeError, OSError) as exc:
+            _record_cuda_failure(model_size, exc, process_wide=True)
+            logger.warning("CUDA device check failed for %s, falling back to CPU: %s", model_size, exc)
+    devices: tuple[str, ...] = ("cuda", "cpu") if use_cuda else ("cpu",)
+    for device in devices:
+        if device == "cuda":
+            with _model_lock:
+                if _cuda_unavailable or model_size in _cpu_fallback_models:
+                    continue
+        try:
+            translator = ct2.Translator(
+                local_model_path,
+                device=device,
+                # Keep int8 on CPU as before; on CUDA let CTranslate2 choose the fastest type the GPU supports.
+                compute_type="int8" if device == "cpu" else "auto",
+                inter_threads=CT2_INTER_THREADS,
+                intra_threads=intra_threads,
+            )
+            logger.info("Loaded translation model %s on %s", model_size, device)
+            return translator, device
+        except (RuntimeError, ValueError, OSError, MemoryError) as exc:
+            if device == "cpu":
+                raise
+            _record_cuda_failure(model_size, exc)
+            logger.warning(
+                "Could not load translation model %s on CUDA, falling back to CPU: %s",
+                model_size,
+                exc,
+            )
+    raise RuntimeError(f"No inference device available for {model_size}")
+
+
 def get_model_and_tokenizer(model_size: str):
     """Load or retrieve the cached CTranslate2 generator and tokenizer for a local model."""
     with _model_lock:
         if model_size in _loaded_models:
-            _loaded_models[model_size].last_used = time.time()
-            return _loaded_models[model_size].model, _loaded_models[model_size].tokenizer
+            entry = _loaded_models[model_size]
+            entry.last_used = time.monotonic()
+            _thread_state.device = entry.device
+            _register_borrow_claim(entry.model)
+            return entry.model, entry.tokenizer
 
     with _load_lock:
         # Double-check inside the load lock
         with _model_lock:
             if model_size in _loaded_models:
-                _loaded_models[model_size].last_used = time.time()
-                return _loaded_models[model_size].model, _loaded_models[model_size].tokenizer
+                entry = _loaded_models[model_size]
+                entry.last_used = time.monotonic()
+                _thread_state.device = entry.device
+                _register_borrow_claim(entry.model)
+                return entry.model, entry.tokenizer
 
-        logger.info(f"Loading NLLB model: {model_size}")
-        import ctranslate2
-        import transformers
-        from huggingface_hub import snapshot_download
+        # Refuse early when the model cannot fit, without evicting idle models before files/tokenizer load.
+        make_room_for(model_size, evict=False)
 
-        if os.path.exists(model_size):
-            local_model_path = model_size
-        else:
-            # Only an Admin downloads a model (#1191), so a room translating never fetches one.
-            hf_repo_id, rev = _hf_source(model_size)
-            local_model_path = snapshot_download(repo_id=hf_repo_id, revision=rev, local_files_only=True)
+        logger.info("Loading translation model: %s", model_size)
+        local_model_path = _resolve_local_model_path(model_size)
 
-        entry = get_translation_model(model_size)
-        if entry and entry.tokenizer_type:
-            tokenizer_options = {"tokenizer_type": entry.tokenizer_type}
+        reg_entry = get_translation_model(model_size)
+        if reg_entry and reg_entry.tokenizer_type:
+            tokenizer_options = {"tokenizer_type": reg_entry.tokenizer_type}
         else:
             tokenizer_options = {"src_lang": "eng_Latn"}
-        tokenizer = transformers.AutoTokenizer.from_pretrained(local_model_path, revision="main", **tokenizer_options)  # nosec
-        cpu_count = os.cpu_count() or 4
-        intra_threads = min(cpu_count, 2)
-        model = ctranslate2.Translator(
-            local_model_path,
-            device="cpu",
-            compute_type="int8",
-            inter_threads=CT2_INTER_THREADS,
-            intra_threads=intra_threads,
+        tokenizer = _transformers().AutoTokenizer.from_pretrained(  # nosec
+            local_model_path, revision="main", **tokenizer_options
         )
 
+        # Evict idle LRU models before allocating the translator so peak memory stays within budget,
+        # and restore them if constructing the new translator fails on every available device.
+        evicted = _plan_budget_evictions(model_size, evict=True)
+        loaded = False
+        try:
+            model, device = _create_translator(model_size, local_model_path)
+            with _model_lock:
+                _loaded_models[model_size] = ModelEntry(
+                    model=model,
+                    tokenizer=tokenizer,
+                    last_used=time.monotonic(),
+                    device=device,
+                    model_path=local_model_path,
+                )
+                _refusal_logged.pop(model_size, None)
+                _thread_state.device = device
+                _register_borrow_claim(model)
+                loaded = True
+                return _loaded_models[model_size].model, _loaded_models[model_size].tokenizer
+        finally:
+            if not loaded and evicted:
+                _restore_evicted(evicted)
+
+
+@contextmanager
+def _borrow_translator(model_size: str):
+    """Acquire ``model_size`` and track its translator reference until the caller exits."""
+    prev_claims = getattr(_thread_state, "borrowed_claims", None)
+    claims: list[int] = []
+    _thread_state.borrowed_claims = claims
+    _thread_state.device = "cpu"
+    holder: list[Any] = []
+    try:
+        model, tokenizer = get_model_and_tokenizer(model_size)
+        model_device = _current_thread_device()
+        holder.append(model)
+        if not claims:
+            # Monkeypatched get_model_and_tokenizer in unit tests skips internal claim registration.
+            claim_id = id(model)
+            _track_in_flight(claim_id)
+            claims.append(claim_id)
+        del model
+        yield holder, tokenizer, model_device
+    finally:
+        _thread_state.borrowed_claims = prev_claims
+        holder.clear()
+        for claim_id in claims:
+            _release_in_flight(claim_id)
+
+
+def _reload_on_cpu(model_size: str, cause: Exception | None = None) -> ctranslate2.Translator:
+    """Release a failed CUDA model first, then load its CPU replacement within the memory budget."""
+    if cause is not None:
+        _record_cuda_failure(model_size, cause)
+    with _load_lock:
         with _model_lock:
-            _loaded_models[model_size] = ModelEntry(model=model, tokenizer=tokenizer, last_used=time.time())
-            return _loaded_models[model_size].model, _loaded_models[model_size].tokenizer
+            entry = _loaded_models.get(model_size)
+            if entry is not None and entry.device == "cpu":
+                entry.last_used = time.monotonic()
+                return entry.model
+            _cpu_fallback_models.add(model_size)
+            local_model_path = entry.model_path if entry and entry.model_path else ""
+            tokenizer = entry.tokenizer if entry else None
+            # Remove the failed CUDA entry before constructing the CPU translator so both instances
+            # do not occupy memory simultaneously and budget checks count the replacement.
+            if entry is not None:
+                old_id = id(entry.model)
+                needed = model_memory_mb(model_size)
+                if needed > 0 and _in_flight_translators.get(old_id, 0) > 0:
+                    _retiring_memory_mb[old_id] = needed
+            _loaded_models.pop(model_size, None)
+            del entry
+
+        gc.collect()
+
+        if not local_model_path:
+            local_model_path = _resolve_local_model_path(model_size)
+        if tokenizer is None:
+            reg_entry = get_translation_model(model_size)
+            tokenizer_options = (
+                {"tokenizer_type": reg_entry.tokenizer_type}
+                if reg_entry and reg_entry.tokenizer_type
+                else {"src_lang": "eng_Latn"}
+            )
+            tokenizer = _transformers().AutoTokenizer.from_pretrained(  # nosec
+                local_model_path, revision="main", **tokenizer_options
+            )
+
+        evicted = _plan_budget_evictions(model_size, evict=True)
+        loaded = False
+        try:
+            cpu_model, _ = _create_translator(model_size, local_model_path, force_cpu=True)
+            with _model_lock:
+                _loaded_models[model_size] = ModelEntry(
+                    model=cpu_model,
+                    tokenizer=tokenizer,
+                    last_used=time.monotonic(),
+                    device="cpu",
+                    model_path=local_model_path,
+                )
+                _refusal_logged.pop(model_size, None)
+                loaded = True
+                return cpu_model
+        finally:
+            if not loaded and evicted:
+                _restore_evicted(evicted)
+
+
+def _translate_ct2(
+    model_size: str,
+    holder: list[ctranslate2.Translator],
+    model_device: str,
+    sources: Sequence[Sequence[str]],
+    **options,
+):
+    """Run ``translate_batch``, falling back to CPU once if a CUDA translator fails at runtime."""
+    claims: list[int] | None = getattr(_thread_state, "borrowed_claims", None)
+    cuda_id = id(holder[0])
+    local_tracked_id: int | None = None
+    if claims is None:
+        _track_in_flight(cuda_id)
+        local_tracked_id = cuda_id
+    try:
+        return holder[0].translate_batch(sources, **options)
+    except RuntimeError as exc:
+        with _model_lock:
+            entry = _loaded_models.get(model_size)
+            # True when this call ran on CUDA, even if a concurrent call already swapped the cache to CPU.
+            was_cuda = model_device == "cuda" or (
+                entry is not None and entry.model is holder[0] and entry.device == "cuda"
+            )
+            del entry
+        if not was_cuda:
+            raise
+        # Detach the traceback so any log handler retaining `exc` in LogRecord.args cannot keep
+        # translate_batch's `self` (the failed CUDA translator) alive in memory.
+        exc.__traceback__ = None
+        failure = exc
+        logger.warning(
+            "CUDA inference failed for translation model %s, reloading on CPU: %s",
+            model_size,
+            exc,
+        )
+        # Drop our in-flight claim and reference before reloading so the failed CUDA translator is
+        # freed before its CPU replacement is allocated unless another borrower still holds it.
+        if claims is not None and cuda_id in claims:
+            claims.remove(cuda_id)
+            _release_in_flight(cuda_id)
+        elif local_tracked_id is not None:
+            _release_in_flight(local_tracked_id)
+            local_tracked_id = None
+        holder.clear()
+    finally:
+        if local_tracked_id is not None:
+            _release_in_flight(local_tracked_id)
+
+    cpu_model = _reload_on_cpu(model_size, failure)
+    holder.append(cpu_model)
+    if claims is not None:
+        cpu_id = id(cpu_model)
+        _track_in_flight(cpu_id)
+        claims.append(cpu_id)
+    del cpu_model
+    _thread_state.device = "cpu"
+    return holder[0].translate_batch(sources, **options)
+
+
+def evict_idle_models(now: float | None = None) -> list[str]:
+    """Evict loaded models that have been idle for over an hour and have zero active references."""
+    current = time.monotonic() if now is None else now
+    to_delete: list[str] = []
+    with _model_lock:
+        for size, entry in _loaded_models.items():
+            refs = _active_translations_per_model.get(size, 0)
+            if refs == 0 and (current - entry.last_used) > 3600:  # 1 hour idle
+                to_delete.append(size)
+        for size in to_delete:
+            logger.info("Evicting idle translation model: %s", size)
+            del _loaded_models[size]
+    if to_delete:
+        gc.collect()
+    return to_delete
 
 
 async def eviction_loop():
     while True:
         await asyncio.sleep(60 * 15)  # Check every 15 minutes
-        now = time.time()
-        to_delete = []
-        with _model_lock:
-            for size, entry in _loaded_models.items():
-                refs = _active_translations_per_model.get(size, 0)
-                if refs == 0 and (now - entry.last_used) > 3600:  # 1 hour idle
-                    to_delete.append(size)
-            for size in to_delete:
-                logger.info(f"Evicting idle NLLB model: {size}")
-                del _loaded_models[size]
-        if to_delete:
-            gc.collect()
+        evict_idle_models()
 
 
 _eviction_task = None
@@ -288,13 +716,22 @@ async def _in_thread(func, /, *args):
         raise
 
 
-def _translate_with_target_tag(model, tokenizer, text: str, target_tag: str) -> str:
+def _translate_with_target_tag(
+    model_or_holder: ctranslate2.Translator | list[ctranslate2.Translator],
+    tokenizer,
+    text: str,
+    target_tag: str,
+    model_size: str = "",
+    model_device: str = "cpu",
+) -> str:
     """Translate with a model that reads a ``<2xx>`` target tag in front of the text (MADLAD-400).
 
     The model detects the source language itself, so only the target is named.
     """
+    holder = model_or_holder if isinstance(model_or_holder, list) else [model_or_holder]
+    del model_or_holder
     source = tokenizer.convert_ids_to_tokens(tokenizer.encode(f"{target_tag} {text}"))
-    results = model.translate_batch([source], beam_size=1, max_decoding_length=256)
+    results = _translate_ct2(model_size, holder, model_device, [source], beam_size=1, max_decoding_length=256)
     if not results or not results[0].hypotheses:
         return ""
     target = tokenizer.convert_tokens_to_ids(results[0].hypotheses[0])
@@ -415,36 +852,38 @@ class LocalProvider(TranslationProvider, TranslationEngine):
             return values
         increment_model_ref(model_size)
         try:
-            model, tokenizer = get_model_and_tokenizer(model_size)
-            entry = get_translation_model(model_size)
-            target_tags = entry is not None and entry.language_tagging is LanguageTagging.TARGET_TAG
-            sources = []
-            indices = []
-            prefixes = []
-            for index, text, token in active:
-                encoded = tokenizer.convert_ids_to_tokens(tokenizer.encode(f"{token} {text}" if target_tags else text))
-                if not encoded:
-                    continue
-                if not target_tags:
-                    encoded[0] = source_token
-                    prefixes.append([token])
-                sources.append(encoded)
-                indices.append((index, token))
-            if not sources:
+            with _borrow_translator(model_size) as (holder, tokenizer, model_device):
+                entry = get_translation_model(model_size)
+                target_tags = entry is not None and entry.language_tagging is LanguageTagging.TARGET_TAG
+                sources = []
+                indices = []
+                prefixes = []
+                for index, text, token in active:
+                    encoded = tokenizer.convert_ids_to_tokens(tokenizer.encode(f"{token} {text}" if target_tags else text))
+                    if not encoded:
+                        continue
+                    if not target_tags:
+                        encoded[0] = source_token
+                        prefixes.append([token])
+                    sources.append(encoded)
+                    indices.append((index, token))
+                if not sources:
+                    return values
+                options = {} if target_tags else {"target_prefix": prefixes}
+                results = _translate_ct2(
+                    model_size, holder, model_device, sources, beam_size=1, max_decoding_length=256, **options
+                )
+                for (index, token), result in zip(indices, results, strict=True):
+                    if not result.hypotheses:
+                        continue
+                    tokens = result.hypotheses[0]
+                    if not target_tags and tokens and tokens[0] == token:
+                        tokens = tokens[1:]
+                    ids = tokenizer.convert_tokens_to_ids(tokens)
+                    # Match each model's existing single-target decoder (MADLAD strips
+                    # special tokens; NLLB retains them after removing its language prefix).
+                    values[index] = tokenizer.decode(ids, skip_special_tokens=target_tags).strip()
                 return values
-            options = {} if target_tags else {"target_prefix": prefixes}
-            results = model.translate_batch(sources, beam_size=1, max_decoding_length=256, **options)
-            for (index, token), result in zip(indices, results, strict=True):
-                if not result.hypotheses:
-                    continue
-                tokens = result.hypotheses[0]
-                if not target_tags and tokens and tokens[0] == token:
-                    tokens = tokens[1:]
-                ids = tokenizer.convert_tokens_to_ids(tokens)
-                # Match each model's existing single-target decoder (MADLAD strips
-                # special tokens; NLLB retains them after removing its language prefix).
-                values[index] = tokenizer.decode(ids, skip_special_tokens=target_tags).strip()
-            return values
         except LocalEntryNotFoundError:
             logger.error(
                 "[CT2] Model %r is not downloaded. An Admin must download it on the Translation models page.",
@@ -453,7 +892,12 @@ class LocalProvider(TranslationProvider, TranslationEngine):
             for index, _, _ in active:
                 values[index] = None
             return values
-        except (RuntimeError, ValueError, OSError) as exc:
+        except ModelMemoryBudgetError as exc:
+            log_refused_load(model_size, exc)
+            for index, _, _ in active:
+                values[index] = None
+            return values
+        except (RuntimeError, ValueError, OSError, MemoryError) as exc:
             # Model/native failures fail the call without disclosing transcript or glossary text.
             logger.warning("[CT2] Batch inference failed for model %s (%s)", model_size, type(exc).__name__)
             for index, _, _ in active:
@@ -537,39 +981,47 @@ class LocalProvider(TranslationProvider, TranslationEngine):
             return ""
         increment_model_ref(model_size)
         try:
-            model, tokenizer = get_model_and_tokenizer(model_size)
-            entry = get_translation_model(model_size)
-            if entry is not None and entry.language_tagging is LanguageTagging.TARGET_TAG:
-                return _translate_with_target_tag(model, tokenizer, text.strip(), target_lang_token)
+            with _borrow_translator(model_size) as (holder, tokenizer, model_device):
+                entry = get_translation_model(model_size)
+                if entry is not None and entry.language_tagging is LanguageTagging.TARGET_TAG:
+                    return _translate_with_target_tag(
+                        holder, tokenizer, text.strip(), target_lang_token, model_size, model_device
+                    )
 
-            source = tokenizer.convert_ids_to_tokens(tokenizer.encode(text.strip()))
-            if not source:
-                return ""
+                source = tokenizer.convert_ids_to_tokens(tokenizer.encode(text.strip()))
+                if not source:
+                    return ""
 
-            # The tokenizer puts English (eng_Latn for NLLB, __en__ for M2M100) as the first token.
-            # We must replace it with the actual source language token for the model to translate correctly.
-            source[0] = source_lang_token
-            # beam_size=1 provides 3x-4x speedup with high accuracy for real-time text
-            results = model.translate_batch(
-                [source],
-                target_prefix=[[target_lang_token]],
-                beam_size=1,
-                max_decoding_length=256,
-            )
-            if not results or not results[0].hypotheses:
-                return ""
-            target = results[0].hypotheses[0]
-            # Strip target language prefix token if present
-            if target and target[0] == target_lang_token:
-                target = target[1:]
-            translated_text = tokenizer.decode(tokenizer.convert_tokens_to_ids(target))
-            return translated_text.strip()
+                # The tokenizer puts English (eng_Latn for NLLB, __en__ for M2M100) as the first token.
+                # We must replace it with the actual source language token for the model to translate correctly.
+                source[0] = source_lang_token
+                # beam_size=1 provides 3x-4x speedup with high accuracy for real-time text
+                results = _translate_ct2(
+                    model_size,
+                    holder,
+                    model_device,
+                    [source],
+                    target_prefix=[[target_lang_token]],
+                    beam_size=1,
+                    max_decoding_length=256,
+                )
+                if not results or not results[0].hypotheses:
+                    return ""
+                target = results[0].hypotheses[0]
+                # Strip target language prefix token if present
+                if target and target[0] == target_lang_token:
+                    target = target[1:]
+                translated_text = tokenizer.decode(tokenizer.convert_tokens_to_ids(target))
+                return translated_text.strip()
 
         except LocalEntryNotFoundError:
             logger.error(
                 "[NLLB] Model %r is not downloaded. An Admin must download it on the Translation models page.",
                 model_size,
             )
+            return None
+        except ModelMemoryBudgetError as exc:
+            log_refused_load(model_size, exc)
             return None
         except Exception as e:
             import traceback

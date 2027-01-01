@@ -68,7 +68,7 @@ async def test_local_provider_eviction_respects_ref_count():
     model_size = "test-model-eviction"
 
     # Populate loaded models with an idle timestamp (older than 1 hour)
-    _loaded_models[model_size] = ModelEntry(model=None, tokenizer=None, last_used=time.time() - 4000)
+    _loaded_models[model_size] = ModelEntry(model=None, tokenizer=None, last_used=time.monotonic() - 4000)
 
     # Active reference prevents eviction
     _active_translations_per_model[model_size] = 1

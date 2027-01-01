@@ -129,9 +129,9 @@
     <li><code>{{ row.id }}</code> {{ '~%d MB' % row.approx_ram_mb if row.approx_ram_mb else 'size unknown' }}</li>
     {% endfor %}
   </ul>
-  <p class="tm-health-empty">About {{ loaded_ram_mb }} MB in total. A model nobody uses for an hour is unloaded.</p>
+  <p class="tm-health-empty">About {{ loaded_ram_mb }} MB in total{% if memory_budget_mb %} (of {{ memory_budget_mb }} MB per-process budget){% endif %}. A model nobody uses for an hour is unloaded.</p>
   {% else %}
-  <p class="tm-health-empty">None. A model loads when a room first translates with it.</p>
+  <p class="tm-health-empty">None. A model loads when a room first translates with it{% if memory_budget_mb %} (per-process budget: {{ memory_budget_mb }} MB){% endif %}.</p>
   {% endif %}
 </section>
 {% endblock %}

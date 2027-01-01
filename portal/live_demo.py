@@ -57,7 +57,15 @@ from portal.transcription.worker import PROVIDERS as SPEECH_PROVIDERS
 from portal.translations.constants import TranslationProviderEnum
 from portal.translations.engine import Language, TranslationContext
 from portal.translations.providers.local import LocalProvider as LocalTranslator
-from portal.translations.providers.local import get_download_progress, get_model_and_tokenizer, trigger_download
+from portal.translations.providers.local import (
+    ModelMemoryBudgetError,
+    decrement_model_ref,
+    ensure_model_fits_budget,
+    get_download_progress,
+    get_model_and_tokenizer,
+    increment_model_ref,
+    trigger_download,
+)
 from portal.translations.providers.local import is_model_loaded as translator_loaded
 from portal.translations.registry import NLLB_200_DISTILLED_600M
 from portal.translations.scheduler import StaleTranslationJob
@@ -997,6 +1005,7 @@ def engines_for(demo: DemoSettings) -> Engines:
 
 
 _warm_lock = asyncio.Lock()
+_warm_error = ""
 # How often warm-up checks on a model download someone else started.
 _DOWNLOAD_POLL_SECONDS = 1.0
 
@@ -1013,6 +1022,19 @@ def _local_models(demo: DemoSettings) -> tuple[str | None, str | None, bool]:
             demo.voice and ai.voice_provider == "supertonic",
         )
     return demo.whisper_model, settings.live_demo_translation_model, demo.voice
+
+
+def reserve_translation_model(demo: DemoSettings) -> str | None:
+    """Keep the demo's local translation model from being evicted for its session."""
+    _, model, _ = _local_models(demo)
+    if model is not None:
+        increment_model_ref(model)
+    return model
+
+
+def release_translation_model(model: str | None) -> None:
+    if model is not None:
+        decrement_model_ref(model)
 
 
 def models_ready(demo: DemoSettings) -> bool:
@@ -1032,29 +1054,55 @@ def models_loading() -> bool:
     return _warm_lock.locked()
 
 
+def warm_up_error() -> str:
+    return _warm_error
+
+
+def clear_warm_up_error() -> None:
+    global _warm_error
+    _warm_error = ""
+
+
+def check_warm_up_budget(demo: DemoSettings) -> None:
+    """Refuse upfront when the demo translation model alone exceeds ``LOCAL_TRANSLATION_MEMORY_MB``."""
+    _, nllb, _ = _local_models(demo)
+    if nllb:
+        ensure_model_fits_budget(nllb)
+
+
 async def warm_up(demo: DemoSettings) -> None:
     """Load (and on first use download) every model once, before the visitor starts talking.
 
     Otherwise the first sentence would wait for a download mid-run.
     """
+    global _warm_error
     if models_ready(demo):
+        _warm_error = ""
         return
     async with _warm_lock:
         if models_ready(demo):
+            _warm_error = ""
             return
-        whisper, nllb, voice = _local_models(demo)
-        if whisper:
-            await asyncio.to_thread(get_whisper_model, whisper)
-        if nllb:
-            if get_download_progress(nllb).get("status") != "completed":
-                # Loading never downloads an NLLB model; the demo's model is the operator's choice.
-                await asyncio.to_thread(trigger_download, nllb)
-            while get_download_progress(nllb).get("status") == "downloading":
-                await asyncio.sleep(_DOWNLOAD_POLL_SECONDS)
-            await asyncio.to_thread(get_model_and_tokenizer, nllb)
-        if voice:
-            # A short synthesis loads the engine and the English voice style.
-            await _local_synthesize("Hello.", "en")
+        _warm_error = ""
+        try:
+            whisper, nllb, voice = _local_models(demo)
+            if whisper:
+                await asyncio.to_thread(get_whisper_model, whisper)
+            if nllb:
+                # Only refuse before downloading when the demo's model alone exceeds LOCAL_TRANSLATION_MEMORY_MB.
+                await asyncio.to_thread(ensure_model_fits_budget, nllb)
+                if get_download_progress(nllb).get("status") != "completed":
+                    # Loading never downloads an NLLB model; the demo's model is the operator's choice.
+                    await asyncio.to_thread(trigger_download, nllb)
+                while get_download_progress(nllb).get("status") == "downloading":
+                    await asyncio.sleep(_DOWNLOAD_POLL_SECONDS)
+                await asyncio.to_thread(get_model_and_tokenizer, nllb)
+            if voice:
+                # A short synthesis loads the engine and the English voice style.
+                await _local_synthesize("Hello.", "en")
+        except ModelMemoryBudgetError as exc:
+            _warm_error = str(exc)
+            raise
 
 
 # ── Session ──────────────────────────────────────────────────────────────────
