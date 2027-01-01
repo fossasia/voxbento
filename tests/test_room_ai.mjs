@@ -30,6 +30,7 @@ for (const [saveStatus, triggerStatus] of [[400, 200], [500, 200], [200, 500], [
     console: { error() {}, debug() {} },
     alert: (message) => alerts.push(message),
     window: { location: { reload() { assert.fail('A failed save must preserve the form'); } } },
+    setTimeout: (callback) => intervals.push(callback),
     setInterval: (callback) => intervals.push(callback),
     fetch: async (url, options = {}) => {
       calls.push(url);
@@ -49,6 +50,59 @@ for (const [saveStatus, triggerStatus] of [[400, 200], [500, 200], [200, 500], [
   assert.equal(elements.get('supertonic_download_progress_container').hidden, !success);
   assert.ok(calls.every((url) => url === '/save' || url.includes('/models/supertonic/')), calls.join(', '));
   assert.equal(alerts.length, success ? 0 : 1);
+}
+
+for (const outcomes of [
+  [503, 503, 503],
+  ['offline', 'offline', 'offline'],
+  ['invalid JSON', 'invalid JSON', 'invalid JSON'],
+  [503, 'downloading', 'offline', 503, 'completed'],
+  ['completed'],
+  ['error'],
+]) {
+  const progress = { hidden: true };
+  const success = { hidden: true };
+  const alerts = [];
+  const timers = [];
+  let requestIndex = 0;
+  const elements = {
+    supertonic_download_progress_container: progress,
+    supertonic_success_modal: success,
+    supertonic_download_bar: { style: {} },
+    supertonic_download_percent: {},
+    supertonic_download_speed: {},
+  };
+  const result = vm.runInNewContext(downloader + "\nwatch('/admin', 'supertonic');", {
+    document: { getElementById: (id) => elements[id] },
+    AbortSignal,
+    console: { warn() {} },
+    alert: (message) => alerts.push(message),
+    setTimeout: (callback) => timers.push(callback),
+    setInterval: (callback) => {
+      function tick() { timers.push(tick); return callback(); }
+      timers.push(tick);
+    },
+    clearInterval: () => { timers.length = 0; },
+    fetch: async () => {
+      const outcome = outcomes[requestIndex++];
+      if (outcome === 'offline') throw new TypeError('Network unavailable');
+      if (typeof outcome === 'number') return { ok: false, status: outcome };
+      return { ok: true, json: async () => {
+        if (outcome === 'invalid JSON') throw new SyntaxError('Invalid JSON');
+        return { status: outcome, n: 0, total: 10 };
+      } };
+    },
+  });
+  for (const outcome of outcomes) {
+    assert.equal(timers.length, 1, `one scheduled poll before ${outcome}`);
+    timers.shift()();
+    await new Promise(setImmediate);
+  }
+  assert.equal(progress.hidden, true);
+  assert.equal(timers.length, 0);
+  await result;
+  assert.equal(success.hidden, outcomes.at(-1) !== 'completed');
+  assert.equal(alerts.length, outcomes.at(-1) === 'completed' ? 0 : 1);
 }
 
 // Model filtering works with and without an enclosing details element.

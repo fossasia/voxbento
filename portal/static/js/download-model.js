@@ -28,15 +28,26 @@ async function isDownloaded(prefix, name) {
   }
 }
 
-function watch(prefix, name) {
+async function watch(prefix, name) {
   const download = DOWNLOADS[name];
-  const model = download.model();
-  byId(`${name}_download_progress_container`).hidden = false;
-  return new Promise((resolve) => {
-    const interval = setInterval(async () => {
-      const res = await fetch(download.progressUrl(prefix, model));
-      if (!res.ok) return;
-      const data = await res.json();
+  const url = download.progressUrl(prefix, download.model());
+  const progress = byId(`${name}_download_progress_container`);
+  progress.hidden = false;
+  let failures = 0;
+  try {
+    while (failures < 3) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      let data;
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+        if (!res.ok) throw new Error(`Download status returned HTTP ${res.status}`);
+        data = await res.json();
+        failures = 0;
+      } catch (err) {
+        failures++;
+        console.warn(`Could not check ${name} download progress`, err);
+        continue;
+      }
       if (data.status === 'downloading' || data.n > 0) {
         const pct = data.total > 0 ? Math.round((data.n / data.total) * 100) : 0;
         byId(`${name}_download_bar`).style.width = `${pct}%`;
@@ -44,14 +55,17 @@ function watch(prefix, name) {
         byId(`${name}_download_speed`).textContent = `${data.rate ? (data.rate / (1024 * 1024)).toFixed(1) : '0.0'} MB/s`;
       }
       if (data.status === 'completed' || data.status === 'error') {
-        clearInterval(interval);
-        byId(`${name}_download_progress_container`).hidden = true;
+        progress.hidden = true;
         if (data.status === 'completed') byId(`${name}_success_modal`).hidden = false;
         else alert('The download failed. Try saving again, or choose another service.');
-        resolve();
+        return;
       }
-    }, 1000);
-  });
+    }
+    progress.hidden = true;
+    alert('Could not check download progress. Try saving again to check the status.');
+  } finally {
+    progress.hidden = true;
+  }
 }
 
 export function initLocalModelDownloader() {
