@@ -84,8 +84,19 @@ run('clock and end messages', () => {
   assert.equal(formatClock(65.2), '1:06');
   assert.equal(formatClock(-3), '0:00');
   assert.match(doneMessage('time_limit', 120), /120-second/);
+  assert.match(doneMessage('idle', 120), /quiet spell/);
   assert.equal(doneMessage('stopped', 120), '');
   assert.match(doneMessage('daily_limit', 120), /for today/);
+});
+
+run('a finish timeout warns about missing results and keeps the reason the demo ended', () => {
+  const warning = doneMessage('stopped', 120, true);
+  assert.match(warning, /text or audio may be missing/i);
+  for (const reason of ['time_limit', 'idle', 'daily_limit']) {
+    const message = doneMessage(reason, 120, true);
+    assert.ok(message.includes(warning));
+    assert.ok(message.includes(doneMessage(reason, 120)));
+  }
 });
 
 run('term ranges are whole words, case-insensitive, longest first', () => {

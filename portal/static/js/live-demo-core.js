@@ -133,12 +133,14 @@ export const CLOSE_MESSAGES = Object.freeze({
   1013: 'The demo is busy with other visitors. Try again in a minute.',
 });
 
-/** Text shown when a run ends on its own. */
-export function doneMessage(reason, maxSeconds) {
-  if (reason === 'time_limit') return `That's the ${maxSeconds}-second limit for one try. Press the mic to go again.`;
-  if (reason === 'idle') return 'Stopped after a quiet spell. Press the mic to go again.';
-  if (reason === 'daily_limit') return "That's all the demo time for today. Please come back tomorrow.";
-  return '';
+/** A run can end for any reason and still time out waiting for the last results. */
+export function doneMessage(reason, maxSeconds, incomplete = false) {
+  const warning = incomplete ? 'Processing timed out. Some text or audio may be missing.' : '';
+  let message = '';
+  if (reason === 'time_limit') message = `That's the ${maxSeconds}-second limit for one try. Press the mic to go again.`;
+  if (reason === 'idle') message = 'Stopped after a quiet spell. Press the mic to go again.';
+  if (reason === 'daily_limit') message = "That's all the demo time for today. Please come back tomorrow.";
+  return [warning, message].filter(Boolean).join(' ');
 }
 
 /** "1:05" */
