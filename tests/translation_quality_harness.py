@@ -10,6 +10,9 @@ the worker does for a live room, and reports for each candidate:
 - **Extra text**: answers that look like more than a translation (several lines, or far
   longer than the reference), which listeners would hear.
 - **p50 / p95**: seconds per sentence, after one warm-up call.
+- **Repetitive**: at least four consecutive copies of a 1–80 character substring
+  spanning at least 40 characters in total. Review rows marked ``repetitive`` in
+  ``--out`` for possible loops. Intentional repetition can also match.
 
 Run it locally, for example English to Thai against a built-in model and a model served by
 Ollama through the self-hosted endpoint (#1171):
@@ -72,6 +75,10 @@ LOCAL_TIMEOUT = 60.0
 #: An answer this many times longer than its reference probably carries more than a translation.
 EXTRA_TEXT_RATIO = 2.5
 
+MIN_REPEAT_COPIES = 4
+MIN_REPEAT_SPAN = 40
+MAX_REPEAT_UNIT = 80
+
 #: Names that a glossary keeps as they are, as an event's glossary would for its own names.
 #: Each probe sentence uses one; the translation must contain it unchanged.
 GLOSSARY_PROBES: tuple[tuple[str, str], ...] = (
@@ -128,6 +135,22 @@ def has_extra_text(output: str, reference: str) -> bool:
     """Whether an answer looks like more than the translation: several lines, or far too long."""
     stripped = output.strip()
     return "\n" in stripped or len(stripped) > EXTRA_TEXT_RATIO * max(len(reference.strip()), 1)
+
+
+def has_repetition(output: str) -> bool:
+    """Flag adjacent complete copies of a substring, without assuming word boundaries."""
+    if len(output) < MIN_REPEAT_SPAN or not output.strip():
+        return False
+    for period in range(1, min(MAX_REPEAT_UNIT, len(output) // MIN_REPEAT_COPIES) + 1):
+        copies = max(MIN_REPEAT_COPIES, math.ceil(MIN_REPEAT_SPAN / period))
+        # Each character after the first copy must match the one a period earlier.
+        required = (copies - 1) * period
+        matched = 0
+        for i in range(period, len(output)):
+            matched = matched + 1 if output[i] == output[i - period] else 0
+            if matched >= required:
+                return True
+    return False
 
 
 def percentile(values: Sequence[float], fraction: float) -> float:
@@ -256,6 +279,7 @@ class Result:
     chrf: float = 0.0
     failed: int = 0
     extra_text: int = 0
+    repetitive_rows: frozenset[int] = frozenset()
 
 
 async def _timed(call: Awaitable[str | None], timeout: float) -> tuple[str | None, float]:
@@ -297,6 +321,9 @@ async def evaluate(
         for output, reference in zip(result.outputs, references, strict=True)
         if output and has_extra_text(output, reference)
     )
+    result.repetitive_rows = frozenset(
+        i for i, output in enumerate(result.outputs) if output and has_repetition(output)
+    )
     result.chrf = corpus_chrf([output or "" for output in result.outputs], references)
     if glossary:
         for term, sentence in GLOSSARY_PROBES:
@@ -313,14 +340,14 @@ def render(results: Sequence[Result], source: Language, target: Language, senten
     lines = [
         f"{source.name} → {target.name}, FLORES-200 devtest, first {sentences} sentences",
         "",
-        "| Candidate | chrF | Glossary kept | Failed | Extra text | p50 s | p95 s |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Candidate | chrF | Glossary kept | Failed | Extra text | p50 s | p95 s | Repetitive |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in sorted(results, key=lambda r: r.chrf, reverse=True):
         glossary = f"{r.glossary_kept}/{r.glossary_total}" if r.glossary_total else "-"
         lines.append(
             f"| `{r.label}` | {r.chrf:.1f} | {glossary} | {r.failed} | {r.extra_text} "
-            f"| {percentile(r.seconds, 0.5):.2f} | {percentile(r.seconds, 0.95):.2f} |"
+            f"| {percentile(r.seconds, 0.5):.2f} | {percentile(r.seconds, 0.95):.2f} | {len(r.repetitive_rows)} |"
         )
     return "\n".join(lines)
 
@@ -328,13 +355,15 @@ def render(results: Sequence[Result], source: Language, target: Language, senten
 def write_outputs(path: Path, results: Sequence[Result], pairs: Sequence[tuple[str, str]]) -> None:
     with path.open("w", encoding="utf-8") as out:
         for r in results:
-            for (text, reference), output, seconds in zip(pairs, r.outputs, r.seconds, strict=True):
+            rows = zip(pairs, r.outputs, r.seconds, strict=True)
+            for i, ((text, reference), output, seconds) in enumerate(rows):
                 record = {
                     "candidate": r.label,
                     "source": text,
                     "reference": reference,
                     "output": output,
                     "seconds": round(seconds, 3),
+                    "repetitive": i in r.repetitive_rows,
                 }
                 out.write(json.dumps(record, ensure_ascii=False) + "\n")
 

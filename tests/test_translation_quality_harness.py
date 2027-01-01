@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import string
 import tarfile
 from pathlib import Path
 
@@ -19,10 +20,12 @@ from translation_quality_harness import (
     ensure_flores,
     evaluate,
     has_extra_text,
+    has_repetition,
     load_pairs,
     main,
     percentile,
     render,
+    write_outputs,
 )
 
 from portal.translations.engine import Language, TranslationContext
@@ -81,6 +84,30 @@ def test_extra_text_is_several_lines_or_far_longer_than_the_reference():
     assert not has_extra_text("สวัสดีครับ", "สวัสดีครับ")
     assert has_extra_text("สวัสดีครับ\nNote: this is polite.", "สวัสดีครับ")
     assert has_extra_text("Here is the translation into Thai: สวัสดีครับ", "สวัสดีครับ")
+
+
+@pytest.mark.parametrize(
+    "output",
+    ["ก" * 40, "ก่อน" + "ภาษาไทย" * 6 + "จบ", "abcdefghij" * 4, string.printable[:80] * 4],
+)
+def test_repetition_can_start_anywhere_and_needs_no_word_boundaries(output):
+    assert has_repetition(output)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        " " * 50,
+        "The code is 1234. I repeat, the code is 1234.",
+        "abc" * 13 + "a",  # Only 39 characters in complete copies.
+        "abcdefghijklmn" * 3,
+        "abcdefghij" * 2 + "!" + "abcdefghij" * 2,
+        string.printable[:81] * 4,
+    ],
+)
+def test_repetition_ignores_blank_short_interrupted_or_long_period_runs(output):
+    assert not has_repetition(output)
 
 
 def test_percentile_uses_the_nearest_rank():
@@ -155,6 +182,28 @@ def _scripted(answers: dict[str, str | None], *, slow: str | None = None):
         return f"แปล {entries[0].target_term}" if entries else "แปล"
 
     return translate, calls
+
+
+@pytest.mark.anyio
+async def test_repetition_is_reported_separately_without_changing_outputs(tmp_path):
+    loop = "ภาษาไทย" * 6
+    pairs = [("First", "A normal reference of comparable length."), ("Second", "OK"), ("Third", "Missing")]
+    translate, _ = _scripted({"First": loop, "Second": "OK", "Third": None})
+    result = await evaluate("fake", translate, pairs, ENGLISH, THAI, timeout=1, glossary=False)
+
+    assert result.failed == 1
+    assert result.extra_text == 0
+    assert isinstance(result.repetitive_rows, frozenset)
+    assert result.repetitive_rows == {0}
+    assert result.chrf == corpus_chrf([loop, "OK", ""], [ref for _, ref in pairs])
+    table = render([result], ENGLISH, THAI, len(pairs)).splitlines()
+    assert table[2].endswith("| Repetitive |")
+    assert table[-1].endswith("| 1 |")
+    path = tmp_path / "outputs.jsonl"
+    write_outputs(path, [result], pairs)
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [row["output"] for row in rows] == [loop, "OK", None]
+    assert [row["repetitive"] for row in rows] == [True, False, False]
 
 
 @pytest.mark.anyio
