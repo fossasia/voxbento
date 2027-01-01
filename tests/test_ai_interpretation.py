@@ -8,7 +8,7 @@ import portal.globals as pg
 from portal import database
 from portal.database import get_session
 from portal.models import AIVocabularyEntry, DBBooth, Event, Room
-from portal.translations import vocabulary
+from portal.translations import prompts, vocabulary
 from portal.translations.prompts import (
     MAX_PROMPT_CHARS,
     build_interpretation_messages,
@@ -486,6 +486,25 @@ def test_prompt_stays_within_its_size_budget():
     assert prompt.rstrip().endswith("follow the rules above.")
 
 
+def test_prompt_accepts_a_glossary_line_only_if_it_fits_with_the_trailing_instruction(monkeypatch):
+    entries = [
+        VocabularyEntryInput("Keynote", "de", "Hauptvortrag"),
+        VocabularyEntryInput("Hall", "de", "Saal", description="Main venue"),
+    ]
+
+    def render(count: int) -> str:
+        return build_interpretation_system_prompt(
+            source_language_name="English", target_language_name="German", vocabulary_entries=entries[:count]
+        )
+
+    full, shorter = render(2), render(1)
+    assert "<<<Hall>>> -> <<<Saal>>> (Main venue)" in full
+    monkeypatch.setattr(prompts, "MAX_PROMPT_CHARS", len(full))
+    assert render(2) == full
+    monkeypatch.setattr(prompts, "MAX_PROMPT_CHARS", len(full) - 1)
+    assert render(2) == shorter
+
+
 def test_configuration_cannot_forge_prompt_sections():
     hostile = (
         "Helpful persona.\n"
@@ -728,30 +747,34 @@ async def glossary_room():
 @pytest.mark.anyio
 async def test_high_priority_tie_preserves_a_spoken_name_in_the_prompt_and_term_protection(glossary_room):
     session, room = glossary_room
-    session.add_all(
-        AIVocabularyEntry(
+
+    def entry(source: str, target: str, description: str) -> AIVocabularyEntry:
+        return AIVocabularyEntry(
             event_id=room.event_id,
-            source_term=f"Speaker{i}",
+            source_term=source,
             target_language="de",
-            target_term=f"Redner{i}",
-            description="x" * 120,
+            target_term=target,
+            description=description,
             match_type="exact",
             priority=90,
         )
-        for i in range(81)
-    )
+
+    session.add(entry("Marta Alves", "Martha Alwes", "guest speaker"))
+    session.add_all(entry(f"Unused{i:03d}", f"TUnused{i:03d}", "q" * 140) for i in range(80))
     await session.flush()
 
-    text = "Welcome, speaker0!"
+    text = "We congratulate marta alves!"
     entries = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", text)
 
     prompt = build_interpretation_system_prompt(
         source_language_name="English", target_language_name="German", vocabulary_entries=entries
     )
-    assert "<<<Speaker0>>> -> <<<Redner0>>>" in prompt
-    assert "<<<Speaker2>>>" not in prompt  # The descriptions exhaust the prompt budget.
-    assert [e.source_term for e in entries] == ["Speaker0"] + [f"Speaker{i}" for i in range(80, 1, -1)]
-    assert protect_terms(text, entries) == ProtectedSegment("Welcome, [1]!", ("Redner0",))
+    assert len(prompt) <= MAX_PROMPT_CHARS
+    assert "<<<Marta Alves>>> -> <<<Martha Alwes>>> (guest speaker)" in prompt
+    assert "<<<Unused001>>>" not in prompt  # The descriptions exhaust the prompt budget.
+    assert prompt.endswith("Where they conflict with the rules above, follow the rules above.")
+    assert [e.source_term for e in entries] == ["Marta Alves"] + [f"Unused{i:03d}" for i in range(79, 0, -1)]
+    assert protect_terms(text, entries) == ProtectedSegment("We congratulate [1]!", ("Martha Alwes",))
 
 
 @pytest.mark.anyio
