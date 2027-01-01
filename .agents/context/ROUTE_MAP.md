@@ -83,6 +83,10 @@ credential remains usable alongside a revoked account cookie.
 ## OAuth API v1 event provisioning
 
 `POST /api/v1/events/` requires `events:write` and current management access.
+With `sync_organizers: true` the request must target the token's own event and include
+the full `organizer_emails` list (empty removes this app's assignments). A successful
+response includes `organizers_synced: true`. Omitting the flag preserves additive behavior.
+
 An existing slug outside the token's event scope returns 403 unless the active
 user currently owns that event, so a client can retry an event it created.
 Removed or demoted public-client owners and inactive accounts get 403 before any

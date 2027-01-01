@@ -146,6 +146,11 @@ Properties: `is_expired` (compares UTC), `is_used` (used_at is not None).
 
 Unique on `(user_id, event_id)` — one role per user per event.
 
+Migration 057 records the OAuth client in `managed_by_client_id` only for roles granted
+by a managed organizer sync. A null value means the role is independent of sync.
+`previous_role` holds a lower event role to restore when the person leaves that team.
+Existing assignments have neither value.
+
 ---
 
 ### `room_memberships`

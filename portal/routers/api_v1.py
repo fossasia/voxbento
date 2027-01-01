@@ -11,8 +11,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from sqlalchemy import and_, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from portal.attendance import csv_text, local_day, rows_for_event, summarize
@@ -51,7 +52,7 @@ from portal.transcription.constants import ProviderEnum
 from portal.transcription.worker import active_workers, start_transcription_worker, stop_transcription_worker
 from portal.translations.constants import LIBRETRANSLATE_MODEL_ID, TranslationProviderEnum
 from portal.translations.model_languages import language_support_error
-from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity
+from portal.websockets.revocation import end_deleted_booths, revoke_booths_for_deleted_entity, revoke_membership_push
 
 logger = logging.getLogger(__name__)
 
@@ -351,15 +352,20 @@ async def get_rooms(
 class EventCreate(BaseModel):
     slug: str
     name: str
+    sync_organizers: bool = Field(
+        default=False, strict=True, description="Replace this app's managed owners for the authorized event only."
+    )
     organizer_emails: list[str] = Field(default_factory=list)
 
     @field_validator("organizer_emails")
     @classmethod
-    def validate_organizer_emails(cls, v: list[str]) -> list[str]:
+    def validate_organizer_emails(cls, v: list[str], info: ValidationInfo) -> list[str]:
         cleaned = []
         for e in v:
             val = e.strip().lower()
             if not val:
+                if info.data.get("sync_organizers"):
+                    raise ValueError("Organizer emails cannot be blank.")
                 continue
             if "@" not in val or "." not in val.split("@")[-1] or val.startswith("@") or val.endswith("."):
                 raise ValueError(f"Invalid organizer email address: {e}")
@@ -367,71 +373,72 @@ class EventCreate(BaseModel):
         return cleaned
 
 
-async def _ensure_event_memberships(
-    db: AsyncSession, event_id: int, user_id: int | None, organizer_emails: list[str]
-) -> None:
-    from sqlalchemy.exc import IntegrityError
-
-    from portal.models import EventMembership, User
-
-    async def _upsert_member(uid: int, role: str = EVENT_OWNER) -> None:
+async def _organizer_ids(db: AsyncSession, emails: list[str]) -> set[int]:
+    """Resolve each address once, including people who have yet to sign in."""
+    users = dict((await db.execute(select(User.email, User.id).where(User.email.in_(emails)))).all())
+    for email in sorted(set(emails) - users.keys()):
         try:
             async with db.begin_nested():
-                mem_res = await db.execute(
-                    select(EventMembership).where(
-                        EventMembership.user_id == uid,
-                        EventMembership.event_id == event_id,
-                    )
-                )
-                existing = mem_res.scalars().first()
-                if existing:
-                    if existing.role != role:
-                        existing.role = role
-                else:
-                    db.add(EventMembership(user_id=uid, event_id=event_id, role=role))
+                user = User(email=email, display_name=email.split("@")[0], is_active=True, email_verified=False)
+                db.add(user)
                 await db.flush()
+                users[email] = user.id
         except IntegrityError:
-            try:
-                async with db.begin_nested():
-                    mem_res = await db.execute(
-                        select(EventMembership).where(
-                            EventMembership.user_id == uid,
-                            EventMembership.event_id == event_id,
-                        )
-                    )
-                    existing = mem_res.scalars().first()
-                    if existing and existing.role != role:
-                        existing.role = role
-                        await db.flush()
-            except IntegrityError:
-                pass
+            # Another event may have just created the same account.
+            user_id = await db.scalar(select(User.id).where(User.email == email))
+            if user_id is None:
+                raise
+            users[email] = user_id
+    return set(users.values())
 
-    if user_id:
-        await _upsert_member(user_id, EVENT_OWNER)
 
-    for email_raw in organizer_emails:
-        email = email_raw.strip().lower()
-        if not email or "@" not in email:
-            continue
-        user_res = await db.execute(select(User).where(User.email == email))
-        user_obj = user_res.scalars().first()
-        if not user_obj:
-            try:
-                async with db.begin_nested():
-                    user_obj = User(
-                        email=email,
-                        display_name=email.split("@")[0],
-                        is_active=True,
-                        email_verified=False,
-                    )
-                    db.add(user_obj)
-                    await db.flush()
-            except IntegrityError:
-                user_res = await db.execute(select(User).where(User.email == email))
-                user_obj = user_res.scalars().first()
+async def _ensure_event_memberships(
+    db: AsyncSession, event_id: int, token: OAuthToken, payload: EventCreate
+) -> None:
+    """A complete snapshot may withdraw only roles previously granted by this client."""
+    desired = await _organizer_ids(db, payload.organizer_emails)
+    desired.add(token.user_id)
+    memberships = await db.scalars(
+        select(EventMembership).where(EventMembership.event_id == event_id).with_for_update()
+    )
+    members = {member.user_id: member for member in memberships}
+    for uid in desired:
+        member = members.get(uid)
+        if member is None:
+            member = EventMembership(user_id=uid, event_id=event_id)
+            db.add(member)
+        if uid == token.user_id:
+            # The organizer who authorized the connection owns it independently of the team.
+            member.managed_by_client_id = member.previous_role = None
+        elif payload.sync_organizers:
+            if member.managed_by_client_id not in (None, token.client_id):
+                raise HTTPException(status_code=409, detail="Another app manages this owner. Check the event team.")
+            if member.role == EVENT_OWNER:
+                continue
+            member.previous_role = member.role
+            member.managed_by_client_id = token.client_id
+        elif member.managed_by_client_id not in (None, token.client_id):
+            # A separate app has granted this role independently.
+            member.managed_by_client_id = member.previous_role = None
+        member.role = EVENT_OWNER
 
-        if user_obj:
-            await _upsert_member(user_obj.id, EVENT_OWNER)
+    if payload.sync_organizers:
+        for uid, member in members.items():
+            if member.managed_by_client_id != token.client_id or uid in desired:
+                continue
+            if member.previous_role:
+                member.role = member.previous_role
+                member.managed_by_client_id = member.previous_role = None
+            else:
+                await db.delete(member)
+            await revoke_membership_push(db, user_id=uid, level="event", target_id=event_id)
+        db.add(
+            OAuthAuditLog(
+                token_id=token.id, client_id=token.client_id, event_id=event_id,
+                action="event.organizers_synced", request_path="/api/v1/events/", status_code=201,
+            )
+        )
+    await db.flush()
 
 
 @router.post("/events/", status_code=status.HTTP_201_CREATED)
@@ -454,6 +461,12 @@ async def create_event(
         raise HTTPException(status_code=400, detail=str(e))
 
     existing_event = await _get_event_for_request(db, slug, write_lock=True)
+    if payload.sync_organizers:
+        if "organizer_emails" not in payload.model_fields_set:
+            raise HTTPException(status_code=422, detail="Send the complete organizer list to sync owners.")
+        if existing_event is None or existing_event.id != token.event_id:
+            raise HTTPException(status_code=404, detail="Event not found")
+
 
     if existing_event is not None:
         if existing_event.deleted_at is not None:
@@ -479,8 +492,11 @@ async def create_event(
             existing_event.display_name = payload.name
             db.add(existing_event)
             await db.flush()
-        await _ensure_event_memberships(db, existing_event.id, token.user_id, payload.organizer_emails)
-        return {"id": existing_event.id, "slug": existing_event.slug, "name": existing_event.display_name}
+        await _ensure_event_memberships(db, existing_event.id, token, payload)
+        response = {"id": existing_event.id, "slug": existing_event.slug, "name": existing_event.display_name}
+        if payload.sync_organizers:
+            response["organizers_synced"] = True
+        return response
     else:
         # A retained token must not bootstrap new ownership after its grant loses access.
         authorizing_event = await db.get(Event, token.event_id)
@@ -494,7 +510,7 @@ async def create_event(
 
         # The organizer becomes owner; the app's developer gets no automatic
         # access (#757). The organizer can add them as a member if they want help.
-        await _ensure_event_memberships(db, event.id, token.user_id, payload.organizer_emails)
+        await _ensure_event_memberships(db, event.id, token, payload)
 
         action = "event.created"
         status_code_ret = status.HTTP_201_CREATED

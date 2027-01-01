@@ -106,6 +106,9 @@
         {% for a in member.assignments %}
         <li class="tm-role tm-role--{{ a.role }}">
           <span>{{ a.label }}</span>
+          {% if a.managed %}
+          <span>· Synced from a connected app</span>
+          {% endif %}
           <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/team/remove"
             data-confirm-message="Remove {{ member.user.display_name }} as {{ a.label }}?">
             <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />

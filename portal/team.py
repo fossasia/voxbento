@@ -92,6 +92,7 @@ class Assignment:
     role: str
     place: Place
     since: datetime | None
+    managed: bool = False
 
     @property
     def label(self) -> str:
@@ -156,17 +157,26 @@ async def load_team(session: AsyncSession, event_id: int) -> Team:
 
     members: dict[int, TeamMember] = {}
 
-    def add(user: User, level: str, membership_id: int, role: str, target_id: int, since: datetime | None) -> None:
+    def add(
+        user: User,
+        level: str,
+        membership_id: int,
+        role: str,
+        target_id: int,
+        since: datetime | None,
+        *,
+        managed: bool = False,
+    ) -> None:
         place = places.get(f"{level}:{target_id}")
         if place is None:
             return
         members.setdefault(user.id, TeamMember(user)).assignments.append(
-            Assignment(level, membership_id, role, place, since)
+            Assignment(level, membership_id, role, place, since, managed)
         )
 
     for m in await list_memberships_for_event(session, event_id):
         if m.user is not None:
-            add(m.user, "event", m.id, m.role, event_id, m.created_at)
+            add(m.user, "event", m.id, m.role, event_id, m.created_at, managed=m.managed_by_client_id is not None)
     room_ids = [p.target_id for p in room_places]
     if room_ids:
         rms = (
@@ -251,6 +261,10 @@ async def add_member(session: AsyncSession, *, event_id: int, email: str, role: 
         user = await create_user(session, email=email, display_name=email.split("@")[0], email_verified=False)
     existing = await find_assignment(session, user.id, place)
     if existing is not None and existing.role == role:
+        if place.level == "event" and existing.managed_by_client_id is not None:
+            # Assigning the same role here makes it independent of the connected app.
+            await set_event_membership(session, user_id=user.id, event_id=event_id, role=role)
+            return user, True
         return user, False
     if existing is not None and place.level == "event" and existing.role == EVENT_OWNER:
         await ensure_another_owner(session, event_id)

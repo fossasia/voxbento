@@ -862,6 +862,8 @@ async def set_event_membership(
     membership = result.scalar_one_or_none()
     if membership:
         membership.role = role
+        membership.managed_by_client_id = None
+        membership.previous_role = None
     else:
         membership = EventMembership(user_id=user_id, event_id=event_id, role=role)
         session.add(membership)
