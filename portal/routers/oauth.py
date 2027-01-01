@@ -109,6 +109,19 @@ COORDINATOR_SCOPES = frozenset(
 )
 
 
+async def _lock_oauth_event(db: AsyncSession, event_id: int) -> Event | None:
+    """Serialize consent and token changes with event retirement."""
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Acquire the writer lock before reading the event.
+        await db.execute(
+            update(Event)
+            .where(Event.id == event_id, Event.deleted_at.is_(None))
+            .values(deleted_at=Event.deleted_at)
+            .execution_options(synchronize_session=False)
+        )
+    return await db.get(Event, event_id, with_for_update=True, populate_existing=True)
+
+
 async def get_effective_scopes(
     db: AsyncSession, user: dict, event_id: int | None, requested_scopes: list[str], client: OAuthClient
 ) -> list[str]:
@@ -287,7 +300,7 @@ async def authorize_post(
         return RedirectResponse(url=error_url, status_code=303)
 
     # The event may have been deleted while the consent page was open.
-    event = await db.get(Event, event_id, with_for_update=True)
+    event = await _lock_oauth_event(db, event_id)
 
     # Re-validate scopes live
     requested = scope.split()
@@ -419,8 +432,11 @@ async def _handle_authorization_code_grant(
         .where(
             OAuthAuthorizationCode.code_hash == code_hash,
             OAuthAuthorizationCode.used.is_(False),
+            # SQLite takes its writer lock at this statement, after the initial read.
+            select(Event.id).where(Event.id == auth_code.event_id, Event.deleted_at.is_(None)).exists(),
         )
         .values(used=True)
+        .execution_options(synchronize_session=False)
     )
     if update_result.rowcount == 0:
         return JSONResponse(status_code=400, content={"error": "invalid_grant"})
@@ -551,7 +567,7 @@ async def _handle_refresh_token_grant(
             status_code=400, content={"error": "invalid_grant", "error_description": "Token reuse detected"}
         )
 
-    event = await db.get(Event, token_record.event_id, with_for_update=True)
+    event = await _lock_oauth_event(db, token_record.event_id)
     if event is None or event.deleted_at is not None:
         return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 

@@ -10,6 +10,7 @@ os.environ["BOOTH_ACCESS_TOKEN"] = ""
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app import app
 from portal.auth import create_user_token
@@ -811,7 +812,8 @@ async def test_deleted_event_cannot_reopen_consent_or_finish_an_old_request(setu
 
 
 @pytest.mark.anyio
-async def test_deleted_event_cannot_refresh_a_previous_connection(setup_oauth_clients):
+@pytest.mark.parametrize("during_refresh", [False, True])
+async def test_deleted_event_cannot_refresh_a_previous_connection(setup_oauth_clients, monkeypatch, during_refresh):
     client = setup_oauth_clients["confidential_client"]
     organizer = setup_oauth_clients["user"]
     event = setup_oauth_clients["event"]
@@ -819,8 +821,23 @@ async def test_deleted_event_cannot_refresh_a_previous_connection(setup_oauth_cl
         code = await _code_for(c, client, organizer, event.id)
         token = await c.post("/oauth/token", data={**code, "event": event.slug})
         assert token.status_code == 200
-        async with get_session() as db:
-            (await db.get(Event, event.id)).deleted_at = datetime.now(timezone.utc)
+        if during_refresh:
+            # Simulate deletion winning before the first SQLite write in the refresh request.
+            execute = AsyncSession.execute
+            deleted = False
+
+            async def before_write(db, statement, *args, **kwargs):
+                nonlocal deleted
+                if not deleted and getattr(statement, "is_update", False):
+                    deleted = True
+                    async with get_session() as other:
+                        (await other.get(Event, event.id)).deleted_at = datetime.now(timezone.utc)
+                return await execute(db, statement, *args, **kwargs)
+
+            monkeypatch.setattr(AsyncSession, "execute", before_write)
+        else:
+            async with get_session() as db:
+                (await db.get(Event, event.id)).deleted_at = datetime.now(timezone.utc)
         response = await c.post(
             "/oauth/token",
             data={
