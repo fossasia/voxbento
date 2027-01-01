@@ -340,9 +340,7 @@ class CaptionAggregator:
         state.current_word_count = len(text.split())
 
         # Check forced finalization rules (15s or 50 words)
-        if finalize_on_limit and (
-            state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0
-        ):
+        if finalize_on_limit and (state.current_word_count >= 50 or (time.time() - state.utterance_start_time) >= 15.0):
             logger.info(f"[{booth_id}] Forced utterance finalization triggered (words: {state.current_word_count})")
             await self.handle_final(booth_id, text)
             return True
@@ -393,8 +391,14 @@ class CaptionAggregator:
         state = self._get_state(booth_id)
         preview = f"{state.current_utterance} {text.strip()}".strip()
         await self.broadcast_callback(
-            booth_id, {"type": "caption", "status": "partial", "text": self.spelling.correct(preview),
-                       "segment_id": state.segment_id, **await self.partial_timing(booth_id)}
+            booth_id,
+            {
+                "type": "caption",
+                "status": "partial",
+                "text": self.spelling.correct(preview),
+                "segment_id": state.segment_id,
+                **await self.partial_timing(booth_id),
+            },
         )
 
     @caption_handler

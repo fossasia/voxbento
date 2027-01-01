@@ -107,9 +107,7 @@ class ConnectionManager:
         """Inject an asynchronous batch membership checker."""
         self.membership_checker = checker
 
-    def set_token_checker(
-        self, checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None
-    ) -> None:
+    def set_token_checker(self, checker: Callable[[str, set[str | int]], Awaitable[set[str | int]]] | None) -> None:
         """Inject an asynchronous batch invite token checker."""
         self.token_checker = checker
 
@@ -456,10 +454,7 @@ class ConnectionManager:
 
             async def _close_stale_tokens(sockets: list[WebSocket]) -> None:
                 await asyncio.gather(
-                    *[
-                        self.close_session(ws, code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED)
-                        for ws in sockets
-                    ],
+                    *[self.close_session(ws, code=WS_CLOSE_REVOKED, reason=REASON_INVITE_REVOKED) for ws in sockets],
                     return_exceptions=True,
                 )
 
@@ -906,7 +901,9 @@ async def _handle_join(ws: WebSocket, session: Session, data: dict) -> None:
         await ws.send_text(json.dumps({"type": "booth:error", "request_type": "booth:join", "message": str(exc)}))
         return
     for old_ws in manager.detach_participant(session.booth_id, participant.participant_id, keep=ws):
-        track_task(asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED)))
+        track_task(
+            asyncio.create_task(manager.close_session(old_ws, code=WS_CLOSE_SUPERSEDED, reason=REASON_SUPERSEDED))
+        )
     session.participant_id = participant.participant_id
     session.language = language
     session.channel_id = channel_id

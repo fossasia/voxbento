@@ -114,9 +114,7 @@ async def stop(task):
     await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
 
 
-async def test_stalled_initial_legacy_write_does_not_prevent_inference_or_streaming(
-    setup, monkeypatch
-):
+async def test_stalled_initial_legacy_write_does_not_prevent_inference_or_streaming(setup, monkeypatch):
     monkeypatch.setattr(manager_module, "TTS_STREAM_SEND_SECONDS", 1.0)
     modern, legacy = Socket(), Socket("initial")
     setup.add(modern, 1, "fr", "floor", streaming=True)
@@ -251,13 +249,8 @@ async def test_repeated_cancellation_does_not_restart_cleanup_or_orphan_sends(se
         await stop(task)
 
 
-
-async def test_stalled_legacy_final_audio_is_bounded_and_does_not_block_streaming(
-    setup, monkeypatch
-):
-    monkeypatch.setattr(
-        manager_module, "TTS_STREAM_SEND_SECONDS", 0.01, raising=False
-    )
+async def test_stalled_legacy_final_audio_is_bounded_and_does_not_block_streaming(setup, monkeypatch):
+    monkeypatch.setattr(manager_module, "TTS_STREAM_SEND_SECONDS", 0.01, raising=False)
 
     modern, legacy = Socket(), Socket("legacy_final")
     setup.add(modern, 1, "fr", "floor", streaming=True)
@@ -274,10 +267,7 @@ async def test_stalled_legacy_final_audio_is_bounded_and_does_not_block_streamin
         assert legacy.active == 0
 
         assert modern.terminal.is_set()
-        assert sum(
-            bool(header.get("audio_final"))
-            for header, _ in modern.frames
-        ) == 1
+        assert sum(bool(header.get("audio_final")) for header, _ in modern.frames) == 1
 
     finally:
         legacy.release.set()
@@ -609,12 +599,9 @@ async def test_identical_speech_failure_terminal_is_not_broadcast_twice(setup, m
     await deliver()
     assert sum(bool(header.get("audio_final")) for header, _ in modern.frames) == 1
 
-async def test_stalled_legacy_listener_does_not_block_later_segments(
-    setup, monkeypatch
-):
-    monkeypatch.setattr(
-        manager_module, "TTS_STREAM_SEND_SECONDS", 0.01, raising=False
-    )
+
+async def test_stalled_legacy_listener_does_not_block_later_segments(setup, monkeypatch):
+    monkeypatch.setattr(manager_module, "TTS_STREAM_SEND_SECONDS", 0.01, raising=False)
 
     modern, legacy = Socket(), Socket("legacy_final")
     setup.add(modern, 1, "fr", "floor", streaming=True)
@@ -640,11 +627,7 @@ async def test_stalled_legacy_listener_does_not_block_later_segments(
 
     await asyncio.wait_for(deliver_segment("s2", 2), 1)
 
-    terminals = [
-        header
-        for header, _ in modern.frames
-        if header.get("audio_final")
-    ]
+    terminals = [header for header, _ in modern.frames if header.get("audio_final")]
 
     assert [header["seq"] for header in terminals] == [1, 2]
 

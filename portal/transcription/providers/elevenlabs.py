@@ -143,13 +143,9 @@ class ElevenLabsProvider(TranscriptionProvider):
             model_variant = "scribe_v2_realtime"
 
             if config.vocabulary is not None:
-                 keyterms = fit_keyterms(config.vocabulary.keyterms)
+                keyterms = fit_keyterms(config.vocabulary.keyterms)
             else:
-                    keyterms = (
-                        fit_keyterms(config.keyterms)
-                        if config.keyterms
-                        else await load_keyterms(room_id)
-                    )
+                keyterms = fit_keyterms(config.keyterms) if config.keyterms else await load_keyterms(room_id)
             if keyterms:
                 logger.info("[%s] ElevenLabs listening for %d glossary terms", booth_id, len(keyterms))
             url = build_realtime_url(model_variant, language_code, keyterms)
