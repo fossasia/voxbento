@@ -14,7 +14,7 @@ from portal.auth import create_user_token
 from portal.booth_identity import make_booth_id, make_mediamtx_path, parse_booth_id
 from portal.database import configure, create_booth, create_event, create_room, dispose, get_session, init_db
 from portal.globals import booths
-from portal.models import DBBooth, Event, TranscriptSegment, TranscriptTranslation, User
+from portal.models import DBBooth, Event, Room, TranscriptSegment, TranscriptTranslation, User
 from portal.roles import INTERPRETER
 from portal.routers import admin
 from portal.transcription.worker import active_workers
@@ -260,3 +260,85 @@ async def test_a_refused_code_change_keeps_the_transcript_linked(booth):
     resp = await _edit(booth, {"language_code": "de"})
     assert resp.status_code == 409
     assert await _segments(booth) == [(booth["booth"], "es", "Hola.", 1)]
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({"language_name": "   ", "language_code": "es"}, "Language name is required."),
+        ({"language_name": "Castilian", "language_code": "   "}, "Language code is required."),
+        ({"language_name": "x" * 101, "language_code": "es"}, "Language name must be 100 characters or fewer."),
+    ],
+)
+async def test_booth_edit_rejects_blank_or_overlong_fields(booth, data, expected):
+    resp = await _edit(booth, data)
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == expected
+    assert await _saved(booth) == ("es", "Spanish")
+
+    html_resp = await _edit(booth, data, accept="text/html")
+    assert html_resp.status_code == 400
+    assert expected in html_resp.text
+    assert 'role="alert"' in html_resp.text
+    assert await _saved(booth) == ("es", "Spanish")
+
+
+@pytest.mark.parametrize(
+    ("display_name", "expected"),
+    [
+        ("   ", "Room name is required."),
+        ("x" * 201, "Room name must be 200 characters or fewer."),
+    ],
+)
+async def test_room_edit_rejects_blank_or_overlong_display_name(booth, display_name, expected):
+    url = f"/admin/events/{booth['event']}/rooms/{booth['room']}/edit"
+    form = {"form_section": "general", "display_name": display_name, "audio_delay_ms": "0"}
+    resp = await _edit(booth, form, url=url)
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == expected
+
+    html_resp = await _edit(booth, form, url=url, accept="text/html")
+    assert html_resp.status_code == 400
+    assert expected in html_resp.text
+    assert "role='alert'" in html_resp.text
+
+    async with get_session() as s:
+        assert (await s.get(Room, booth["room"])).display_name == "Hall"
+
+
+async def test_room_edit_allows_partial_general_update_without_display_name(booth):
+    url = f"/admin/events/{booth['event']}/rooms/{booth['room']}/edit"
+    resp = await _edit(booth, {"form_section": "general", "audio_delay_ms": "250"}, url=url)
+    assert resp.status_code == 303
+
+    async with get_session() as s:
+        room = await s.get(Room, booth["room"])
+        assert room.display_name == "Hall"
+        assert room.audio_delay_ms == 250
+
+
+async def test_edit_rejects_non_text_multipart_fields(booth):
+    room_url = f"/admin/events/{booth['event']}/rooms/{booth['room']}/edit"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        room_resp = await c.post(
+            room_url,
+            data={"form_section": "general", "audio_delay_ms": "0"},
+            files={"display_name": ("name.txt", b"Uploaded", "text/plain")},
+            headers=ORIGIN,
+            cookies=booth["cookies"],
+            follow_redirects=False,
+        )
+        booth_resp = await c.post(
+            booth["url"],
+            files={"language_name": ("name.txt", b"Uploaded", "text/plain")},
+            headers=ORIGIN,
+            cookies=booth["cookies"],
+            follow_redirects=False,
+        )
+    assert room_resp.status_code == 400
+    assert room_resp.json()["detail"] == "Room name must be text."
+    assert booth_resp.status_code == 400
+    assert booth_resp.json()["detail"] == "Language name must be text."
+    assert await _saved(booth) == ("es", "Spanish")
+    async with get_session() as s:
+        assert (await s.get(Room, booth["room"])).display_name == "Hall"
