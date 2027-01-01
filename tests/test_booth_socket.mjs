@@ -10,7 +10,7 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), boothToken = '', fetchImpl, Peer } = {}) {
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), boothToken = '', fetchImpl, Peer, createWhepClient } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
@@ -29,15 +29,15 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), bo
   }
   const context = vm.createContext({
     console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
-    document: { getElementById: (id) => id === 'interpreter-portal'
-      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1', boothToken } } : null },
+    document: Object.assign(new EventTarget(), { getElementById: (id) => id === 'interpreter-portal'
+      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1', boothToken } } : null }),
     fetch: (...args) => { fetchCalls.push(args); return fetchRequest(...args) },
     localStorage: { getItem: () => null },
-    window: { location: { protocol: 'https:', host: 'example.test' } },
+    window: { location: { protocol: 'https:', host: 'example.test' }, addEventListener() {} },
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
     clearTimeout: (id) => timers.delete(id),
-    navigator: { mediaDevices: { getUserMedia } },
-    events, badge, RTCPeerConnection: Peer,
+    navigator: { mediaDevices: { getUserMedia, addEventListener() {} } },
+    events, badge, RTCPeerConnection: Peer, createWhepClient,
   })
   context.window.setTimeout = context.setTimeout
   context.window.clearTimeout = context.clearTimeout
@@ -57,14 +57,14 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), bo
       stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
     }
     joinMonitoringFeed = () => events.push('monitor-started');
-    startBoothAudioListening = () => {};
+    if (!createWhepClient) startBoothAudioListening = () => {};
     startTranscription = async () => events.push('captions-started');
     renderMicControls = () => {};
     startMicMeter = () => events.push('meter-started');
     stopMicMeter = () => events.push('meter-stopped');
-    globalThis.api = { state, elements, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, toggleMicMute };
+    globalThis.api = { state, elements, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, toggleMicMute, applyBoothState, bindEventHandlers };
   `, context)
-  return { ...context.api, timers, sockets, events, fetchCalls, badge }
+  return { ...context.api, document: context.document, timers, sockets, events, fetchCalls, badge }
 }
 
 // Validate requests at the mock boundary and again in the test because the
@@ -336,6 +336,100 @@ for (let attempt = 0; attempt < 3; attempt++) {
   assert.equal(requests.length, 3, 'a refused request can be tried again')
   requests.at(-1).resolve(stream)
   assert.equal(await retry, stream)
+}
+
+// Boothmate audio starts at 80% for the passive interpreter and 0% for the active one, and
+// starts there again when the mic changes hands (#160).
+async function volumeBooth(activeBeforeJoin) {
+  const player = []
+  const hint = { hidden: true, classList: { toggle(_, hidden) { hint.hidden = hidden } } }
+  let onState
+  const block = (playbackBlocked) => onState({ playbackBlocked })
+  const whep = {
+    start(options) { player.push('start'); onState = options.onState },
+    stop() { player.push('stop'); block(false) },
+    resume() { player.push('resume'); block(false) },
+  }
+  const b = harness({ Peer: class {}, createWhepClient: () => whep })
+  b.state.whipBase = 'https://media.test'
+  const control = { addEventListener() {} }
+  for (const name of ['handoverBtn', 'chatForm', 'toggleMic', 'micDeviceSelect', 'showVirtualDevices', 'micTestBtn', 'preflightRetry']) {
+    b.elements[name] = control
+  }
+  b.elements.boothVolume = Object.assign(new EventTarget(), { value: '0' })
+  b.elements.boothAudio = {}
+  b.elements.boothAudioBlocked = hint
+  b.bindEventHandlers()
+  b.state.joinRequested = true
+  // The page loads the booth before it joins, so it may already know who is active.
+  b.applyBoothState({ active_interpreter_id: activeBeforeJoin })
+  const opening = b.connectWebSocket()
+  b.sockets[0].open()
+  await opening
+  const volume = () => Number(b.elements.boothVolume.value)
+  const join = (id, active) => b.sockets.at(-1).message({
+    type: 'booth:joined', participant_id: id, state: { active_interpreter_id: active },
+  })
+  const active = (id) => b.sockets.at(-1).message({ type: 'booth:state', state: { active_interpreter_id: id } })
+  const press = (type) => b.document.dispatchEvent(new Event(type))
+  return { ...b, player, volume, join, active, hint, block, press }
+}
+
+{
+  for (const activeBeforeJoin of ['ana', null]) {
+    const ben = await volumeBooth(activeBeforeJoin)
+    assert.deepEqual(ben.player, [], 'nothing plays before joining')
+    ben.join('ben', 'ana')
+    assert.equal(ben.volume(), 80, 'joining a booth with an active interpreter')
+    assert.equal(ben.elements.boothAudio.volume, 0.8)
+    assert.deepEqual(ben.player, ['start'])
+  }
+
+  const ana = await volumeBooth(null)
+  ana.join('ana', 'ana')
+  assert.equal(ana.volume(), 0, 'the active interpreter does not hear themselves')
+  assert.deepEqual(ana.player, [])
+
+  const ben = await volumeBooth('ana')
+  ben.join('ben', 'ana')
+  ben.elements.boothVolume.value = 30
+  ben.active('ana')
+  assert.equal(ben.volume(), 30, 'a later booth update keeps the chosen volume')
+  ben.sockets[0].close()
+  await [...ben.timers.values()][0].fn()
+  ben.sockets[1].open()
+  ben.join('ben', 'ana')
+  assert.equal(ben.volume(), 30, 'so does a reconnect')
+  assert.deepEqual(ben.player.splice(0), ['start'])
+
+  for (const type of ['click', 'keydown']) {
+    ben.block(true)
+    assert.equal(ben.hint.hidden, false, 'the page says when the browser blocks the sound')
+    ben.press(type)
+    assert.deepEqual(ben.player.splice(0), ['resume'], `a ${type} starts it`)
+    assert.equal(ben.hint.hidden, true)
+  }
+
+  ben.block(true)
+  ben.active('ben')
+  assert.equal(ben.volume(), 0, 'taking the mic')
+  assert.equal(ben.elements.boothAudio.volume, 0)
+  assert.equal(ben.hint.hidden, true, 'there is no boothmate to listen to now')
+  ben.press('click')
+  ben.active('ana')
+  assert.equal(ben.volume(), 80, 'passing the mic')
+  assert.deepEqual(ben.player.splice(0), ['stop', 'start'], 'a click while active starts nothing')
+
+  ben.elements.boothVolume.value = 0
+  ben.elements.boothVolume.dispatchEvent(new Event('input'))
+  assert.deepEqual(ben.player.splice(0), ['stop'], 'moving the slider to 0 stops the sound')
+  ben.active('ben')
+  ben.active('ana')
+  assert.equal(ben.volume(), 80)
+  assert.deepEqual(ben.player.splice(0), ['start'], 'the boothmate can be heard again')
+
+  ben.sockets[1].close(4003)
+  assert.deepEqual(ben.player, ['stop'], 'losing access to the booth ends the sound')
 }
 
 function micTrack() {

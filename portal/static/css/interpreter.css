@@ -808,6 +808,10 @@ label {
   gap: 0.6rem;
 }
 
+.volume-slider-row + .hint {
+  margin: 0.6rem 0 0;
+}
+
 .volume-icon {
   font-size: 1.1rem;
   flex-shrink: 0;
