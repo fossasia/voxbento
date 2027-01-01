@@ -698,32 +698,125 @@ async def test_local_whisper_takes_its_prompt_from_the_config():
 
 
 @pytest.mark.anyio
-async def test_chunks_still_queued_when_the_audio_ends_are_transcribed():
-    """The last seconds before the stream ends reach the captions instead of being dropped."""
-    from portal.transcription.providers.base import BoothTranscriptionState
+@pytest.mark.parametrize(("returncode", "full_chunks"), [(None, 2), (0, 3)])
+async def test_chunks_still_queued_when_the_audio_ends_are_transcribed(returncode, full_chunks):
+    """The pipe can still hold full chunks and a short tail after ffmpeg exits."""
 
     class SlowProvider(TranscriptionProvider):
         async def process_chunk(self, chunk, language_code, model_variant, config, booth_state=None):
-            await asyncio.sleep(0.05)  # slower than the reader, so chunks wait in the queue
-            return f"words {len(chunk)}."
-
-    class EndedProcess:
-        def __init__(self, data: bytes) -> None:
-            self.stdout = asyncio.StreamReader()
-            self.stdout.feed_data(data)
-            self.stdout.feed_eof()
-            self.returncode = None
+            await asyncio.sleep(0)  # let the reader finish while inference is still running
+            return f"words {len(chunk)}"
 
     captions = []
 
     async def broadcast(booth_id, message):
-        if isinstance(message, dict) and message.get("status") in ("partial", "final"):
-            captions.append(message["text"])
+        captions.append(message)
 
     three_seconds = 16000 * 2 * 3
-    process = EndedProcess(b"\0" * (three_seconds * 2 + 1000))
+    process = SimpleNamespace(stdout=asyncio.StreamReader(), returncode=returncode)
+    process.stdout.feed_data(bytes(three_seconds * full_chunks + 1000))
+    process.stdout.feed_eof()
     await SlowProvider().run_stream(process, "en", "m", ProviderConfig(None), broadcast, "b")
-    assert any("words 1000." in text for text in captions), captions
+    assert _finals(captions) == ["words 96000 " * full_chunks + "words 1000"]
+    assert captions[-1]["segment_id"] == captions[-2]["segment_id"]
+    assert captions[-1]["seq"] == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "The doors will open soon. Please wait",
+            [("final", "The doors will open soon."), ("partial", "Please wait"), ("final", "Please wait")],
+        ),
+        ("The doors will open soon.", [("final", "The doors will open soon."), ("clear", "")]),
+        ("", [("clear", "")]),
+    ],
+)
+async def test_chunked_eof_only_finalizes_pending_words(text, expected):
+    pipe = AudioPipe()
+    pipe.write(bytes(1000))
+    pipe.close()
+    provider = openai.OpenAIProvider()
+    provider.process_chunk = AsyncMock(return_value=text)
+    captions = []
+
+    async def broadcast(booth_id, message):
+        captions.append((message["status"], message["text"]))
+
+    await provider.run_stream(pipe, "en", "whisper-1", ProviderConfig("fake"), broadcast, "b")
+    assert captions == expected
+
+
+@pytest.mark.anyio
+async def test_chunked_eof_ends_the_overload_pause_and_drains_the_short_tail():
+    pipe = AudioPipe()
+    # Six full chunks trigger four drops. The final short chunk waits for queue space.
+    pipe.write(bytes(16000 * 2 * 3 * 6 + 1000))
+    pipe.close()
+    provider = TranscriptionProvider()
+    provider.process_chunk = AsyncMock(return_value="last words")
+    broadcast = AsyncMock()
+    await asyncio.wait_for(provider.run_stream(pipe, "en", "m", ProviderConfig(None), broadcast, "b"), 1)
+    notice, *captions = [call.args[1] for call in broadcast.await_args_list]
+    assert "overloaded" in notice
+    assert _finals(captions) == ["last words"]
+    provider.process_chunk.assert_awaited_once()
+    assert len(provider.process_chunk.await_args.args[0]) == 1000
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("returncode", "full_chunks"), [(None, 2), (0, 3)])
+async def test_chunked_eof_wakes_paused_inference_when_the_queue_refills(returncode, full_chunks):
+    chunk_size = 16000 * 2 * 3
+    process = SimpleNamespace(stdout=asyncio.StreamReader(), returncode=None)
+    process.stdout.feed_data(bytes(6 * chunk_size))
+    provider = TranscriptionProvider()
+    provider.process_chunk = AsyncMock(side_effect=("we", "are", "ready", "now"))
+    captions = []
+
+    async def broadcast(booth_id, message):
+        if isinstance(message, str):
+            assert "overloaded" in message
+            # The reader runs next, once inference has begun its overload pause.
+            process.returncode = returncode
+            process.stdout.feed_data(bytes(full_chunks * chunk_size + 1000))
+            process.stdout.feed_eof()
+        else:
+            captions.append(message)
+
+    await asyncio.wait_for(provider.run_stream(process, "en", "m", ProviderConfig(None), broadcast, "b"), 1)
+    assert [len(call.args[0]) for call in provider.process_chunk.await_args_list] == [chunk_size] * full_chunks + [1000]
+    assert _finals(captions) == ["we are ready" if full_chunks == 2 else "we are ready now"]
+
+
+@pytest.mark.anyio
+async def test_cancelling_chunked_stream_stops_reader_and_inference_without_finalizing():
+    started = asyncio.Event()
+    delayed = asyncio.get_running_loop().create_future()
+
+    class SlowProvider(TranscriptionProvider):
+        async def process_chunk(self, chunk, language_code, model_variant, config, booth_state=None):
+            if not chunk[0]:
+                return "Please wait"
+            started.set()
+            return await delayed
+
+    pipe = AudioPipe()
+    chunk_size = 16000 * 2 * 3
+    pipe.write(bytes(chunk_size) + b"\x01" * chunk_size)
+    broadcast = AsyncMock()
+    before = asyncio.all_tasks()
+    task = asyncio.create_task(SlowProvider().run_stream(pipe, "en", "m", ProviderConfig(None), broadcast, "b"))
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert delayed.cancelled()
+    assert not (asyncio.all_tasks() - before)
+    broadcast.assert_awaited_once()
+    assert broadcast.await_args.args[1]["status"] == "partial"
 
 
 def _riva(received: bytearray, results: list[tuple[str, bool]]):
