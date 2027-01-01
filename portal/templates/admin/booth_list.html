@@ -26,6 +26,9 @@
 {% if request.query_params.get('error') == 'invalid_language_code' %}
 <div class="alert alert-danger">Use a supported language code. The reserved code "floor" cannot be used for a booth.</div>
 {% endif %}
+{% if request.query_params.get('error') == 'live_booth_active' %}
+<div class="alert alert-danger" role="alert">This booth cannot be deleted while a broadcast is live. Stop the broadcast first (Mission Control &rarr; Stop broadcast).</div>
+{% endif %}
 
 {% if is_event_owner %}
 <div class="tm-pointer">

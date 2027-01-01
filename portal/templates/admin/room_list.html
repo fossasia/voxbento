@@ -11,6 +11,11 @@
 {% endblock %}
 
 {% block content %}
+{% if request.query_params.get('error') == 'live_booth_active' %}
+<div class="alert alert-danger alert-flash" role="alert">
+  This room cannot be deleted while a broadcast is live. Stop the broadcast first (Mission Control &rarr; Stop broadcast).
+</div>
+{% endif %}
 <div class="page-header">
   <div>
     <h1>Rooms</h1>
