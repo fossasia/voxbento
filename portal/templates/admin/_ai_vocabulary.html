@@ -16,10 +16,14 @@
     <a class="btn btn-outline btn-sm" href="{{ glossary_url }}/export">Download as CSV</a>
   </div>
 
-  {% if vocabulary_imported is not none %}
+  {% if vocabulary_imported is not none and vocabulary_imported|int > 0 %}
     <div class="alert alert-success ai-vocabulary-alert">
       Added {{ vocabulary_imported }} term{% if vocabulary_imported != '1' %}s{% endif %}.
       {% if vocabulary_languages %} Languages: {{ vocabulary_languages }}.{% endif %}
+    </div>
+  {% elif vocabulary_imported is not none and not vocabulary_warnings %}
+    <div class="alert alert-info ai-vocabulary-alert">
+      No new terms were imported. Please check your CSV file or verify that it contains valid glossary entries.
     </div>
   {% endif %}
   {% if vocabulary_warnings %}
