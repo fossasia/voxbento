@@ -1091,6 +1091,86 @@ async def test_tts_authorization_cannot_resume_delivery_after_removal():
     assert frames == []
 
 
+@pytest.mark.parametrize("operation", ["change", "remove"])
+@pytest.mark.parametrize("auth_mode", ["cookie", "token"])
+def test_caption_ws_revoked_after_password_change_and_removal(recovery, operation, auth_mode):
+    from portal.websockets.manager import broadcast_transcription
+
+    client, (_, target, event, room, _) = recovery
+
+    async def protect_event():
+        async with get_session() as db:
+            ev = await db.get(Event, event.id)
+            ev.listener_join_code = "SECRET99"
+
+    asyncio.run(protect_event())
+    booth_id = f"recovery-test-{room.id}-en"
+    stale_token = old_token(target)
+    listener_tok = create_listener_token(event_slug=event.slug)
+
+    if auth_mode == "cookie":
+        client.cookies.set("user_token", stale_token)
+        account_path = f"/ws/captions/{booth_id}"
+    else:
+        account_path = f"/ws/captions/{booth_id}?token={stale_token}"
+
+    def recv_caption(ws) -> str:
+        for _ in range(3):
+            msg = json.loads(ws.receive_text())
+            if msg.get("type") == "caption":
+                return msg["text"]
+        pytest.fail("Expected caption message")
+
+    with client.websocket_connect(account_path) as account_ws, client.websocket_connect(
+        f"/ws/captions/{booth_id}?token={listener_tok}"
+    ) as listener_ws, client.websocket_connect(f"/ws/captions/{booth_id}?code=SECRET99") as code_ws:
+        client.portal.call(broadcast_transcription, booth_id, "First caption")
+        assert recv_caption(account_ws) == "First caption"
+        assert recv_caption(listener_ws) == "First caption"
+        assert recv_caption(code_ws) == "First caption"
+
+        client.cookies.set("user_token", stale_token)
+        response = client.post(
+            "/api/auth/remove-password" if operation == "remove" else "/api/auth/set-password",
+            json={
+                "password": "old-recovery-password" if operation == "remove" else "new-caption-password",
+                "current_password": "old-recovery-password",
+            },
+            headers={"origin": "https://testserver"},
+        )
+        assert response.status_code == 200
+
+        with pytest.raises(WebSocketDisconnect) as exc:
+            for _ in range(3):
+                account_ws.receive_text()
+        assert exc.value.code == 4003
+        assert exc.value.reason == REASON_SESSION_EXPIRED
+
+        # Independently authorized listeners continue receiving protected captions.
+        client.portal.call(broadcast_transcription, booth_id, "Second caption")
+        assert recv_caption(listener_ws) == "Second caption"
+        assert recv_caption(code_ws) == "Second caption"
+
+    # Old account credential cannot reconnect.
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with client.websocket_connect(account_path) as ws:
+            ws.receive_text()
+    assert exc.value.code == 4001
+
+    # Freshly authenticated account can connect and receive captions.
+    fresh_token = create_user_token(user_id=target.id, email=target.email, is_admin=target.is_admin)
+    if auth_mode == "cookie":
+        client.cookies.set("user_token", fresh_token)
+        fresh_path = f"/ws/captions/{booth_id}"
+    else:
+        client.cookies.clear()
+        fresh_path = f"/ws/captions/{booth_id}?token={fresh_token}"
+
+    with client.websocket_connect(fresh_path) as fresh_ws:
+        client.portal.call(broadcast_transcription, booth_id, "Third caption")
+        assert recv_caption(fresh_ws) == "Third caption"
+
+
 def test_other_worker_cutoff_refuses_next_booth_action_without_role_cache_delay(recovery, monkeypatch):
     client, (_, target, _, room, _) = recovery
     monkeypatch.setattr(handlers, "ROLE_RECHECK_INTERVAL", 3600)

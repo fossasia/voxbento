@@ -23,7 +23,9 @@ from portal.websockets.manager import (
     REASON_INVITE_REVOKED,
     REASON_SESSION_EXPIRED,
     WS_CLOSE_REVOKED,
+    listener_manager,
     manager,
+    tts_manager,
 )
 
 logger = logging.getLogger(__name__)
@@ -118,10 +120,14 @@ async def reap_stale_sessions() -> int:
     Returns the number of sockets closed in this pass.
     """
     sessions_snapshot = list(manager._sessions.items())
-    if not sessions_snapshot:
+    listener_snapshot = list(listener_manager._sessions.items())
+    tts_snapshot = list(tts_manager._user_sessions.items())
+    if not sessions_snapshot and not listener_snapshot and not tts_snapshot:
         return 0
 
     user_ids: set[int] = {s.user_id for _, s in sessions_snapshot if s.user_id is not None and not s.revoked}
+    user_ids.update(s.user_id for _, s in listener_snapshot if s.user_id is not None and not s.revoked)
+    user_ids.update(s.user_id for _, s in tts_snapshot if not s.revoked)
     token_ids: set[str | int] = {
         s.invite_token_id for _, s in sessions_snapshot if s.invite_token_id is not None and not s.revoked
     }
@@ -183,15 +189,72 @@ async def reap_stale_sessions() -> int:
                 if revoked_at is not None:
                     stale.append((ws, WS_CLOSE_REVOKED, REASON_INVITE_REVOKED))
 
-    if not stale:
+    stale_listeners: list[tuple[object, str, int, str]] = []
+    for ws_id, lsession in listener_snapshot:
+        if lsession.revoked or lsession.user_id is None:
+            continue
+        room = listener_manager._rooms.get(lsession.booth_id, set())
+        ws = next((w for w in room if id(w) == ws_id), None)
+        if ws is None:
+            continue
+        info = user_info.get(lsession.user_id)
+        if info is None:
+            stale_listeners.append((ws, lsession.booth_id, WS_CLOSE_REVOKED, REASON_ACCOUNT_DEACTIVATED))
+        else:
+            is_active, sessions_valid_after = info
+            if not is_active:
+                stale_listeners.append((ws, lsession.booth_id, WS_CLOSE_REVOKED, REASON_ACCOUNT_DEACTIVATED))
+            elif sessions_valid_after is not None:
+                if sessions_valid_after.tzinfo is None:
+                    sessions_valid_after = sessions_valid_after.replace(tzinfo=timezone.utc)
+                issued_at = lsession.issued_at
+                if issued_at.tzinfo is None:
+                    issued_at = issued_at.replace(tzinfo=timezone.utc)
+                if issued_at <= sessions_valid_after:
+                    stale_listeners.append((ws, lsession.booth_id, WS_CLOSE_REVOKED, REASON_SESSION_EXPIRED))
+
+    stale_tts: list[tuple[object, object, int, str]] = []
+    for ws, tsession in tts_snapshot:
+        if tsession.revoked:
+            continue
+        info = user_info.get(tsession.user_id)
+        if info is None:
+            stale_tts.append((ws, tsession, WS_CLOSE_REVOKED, REASON_ACCOUNT_DEACTIVATED))
+        else:
+            is_active, sessions_valid_after = info
+            if not is_active:
+                stale_tts.append((ws, tsession, WS_CLOSE_REVOKED, REASON_ACCOUNT_DEACTIVATED))
+            elif sessions_valid_after is not None:
+                if sessions_valid_after.tzinfo is None:
+                    sessions_valid_after = sessions_valid_after.replace(tzinfo=timezone.utc)
+                issued_at = tsession.issued_at
+                if issued_at.tzinfo is None:
+                    issued_at = issued_at.replace(tzinfo=timezone.utc)
+                if issued_at <= sessions_valid_after:
+                    stale_tts.append((ws, tsession, WS_CLOSE_REVOKED, REASON_SESSION_EXPIRED))
+
+    if not stale and not stale_listeners and not stale_tts:
         return 0
 
     for ws, code, reason in stale:
         manager.revoke_session(ws)
 
+    for ws, _booth_id, _code, _reason in stale_listeners:
+        lsession = listener_manager.get_session(ws)
+        if lsession is not None:
+            lsession.revoked = True
+
     tasks = [manager.close_session(ws, code=code, reason=reason) for ws, code, reason in stale]
+    tasks.extend(
+        listener_manager._close_stale_socket(ws, booth_id, code=code, reason=reason)
+        for ws, booth_id, code, reason in stale_listeners
+    )
+    tasks.extend(
+        tts_manager._close_stale_socket(ws, tsession, code=code, reason=reason)
+        for ws, tsession, code, reason in stale_tts
+    )
     await asyncio.gather(*tasks, return_exceptions=True)
-    return len(stale)
+    return len(stale) + len(stale_listeners) + len(stale_tts)
 
 
 async def session_reaper_loop(interval_seconds: float = 3.0) -> None:

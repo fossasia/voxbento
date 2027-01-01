@@ -71,7 +71,7 @@ from portal.registration_protection import limit_registration, verify_registrati
 from portal.schemas.auth import TokenRequest, TokenResponse
 from portal.user_menu import resolve_user_menu, signed_in_home, user_menu_context
 from portal.utils import local_path, safe_redirect, verify_same_origin
-from portal.websockets.manager import REASON_SESSION_EXPIRED, manager
+from portal.websockets.manager import REASON_SESSION_EXPIRED, listener_manager, manager, tts_manager
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
 templates = Jinja2Templates(
@@ -988,13 +988,18 @@ async def revoke_password_tokens(session: AsyncSession, user_id: int) -> None:
 
 async def cleanup_password_sessions(user: User) -> None:
     """Cleanup is best effort: persisted revocation has already committed."""
-    try:
-        await asyncio.shield(
-            manager.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED, cutoff=user.sessions_valid_after)
-        )
-    except (OSError, SQLAlchemyError, httpx.HTTPError, WebSocketDisconnect):
-        # Includes retained-participant/publisher cleanup; never undo API success.
-        logger.exception("Failed to clean up sessions after password operation for user %s", user.id)
+    for name, target in (
+        ("booth", manager),
+        ("caption", listener_manager),
+        ("tts", tts_manager),
+    ):
+        try:
+            await asyncio.shield(
+                target.close_user_sessions(user.id, reason=REASON_SESSION_EXPIRED, cutoff=user.sessions_valid_after)
+            )
+        except (OSError, SQLAlchemyError, httpx.HTTPError, WebSocketDisconnect):
+            # Includes retained-participant/publisher cleanup; never undo API success.
+            logger.exception("Failed to clean up sessions after password operation for user %s (%s)", user.id, name)
 
 
 @router.post("/api/auth/set-password")

@@ -17,7 +17,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 
 import portal.webhooks.worker as _wh_worker
-from portal.auth import WSAuthError, can_perform_role, user_session_is_valid
+from portal.auth import WSAuthError, can_perform_role, token_issued_at, user_session_is_valid
 from portal.booth_identity import booth_id_to_mediamtx_path, parse_booth_id
 from portal.booth_publish import (
     TICKET_TTL_SECS,
@@ -545,8 +545,17 @@ class _StateLock:
     users: int = 0
 
 
+@dataclass
+class ListenerSession:
+    booth_id: str
+    user_id: int | None = None
+    auth_payload: dict | None = None
+    issued_at: datetime = field(default_factory=utc_now)
+    revoked: bool = False
+
+
 class ListenerConnectionManager:
-    def __init__(self) -> None:
+    def __init__(self, *, close_timeout_seconds: float = 2.0) -> None:
         self._rooms: dict[str, set[WebSocket]] = {}
         # Last listener state sent per booth, so updates that only touch
         # interpreter-side fields (mic, chat, handoff) don't fan out to every listener.
@@ -557,11 +566,29 @@ class ListenerConnectionManager:
         # booth IDs from the captions endpoint don't accumulate.
         self._state_locks: dict[str, _StateLock] = {}
         self._anon_rooms: dict[str, set[WebSocket]] = {}
+        self._sessions: dict[int, ListenerSession] = {}
+        self.close_timeout_seconds = close_timeout_seconds
 
-    def add(self, ws: WebSocket, booth_id: str, *, is_anonymous: bool = False) -> None:
+    def add(
+        self,
+        ws: WebSocket,
+        booth_id: str,
+        *,
+        is_anonymous: bool = False,
+        user_id: int | None = None,
+        auth_payload: dict | None = None,
+    ) -> None:
         self._rooms.setdefault(booth_id, set()).add(ws)
         if is_anonymous:
             self._anon_rooms.setdefault(booth_id, set()).add(ws)
+        if user_id is not None or auth_payload is not None:
+            issued_at = (token_issued_at(auth_payload) if auth_payload is not None else None) or utc_now()
+            self._sessions[id(ws)] = ListenerSession(
+                booth_id=booth_id,
+                user_id=user_id,
+                auth_payload=auth_payload,
+                issued_at=issued_at,
+            )
 
     def count_anonymous(self, booth_id: str) -> int:
         return len(self._anon_rooms.get(booth_id, set()))
@@ -588,6 +615,7 @@ class ListenerConnectionManager:
         return bool(self._rooms.get(booth_id, set()))
 
     def remove(self, ws: WebSocket, booth_id: str) -> None:
+        self._sessions.pop(id(ws), None)
         room = self._rooms.get(booth_id, set())
         room.discard(ws)
         if not room:
@@ -598,6 +626,60 @@ class ListenerConnectionManager:
         anon_set.discard(ws)
         if not anon_set:
             self._anon_rooms.pop(booth_id, None)
+
+    def get_session(self, ws: WebSocket) -> ListenerSession | None:
+        return self._sessions.get(id(ws))
+
+    async def _close_stale_socket(
+        self,
+        ws: WebSocket,
+        booth_id: str,
+        *,
+        code: int = WS_CLOSE_REVOKED,
+        reason: str = REASON_SESSION_EXPIRED,
+    ) -> None:
+        session = self._sessions.get(id(ws))
+        if session is not None:
+            session.revoked = True
+        try:
+            await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=self.close_timeout_seconds)
+        except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
+            logger.debug("Stale caption socket closed before revocation could notify it", exc_info=True)
+        finally:
+            self.remove(ws, booth_id)
+
+    async def close_user_sessions(
+        self,
+        user_id: int,
+        *,
+        code: int = WS_CLOSE_REVOKED,
+        reason: str = REASON_SESSION_EXPIRED,
+        cutoff: datetime | None = None,
+    ) -> None:
+        """Close account-authenticated caption sockets for *user_id* issued at or before *cutoff*."""
+        normalized_cutoff = (
+            cutoff.replace(tzinfo=timezone.utc) if cutoff is not None and cutoff.tzinfo is None else cutoff
+        )
+        stale: list[tuple[WebSocket, str]] = []
+        for booth_id, room_sockets in list(self._rooms.items()):
+            for ws in list(room_sockets):
+                session = self._sessions.get(id(ws))
+                if session is None or session.user_id != user_id:
+                    continue
+                issued_at = (
+                    session.issued_at.replace(tzinfo=timezone.utc)
+                    if session.issued_at.tzinfo is None
+                    else session.issued_at
+                )
+                if normalized_cutoff is not None and issued_at > normalized_cutoff:
+                    continue
+                session.revoked = True
+                stale.append((ws, booth_id))
+        if stale:
+            await asyncio.gather(
+                *[self._close_stale_socket(ws, bid, code=code, reason=reason) for ws, bid in stale],
+                return_exceptions=True,
+            )
 
     @asynccontextmanager
     async def _state_lock(self, booth_id: str) -> AsyncIterator[None]:
@@ -614,9 +696,71 @@ class ListenerConnectionManager:
                 del self._state_locks[booth_id]
 
     async def broadcast(self, booth_id: str, message: dict) -> None:
+        room_snapshot = list(self._rooms.get(booth_id, set()))
+        if not room_snapshot:
+            return
+
+        authenticated_user_ids: set[int] = set()
+        candidates: list[tuple[WebSocket, ListenerSession | None]] = []
+        for ws in room_snapshot:
+            session = self._sessions.get(id(ws))
+            if session is not None and session.revoked:
+                continue
+            candidates.append((ws, session))
+            if session is not None and session.user_id is not None and session.auth_payload is not None:
+                authenticated_user_ids.add(session.user_id)
+
+        users: dict[int, User] = {}
+        session_check_failed = False
+        if authenticated_user_ids:
+            try:
+                with anyio.CancelScope(shield=True):
+                    async with get_session() as db_session:
+                        users = await get_session_users(db_session, authenticated_user_ids)
+            except SQLAlchemyError:
+                logger.exception("Caption session validity check failed; withholding caption message")
+                session_check_failed = True
+
+        recipients: list[tuple[WebSocket, ListenerSession | None]] = []
+        stale_sockets: list[WebSocket] = []
+        for ws, session in candidates:
+            if ws not in self._rooms.get(booth_id, set()):
+                continue
+            if session is not None and session.revoked:
+                continue
+            if session is not None and session.user_id is not None and session.auth_payload is not None:
+                if session_check_failed:
+                    continue
+                if not user_session_is_valid(users.get(session.user_id), session.auth_payload):
+                    session.revoked = True
+                    stale_sockets.append(ws)
+                    continue
+            recipients.append((ws, session))
+
+        if stale_sockets:
+            async def _close_stale(sockets: list[WebSocket]) -> None:
+                await asyncio.gather(
+                    *[
+                        self._close_stale_socket(
+                            ws, booth_id, code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED
+                        )
+                        for ws in sockets
+                    ],
+                    return_exceptions=True,
+                )
+
+            asyncio.create_task(_close_stale(stale_sockets))
+
+        if not recipients:
+            return
+
         payload = json.dumps(message)
         dead: list[WebSocket] = []
-        for ws in list(self._rooms.get(booth_id, set())):
+        for ws, session in recipients:
+            if ws not in self._rooms.get(booth_id, set()):
+                continue
+            if session is not None and (self.get_session(ws) is not session or session.revoked):
+                continue
             try:
                 await ws.send_text(payload)
             except Exception:
@@ -641,6 +785,19 @@ class ListenerConnectionManager:
 
     async def send_booth_state(self, ws: WebSocket, booth_id: str) -> None:
         """Send one newly connected listener the booth's current status, if the booth exists."""
+        session = self._sessions.get(id(ws))
+        if session is not None and session.user_id is not None and session.auth_payload is not None:
+            try:
+                valid = await persisted_session_is_valid(session)
+            except SQLAlchemyError:
+                logger.exception("Caption initial session check failed; closing socket for retry")
+                await self._close_stale_socket(ws, booth_id, code=1011, reason="Authorization check failed")
+                return
+            if not valid:
+                await self._close_stale_socket(
+                    ws, booth_id, code=WS_CLOSE_REVOKED, reason=REASON_SESSION_EXPIRED
+                )
+                return
         async with self._state_lock(booth_id):
             listener_state = _current_listener_state(booth_id)
             if listener_state is not None:
@@ -650,18 +807,38 @@ class ListenerConnectionManager:
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class TTSSession:
+    room_id: int
+    language_code: str
+    booth_id: str
+    user_id: int
+    auth_payload: dict | None = None
+    issued_at: datetime = field(default_factory=utc_now)
+    revoked: bool = False
+
+
 class TTSConnectionManager:
-    def __init__(self, reauthorize_seconds: float = 5.0, max_concurrent_authorizations: int = 4) -> None:
+    def __init__(
+        self,
+        reauthorize_seconds: float = 5.0,
+        max_concurrent_authorizations: int = 4,
+        *,
+        close_timeout_seconds: float = 2.0,
+    ) -> None:
         self._rooms: dict[str, set[WebSocket]] = {}
         self._authorizers: dict[WebSocket, Callable[[], Awaitable[None]]] = {}
         # Rechecking on every bundle would cost one DB read per subscriber per segment, so a
         # subscriber is rechecked at most once per window, the same staleness the booth channel allows.
         self.reauthorize_seconds = reauthorize_seconds
+        self.close_timeout_seconds = close_timeout_seconds
         self._authorized_at: dict[WebSocket, float] = {}
         # Keeps a large audience from taking every pooled DB connection at once.
         self._authorization_slots = asyncio.Semaphore(max_concurrent_authorizations)
         # What each socket listens to and since when, for listening time (#1166).
         self._subscribed: dict[WebSocket, tuple[int, str, str, datetime]] = {}
+        # User-account TTS sessions for immediate cutoff revocation.
+        self._user_sessions: dict[WebSocket, TTSSession] = {}
 
     def _get_key(self, room_id: int, language_code: str, booth_id: str) -> str:
         return f"{room_id}-{language_code}-{booth_id}"
@@ -674,22 +851,85 @@ class TTSConnectionManager:
         booth_id: str,
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
+        user_id: int | None = None,
+        auth_payload: dict | None = None,
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         self._rooms.setdefault(key, set()).add(ws)
         self._subscribed[ws] = (room_id, language_code, booth_id, datetime.now(tz=timezone.utc))
         if authorize is not None:
             self._authorizers[ws] = authorize
+        if user_id is not None:
+            issued_at = (token_issued_at(auth_payload) if auth_payload is not None else None) or utc_now()
+            self._user_sessions[ws] = TTSSession(
+                room_id=room_id,
+                language_code=language_code,
+                booth_id=booth_id,
+                user_id=user_id,
+                auth_payload=auth_payload,
+                issued_at=issued_at,
+            )
 
     def remove(self, ws: WebSocket, room_id: int, language_code: str, booth_id: str) -> None:
         self._authorizers.pop(ws, None)
         self._authorized_at.pop(ws, None)
         self._subscribed.pop(ws, None)
+        self._user_sessions.pop(ws, None)
         key = self._get_key(room_id, language_code, booth_id)
         room = self._rooms.get(key, set())
         room.discard(ws)
         if not room:
             self._rooms.pop(key, None)
+
+    def get_user_session(self, ws: WebSocket) -> TTSSession | None:
+        return self._user_sessions.get(ws)
+
+    async def _close_stale_socket(
+        self,
+        ws: WebSocket,
+        session: TTSSession,
+        *,
+        code: int = WS_CLOSE_REVOKED,
+        reason: str = REASON_SESSION_EXPIRED,
+    ) -> None:
+        session.revoked = True
+        self.remove(ws, session.room_id, session.language_code, session.booth_id)
+        try:
+            await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=self.close_timeout_seconds)
+        except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
+            logger.debug("Stale TTS socket closed before revocation could notify it", exc_info=True)
+
+    async def close_user_sessions(
+        self,
+        user_id: int,
+        *,
+        code: int = WS_CLOSE_REVOKED,
+        reason: str = REASON_SESSION_EXPIRED,
+        cutoff: datetime | None = None,
+    ) -> None:
+        """Disconnect account-authenticated TTS sockets for *user_id* issued at or before *cutoff*."""
+        normalized_cutoff = (
+            cutoff.replace(tzinfo=timezone.utc) if cutoff is not None and cutoff.tzinfo is None else cutoff
+        )
+        stale: list[tuple[WebSocket, TTSSession]] = []
+        for ws, session in list(self._user_sessions.items()):
+            if session.user_id != user_id:
+                continue
+            issued_at = (
+                session.issued_at.replace(tzinfo=timezone.utc)
+                if session.issued_at.tzinfo is None
+                else session.issued_at
+            )
+            if normalized_cutoff is not None and issued_at > normalized_cutoff:
+                continue
+            session.revoked = True
+            self.remove(ws, session.room_id, session.language_code, session.booth_id)
+            stale.append((ws, session))
+        if stale:
+            await asyncio.gather(
+                *[self._close_stale_socket(ws, session, code=code, reason=reason) for ws, session in stale],
+                return_exceptions=True,
+            )
 
     def has_listeners(self, room_id: int, language_code: str, booth_id: str) -> bool:
         key = self._get_key(room_id, language_code, booth_id)
@@ -768,7 +1008,7 @@ class TTSConnectionManager:
 manager = ConnectionManager()
 
 
-async def persisted_session_is_valid(session: Session) -> bool:
+async def persisted_session_is_valid(session: Session | ListenerSession | TTSSession) -> bool:
     """Never cache credential cutoffs: another worker may have changed them."""
     if session.user_id is None:
         return True

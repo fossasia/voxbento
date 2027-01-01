@@ -34,7 +34,13 @@ from portal.database import (
 from portal.models import utc_now
 from portal.roles import INTERPRETER
 from portal.routers.auth import revoke_password_tokens
-from portal.websockets.manager import ConnectionManager, Session, persisted_session_is_valid
+from portal.websockets.manager import (
+    ConnectionManager,
+    ListenerConnectionManager,
+    Session,
+    TTSConnectionManager,
+    persisted_session_is_valid,
+)
 
 
 @pytest.mark.anyio
@@ -540,3 +546,106 @@ async def test_broadcast_batch_preserves_cutoff_boundaries_and_missing_users(acc
     assert [session.revoked for session in sessions] == [True, True, False, False, True, True]
     await asyncio.sleep(0.01)
     assert [socket.closed for socket in recipients] == [True, True, False, False, True, True]
+
+
+@pytest.mark.anyio
+async def test_listener_broadcast_revokes_other_worker_account_socket_and_preserves_independent_listeners(account):
+    uid, token = account
+    cutoff = utc_now()
+    stale_payload = decode_token(token)
+    stale_payload.pop("session_version", None)
+    stale_payload["iat"] = (cutoff - timedelta(seconds=5)).timestamp()
+    fresh_payload = decode_token(token)
+    fresh_payload.pop("session_version", None)
+    fresh_payload["iat"] = (cutoff + timedelta(seconds=5)).timestamp()
+
+    async with get_session() as db:
+        (await get_user_by_id(db, uid)).sessions_valid_after = cutoff
+
+    listeners = ListenerConnectionManager()
+    stale_ws = Socket()
+    fresh_ws = Socket()
+    independent_ws = Socket()
+    listeners.add(stale_ws, "test-1-en", user_id=uid, auth_payload=stale_payload)
+    listeners.add(fresh_ws, "test-1-en", user_id=uid, auth_payload=fresh_payload)
+    listeners.add(independent_ws, "test-1-en")
+
+    await listeners.broadcast("test-1-en", {"type": "caption", "text": "Protected caption"})
+    await asyncio.sleep(0.01)
+
+    assert stale_ws.sent == []
+    assert stale_ws.closed is True
+    assert len(fresh_ws.sent) == 1
+    assert fresh_ws.closed is False
+    assert len(independent_ws.sent) == 1
+    assert independent_ws.closed is False
+
+
+@pytest.mark.anyio
+async def test_listener_broadcast_fails_closed_for_account_sockets_on_db_error(account, monkeypatch):
+    uid, token = account
+    listeners = ListenerConnectionManager()
+    account_ws = Socket()
+    independent_ws = Socket()
+    listeners.add(account_ws, "test-1-en", user_id=uid, auth_payload=decode_token(token))
+    listeners.add(independent_ws, "test-1-en")
+
+    monkeypatch.setattr(
+        sockets,
+        "get_session_users",
+        AsyncMock(side_effect=OperationalError("select", {}, Exception("db down"))),
+    )
+
+    await listeners.broadcast("test-1-en", {"type": "caption", "text": "Protected caption"})
+    assert account_ws.sent == []
+    assert len(independent_ws.sent) == 1
+
+
+@pytest.mark.anyio
+async def test_listener_cleanup_preserves_newly_authenticated_caption_session(account):
+    uid, token = account
+    cutoff = utc_now()
+    stale_payload = decode_token(token)
+    stale_payload["iat"] = (cutoff - timedelta(seconds=5)).timestamp()
+    fresh_payload = decode_token(token)
+    fresh_payload["iat"] = (cutoff + timedelta(seconds=5)).timestamp()
+
+    listeners = ListenerConnectionManager()
+    stale_ws = Socket()
+    fresh_ws = Socket()
+    listeners.add(stale_ws, "test-1-en", user_id=uid, auth_payload=stale_payload)
+    listeners.add(fresh_ws, "test-1-en", user_id=uid, auth_payload=fresh_payload)
+
+    await listeners.close_user_sessions(uid, cutoff=cutoff)
+    assert stale_ws.closed is True
+    assert fresh_ws.closed is False
+
+
+@pytest.mark.anyio
+async def test_tts_cleanup_closes_stale_user_sessions_and_preserves_fresh_and_independent(account):
+    uid, token = account
+    cutoff = utc_now()
+    stale_payload = decode_token(token)
+    stale_payload["iat"] = (cutoff - timedelta(seconds=5)).timestamp()
+    fresh_payload = decode_token(token)
+    fresh_payload["iat"] = (cutoff + timedelta(seconds=5)).timestamp()
+    other_payload = decode_token(create_user_token(user_id=uid + 1, email="other@example.org"))
+    other_payload["iat"] = (cutoff - timedelta(seconds=5)).timestamp()
+
+    tts = TTSConnectionManager()
+    stale_ws = Socket()
+    fresh_ws = Socket()
+    other_ws = Socket()
+    public_ws = Socket()
+    tts.add(stale_ws, 1, "en", "test-1-en", user_id=uid, auth_payload=stale_payload)
+    tts.add(fresh_ws, 1, "en", "test-1-en", user_id=uid, auth_payload=fresh_payload)
+    tts.add(other_ws, 1, "en", "test-1-en", user_id=uid + 1, auth_payload=other_payload)
+    tts.add(public_ws, 1, "en", "test-1-en")
+
+    await tts.close_user_sessions(uid, cutoff=cutoff)
+    assert stale_ws.closed is True
+    assert tts.get_user_session(stale_ws) is None
+    assert fresh_ws.closed is False
+    assert other_ws.closed is False
+    assert public_ws.closed is False
+    assert tts.has_listeners(1, "en", "test-1-en") is True
