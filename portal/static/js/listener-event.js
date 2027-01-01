@@ -540,10 +540,10 @@ function openTtsWs(roomId, langCode, boothId) {
       try {
         var frame = window.TTSParser.parseFrame(event.data);
         if (!event.programDelivered) {
-          if (!noteSegment(frame.header, event.data)) return;
-          speechDelivery.schedule(frame.header, () => {
+          const schedule = () => speechDelivery.schedule(frame.header, () => {
             ws.onmessage({data: event.data, programDelivered: true});
           });
+          if (noteSegment(frame.header, schedule)) schedule();
           return;
         }
         var seq = frame.header.seq;
@@ -773,46 +773,59 @@ function openCaptionsWs(boothId) {
   };
 }
 
+function rememberSegment(seq, id, original) {
+  recentSegments.set(seq, { id, original });
+  if (recentSegments.size > HISTORY_LIMIT) recentSegments.delete(Math.min(...recentSegments.keys()));
+}
+
 // Check identities on receipt, before program delays can reorder presentation.
 // Only originals arrive in order. A lower speech sequence can simply be late.
-function noteSegment({ seq, segment_id: id }, speech = null) {
+function noteSegment({ seq, segment_id: id }, schedule = null) {
   if (!seq || !id) return true;
-  const original = !speech;
+  const original = !schedule;
   const known = recentSegments.get(seq);
   const conflict = known && known.id !== id;
-  if (speech && retiredSegmentIds.has(id)) return false;
+  if (schedule && retiredSegmentIds.has(id)) return false;
 
   // A replacement's first bundle can beat its original on the other socket.
   // Hold at most one such frame until the next original settles its identity.
-  const fullHistory = recentSegments.size === HISTORY_LIMIT;
   const conflictsWithOriginal = conflict && known.original && !captionsInterrupted;
-  const outsideHistory = seq === 1 && !known && fullHistory;
-  if (speech && (conflictsWithOriginal || (outsideHistory && expectedSeq > 1))) {
-    earlySpeech = { id, speech };
+  const belowOriginals = !known && seq < lastOriginalSeq;
+  const outsideHistory = !known && seq === 1 && recentSegments.size === HISTORY_LIMIT;
+  const possibleRestart = outsideHistory || (belowOriginals && (seq === 1 || captionsInterrupted));
+  // A matching draft already seen before the higher original belongs to
+  // this history, even if its own final never arrived on the captions feed.
+  const earlierDraft = possibleRestart && Number(document.getElementById("segment-" + id)?.dataset.afterSeq) < seq;
+  if (schedule && (conflictsWithOriginal || (possibleRestart && !earlierDraft))) {
+    earlySpeech = { seq, id, schedule };
     return false;
   }
 
   // A booth recreated at the same address reuses numbers. While captions
   // were down, even the entire visible history may have come from speech.
-  const firstAfterGap = seq === 1 && captionsInterrupted && recentSegments.size > 0;
-  const restarted = original && !known && (seq < lastOriginalSeq || outsideHistory || firstAfterGap);
-  const matchingSpeech = original && earlySpeech?.id === id && earlySpeech.speech;
+  const firstAfterGap = !known && seq === 1 && captionsInterrupted && recentSegments.size > 0;
+  const restarted = original && (belowOriginals || outsideHistory || firstAfterGap);
+  const held = original && earlySpeech;
   if (restarted || conflict) {
     // Synthesis can finish on the new socket after both feeds reconnect.
     retiredSegmentIds = new Set(Array.from(recentSegments.values(), (segment) => segment.id));
     captionDelivery.reset();
-    if (original || captionsInterrupted || expectedSeq !== null) audioScheduler?.reset();
+    // A reconnect clears the waiting queue but keeps already scheduled audio.
+    if (wantsSpokenTranslation()) audioScheduler?.reset();
     resetSegmentQueue();
     resetCaptions();
+  } else if (held && seq > lastOriginalSeq && !recentSegments.has(held.seq)) {
+    // The counter continued. Keep a previously unseen late sentence, subject
+    // to the usual playback cutoff if a later sentence is already scheduled.
+    rememberSegment(held.seq, held.id, false);
   }
   if (original) {
     lastOriginalSeq = seq;
     captionsInterrupted = false;
     earlySpeech = null;
   }
-  if (original || !known || conflict) recentSegments.set(seq, { id, original });
-  if (recentSegments.size > HISTORY_LIMIT) recentSegments.delete(Math.min(...recentSegments.keys()));
-  if (matchingSpeech) ttsWs?.onmessage({ data: matchingSpeech });
+  if (original || !known || conflict) rememberSegment(seq, id, original);
+  if (held && recentSegments.get(held.seq)?.id === held.id) held.schedule();
   return true;
 }
 
@@ -853,6 +866,7 @@ function renderCaptionRow({ seq, segment_id: segmentId, caption, translation, st
     block.className = "caption-history-block";
     if (key) block.id = "segment-" + key;
     if (seq) block.dataset.seq = String(seq);
+    else if (!status) block.dataset.afterSeq = String(lastOriginalSeq);
     placeCaptionRow(historyBox, block, seq, status === "final");
     while (historyBox.children.length > HISTORY_LIMIT) historyBox.removeChild(historyBox.firstChild);
     if (!block.parentNode) return; // Older than the retained history.

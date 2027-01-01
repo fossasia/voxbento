@@ -1010,6 +1010,56 @@ async function run() {
   sendFloorSegment(1, 'reconnected', 'After', 'Après', 'caption');
   assert(order() === '[1,1,1,1]' && activeSpeech.size === 1,
     'a replacement bundle arriving first after both sockets reconnect stops only the old scheduled speech');
+
+  for (const [count, first] of [[1, 1], [49, 2], [50, 1]]) {
+    timeline = [];
+    choose(languageSelect, 'http://mtx/floor2/whep');
+    for (let seq = 200 - count; seq <= 199; seq++) sendFloorSegment(seq, 'old-' + seq, 'Old', 'Avant', 'caption');
+    sendFloorSegment(199, 'old-199', 'Old', 'Avant', 'audio');
+    if (count > 1) {
+      captionsSocket().onclose({ code: 1006 });
+      ttsSocket().onclose({ code: 1006 });
+      runTimers(1000);
+      captionsSocket().onopen();
+    }
+    sendFloorSegment(first, newId, 'Fresh', 'Nouveau', 'audio');
+    assert(order() === '[199]' && activeSpeech.size === 1,
+      'an early bundle alone cannot stop speech after ' + count + ' higher originals');
+    sendFloorSegment(first, newId, 'Fresh', 'Nouveau', 'caption');
+    sendFloorSegment(199, 'old-199', 'Old', 'Avant', 'audio');
+    assert(order() === JSON.stringify([199, first]) && activeSpeech.size === 1 &&
+      JSON.stringify(captionRows()) === JSON.stringify([['segment-seq-' + first, 'Fresh', 'Nouveau']]),
+      'confirmation keeps bundle ' + first + ' and clears the previous ' + count + ' rows');
+  }
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  sendFloorSegment(1, oldId, 'Old', 'Avant', 'audio');
+  ttsSocket().onclose({ code: 1006 });
+  runTimers(1000);
+  assert(activeSpeech.size === 1, 'a routine speech reconnect leaves the scheduled voice alone');
+  sendFloorSegment(1, newId, 'Fresh', 'Nouveau', 'audio');
+  assert(order() === '[1,1]' && activeSpeech.size === 1,
+    'a different UUID replacing a bundle-only row stops speech scheduled before that reconnect');
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  for (const stage of ['caption', 'audio']) sendFloorSegment(32, 'later', 'Later', 'Après', stage);
+  captionsSocket().onclose({ code: 1006 });
+  runTimers(1000);
+  sendFloorSegment(31, 'earlier', 'Earlier', 'Avant', 'audio');
+  sendFloorSegment(33, 'next', 'Next', '', 'caption');
+  assert(order() === '[32]' && activeSpeech.size === 1 &&
+    JSON.stringify(captionRows()) === '[["segment-seq-31","Earlier","Avant"],["segment-seq-32","Later","Après"],["segment-seq-33","Next"]]',
+    'a continuing counter restores a late row without replaying expired speech');
+
+  timeline = [];
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  receive({ type: 'caption', status: 'partial', segment_id: 'draft', text: 'Ear' });
+  sendFloorSegment(2, 'later', 'Later', 'Après', 'caption');
+  sendFloorSegment(1, 'draft', 'Earlier', 'Avant', 'audio');
+  assert(order() === '[1]' && JSON.stringify(captionRows()) === '[["segment-seq-1","Earlier","Avant"],["segment-seq-2","Later"]]',
+    'a draft seen before the second original lets a late first bundle settle immediately');
   window.AudioScheduler = stubScheduler;
 
   console.log('\n── Translations before source captions ──');
