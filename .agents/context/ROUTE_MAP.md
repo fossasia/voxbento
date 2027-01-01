@@ -371,11 +371,11 @@ the admin CSRF token (`require_admin_csrf`, `X-CSRF-Token`).
   meaning: `stage` is the raw floor-bot stage (`launching`, `in_meeting`, `dead`, …;
   `unknown` when the service is unreachable); the managed lifecycle is in `state`.
 - `GET /api/rooms/{room_id}/translation-health` (room coordinators and owners, #1194)
-  returns `{state, translated, failed, stale, window_seconds, complete}` for the room's
+  returns `{translates, state, translated, failed, stale, window_seconds, complete}` for the room's
   translations over the last 5 minutes. `state` is `idle`, `healthy`, `lagging` (a
   segment was dropped as stale, or p95 start lag is at least half of
   `TRANSLATION_MAX_LAG_SECONDS`) or `failing` (at least 2 failures, and at least half
-  of all outcomes). Mission Control polls it for rooms that translate. `complete` is false while the
+  of all outcomes). `translates` says whether the room translates now (floor translation or any booth with translation on). Mission Control polls it for every room and shows or hides the room's Translation status from it, so no reload is needed when translation is turned on or off. `complete` is false while the
   latest 100,000 outcomes no longer cover the whole window.
 
 `POST /oauth/token` accepts an optional `event` slug for the authorization-code

@@ -2636,15 +2636,40 @@ async def api_floor_transcription_status(room_id: int):
 
 @router.get("/api/rooms/{room_id}/translation-health", dependencies=[Depends(require_room_event_access)])
 async def api_room_translation_health(room_id: int):
-    health = translation_metrics.room(room_id, settings.translation_max_lag_seconds or None)
-    return {
-        "state": health.state,
-        "translated": health.translated,
-        "failed": health.failed,
-        "stale": health.stale,
-        "window_seconds": int(translation_metrics.window),
-        "complete": translation_metrics.complete,
-    }
+    async with get_session() as session:
+        translates = bool(
+            await session.scalar(select(Room.floor_translation_enabled).where(Room.id == room_id))
+        ) or bool(
+            await session.scalar(
+                select(DBBooth.id)
+                .join(Room, Room.id == DBBooth.room_id)
+                .where(
+                    DBBooth.room_id == room_id,
+                    DBBooth.event_id == Room.event_id,
+                    DBBooth.translation_enabled.is_(True),
+                )
+                .limit(1)
+            )
+        )
+    if translates:
+        health = translation_metrics.room(room_id, settings.translation_max_lag_seconds or None)
+        counts = {
+            "state": health.state,
+            "translated": health.translated,
+            "failed": health.failed,
+            "stale": health.stale,
+        }
+    else:
+        counts = {"state": "idle", "translated": 0, "failed": 0, "stale": 0}
+    return JSONResponse(
+        {
+            "translates": translates,
+            **counts,
+            "window_seconds": int(translation_metrics.window),
+            "complete": translation_metrics.complete,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post(
