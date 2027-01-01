@@ -341,6 +341,7 @@ async def get_rooms(
     return [
         {
             "id": r.id,
+            "eventyay_room_id": r.eventyay_room_id,
             "display_name": r.display_name,
             "created_at": _format_timestamp(r.created_at),
         }
