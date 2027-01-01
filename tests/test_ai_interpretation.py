@@ -8,6 +8,7 @@ import portal.globals as pg
 from portal import database
 from portal.database import get_session
 from portal.models import AIVocabularyEntry, DBBooth, Event, Room
+from portal.translations import vocabulary
 from portal.translations.prompts import (
     MAX_PROMPT_CHARS,
     build_interpretation_messages,
@@ -725,7 +726,7 @@ async def glossary_room():
 
 
 @pytest.mark.anyio
-async def test_high_priority_tie_preserves_a_spoken_name_for_term_protection(glossary_room):
+async def test_high_priority_tie_preserves_a_spoken_name_in_the_prompt_and_term_protection(glossary_room):
     session, room = glossary_room
     session.add_all(
         AIVocabularyEntry(
@@ -733,6 +734,7 @@ async def test_high_priority_tie_preserves_a_spoken_name_for_term_protection(glo
             source_term=f"Speaker{i}",
             target_language="de",
             target_term=f"Redner{i}",
+            description="x" * 120,
             match_type="exact",
             priority=90,
         )
@@ -743,24 +745,61 @@ async def test_high_priority_tie_preserves_a_spoken_name_for_term_protection(glo
     text = "Welcome, speaker0!"
     entries = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", text)
 
-    assert [e.source_term for e in entries] == [f"Speaker{i}" for i in range(80, 1, -1)] + ["Speaker0"]
+    prompt = build_interpretation_system_prompt(
+        source_language_name="English", target_language_name="German", vocabulary_entries=entries
+    )
+    assert "<<<Speaker0>>> -> <<<Redner0>>>" in prompt
+    assert "<<<Speaker2>>>" not in prompt  # The descriptions exhaust the prompt budget.
+    assert [e.source_term for e in entries] == ["Speaker0"] + [f"Speaker{i}" for i in range(80, 1, -1)]
     assert protect_terms(text, entries) == ProtectedSegment("Welcome, [1]!", ("Redner0",))
+
+
+@pytest.mark.anyio
+async def test_high_priority_tie_prefers_a_protectable_term_in_unspaced_text(glossary_room):
+    session, room = glossary_room
+
+    def entry(source: str, target: str, match_type: str = "exact") -> AIVocabularyEntry:
+        return AIVocabularyEntry(
+            event_id=room.event_id, source_term=source, target_term=target, priority=90, match_type=match_type
+        )
+
+    session.add_all([entry("AI", "KI", "phrase"), entry("東京", "Tokio")])
+    session.add_all(entry(f"Unused{i}", "Unused") for i in range(79))
+    ordinary = entry("発表", "Ankündigung")
+    ordinary.priority = 89
+    session.add(ordinary)
+    await session.flush()
+
+    text = "東京でOpenAIが発表した。"
+    entries = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", text)
+
+    assert protect_terms(text, entries).target_terms == ("Tokio",)
+    assert [e.source_term for e in entries[:3]] == ["東京", "AI", "Unused78"]
+    single = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", text, 1)
+    assert [e.source_term for e in single] == ["東京"]
+    # Ordinary exact entries still need a word boundary to become candidates.
+    uncapped = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", text, 82)
+    assert "発表" not in [e.source_term for e in uncapped]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("text", "cap", "expected"),
     [
-        ("Ava, Lee and Max", 4, ["Nora", "Lee", "Max", "Ava"]),
+        ("Ava, Lee and Max", 4, ["Lee", "Max", "Ava", "Nora"]),
         ("Ava, Lee and Max", 2, ["Lee", "Max"]),
         ("lee and Avalanche", 2, ["Nora", "Pia"]),
+        ("Ava\u0301 and Lee", 2, ["Lee", "Nora"]),
         ("Maximize", 1, ["Max"]),
+        ("Maximize Ava", 3, ["Ava", "Max", "Nora"]),
+        ("Straße Maximize and Ava", 2, ["Ava", "Max"]),
+        ("Maximize Ava and Max", 2, ["Max", "Ava"]),
         ("Ava, Pia and Nora", 2, ["Nora", "Pia"]),
         ("Ava", 6, ["Nora", "Pia", "Jules", "Lee", "Max", "Ava"]),
         ("Ava", 0, []),
     ],
 )
-async def test_high_priority_tie_keeps_rank_order_and_respects_match_rules(glossary_room, text, cap, expected):
+async def test_high_priority_tie_ranks_whole_matches_then_substrings_then_absences(glossary_room, text, cap, expected):
     session, room = glossary_room
     session.add_all(
         AIVocabularyEntry(
@@ -813,6 +852,69 @@ async def test_high_priority_tie_preserves_scope_priority_and_duplicate_winners(
     assert await targets("Jules", 2) == ["Room Pia", "Room Nora"]
     assert await targets("Ava and Jules", 2) == ["Room Pia", "Room Ava"]
     assert await targets("Ava and Jules", 3) == ["Room Pia", "Room Nora", "Room Ava"]
+
+
+@pytest.mark.anyio
+async def test_high_priority_tie_in_a_booth_keeps_stronger_entries_and_filters_language_and_event(glossary_room):
+    session, room = glossary_room
+    booth = await database.create_booth(
+        session, event_id=room.event_id, room_id=room.id, language_code="en", language_name="English"
+    )
+    other = await database.create_event(session, slug="other", display_name="Other")
+    session.add_all(
+        AIVocabularyEntry(
+            event_id=room.event_id,
+            booth_id=booth.id,
+            source_term=name,
+            target_term=name,
+            target_language=language,
+            priority=priority,
+        )
+        for name, language, priority in [
+            ("Ava", "all", 90),
+            ("Nora", "de", 90),
+            ("Max", "de", 90),
+            ("Lee", "fr", 90),
+            ("Pinned", "de", 91),
+        ]
+    )
+    session.add(AIVocabularyEntry(event_id=other.id, source_term="Pia", target_term="Pia", priority=100))
+    await session.flush()
+
+    async def selected(cap: int) -> list[str]:
+        entries = await resolve_vocabulary_entries(session, room.event_id, room.id, booth.id, "de", "Lee Pia Ava", cap)
+        return [e.source_term for e in entries]
+
+    assert await selected(3) == ["Pinned", "Ava", "Max"]
+    assert await selected(80) == ["Pinned", "Max", "Nora", "Ava"]
+
+
+@pytest.mark.anyio
+async def test_high_priority_tie_yields_while_scanning_absent_exact_terms_and_stops_when_full(
+    glossary_room, monkeypatch
+):
+    session, room = glossary_room
+    session.add_all(
+        AIVocabularyEntry(
+            event_id=room.event_id, source_term=f"Name{i}", target_term="Name", match_type="exact", priority=90
+        )
+        for i in range(41)
+    )
+    await session.flush()
+    pause = AsyncMock(wraps=vocabulary.asyncio.sleep)
+    regex = MagicMock(wraps=vocabulary.re)
+    monkeypatch.setattr(vocabulary, "_RESOLVER_YIELD_EVERY", 10)
+    monkeypatch.setattr(vocabulary, "asyncio", MagicMock(sleep=pause))
+    monkeypatch.setattr(vocabulary, "re", regex)
+
+    entries = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", "Unrelated", 2)
+    assert [e.source_term for e in entries] == ["Name40", "Name39"]
+    assert pause.await_count >= 8  # Four yields streaming the rows, four scanning the tie.
+    regex.search.assert_not_called()
+
+    pause.reset_mock()
+    await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", "Name40 Name39", 2)
+    assert pause.await_count == 4  # Only the initial stream needs a full scan.
 
 
 @pytest.mark.anyio

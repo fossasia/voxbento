@@ -217,6 +217,8 @@ def _mentions(entry: AIVocabularyEntry, transcript_text: str, folded_text: str |
         haystack = folded_text if folded_text is not None else transcript_text.casefold()
     term = entry.source_term if entry.case_sensitive else entry.source_term.casefold()
     if entry.match_type == "exact":
+        if term not in haystack:
+            return False
         # Word boundaries, so "US" does not match inside "USB" or "status".
         # Case folding rather than re.IGNORECASE, to stay consistent with the
         # phrase branch and the overlap rules (so "Straße" matches "STRASSE").
@@ -267,6 +269,23 @@ def has_term_boundaries(text: str, start: int, end: int) -> bool:
     return end == len(text) or (
         not unicodedata.category(text[end]).startswith("M") and not _cuts_word(text[end - 1], text[end])
     )
+
+
+def _has_whole_mention(entry: AIVocabularyEntry, text: str, folded_text: str, folded_edges: set[int] | None) -> bool:
+    """Check for a span usable by term protection without collecting every occurrence."""
+    haystack = text if entry.case_sensitive else folded_text
+    term = entry.source_term if entry.case_sensitive else entry.source_term.casefold()
+    if not term:
+        return False
+    start = haystack.find(term)
+    while start >= 0:
+        end = start + len(term)
+        if has_term_boundaries(haystack, start, end) and (
+            entry.case_sensitive or folded_edges is None or (start in folded_edges and end in folded_edges)
+        ):
+            return True
+        start = haystack.find(term, end)
+    return False
 
 
 def _keeps_case(entry: VocabularyEntryInput | AIVocabularyEntry) -> bool:
@@ -485,25 +504,33 @@ async def resolve_vocabulary_entries(
     if cutoff.priority < HIGH_PRIORITY_THRESHOLD or not tied(deduplicated[max_entries]):
         return selected
 
-    # Only the tie split by the cap can change. Keep the original order by dropping
-    # the last unmentioned rows and appending the first omitted matches.
-    unmentioned: list[int] = []
-    replacements: list[AIVocabularyEntry] = []
-    for index, entry in enumerate(deduplicated):
-        if index and index % _RESOLVER_YIELD_EVERY == 0:
-            await asyncio.sleep(0)
-        if index < max_entries:
-            if tied(entry) and not _mentions(entry, transcript_text, folded_text):
-                unmentioned.append(index)
-        elif len(replacements) == len(unmentioned) or not tied(entry):
-            break
-        elif _mentions(entry, transcript_text, folded_text):
-            replacements.append(entry)
+    # Only reorder the split tie. Whole matches can be protected locally and should
+    # reach the LLM before long descriptions exhaust its separate character budget.
+    while selected and tied(selected[-1]):
+        selected.pop()
+    slots = max_entries - len(selected)
+    # As in find_term_spans, don't split a folded character (e.g. ß -> ss).
+    folded_edges = None
+    if len(folded_text) != len(transcript_text):
+        folded_edges = set(itertools.accumulate((len(c.casefold()) for c in transcript_text), initial=0))
 
-    if not replacements:
-        return selected
-    dropped = set(unmentioned[-len(replacements) :])
-    return [entry for index, entry in enumerate(selected) if index not in dropped] + replacements
+    prompt_only: list[AIVocabularyEntry] = []
+    absent: list[AIVocabularyEntry] = []
+    for index in range(len(selected), len(deduplicated)):
+        entry = deduplicated[index]
+        if not tied(entry):
+            break
+        if _has_whole_mention(entry, transcript_text, folded_text, folded_edges):
+            selected.append(entry)
+            if len(selected) == max_entries:
+                return selected
+        else:
+            fallback = prompt_only if _mentions(entry, transcript_text, folded_text) else absent
+            if len(fallback) < slots:
+                fallback.append(entry)
+        if (index + 1) % _RESOLVER_YIELD_EVERY == 0:
+            await asyncio.sleep(0)
+    return (selected + prompt_only + absent)[:max_entries]
 
 
 async def mentioned_glossary_terms(

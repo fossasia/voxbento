@@ -89,9 +89,9 @@ VoxBento selects up to 80 glossary entries per segment for each target language.
 1. It considers entries for that language and entries marked `all`. Terms below priority 90 must appear in the segment.
 2. For duplicate terms, booth entries take precedence over room entries, then event-wide entries. Higher priority wins within a scope.
 3. Entries with priority 90 or higher get the first slots, even when absent from the segment. Within this group, scope comes first, then priority.
-4. If the limit splits a group with the same scope and priority of 90 or higher, terms that match the segment get preference.
+4. If the limit splits a group with the same scope and priority of 90 or higher, whole matches come first. Matches usable only in a prompt, such as a `phrase` match for `AI` inside `OpenAI`, come next. Absent terms come last. Within each group, newer entries come first.
 
-The prompt character limit can further reduce the number of entries sent to a provider.
+The 8,000-character system prompt limit applies only to LLMs and can further reduce the number of terms they receive. Built-in models and LibreTranslate use placeholders to protect whole matches. In scripts written without spaces, a term such as `東京` can count as a whole match in `東京で`.
 
 ## Glossary in Speech Recognition
 
