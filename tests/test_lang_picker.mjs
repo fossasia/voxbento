@@ -5,6 +5,7 @@
  * Run with: node tests/test_lang_picker.mjs
  */
 import assert from 'node:assert/strict';
+import { mock } from 'node:test';
 
 import { initLangPicker, matchLanguages } from '../portal/static/js/lang-picker.js';
 import { bindModelFilter, syncModelOptions } from '../portal/static/js/model-filter.js';
@@ -142,6 +143,48 @@ assert.deepEqual(matchLanguages(LANGUAGES, new Set(), 'zzz'), [], 'no match');
   els.searchEl.handlers.keydown(enter);
   assert.equal(enter.prevented, true, 'Enter does not submit the form while picking');
   assert.deepEqual(hiddenCodes(els), ['en']);
+}
+
+// Tab away and quickly back: the old blur must not close the reopened list.
+{
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const els = createPicker(['en']);
+    const { focus, input, blur, keydown } = els.searchEl.handlers;
+    focus();
+    els.searchEl.value = 'fr';
+    input();
+    blur();
+    mock.timers.tick(50);
+    focus();
+    mock.timers.tick(200);
+
+    keydown(key('ArrowDown'));
+    const enter = key('Enter');
+    keydown(enter);
+    assert.equal(enter.prevented, true, 'Enter still picks a suggestion after refocus');
+    assert.deepEqual(hiddenCodes(els), ['en', 'fr']);
+
+    els.searchEl.value = 'ger';
+    input();
+    assert.equal(els.dropdownEl.hidden, false);
+    blur();
+    mock.timers.tick(200);
+    assert.equal(els.dropdownEl.hidden, true, 'leaving the picker still closes the list');
+
+    // A click during the blur delay restores focus as part of the selection.
+    focus();
+    blur();
+    mock.timers.tick(50);
+    assert.equal(els.dropdownEl.hidden, false);
+    els.searchEl.focus = focus;
+    els.dropdownEl.children[0].handlers.mousedown({ preventDefault() {} });
+    mock.timers.tick(200);
+    assert.deepEqual(hiddenCodes(els), ['en', 'fr', 'de']);
+    assert.equal(els.dropdownEl.hidden, true, 'restoring focus after a click keeps the list closed');
+  } finally {
+    mock.timers.reset();
+  }
 }
 
 // The Enter that confirms an IME composition is left to the input method.

@@ -8,6 +8,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 
 import pycountry
 from sqlalchemy import ColumnElement, case, or_, select
@@ -194,10 +195,16 @@ def parse_vocabulary_csv(file_content: str) -> tuple[list[VocabularyEntryInput],
     return entries, warnings
 
 
-def _term_matches(entry: AIVocabularyEntry, transcript_text: str) -> bool:
+@lru_cache(maxsize=32)
+def _marks_in(text: str) -> str:
+    """The combining marks in ``text``, escaped for use inside a regex character class."""
+    return re.escape("".join(sorted({char for char in text if unicodedata.category(char).startswith("M")})))
+
+
+def _term_matches(entry: AIVocabularyEntry, transcript_text: str, folded_text: str | None = None) -> bool:
     if entry.priority >= HIGH_PRIORITY_THRESHOLD:
         return True
-    return _mentions(entry, transcript_text)
+    return _mentions(entry, transcript_text, folded_text)
 
 
 def _mentions(entry: AIVocabularyEntry, transcript_text: str, folded_text: str | None = None) -> bool:
@@ -210,10 +217,15 @@ def _mentions(entry: AIVocabularyEntry, transcript_text: str, folded_text: str |
         haystack = folded_text if folded_text is not None else transcript_text.casefold()
     term = entry.source_term if entry.case_sensitive else entry.source_term.casefold()
     if entry.match_type == "exact":
+        if term not in haystack:
+            return False
         # Word boundaries, so "US" does not match inside "USB" or "status".
         # Case folding rather than re.IGNORECASE, to stay consistent with the
         # phrase branch and the overlap rules (so "Straße" matches "STRASSE").
-        return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", haystack) is not None
+        # \w alone leaves out the vowel signs that "कमी" and "কমা" are spelled with, so add the marks in the text.
+        # One regex search, rather than checking each occurrence in Python, keeps long transcripts fast.
+        edge = rf"[\w{_marks_in(haystack)}]"
+        return re.search(rf"(?<!{edge}){re.escape(term)}(?!{edge})", haystack) is not None
     return term in haystack
 
 
@@ -248,6 +260,32 @@ def _in_scripts(char: str, scripts: tuple[str, ...]) -> bool:
 def _cuts_word(edge: str, neighbour: str) -> bool:
     """Whether a match would cut a word apart between its ``edge`` character and the ``neighbour`` outside it."""
     return _in_word(neighbour) and not any(_in_scripts(char, _UNSPACED_SCRIPTS) for char in (edge, neighbour))
+
+
+def has_term_boundaries(text: str, start: int, end: int) -> bool:
+    """Check a nonempty span without splitting words or detaching a combining mark."""
+    if start > 0 and _cuts_word(text[start], text[start - 1]):
+        return False
+    return end == len(text) or (
+        not unicodedata.category(text[end]).startswith("M") and not _cuts_word(text[end - 1], text[end])
+    )
+
+
+def _has_whole_mention(entry: AIVocabularyEntry, text: str, folded_text: str, folded_edges: set[int] | None) -> bool:
+    """Check for a span usable by term protection without collecting every occurrence."""
+    haystack = text if entry.case_sensitive else folded_text
+    term = entry.source_term if entry.case_sensitive else entry.source_term.casefold()
+    if not term:
+        return False
+    start = haystack.find(term)
+    while start >= 0:
+        end = start + len(term)
+        if has_term_boundaries(haystack, start, end) and (
+            entry.case_sensitive or folded_edges is None or (start in folded_edges and end in folded_edges)
+        ):
+            return True
+        start = haystack.find(term, end)
+    return False
 
 
 def _keeps_case(entry: VocabularyEntryInput | AIVocabularyEntry) -> bool:
@@ -306,14 +344,8 @@ def find_term_spans(entry: VocabularyEntryInput | AIVocabularyEntry, text: str) 
         # the term did not match; that occurrence is translated as usual.
         if start not in offsets or end not in offsets:
             continue
-        if start > 0 and _cuts_word(folded[start], folded[start - 1]):
-            continue
-        # A combining mark after the match belongs to its last letter, whatever the script.
-        if end < len(folded) and (
-            unicodedata.category(folded[end]).startswith("M") or _cuts_word(folded[end - 1], folded[end])
-        ):
-            continue
-        spans.append((offsets[start], offsets[end]))
+        if has_term_boundaries(folded, start, end):
+            spans.append((offsets[start], offsets[end]))
     return spans
 
 
@@ -426,9 +458,10 @@ async def resolve_vocabulary_entries(
         )
     )
     candidates: list[AIVocabularyEntry] = []
+    folded_text = transcript_text.casefold()
     processed = 0
     async for entry in stream:
-        if _term_matches(entry, transcript_text):
+        if _term_matches(entry, transcript_text, folded_text):
             candidates.append(entry)
         processed += 1
         if processed % _RESOLVER_YIELD_EVERY == 0:
@@ -448,7 +481,7 @@ async def resolve_vocabulary_entries(
         seen.add(entry)
         deduplicated.append(entry)
 
-    # High-priority entries are documented as always included, so they take the cap first.
+    # High-priority entries take the first slots even if the segment doesn't mention them.
     deduplicated.sort(
         key=lambda entry: (
             entry.priority >= HIGH_PRIORITY_THRESHOLD,
@@ -458,7 +491,46 @@ async def resolve_vocabulary_entries(
         ),
         reverse=True,
     )
-    return deduplicated[:max_entries]
+    selected = deduplicated[:max_entries]
+    if not 0 < max_entries < len(deduplicated):
+        return selected
+
+    cutoff = selected[-1]
+    cutoff_scope = scope_rank(cutoff)
+
+    def tied(entry: AIVocabularyEntry) -> bool:
+        return entry.priority == cutoff.priority and scope_rank(entry) == cutoff_scope
+
+    if cutoff.priority < HIGH_PRIORITY_THRESHOLD or not tied(deduplicated[max_entries]):
+        return selected
+
+    # Only reorder the split tie. Whole matches can be protected locally and should
+    # reach the LLM before long descriptions exhaust its separate character budget.
+    while selected and tied(selected[-1]):
+        selected.pop()
+    slots = max_entries - len(selected)
+    # As in find_term_spans, don't split a folded character (e.g. ß -> ss).
+    folded_edges = None
+    if len(folded_text) != len(transcript_text):
+        folded_edges = set(itertools.accumulate((len(c.casefold()) for c in transcript_text), initial=0))
+
+    prompt_only: list[AIVocabularyEntry] = []
+    absent: list[AIVocabularyEntry] = []
+    for index in range(len(selected), len(deduplicated)):
+        entry = deduplicated[index]
+        if not tied(entry):
+            break
+        if _has_whole_mention(entry, transcript_text, folded_text, folded_edges):
+            selected.append(entry)
+            if len(selected) == max_entries:
+                return selected
+        else:
+            fallback = prompt_only if _mentions(entry, transcript_text, folded_text) else absent
+            if len(fallback) < slots:
+                fallback.append(entry)
+        if (index + 1) % _RESOLVER_YIELD_EVERY == 0:
+            await asyncio.sleep(0)
+    return (selected + prompt_only + absent)[:max_entries]
 
 
 async def mentioned_glossary_terms(

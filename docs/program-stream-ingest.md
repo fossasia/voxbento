@@ -95,8 +95,8 @@ YouTube keeps receiving the tool's own output, so a VoxBento outage never touche
 YouTube. Nothing is relayed and `program-relay` is not needed. The server operator
 turns it on once with `scripts/setup-youtube-relay.sh --ingest-only`, which sets
 `PROGRAM_RTMPS_ENABLED=true` through `docker-compose.rtmps.yml`
-([server setup](program-relay.md#rtmps-ingest-only-no-relay)); until then the option
-says *Not switched on for this server yet*.
+([server setup](program-relay.md#rtmps-ingest-only-no-relay)); until then the room page
+does not show the option; ask the server operator to turn it on.
 
 1. Room page → **Room audio → From streaming software** → **Add VoxBento as an extra
    destination**, then **Create stream key**.
@@ -240,6 +240,20 @@ remaining delay relative to server time so client clock skew does not add delay.
 STT inference and saving are not delayed. Source sequence persists through worker
 restarts. Late speech cannot be made earlier; failed/missing clips are skipped
 after a bounded wait. Buffered updates are discarded on source/language changes.
+
+Numbered floor and interpreter booth finals include two fields for reconnects.
+`counter_id` is an opaque UUID for the room's floor counter or the booth's counter.
+It survives interpreter handoffs, worker changes and portal restarts. Recreating
+the room or booth starts a new counter, even if its path and database key are
+reused. Compare `seq` within one counter.
+
+`source_order_us` records the original final's publication order in Unix
+microseconds. Every translation and speech bundle for that final keeps the
+same value, so a delayed translation from an older counter can be recognized
+even if it arrives first for that counter. Use this value only for ordering.
+Presentation and YouTube synchronization still use the existing receive time.
+The single portal process advances the value through clock ties or backward
+steps. Ordering across restarts assumes a normally advancing system clock.
 
 Before going live, send a visible clap plus spoken count to both destinations.
 Compare YouTube video with VoxBento captions/speech, increase the **program
