@@ -66,6 +66,52 @@ def test_effective_jitsi_internal_base_override():
     assert s.effective_jitsi_internal_base == "http://internal.jitsi"
 
 
+@pytest.mark.parametrize("sender", ["not-an-email", "noreply@voxbento.local"])
+def test_smtp_sender_rejects_invalid_addresses(sender: str) -> None:
+    with pytest.raises(ValidationError, match="email"):
+        Settings(_env_file=None, smtp_from_email=sender)
+
+
+def test_smtp_sender_accepts_standard_address() -> None:
+    settings = Settings(_env_file=None, smtp_from_email="noreply@voxbento.com")
+    assert str(settings.smtp_from_email) == "noreply@voxbento.com"
+
+@pytest.mark.parametrize("smtp_port", ["", "   ", None])
+def test_empty_smtp_port_uses_default(smtp_port: str | None) -> None:
+    settings = Settings(_env_file=None, smtp_port=smtp_port)
+    assert settings.smtp_port == 587
+
+
+@pytest.mark.parametrize("smtp_from_email", ["", "   ", None])
+def test_empty_smtp_sender_uses_default(smtp_from_email: str | None) -> None:
+    settings = Settings(_env_file=None, smtp_from_email=smtp_from_email)
+    assert str(settings.smtp_from_email) == "noreply@voxbento.com"
+
+
+def test_smtp_env_file_empty_values_use_defaults(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "SMTP_PORT=\nSMTP_FROM_EMAIL=\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=env_file)
+
+    assert settings.smtp_port == 587
+    assert str(settings.smtp_from_email) == "noreply@voxbento.com"
+
+
+def test_smtp_settings_keep_explicit_values() -> None:
+    settings = Settings(
+        _env_file=None,
+        smtp_port=2525,
+        smtp_from_email="noreply@example.com",
+    )
+
+    assert settings.smtp_port == 2525
+    assert str(settings.smtp_from_email) == "noreply@example.com"
+
+
 @pytest.mark.parametrize(
     "public_base_url",
     [

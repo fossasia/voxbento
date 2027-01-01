@@ -4,7 +4,7 @@ import ipaddress
 import re
 from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import EmailStr, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -278,8 +278,25 @@ class Settings(BaseSettings):
     smtp_port: int = 587
     smtp_user: str = ""
     smtp_password: str = ""
-    smtp_from_email: str = "noreply@voxbento.com"
+    smtp_from_email: EmailStr = "noreply@voxbento.com"
     smtp_from_name: str = "VoxBento"
+
+    @field_validator("smtp_port", mode="before")
+    @classmethod
+    def normalize_empty_smtp_port(cls, value: object) -> object:
+        """Use the default SMTP port when the configured value is empty."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 587
+        return value
+
+    @field_validator("smtp_from_email", mode="before")
+    @classmethod
+    def normalize_empty_smtp_from_email(cls, value: object) -> object:
+        """Use the default sender when the configured value is empty."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "noreply@voxbento.com"
+        return value
+
     # Team inbox notified of each new hosting access request.
     hosting_requests_email: str = "voxbento.dev@gmail.com"
     public_base_url: str = "https://voxbento.com"
