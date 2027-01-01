@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from html import unescape
 from urllib.parse import parse_qs, urlsplit
 
@@ -9,6 +10,7 @@ os.environ["BOOTH_ACCESS_TOKEN"] = ""
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_app import app
 from portal.auth import create_user_token
@@ -786,16 +788,87 @@ def authorization_query(client, slug):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("slug", ["owned-event", "new-event"])
+async def test_deleted_event_cannot_reopen_consent_or_finish_an_old_request(setup_oauth_clients):
+    client = setup_oauth_clients["confidential_client"]
+    organizer = setup_oauth_clients["unrelated_user"]
+    event = setup_oauth_clients["ownerless_event"]
+    async with _client() as c:
+        code = await _code_for(c, client, organizer, event.id)
+        async with get_session() as db:
+            (await db.get(Event, event.id)).deleted_at = datetime.now(timezone.utc)
+
+        c.cookies.set("user_token", create_user_token(user_id=organizer.id, email=organizer.email))
+        page = await c.get(
+            "/oauth/authorize", params=authorization_query(client, event.slug), headers={"Accept": "text/html"}
+        )
+        allow = await c.post("/oauth/authorize", data=_allow_form(client, event.id))
+        token = await c.post("/oauth/token", data={**code, "event": event.slug})
+    assert page.status_code == 404
+    assert page.headers["cache-control"] == "no-store"
+    assert "no longer available" in page.text and 'name="event_id"' not in page.text
+    assert allow.status_code == 404
+    assert token.status_code == 400 and token.json()["error"] == "invalid_grant"
+    assert await _role(organizer.id, event.id) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("during_refresh", [False, True])
+async def test_deleted_event_cannot_refresh_a_previous_connection(setup_oauth_clients, monkeypatch, during_refresh):
+    client = setup_oauth_clients["confidential_client"]
+    organizer = setup_oauth_clients["user"]
+    event = setup_oauth_clients["event"]
+    async with _client() as c:
+        code = await _code_for(c, client, organizer, event.id)
+        token = await c.post("/oauth/token", data={**code, "event": event.slug})
+        assert token.status_code == 200
+        if during_refresh:
+            # Simulate deletion winning before the first SQLite write in the refresh request.
+            execute = AsyncSession.execute
+            deleted = False
+
+            async def before_write(db, statement, *args, **kwargs):
+                nonlocal deleted
+                if not deleted and getattr(statement, "is_update", False):
+                    deleted = True
+                    async with get_session() as other:
+                        (await other.get(Event, event.id)).deleted_at = datetime.now(timezone.utc)
+                return await execute(db, statement, *args, **kwargs)
+
+            monkeypatch.setattr(AsyncSession, "execute", before_write)
+        else:
+            async with get_session() as db:
+                (await db.get(Event, event.id)).deleted_at = datetime.now(timezone.utc)
+        response = await c.post(
+            "/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": token.json()["refresh_token"],
+                "client_id": client.client_id,
+                "client_secret": "test_secret",
+            },
+        )
+    assert response.status_code == 400 and response.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("slug", ["owned-event", "new-event", "deleted-event"])
 async def test_browser_denial_offers_account_switch_without_disclosing_the_event(
     setup_oauth_clients, developer_app, slug
 ):
     user = setup_oauth_clients["unrelated_user"]
+    if slug == "deleted-event":
+        async with get_session() as db:
+            db.add(Event(slug=slug, display_name="Owned Event", deleted_at=datetime.now(timezone.utc)))
     params = authorization_query(developer_app, slug)
     async with _client() as c:
         c.cookies.set("user_token", create_user_token(user_id=user.id, email=user.email))
         page = await c.get("/oauth/authorize", params=params, headers={"Accept": "text/html"})
         assert page.status_code == 403
+        async with get_session() as db:
+            event_id = await db.scalar(select(Event.id).where(Event.slug == slug))
+        if event_id is not None:
+            allow = await c.post("/oauth/authorize", data=_allow_form(developer_app, event_id))
+            assert allow.status_code == 403
         assert user.email in page.text and slug in page.text and "Event owner" in page.text
         assert "Owned Event" not in page.text and 'name="event_id"' not in page.text
         assert "Switch account" in page.text

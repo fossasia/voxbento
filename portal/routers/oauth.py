@@ -14,7 +14,6 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from portal.auth import get_current_user, load_membership_scope, require_user
 from portal.config import settings
@@ -110,6 +109,19 @@ COORDINATOR_SCOPES = frozenset(
 )
 
 
+async def _lock_oauth_event(db: AsyncSession, event_id: int) -> Event | None:
+    """Serialize consent and token changes with event retirement."""
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Acquire the writer lock before reading the event.
+        await db.execute(
+            update(Event)
+            .where(Event.id == event_id, Event.deleted_at.is_(None))
+            .values(deleted_at=Event.deleted_at)
+            .execution_options(synchronize_session=False)
+        )
+    return await db.get(Event, event_id, with_for_update=True, populate_existing=True)
+
+
 async def get_effective_scopes(
     db: AsyncSession, user: dict, event_id: int | None, requested_scopes: list[str], client: OAuthClient
 ) -> list[str]:
@@ -127,6 +139,19 @@ async def get_effective_scopes(
     else:
         allowed = set()
     return sorted(set(requested_scopes) & allowed & set(client.scopes_requested))
+
+
+def _unavailable_event(request: Request, client: OAuthClient):
+    headers = {"Cache-Control": "no-store"}
+    if "text/html" not in request.headers.get("accept", ""):
+        raise HTTPException(status_code=404, detail="Event not found.", headers=headers)
+    return templates.TemplateResponse(
+        request,
+        "oauth/access_denied.html",
+        {"app_name": client.name, "event_unavailable": True},
+        status_code=404,
+        headers=headers,
+    )
 
 
 @router.get("/oauth/authorize", include_in_schema=False)
@@ -218,6 +243,9 @@ async def authorize_get(
             if not evt:
                 raise HTTPException(status_code=500, detail="Failed to create or fetch event.")
 
+    if evt.deleted_at is not None:
+        return _unavailable_event(request, client)
+
     return templates.TemplateResponse(
         request=request,
         name="oauth/consent.html",
@@ -239,6 +267,7 @@ async def authorize_get(
 
 @router.post("/oauth/authorize", include_in_schema=False)
 async def authorize_post(
+    request: Request,
     client_id: Annotated[str, Form()],
     redirect_uri: Annotated[str, Form()],
     state: Annotated[str, Form()],
@@ -270,10 +299,8 @@ async def authorize_post(
         error_url = urllib.parse.urlunparse(parsed_redirect._replace(query=error_query))
         return RedirectResponse(url=error_url, status_code=303)
 
-    # Ensure event exists
-    event_result = await db.execute(select(Event).where(Event.id == event_id))
-    if not event_result.scalars().first():
-        raise HTTPException(status_code=404, detail="Event not found.")
+    # The event may have been deleted while the consent page was open.
+    event = await _lock_oauth_event(db, event_id)
 
     # Re-validate scopes live
     requested = scope.split()
@@ -285,6 +312,9 @@ async def authorize_post(
         )
     if not effective_scopes:
         raise HTTPException(status_code=403, detail="Forbidden")
+
+    if event is None or event.deleted_at is not None:
+        return _unavailable_event(request, client)
 
     # Save consent — handle race conditions with separate savepoints
     from sqlalchemy.exc import IntegrityError
@@ -382,8 +412,10 @@ async def _handle_authorization_code_grant(
             status_code=400,
             content={"error": "invalid_request", "error_description": "Missing 'event' parameter"},
         )
-    code_event = await db.get(Event, auth_code.event_id)
-    if code_event is None or (event is not None and event != code_event.slug):
+    code_event = await db.get(Event, auth_code.event_id, with_for_update=True)
+    if code_event is None or code_event.deleted_at is not None:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
+    if event is not None and event != code_event.slug:
         return JSONResponse(
             status_code=400,
             content={"error": "invalid_grant", "error_description": "Code was issued for another event"},
@@ -400,8 +432,11 @@ async def _handle_authorization_code_grant(
         .where(
             OAuthAuthorizationCode.code_hash == code_hash,
             OAuthAuthorizationCode.used.is_(False),
+            # SQLite takes its writer lock at this statement, after the initial read.
+            select(Event.id).where(Event.id == auth_code.event_id, Event.deleted_at.is_(None)).exists(),
         )
         .values(used=True)
+        .execution_options(synchronize_session=False)
     )
     if update_result.rowcount == 0:
         return JSONResponse(status_code=400, content={"error": "invalid_grant"})
@@ -482,11 +517,7 @@ async def _handle_refresh_token_grant(
         return JSONResponse(status_code=400, content={"error": "invalid_request"})
 
     refresh_hash = hash_token(refresh_token)
-    token_result = await db.execute(
-        select(OAuthToken)
-        .options(selectinload(OAuthToken.client), selectinload(OAuthToken.event))
-        .where(OAuthToken.refresh_token_hash == refresh_hash)
-    )
+    token_result = await db.execute(select(OAuthToken).where(OAuthToken.refresh_token_hash == refresh_hash))
     token_record = token_result.scalars().first()
 
     if not token_record or token_record.client_id != client.id:
@@ -536,8 +567,18 @@ async def _handle_refresh_token_grant(
             status_code=400, content={"error": "invalid_grant", "error_description": "Token reuse detected"}
         )
 
-    # Revoke the old token
-    token_record.revoked = True
+    event = await _lock_oauth_event(db, token_record.event_id)
+    if event is None or event.deleted_at is not None:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
+
+    # Another refresh can finish while we wait for the event lock. Only one request can rotate the pair.
+    claimed = await db.execute(
+        update(OAuthToken)
+        .where(OAuthToken.id == token_record.id, OAuthToken.revoked.is_(False))
+        .values(revoked=True)
+    )
+    if not claimed.rowcount:
+        return JSONResponse(status_code=400, content={"error": "invalid_grant"})
 
     # Issue new token pair
     new_access_token_raw = generate_token()
@@ -573,7 +614,7 @@ async def _handle_refresh_token_grant(
         "expires_in": 3600,
         "refresh_token": new_refresh_token_raw,
         "scope": " ".join(token_record.scopes),
-        "event": token_record.event.slug,
+        "event": event.slug,
     }
 
 
