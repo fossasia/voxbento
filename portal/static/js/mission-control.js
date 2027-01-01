@@ -232,7 +232,7 @@ function renderTranslationHealth(room) {
     if (checking) return;
     checking = true;
     try {
-      const res = await fetch(`/api/rooms/${room.id}/translation-health`);
+      const res = await fetch(`/api/rooms/${room.id}/translation-health`, { cache: 'no-store' });
       if (!res.ok) throw new Error(String(res.status));
       const data = await res.json();
       box.hidden = data.translates === false;

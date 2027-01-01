@@ -400,6 +400,41 @@ async def test_the_health_says_when_a_room_starts_and_stops_translating(world, t
 
 
 @pytest.mark.anyio
+async def test_the_health_is_never_cached(world):
+    async with client(world["admin"]) as c:
+        res = await c.get(f"/api/rooms/{world['room']}/translation-health")
+
+    assert res.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.anyio
+async def test_a_room_that_does_not_translate_reports_idle_without_old_outcomes(monkeypatch, world):
+    metrics = TranslationMetrics()
+    monkeypatch.setattr(admin_router, "translation_metrics", metrics)
+    metrics.record("local", "nllb", world["quiet"], FAILED)
+    metrics.record("local", "nllb", world["quiet"], FAILED)
+
+    async with client(world["admin"]) as c:
+        body = (await c.get(f"/api/rooms/{world['quiet']}/translation-health")).json()
+
+    assert (body["translates"], body["state"], body["failed"]) == (False, IDLE, 0)
+
+
+@pytest.mark.anyio
+async def test_a_translating_booth_of_another_event_does_not_count(world):
+    async with get_session() as s:
+        other = await create_event(s, slug="othercon", display_name="OtherCon")
+        stray = DBBooth(event_id=other.id, room_id=world["quiet"], language_code="it", language_name="Italian")
+        stray.translation_enabled = True
+        s.add(stray)
+
+    async with client(world["admin"]) as c:
+        body = (await c.get(f"/api/rooms/{world['quiet']}/translation-health")).json()
+
+    assert body["translates"] is False
+
+
+@pytest.mark.anyio
 async def test_only_people_who_run_the_room_see_its_translation_health(world):
     async with client(world["outsider"]) as c:
         res = await c.get(f"/api/rooms/{world['room']}/translation-health")
