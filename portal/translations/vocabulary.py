@@ -201,10 +201,10 @@ def _marks_in(text: str) -> str:
     return re.escape("".join(sorted({char for char in text if unicodedata.category(char).startswith("M")})))
 
 
-def _term_matches(entry: AIVocabularyEntry, transcript_text: str) -> bool:
+def _term_matches(entry: AIVocabularyEntry, transcript_text: str, folded_text: str | None = None) -> bool:
     if entry.priority >= HIGH_PRIORITY_THRESHOLD:
         return True
-    return _mentions(entry, transcript_text)
+    return _mentions(entry, transcript_text, folded_text)
 
 
 def _mentions(entry: AIVocabularyEntry, transcript_text: str, folded_text: str | None = None) -> bool:
@@ -439,9 +439,10 @@ async def resolve_vocabulary_entries(
         )
     )
     candidates: list[AIVocabularyEntry] = []
+    folded_text = transcript_text.casefold()
     processed = 0
     async for entry in stream:
-        if _term_matches(entry, transcript_text):
+        if _term_matches(entry, transcript_text, folded_text):
             candidates.append(entry)
         processed += 1
         if processed % _RESOLVER_YIELD_EVERY == 0:
@@ -461,7 +462,7 @@ async def resolve_vocabulary_entries(
         seen.add(entry)
         deduplicated.append(entry)
 
-    # High-priority entries are documented as always included, so they take the cap first.
+    # High-priority entries take the first slots even if the segment doesn't mention them.
     deduplicated.sort(
         key=lambda entry: (
             entry.priority >= HIGH_PRIORITY_THRESHOLD,
@@ -471,7 +472,38 @@ async def resolve_vocabulary_entries(
         ),
         reverse=True,
     )
-    return deduplicated[:max_entries]
+    selected = deduplicated[:max_entries]
+    if not 0 < max_entries < len(deduplicated):
+        return selected
+
+    cutoff = selected[-1]
+    cutoff_scope = scope_rank(cutoff)
+
+    def tied(entry: AIVocabularyEntry) -> bool:
+        return entry.priority == cutoff.priority and scope_rank(entry) == cutoff_scope
+
+    if cutoff.priority < HIGH_PRIORITY_THRESHOLD or not tied(deduplicated[max_entries]):
+        return selected
+
+    # Only the tie split by the cap can change. Keep the original order by dropping
+    # the last unmentioned rows and appending the first omitted matches.
+    unmentioned: list[int] = []
+    replacements: list[AIVocabularyEntry] = []
+    for index, entry in enumerate(deduplicated):
+        if index and index % _RESOLVER_YIELD_EVERY == 0:
+            await asyncio.sleep(0)
+        if index < max_entries:
+            if tied(entry) and not _mentions(entry, transcript_text, folded_text):
+                unmentioned.append(index)
+        elif len(replacements) == len(unmentioned) or not tied(entry):
+            break
+        elif _mentions(entry, transcript_text, folded_text):
+            replacements.append(entry)
+
+    if not replacements:
+        return selected
+    dropped = set(unmentioned[-len(replacements) :])
+    return [entry for index, entry in enumerate(selected) if index not in dropped] + replacements
 
 
 async def mentioned_glossary_terms(

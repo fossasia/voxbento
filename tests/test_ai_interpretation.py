@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import portal.globals as pg
+from portal import database
 from portal.database import get_session
 from portal.models import AIVocabularyEntry, DBBooth, Event, Room
 from portal.translations.prompts import (
@@ -77,7 +78,7 @@ def test_exact_match_type_requires_word_boundaries():
     assert _term_matches(entry("Stra\u00dfe", "exact"), "Bitte nutzen Sie die STRASSE")
     assert _term_matches(entry("STRASSE", "exact"), "Bitte nutzen Sie die Stra\u00dfe")
     assert not _term_matches(entry("Stra\u00dfe", "exact", case_sensitive=True), "Bitte nutzen Sie die STRASSE")
-    # a high-priority entry is always included, whatever its match type
+    # High-priority entries are candidates even when absent from the segment.
     always = entry("US", "exact", case_sensitive=True)
     always.priority = 100
     assert _term_matches(always, "nothing relevant here")
@@ -703,11 +704,115 @@ async def test_high_priority_entries_survive_the_entry_cap():
             )
 
         assert len(entries) == 80
-        # The documented "always includes priority >= 90" guarantee must beat booth scope.
+        # High-priority entries take slots before ordinary booth entries.
         assert "Voxbento" in [entry.source_term for entry in entries]
         assert entries[0].source_term == "Voxbento"
     finally:
         await dispose()
+
+
+@pytest.fixture
+async def glossary_room():
+    database.configure("sqlite+aiosqlite:///:memory:")
+    try:
+        await database.init_db()
+        async with get_session() as session:
+            event = await database.create_event(session, slug="glossary", display_name="Glossary")
+            room = await database.create_room(session, event_id=event.id, display_name="Hall")
+            yield session, room
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.anyio
+async def test_high_priority_tie_preserves_a_spoken_name_for_term_protection(glossary_room):
+    session, room = glossary_room
+    session.add_all(
+        AIVocabularyEntry(
+            event_id=room.event_id,
+            source_term=f"Speaker{i}",
+            target_language="de",
+            target_term=f"Redner{i}",
+            match_type="exact",
+            priority=90,
+        )
+        for i in range(81)
+    )
+    await session.flush()
+
+    text = "Welcome, speaker0!"
+    entries = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", text)
+
+    assert [e.source_term for e in entries] == [f"Speaker{i}" for i in range(80, 1, -1)] + ["Speaker0"]
+    assert protect_terms(text, entries) == ProtectedSegment("Welcome, [1]!", ("Redner0",))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "cap", "expected"),
+    [
+        ("Ava, Lee and Max", 4, ["Nora", "Lee", "Max", "Ava"]),
+        ("Ava, Lee and Max", 2, ["Lee", "Max"]),
+        ("lee and Avalanche", 2, ["Nora", "Pia"]),
+        ("Maximize", 1, ["Max"]),
+        ("Ava, Pia and Nora", 2, ["Nora", "Pia"]),
+        ("Ava", 6, ["Nora", "Pia", "Jules", "Lee", "Max", "Ava"]),
+        ("Ava", 0, []),
+    ],
+)
+async def test_high_priority_tie_keeps_rank_order_and_respects_match_rules(glossary_room, text, cap, expected):
+    session, room = glossary_room
+    session.add_all(
+        AIVocabularyEntry(
+            event_id=room.event_id,
+            source_term=name,
+            target_term=name,
+            case_sensitive=name == "Lee",
+            match_type="phrase" if name == "Max" else "exact",
+            priority=100,
+        )
+        for name in ("Ava", "Max", "Lee", "Jules", "Pia", "Nora")
+    )
+    await session.flush()
+
+    entries = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", text, cap)
+
+    assert [e.source_term for e in entries] == expected
+
+
+@pytest.mark.anyio
+async def test_high_priority_tie_preserves_scope_priority_and_duplicate_winners(glossary_room):
+    session, room = glossary_room
+
+    def entry(source: str, target: str, priority: int, room_id: int | None = None) -> AIVocabularyEntry:
+        return AIVocabularyEntry(
+            event_id=room.event_id,
+            room_id=room_id,
+            source_term=source,
+            target_term=target,
+            target_language="de" if room_id is None else "all",
+            priority=priority,
+        )
+
+    session.add_all(
+        [
+            entry("Ava", "Room Ava", 90, room.id),
+            entry("Nora", "Room Nora", 90, room.id),
+            entry("Pia", "Room Pia", 91, room.id),
+            entry("Ava", "Event Ava", 100),
+            entry("Jules", "Event Jules", 90),
+        ]
+    )
+    await session.flush()
+
+    async def targets(text: str, cap: int) -> list[str]:
+        entries = await resolve_vocabulary_entries(session, room.event_id, room.id, None, "de", text, cap)
+        return [e.target_term for e in entries]
+
+    assert await targets("Ava", 1) == ["Room Pia"]
+    assert await targets("Jules", 2) == ["Room Pia", "Room Nora"]
+    assert await targets("Ava and Jules", 2) == ["Room Pia", "Room Ava"]
+    assert await targets("Ava and Jules", 3) == ["Room Pia", "Room Nora", "Room Ava"]
 
 
 @pytest.mark.anyio
