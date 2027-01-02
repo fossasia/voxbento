@@ -8,6 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from fastapi_app import app
+from portal.config import settings
 from portal.database import configure, dispose, get_session, init_db
 from portal.models import DeveloperAccount, Event, EventMembership, OAuthClient, OAuthToken, User
 from portal.rate_limit import InMemoryRateLimiter
@@ -24,6 +25,8 @@ async def setup_db(monkeypatch):
     configure("sqlite+aiosqlite://")
     await init_db()
     monkeypatch.setattr(api_v1, "auth_rate_limiter", InMemoryRateLimiter(10, 60))
+    # The "confidential" cases stand for the trusted Eventyay client (#925).
+    monkeypatch.setattr(settings, "oauth_trusted_client_ids", "upsert-client")
     yield
     await dispose()
 

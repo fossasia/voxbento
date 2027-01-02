@@ -266,7 +266,7 @@ something live, written by `portal/booth_recovery.py` shortly after the in-memor
 | `language`, `channel_id`, `room_id` | | Booth identity used to rebuild the registry entry |
 | `broadcast_unlocked` | Boolean | Mission Control's Go Live switch |
 | `active_participant_id` | String(64) nullable | Active interpreter, restored as a disconnected placeholder |
-| `active_session_key` | String(100) nullable | `booth_session_key` of the active interpreter; only that session may reclaim the slot |
+| `active_session_key` | String(100) nullable | `booth_session_key` of the active interpreter; only that session may reclaim the slot, naming the participant or rejoining without an ID (reloaded tab) |
 | `active_display_name`, `active_role`, `active_user_id`, `active_invite_public_id` | | Placeholder details (attendance) |
 | `active_mic_active`, `active_ingest_connected` | Boolean | So listeners keep seeing the booth live while the interpreter reconnects |
 | `updated_at` | DateTime(tz) | Refreshed every 60 s for live booths; rows older than `BOOTH_STATE_MAX_AGE_SECONDS` are not restored |
@@ -462,6 +462,11 @@ captions stop), `meeting_reports.transcript_language` (nullable: the translation
 report read from `transcript_translations`; NULL for the spoken transcript) and
 `meeting_reports.automatic` (default false). See `docs/meeting-analysis.md`.
 
+
+## Migrations 055–056 — Meeting report transcript membership
+
+`transcript_segments` and `transcript_translations` each have a stable, unique `row_key`. New meeting reports store the keys of analyzed rows in `meeting_reports.transcript_row_ids`, in prompt order. The Transcript tab skips deleted rows. Older reports without stable keys use the existing cutoff.
+
 ## Migration 045 — meeting reports (#1080)
 
 Adds `events.meeting_analysis_enabled` (default false),
@@ -539,7 +544,7 @@ relay mode, encrypted (migration 028).
 - `oauth_authorization_codes`: stores authorization codes with `expires_at: DateTime(tz)`. Exposes `is_expired` property that normalizes SQLite-stripped naive datetimes to UTC-aware before comparison against `utc_now()`.
 - `oauth_tokens`: stores access and refresh token hashes with `expires_at: DateTime(tz)`. Exposes `is_expired` property used across token exchange and `require_oauth_scope` API dependencies to enforce consistent expiry boundaries across SQLite and PostgreSQL backends.
 
-## Migration 055 — Event-Scoped Webhook Subscriptions
+## Migration 057 — Event-Scoped Webhook Subscriptions
 
 - `webhook_subscriptions`: adds nullable `event_id` (`events.id`, `ON DELETE CASCADE`, indexed), nullable `oauth_client_id` (`oauth_clients.id`, `ON DELETE CASCADE`, indexed), and `ix_webhook_subs_dev_event_url` on `(developer_account_id, event_id, target_url)`.
 - Active unscoped subscriptions belonging to approved developers with exactly one unambiguous active `webhooks:manage` `(oauth_client_id, event_id)` grant are bound in place (preserving `id` and `secret_key`); zero-grant or ambiguous multi-event/multi-client rows remain unscoped and are deactivated (`is_active = false`) to require scoped re-registration. On downgrade, scoped rows (`event_id IS NOT NULL`) are deactivated before dropping the new columns so rollback cannot leave active global hooks.

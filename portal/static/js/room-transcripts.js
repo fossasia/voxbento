@@ -87,7 +87,8 @@ function updateCsvDownload(rows, languageCode) {
   if (!downloadBtn) return;
 
   const lines = ['Time,Text', ...rows.map((row) => `${csvCell(row.created_at)},${csvCell(row.text)}`)];
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  // BOM so spreadsheet apps read non-Latin transcripts as UTF-8.
+  const blob = new Blob(['\ufeff', lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
 
   if (downloadUrl) URL.revokeObjectURL(downloadUrl);
   downloadUrl = URL.createObjectURL(blob);

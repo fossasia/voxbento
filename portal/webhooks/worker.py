@@ -32,25 +32,43 @@ from portal.webhooks.events import (
 
 logger = logging.getLogger(__name__)
 
+# 2, 4, 8, ... seconds between attempts, then every 5 minutes: about half an hour in all. A receiver that
+# restarts or is being deployed gets what it missed.
+MAX_ATTEMPTS = 13
+MAX_BACKOFF_SECONDS = 300
+
 
 async def _resolve_active_event_id(db, payload: dict) -> int | None:
     """Resolve the active, non-deleted Event ID for a webhook payload, or None to fail closed."""
-    event_slug = payload.get("event_slug")
-    if not isinstance(event_slug, str) or not event_slug.strip():
-        booth_id = payload.get("booth_id")
-        if isinstance(booth_id, str) and booth_id.strip():
-            try:
-                event_slug, _, _ = parse_booth_id(booth_id)
-            except ValueError:
-                event_slug = None
-        else:
-            event_slug = None
+    if not isinstance(payload, dict):
+        return None
+    raw_event_slug = payload.get("event_slug")
+    slug_from_field = (
+        raw_event_slug.strip().lower() if isinstance(raw_event_slug, str) and raw_event_slug.strip() else None
+    )
+    slug_from_booth = None
+    booth_id = payload.get("booth_id")
+    if isinstance(booth_id, str) and booth_id.strip():
+        try:
+            slug_from_booth, _, _ = parse_booth_id(booth_id)
+            slug_from_booth = slug_from_booth.strip().lower()
+        except ValueError:
+            slug_from_booth = None
 
-    if not event_slug:
-        logger.warning("Skipping webhook enqueue: unable to resolve event_slug from payload")
+    if slug_from_field and slug_from_booth and slug_from_field != slug_from_booth:
+        logger.warning(
+            "Skipping webhook: payload event_slug %r does not match booth_id event %r",
+            slug_from_field,
+            slug_from_booth,
+        )
         return None
 
-    return await db.scalar(select(Event.id).where(Event.slug == event_slug.strip().lower(), Event.deleted_at.is_(None)))
+    event_slug = slug_from_field or slug_from_booth
+    if not event_slug:
+        logger.warning("Skipping webhook: unable to resolve event_slug from payload")
+        return None
+
+    return await db.scalar(select(Event.id).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
 
 
 async def _subscription_eligible(db, subscription_id: int) -> tuple[WebhookSubscription | None, str | None]:
@@ -85,7 +103,8 @@ async def enqueue_webhook(event_type: str, payload: dict) -> None:
     """Helper to insert a new webhook delivery into the queue.
 
     Validates that the event type is supported and resolves an active event
-    before looking up event-scoped subscriptions for approved developers.
+    before looking up event-scoped subscriptions for approved developers
+    with active owners and active OAuth clients.
     """
     if event_type not in SUPPORTED_EVENT_TYPES:
         raise ValueError(f"Unknown webhook event type: {event_type!r}")
@@ -170,6 +189,12 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
         delivery.last_error = ineligible_reason or "Subscription is inactive or deleted."
         return
 
+    payload_event_id = await _resolve_active_event_id(db, delivery.payload)
+    if payload_event_id is None or payload_event_id != sub.event_id:
+        delivery.status = "dead"
+        delivery.last_error = "Queued payload event does not match subscription event."
+        return
+
     last_error = None
     try:
         vetted_ips = await validate_ssrf(sub.target_url)
@@ -217,7 +242,7 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
             logger.debug("Failed to refresh subscription %s on delivery success: %s", sub.id, err)
     else:
         delivery.last_error = last_error
-        if delivery.attempt_count >= 4:
+        if delivery.attempt_count >= MAX_ATTEMPTS:
             delivery.status = "dead"
             try:
                 await db.refresh(sub)
@@ -249,7 +274,7 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
 
         else:
             delivery.status = "failed"
-            backoff_seconds = 2**delivery.attempt_count
+            backoff_seconds = min(2**delivery.attempt_count, MAX_BACKOFF_SECONDS)
             delivery.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=backoff_seconds)
 
 

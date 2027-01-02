@@ -201,6 +201,7 @@ async def test_validate_ssrf_development_bypass_matches_exact_hostname(dns, monk
     assert await validate_ssrf("http://localhost:8000/hook") is None
     assert await validate_ssrf("https://127.0.0.1/hook") is None
     assert await validate_ssrf("http://[::1]:8000/hook") is None
+    assert await validate_ssrf("http://host.docker.internal:8000/hook") is None
 
     for url in ("https://localhost.attacker.com/hook", "https://10.0.0.1/?next=localhost"):
         with pytest.raises(HTTPException):
@@ -253,7 +254,10 @@ async def test_process_delivery_success(db):
     sub = await _seed_scoped_sub(db, slug="delivery-success")
 
     delivery = WebhookDelivery(
-        subscription_id=sub.id, event_type="session.status_changed", payload={"is_active": True}, status="delivering"
+        subscription_id=sub.id,
+        event_type="session.status_changed",
+        payload={"event_slug": "delivery-success", "is_active": True},
+        status="delivering",
     )
     db.add(delivery)
     await db.flush()
@@ -288,13 +292,16 @@ async def test_process_delivery_success(db):
     assert posted_payload["delivery_id"] == delivery.id
     assert posted_payload["event_type"] == "session.status_changed"
     assert posted_payload["payload_version"] == "1"
-    assert posted_payload["data"] == {"is_active": True}
+    assert posted_payload["data"] == {"event_slug": "delivery-success", "is_active": True}
 
 
 async def _make_delivery(db, target_url: str) -> WebhookDelivery:
     sub = await _seed_scoped_sub(db, slug="make-delivery", target_url=target_url)
     delivery = WebhookDelivery(
-        subscription_id=sub.id, event_type="session.status_changed", payload={"is_active": True}, status="delivering"
+        subscription_id=sub.id,
+        event_type="session.status_changed",
+        payload={"event_slug": "make-delivery", "is_active": True},
+        status="delivering",
     )
     db.add(delivery)
     await db.flush()
@@ -341,7 +348,13 @@ async def test_process_delivery_revalidates_after_dns_failure(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "attempt_count, expected_status, backoff", [(1, "failed", 4), (2, "failed", 8), (3, "dead", None)]
+    "attempt_count, expected_status, backoff",
+    [
+        (1, "failed", 4),
+        (2, "failed", 8),
+        (10, "failed", 300),
+        (wh_worker.MAX_ATTEMPTS - 1, "dead", None),
+    ],
 )
 async def test_process_delivery_dns_failures_use_retry_limit(db, monkeypatch, attempt_count, expected_status, backoff):
     delivery = await _make_delivery(db, "https://outage.example.test/hook")
@@ -409,7 +422,10 @@ async def test_process_delivery_http_error_retry(db):
     sub = await _seed_scoped_sub(db, slug="http-retry")
 
     delivery = WebhookDelivery(
-        subscription_id=sub.id, event_type="session.status_changed", payload={"is_active": True}, status="delivering"
+        subscription_id=sub.id,
+        event_type="session.status_changed",
+        payload={"event_slug": "http-retry", "is_active": True},
+        status="delivering",
     )
     db.add(delivery)
     await db.flush()
@@ -441,9 +457,9 @@ async def test_process_delivery_circuit_breaker(db):
     delivery = WebhookDelivery(
         subscription_id=sub.id,
         event_type="session.status_changed",
-        payload={"is_active": True},
+        payload={"event_slug": "cb-single", "is_active": True},
         status="delivering",
-        attempt_count=3,  # Next attempt will be 4th (max)
+        attempt_count=wh_worker.MAX_ATTEMPTS - 1,
     )
     db.add(delivery)
     await db.flush()
@@ -456,7 +472,7 @@ async def test_process_delivery_circuit_breaker(db):
 
     # Assertions (Dead, Circuit Breaker)
     assert delivery.status == "dead"
-    assert delivery.attempt_count == 4
+    assert delivery.attempt_count == wh_worker.MAX_ATTEMPTS
 
     assert sub.consecutive_failures == 5
     assert sub.is_active is False  # Circuit broken
@@ -483,9 +499,9 @@ async def test_process_delivery_circuit_breaker_with_multiple_clients(db):
     delivery = WebhookDelivery(
         subscription_id=sub.id,
         event_type="session.status_changed",
-        payload={"is_active": True},
+        payload={"event_slug": "cb-multi", "is_active": True},
         status="delivering",
-        attempt_count=3,
+        attempt_count=wh_worker.MAX_ATTEMPTS - 1,
     )
     db.add(delivery)
     await db.flush()
@@ -812,7 +828,7 @@ async def test_process_delivery_handles_failed_refresh_gracefully(db, monkeypatc
     delivery = WebhookDelivery(
         subscription_id=sub.id,
         event_type="session.status_changed",
-        payload={"is_active": True},
+        payload={"event_slug": "refresh-graceful", "is_active": True},
         status="pending",
         attempt_count=0,
     )
@@ -1005,9 +1021,36 @@ def test_list_available_events():
         app.dependency_overrides.pop(require_webhooks_manage, None)
 
 
+async def _connected_app(db, slug: str, revoked: bool = False) -> int:
+    """An approved developer account whose app is connected to a new event; returns the account ID."""
+    user = User(email=f"{slug}@example.com", display_name=slug, is_active=True)
+    event = Event(slug=slug, display_name=slug)
+    db.add_all([user, event])
+    await db.flush()
+    account = DeveloperAccount(user_id=user.id, status="approved")
+    db.add(account)
+    await db.flush()
+    client = OAuthClient(developer_account_id=account.id, client_id=f"client-{slug}", name=slug)
+    db.add(client)
+    await db.flush()
+    db.add(
+        OAuthToken(
+            client_id=client.id,
+            user_id=user.id,
+            event_id=event.id,
+            scopes=["webhooks:manage"],
+            access_token_hash=f"hash-{slug}",
+            revoked=revoked,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+    )
+    await db.flush()
+    return account.id
+
+
 @pytest.mark.anyio
 async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db, monkeypatch):
-    """Verify that deliveries are only queued for active subscriptions matching the emitted event."""
+    """Deliveries go only to active event-scoped subscriptions matching the emitted event and booth."""
     sub1 = await _seed_scoped_sub(
         db, slug="test-event", target_url="https://example.com/webhook1", event_types=[SESSION_STATUS_CHANGED]
     )
@@ -1031,7 +1074,11 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
         secret_key="whsec_3",
         is_active=False,
     )
-    db.add_all([sub2, sub3])
+    # Sub 4: Active subscription scoped to another event
+    sub4 = await _seed_scoped_sub(
+        db, slug="other-event", target_url="https://example.com/webhook4", event_types=[SESSION_STATUS_CHANGED]
+    )
+    db.add_all([sub2, sub3, sub4])
     await db.flush()
 
     # Mock get_session in worker to return the test's db session
@@ -1052,6 +1099,36 @@ async def test_enqueue_webhook_queues_delivery_only_for_matching_subscription(db
     assert d.event_type == SESSION_STATUS_CHANGED
     assert d.payload == payload
     assert d.status == "pending"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("booth_id", ["not a booth", "deleted-1-en"])
+async def test_enqueue_webhook_sends_nothing_without_a_live_event(db, monkeypatch, booth_id):
+    """A malformed booth ID or a deleted event must not fall back to every subscriber."""
+    account = await _connected_app(db, "deleted")
+    event = (await db.execute(select(Event).where(Event.slug == "deleted"))).scalar_one()
+    event.deleted_at = datetime.now(timezone.utc)
+    db.add(
+        WebhookSubscription(
+            developer_account_id=account,
+            target_url="https://example.com/webhook",
+            event_types=[SESSION_STATUS_CHANGED],
+            secret_key="whsec_x",
+            is_active=True,
+        )
+    )
+    await db.flush()
+
+    @asynccontextmanager
+    async def _mock_get_session():
+        yield db
+
+    monkeypatch.setattr("portal.webhooks.worker.get_session", _mock_get_session)
+    monkeypatch.setattr(wh_worker, "enqueue_webhook", wh_worker._real_enqueue_webhook)
+
+    await wh_worker.enqueue_webhook(SESSION_STATUS_CHANGED, {"booth_id": booth_id, "is_active": True})
+
+    assert (await db.execute(select(WebhookDelivery))).scalars().all() == []
 
 
 @pytest.mark.anyio
@@ -1198,7 +1275,7 @@ def test_event_registry_single_source_of_truth():
 
     # Set and tuple consistency
     assert set(ALL_WEBHOOK_EVENTS) == SUPPORTED_EVENT_TYPES
-    assert len(ALL_WEBHOOK_EVENTS) == 4
+    assert len(set(ALL_WEBHOOK_EVENTS)) == len(ALL_WEBHOOK_EVENTS)
 
     # validate_event_types helper sorts and deduplicates
     res = validate_event_types([SESSION_STATUS_CHANGED, SESSION_STATUS_CHANGED])
@@ -1272,6 +1349,7 @@ def test_event_registry_single_source_of_truth():
                                 "BOOTH_TRANSCRIPTION_STARTED",
                                 "BOOTH_TRANSCRIPTION_STOPPED",
                                 "BOOTH_INTERPRETER_JOINED",
+                                "BOOTH_INTERPRETER_LEFT",
                                 "event_type",  # Inside worker.py itself
                             }, f"{py_file}: Unknown identifier {event_arg.id} passed to enqueue_webhook"
 
@@ -1638,14 +1716,15 @@ async def test_legacy_unscoped_soft_deleted_and_rejected_developer_fail_closed(d
     mock_client.post.assert_called_once()
 
 
-def test_migration_055_fail_closed_for_ambiguous_records_and_downgrade(tmp_path):
-    """Upgrade binds only unambiguous single-grant hooks; ambiguous/orphan hooks fail closed, and downgrade disables scoped hooks."""
-    db_path = tmp_path / "upgrade_055.db"
+@pytest.mark.anyio
+async def test_migration_057_fail_closed_for_ambiguous_records_and_downgrade(tmp_path, monkeypatch):
+    """Upgrade binds only unambiguous single-grant hooks, dispatch dead-letters legacy cross-event deliveries, and downgrade disables scoped hooks."""
+    db_path = tmp_path / "upgrade_057.db"
     repo_root = Path(__file__).resolve().parent.parent
     env = {k: v for k, v in os.environ.items() if k.upper() != "DATABASE_URL"}
     env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path}"
 
-    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "054"], cwd=repo_root, env=env, check=True)
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "056"], cwd=repo_root, env=env, check=True)
 
     sync_engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -1718,6 +1797,17 @@ def test_migration_055_fail_closed_for_ambiguous_records_and_downgrade(tmp_path)
                     f"(4, 4, 'https://orphan.example.com/hook', '[\"session.status_changed\"]', 'whsec_orphan', 1, 0, '{ts}')"
                 )
             )
+            # Pre-queued legacy deliveries on subscription 1 (which will be bound in place to pre-ev-1)
+            conn.execute(
+                sa.text(
+                    "INSERT INTO webhook_deliveries "
+                    "(id, subscription_id, event_type, payload, payload_version, status, attempt_count, next_attempt_at, created_at) "
+                    "VALUES "
+                    f"(1, 1, 'booth.transcription.started', '{{\"booth_id\": \"pre-ev-2-1-en\", \"event_slug\": \"pre-ev-2\"}}', '1', 'delivering', 0, '{ts}', '{ts}'), "
+                    f"(2, 1, 'booth.transcription.started', '{{\"is_active\": true}}', '1', 'delivering', 0, '{ts}', '{ts}'), "
+                    f"(3, 1, 'booth.transcription.started', '{{\"booth_id\": \"pre-ev-1-1-en\", \"event_slug\": \"pre-ev-1\"}}', '1', 'delivering', 0, '{ts}', '{ts}')"
+                )
+            )
 
         subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=repo_root, env=env, check=True)
 
@@ -1744,8 +1834,36 @@ def test_migration_055_fail_closed_for_ambiguous_records_and_downgrade(tmp_path)
                 assert row.oauth_client_id is None
                 assert bool(row.is_active) is False
 
-        # Downgrade to 054 must deactivate scoped rows before dropping columns
-        subprocess.run([sys.executable, "-m", "alembic", "downgrade", "054"], cwd=repo_root, env=env, check=True)
+        # Dispatch regression: legacy deliveries from another event or without a resolvable event must dead-letter
+        monkeypatch.setattr(wh_worker, "validate_ssrf", AsyncMock(return_value=None))
+        async_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        try:
+            async_session = async_sessionmaker(async_engine, expire_on_commit=False)
+            async with async_session() as adb:
+                d_wrong_event = await adb.get(WebhookDelivery, 1)
+                d_unresolvable = await adb.get(WebhookDelivery, 2)
+                d_matching = await adb.get(WebhookDelivery, 3)
+
+                mock_client = AsyncMock(spec=httpx.AsyncClient)
+                mock_response = MagicMock()
+                mock_response.raise_for_status = MagicMock()
+                mock_client.post.return_value = mock_response
+
+                await process_delivery(mock_client, adb, d_wrong_event)
+                assert d_wrong_event.status == "dead"
+                await process_delivery(mock_client, adb, d_unresolvable)
+                assert d_unresolvable.status == "dead"
+                mock_client.post.assert_not_called()
+
+                await process_delivery(mock_client, adb, d_matching)
+                assert d_matching.status == "succeeded"
+                mock_client.post.assert_called_once()
+                await adb.commit()
+        finally:
+            await async_engine.dispose()
+
+        # Downgrade to 056 must deactivate scoped rows before dropping columns
+        subprocess.run([sys.executable, "-m", "alembic", "downgrade", "056"], cwd=repo_root, env=env, check=True)
 
         with sync_engine.connect() as conn:
             cols = {c["name"] for c in sa.inspect(conn).get_columns("webhook_subscriptions")}

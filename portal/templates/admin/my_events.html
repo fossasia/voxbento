@@ -44,6 +44,14 @@
   </span>
   <h2 class="me-empty-title">No events yet</h2>
   <p class="me-empty-text">You're not part of any event yet. When an event owner invites you, the event appears here.</p>
+  {% if not can_create_events %}
+  {% if open_hosting_request %}
+  <p class="me-empty-text me-empty-next">Your request for hosting access is waiting for review. We'll email you once the VoxBento team has reviewed it.</p>
+  {% else %}
+  <p class="me-empty-text me-empty-next">Want to host your own event? Ask the VoxBento team for hosting access.</p>
+  <a href="/account/hosting-request" class="me-new-event me-empty-action">Request hosting access</a>
+  {% endif %}
+  {% endif %}
 </div>
 {% endif %}
 {% endblock %}

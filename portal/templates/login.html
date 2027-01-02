@@ -72,7 +72,7 @@
     </div>
 
     <div class="login-footer">
-      <span>Don't have an account? <a id="register-link" href="/register">Register</a></span>
+      <span>Don't have an account? <a id="register-link" href="/register{% if next_url %}?next={{ next_url|urlencode }}{% endif %}">Register</a></span>
       <a href="/">← Back to Portal Home</a>
     </div>
   </div>
