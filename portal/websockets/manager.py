@@ -31,7 +31,7 @@ from portal.booth_state import ANY_ACTIVE, Booth
 from portal.config import settings
 from portal.globals import booths
 from portal.join_code_limit import JoinCodeThrottled
-from portal.roles import ALL_ROLES, INTERPRETER, can_set_active
+from portal.roles import ALL_ROLES, INTERPRETER, can_set_active, role_label
 from portal.tasks import track_task
 from portal.webhooks.events import BOOTH_INTERPRETER_JOINED
 from portal.webhooks.payloads import booth_payload
@@ -72,6 +72,8 @@ class Session:
     issued_at: datetime = field(default_factory=utc_now)
     # Names this socket in the registry's participant record (Participant.connection_id).
     connection_id: str = field(default_factory=lambda: uuid4().hex)
+    # Verified display name of the authenticated account/session (for observer actions).
+    display_name: str | None = None
     # Direct replies and broadcasts must reach this socket in the same order.
     state_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
@@ -83,6 +85,7 @@ class ConnectionManager:
         max_epochs: int = 10000,
         cache_ttl_seconds: float = 5.0,
         close_timeout_seconds: float = 2.0,
+        send_timeout_seconds: float = 3.0,
     ) -> None:
         self._rooms: dict[str, set[WebSocket]] = {}
         # Keyed by id(ws) to avoid __hash__ issues with WebSocket objects
@@ -98,6 +101,7 @@ class ConnectionManager:
         # Cache for allowed user_ids and token_ids per booth: booth_id -> (monotonic_timestamp, allowed_ids)
         self.cache_ttl_seconds = cache_ttl_seconds
         self.close_timeout_seconds = close_timeout_seconds
+        self.send_timeout_seconds = send_timeout_seconds
         self._allowed_cache: dict[str, tuple[float, set[int]]] = {}
         self._token_allowed_cache: dict[str, tuple[float, set[str | int]]] = {}
         self._token_epochs: OrderedDict[str | int, int] = OrderedDict()
@@ -486,16 +490,41 @@ class ConnectionManager:
         if booth is None:
             payload = json.dumps(message)
         dead: list[WebSocket] = []
-        for ws, session in valid_recipients:
+        timed_out: list[WebSocket] = []
+
+        async def _send_one(ws: WebSocket, session: Session) -> None:
             try:
                 if booth is None:
-                    await ws.send_text(payload)
+                    await asyncio.wait_for(ws.send_text(payload), timeout=self.send_timeout_seconds)
                 else:
-                    await self.send_booth_state(ws, session, booth)
+                    await asyncio.wait_for(
+                        self.send_booth_state(ws, session, booth),
+                        timeout=self.send_timeout_seconds,
+                    )
+            except TimeoutError:
+                timed_out.append(ws)
             except (WebSocketDisconnect, RuntimeError, OSError):
                 dead.append(ws)
-        for ws in dead:
-            self.remove(ws)
+
+        try:
+            await asyncio.gather(*(_send_one(ws, session) for ws, session in valid_recipients))
+        finally:
+            for ws in dead:
+                self.remove(ws)
+            if timed_out:
+                for ws in timed_out:
+                    self.remove(ws)
+
+                async def _close_timed_out(sockets: list[WebSocket]) -> None:
+                    await asyncio.gather(
+                        *(
+                            self.close_session(ws, code=1011, reason="Slow consumer timeout")
+                            for ws in sockets
+                        ),
+                        return_exceptions=True,
+                    )
+
+                track_task(asyncio.create_task(_close_timed_out(timed_out), name="ws-close-timed-out"))
 
 
 # The only booth fields public listeners receive. The full booth state also
@@ -1203,3 +1232,125 @@ async def _handle_cancel_handoff(ws: WebSocket, session: Session, _data: dict) -
         await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
         return
     await broadcast_booth_state(session.booth_id, state)
+
+
+def session_actor_name(session: Session) -> str:
+    """Return a server-trusted display name for coordinator/observer actions."""
+    if session.display_name and session.display_name.strip():
+        return session.display_name.strip()
+    if session.granted_role in ALL_ROLES:
+        return role_label(session.granted_role)
+    return "Coordinator"
+
+
+def canonical_channel_id(booth_id: str, fallback: str) -> str:
+    """Return the booth's canonical MediaMTX channel path, falling back for legacy IDs."""
+    try:
+        return booth_id_to_mediamtx_path(booth_id)
+    except ValueError:
+        return fallback
+
+
+async def _handle_raise_alert(ws: WebSocket, session: Session, data: dict) -> None:
+    if not session.participant_id:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "Join the booth first."}))
+        return
+    if not session.language:
+        await ws.send_text(
+            json.dumps({"type": "booth:error", "message": "Language must be specified or configured for this booth."})
+        )
+        return
+    reason = data.get("reason", "")
+    note = data.get("note", "")
+    if note is None:
+        note = ""
+    try:
+        state = await booths.raise_alert(
+            session.booth_id,
+            session.participant_id,
+            reason,
+            note,
+            session.language,
+            canonical_channel_id(session.booth_id, session.channel_id),
+        )
+    except (ValueError, PermissionError) as exc:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+        return
+    await broadcast_booth_state(session.booth_id, state)
+
+
+async def _handle_ack_alert(ws: WebSocket, session: Session, data: dict) -> None:
+    alert_id = data.get("alert_id")
+    if alert_id is not None and not isinstance(alert_id, str):
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "alert_id must be a string."}))
+        return
+    try:
+        state = await booths.acknowledge_alert(
+            session.booth_id,
+            session.granted_role,
+            session_actor_name(session),
+            alert_id=alert_id,
+        )
+    except (ValueError, PermissionError) as exc:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+        return
+    await broadcast_booth_state(session.booth_id, state)
+
+
+async def _handle_clear_alert(ws: WebSocket, session: Session, data: dict) -> None:
+    alert_id = data.get("alert_id")
+    if alert_id is not None and not isinstance(alert_id, str):
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "alert_id must be a string."}))
+        return
+    try:
+        state = await booths.clear_alert(
+            session.booth_id,
+            requester_role=session.granted_role,
+            requester_id=session.participant_id,
+            alert_id=alert_id,
+        )
+    except (ValueError, PermissionError) as exc:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+        return
+    if state is not None:
+        await broadcast_booth_state(session.booth_id, state)
+
+
+async def _handle_send_notice(ws: WebSocket, session: Session, data: dict) -> None:
+    if not session.language:
+        await ws.send_text(
+            json.dumps({"type": "booth:error", "message": "Language must be specified or configured for this booth."})
+        )
+        return
+    body = data.get("body", "")
+    try:
+        state = await booths.send_coordinator_notice(
+            session.booth_id,
+            session.granted_role,
+            session_actor_name(session),
+            body,
+            session.language,
+            canonical_channel_id(session.booth_id, session.channel_id),
+        )
+    except (ValueError, PermissionError) as exc:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+        return
+    await broadcast_booth_state(session.booth_id, state)
+
+
+async def _handle_clear_notice(ws: WebSocket, session: Session, data: dict) -> None:
+    notice_id = data.get("notice_id")
+    if notice_id is not None and not isinstance(notice_id, str):
+        await ws.send_text(json.dumps({"type": "booth:error", "message": "notice_id must be a string."}))
+        return
+    try:
+        state = await booths.clear_coordinator_notice(
+            session.booth_id,
+            session.granted_role,
+            notice_id=notice_id,
+        )
+    except (ValueError, PermissionError) as exc:
+        await ws.send_text(json.dumps({"type": "booth:error", "message": str(exc)}))
+        return
+    if state is not None:
+        await broadcast_booth_state(session.booth_id, state)

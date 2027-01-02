@@ -77,6 +77,8 @@ credential remains usable alongside a revoked account cookie.
 | GET | `/api/interpreter/status/{channel_id:path}` | open | `{channel_id, state, reachable}` | MediaMTX reachability (preflight check) |
 | DELETE | `/api/events/{event_slug}/rooms/{room_id}/booths/{language_code}` | configured token/Bearer, or event owner/admin | 204 No Content | Deletes booth by integer internal `Room.id`; stops worker; production protected |
 | DELETE | `/api/events/{event_slug}/eventyay-rooms/{eventyay_room_id}/booths/{language_code}` | configured token/Bearer, or event owner/admin | 204 No Content | Deletes booth by external string `Room.eventyay_room_id`; stops worker; production protected |
+| POST | `/api/rooms/{room_id}/notices` | room/event coordinator, event owner, or Admin + CSRF + same-origin | `{updated, total, notice_ids, states}` | Stores and fans out a live coordinator notice across every authorized booth in the room on the server (booth-level coordinators are scoped to their assigned booths) |
+| DELETE | `/api/rooms/{room_id}/notices` | room/event coordinator, event owner, or Admin + CSRF + same-origin | `{cleared, preserved, total, states}` | Clears active coordinator notices across authorized booths in the room; optional `notice_ids` map preserves newer replacements |
 
 ---
 
