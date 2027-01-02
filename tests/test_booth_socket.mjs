@@ -14,9 +14,7 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
 
 const coughKeyModule = { createCoughKey, isCoughShortcut, isTypingTarget, micTrackEnabled }
 
-function harness({
-  getUserMedia = async () => ({ getAudioTracks: () => [] }), realBoothState = false, boothToken = '', fetchImpl,
-} = {}) {
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), boothToken = '', fetchImpl, Peer } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
@@ -44,28 +42,34 @@ function harness({
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
     clearTimeout: (id) => timers.delete(id),
     navigator: { mediaDevices: { getUserMedia } },
-    events, badge,
+    events, badge, RTCPeerConnection: Peer,
   })
+  context.window.setTimeout = context.setTimeout
+  context.window.clearTimeout = context.clearTimeout
   vm.runInContext(source + `
-    render = () => {};
+    elements.liveBadge = { classList: { add() {}, remove() {} } };
+    elements.liveBadgeText = {};
+    elements.errorBanner = { closest() {}, scrollIntoView() {} };
+    render = renderLiveBadge;
     setBadge = (_, label) => { badge.label = label; events.push(label); };
-    showError = (message) => events.push(message);
-    if (!${realBoothState}) applyBoothState = (payload) => {
-      state.activeInterpreterId = payload.active_interpreter_id;
-      state.broadcastUnlocked = payload.broadcast_unlocked;
-    };
-    setBoothVolume = () => {};
-    startBoothAudioListening = () => {};
-    attemptRelayStart = () => events.push('publish-starting');
+    const displayError = showError;
+    showError = (...args) => { displayError(...args); events.push(args[0]); };
+    if (!RTCPeerConnection) {
+      applyBoothState = (payload) => {
+        state.activeInterpreterId = payload.active_interpreter_id;
+        state.broadcastUnlocked = payload.broadcast_unlocked;
+      };
+      stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
+    }
     joinMonitoringFeed = () => events.push('monitor-started');
-    stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
+    startBoothAudioListening = () => {};
     startTranscription = async () => events.push('captions-started');
     renderMicControls = () => {};
-    startMicMeter = () => {};
+    startMicMeter = () => events.push('meter-started');
+    stopMicMeter = () => events.push('meter-stopped');
     globalThis.api = {
-      state, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream,
-      applyBoothState, coughKey, syncMicTracks, toggleMicMute, elements, bindCoughButton, bindCoughShortcuts,
-      bindEventHandlers,
+      state, elements, acquireJwt, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream,
+      toggleMicMute, coughKey, bindCoughButton, bindCoughShortcuts, bindEventHandlers,
     };
   `, context)
   return { ...context.api, context, timers, sockets, events, fetchCalls, badge }
@@ -219,13 +223,13 @@ for (const failure of [refused, () => { throw new Error('network unavailable') }
 }
 
 
-for (const code of [4001, 4003]) {
+for (const code of [4001, 4003, 4009]) {
   const revoked = harness()
   revoked.state.joinRequested = true
   const opening = revoked.connectWebSocket()
   revoked.sockets[0].open()
   await opening
-  const track = { enabled: true }
+  const track = micTrack()
   revoked.state.micStream = { getAudioTracks: () => [track] }
   revoked.state.micMuted = false
   revoked.state.ingestConnected = true
@@ -233,6 +237,7 @@ for (const code of [4001, 4003]) {
   assert.equal(revoked.state.stopReconnecting, true)
   assert.equal(revoked.timers.size, 0, `${code} must not retry`)
   assert.equal(track.enabled, false, `${code} immediately mutes the microphone`)
+  assert.equal(track.readyState, 'ended')
   assert.ok(revoked.events.includes('publish-stopped'), `${code} stops publishing`)
 }
 
@@ -341,6 +346,356 @@ for (let attempt = 0; attempt < 3; attempt++) {
   assert.equal(await retry, stream)
 }
 
+function micTrack() {
+  return Object.assign(new EventTarget(), { readyState: 'live', enabled: true, stop() { this.readyState = 'ended' } })
+}
+
+async function joinedBooth({ holdReplacement, getUserMedia, participants = [], whipErrors = [] } = {}) {
+  class Peer {
+    iceGatheringState = 'complete'
+    connectionState = 'new'
+    addTrack(track) { this.track = track }
+    addEventListener(type, fn) { this[type] = fn }
+    async createOffer() { return { type: 'offer', sdp: 'offer' } }
+    async setLocalDescription(offer) { this.localDescription = offer }
+    async setRemoteDescription() { this.change('connected') }
+    change(value) { this.connectionState = value; this.connectionstatechange?.() }
+    close() { this.closed = true; this.change('closed') }
+  }
+  const track = micTrack()
+  const tickets = []
+  const deleted = []
+  let micOpens = 0
+  const booth = harness({
+    Peer,
+    getUserMedia: getUserMedia || (async () => { micOpens++; throw new Error('Unexpected microphone request') }),
+    fetchImpl: async (url, options) => {
+      if (options.method === 'DELETE') deleted.push(url)
+      if (!url.endsWith('/whip') || options.method !== 'POST') return { ok: true }
+      tickets.push(options.headers.Authorization)
+      if (whipErrors.length) return whipErrors.shift()
+      const session = tickets.length
+      if (session === 2) await holdReplacement
+      return { ok: true, headers: { get: () => '/session/' + session }, text: async () => 'answer' }
+    },
+  })
+  const { state, timers } = booth
+  state.joinRequested = true
+  state.whipBase = 'https://media.test'
+  if (!getUserMedia) state.micStream = { getAudioTracks: () => [track] }
+  const opening = booth.connectWebSocket()
+  const ws = booth.sockets[0]
+  ws.open()
+  await opening
+  const active = { active_interpreter_id: 'A', broadcast_unlocked: true, participants }
+  ws.message({ type: 'booth:joined', participant_id: 'A', state: active })
+  function fireTimer() {
+    assert.equal(timers.size, 1, 'expected one pending relay timer')
+    const [[id, timer]] = timers
+    timers.delete(id)
+    return timer.fn()
+  }
+  async function publish(ticket, connected = true) {
+    const ws = booth.sockets.at(-1)
+    const start = fireTimer()
+    await new Promise(setImmediate)
+    assert.equal(ws.sent.at(-1).type, 'booth:request-publish-ticket')
+    ws.message({ type: 'booth:publish-ticket', ticket })
+    await start
+    assert.equal(state.ingestConnected, connected)
+    return state.peerConnection
+  }
+  const update = (fields = {}) => ws.message({ type: 'booth:state', state: { ...active, ...fields } })
+  return { ...booth, ws, track, tickets, deleted, publish, fireTimer, update, micOpens: () => micOpens }
+}
+
+// Mission Control can select A again while the server is still kicking A's old
+// session. A only sees A → A, then the peer dies with no further booth message.
+async function publishingBooth(holdReplacement) {
+  const b = await joinedBooth({ holdReplacement })
+  b.old = await b.publish('first')
+  b.update({ handoff_state: 'requested', handoff_initiator_id: 'B' })
+  b.update({ ingest_status: 'disconnected' })
+  return b
+}
+
+{
+  const b = await publishingBooth()
+  await b.toggleMicMute()
+  b.old.change('failed')
+  assert.equal(b.elements.liveBadgeText.textContent, 'STANDBY')
+  const current = await b.publish('fresh')
+  assert.equal(b.elements.liveBadgeText.textContent, 'LIVE')
+  assert.deepEqual(b.tickets, ['Bearer first', 'Bearer fresh'])
+  assert.deepEqual(b.deleted, ['https://media.test/session/1'])
+  assert.ok(b.old.closed)
+  assert.equal(current.track, b.track)
+  assert.equal(current.track.enabled, false)
+  assert.equal(b.micOpens(), 0)
+  assert.deepEqual(b.ws.sent.at(-1), { type: 'booth:update-state', mic_active: false, ingest_connected: true })
+  b.old.change('failed')
+  b.old.change('disconnected')
+  assert.equal(b.timers.size, 0, 'stale events cannot replace the new peer')
+  assert.equal(b.state.peerConnection, current)
+  current.change('failed')
+  assert.match(b.elements.errorBanner.textContent, /reload/i)
+  b.update()
+  assert.equal(b.timers.size, 0, 'an unsuccessful replacement cannot loop')
+  assert.equal(b.state.ingestConnected, false)
+  b.ws.message({ type: 'booth:error', message: 'Caption provider failed.' })
+  b.update({ active_interpreter_id: 'B' })
+  assert.equal(b.elements.errorBanner.textContent, 'Caption provider failed.')
+}
+
+{
+  const b = await publishingBooth()
+  b.old.change('disconnected')
+  assert.ok([...b.timers.values()][0].delay > 0, 'give transient ICE loss time to recover')
+  b.old.change('connected')
+  assert.equal(b.timers.size, 0)
+  assert.equal(b.old.closed, undefined)
+  b.old.change('disconnected')
+  b.fireTimer()
+  const replacement = await b.publish('after-grace')
+  assert.equal(replacement.track.enabled, true)
+  assert.equal(b.ws.sent.at(-1).mic_active, true)
+}
+
+const stopPublishing = [
+  (b) => b.update({ active_interpreter_id: 'B' }),
+  (b) => b.update({ broadcast_unlocked: false }),
+]
+const endTurn = [...stopPublishing, (b) => b.ws.close(4003)]
+
+// A browser permission prompt can outlive the turn that requested the mic.
+for (const stop of endTurn) {
+  let grant
+  const b = await joinedBooth({ getUserMedia: () => new Promise((resolve) => { grant = resolve }) })
+  const start = b.fireTimer()
+  stop(b)
+  grant({ getAudioTracks: () => [b.track] })
+  await start
+  assert.equal(b.track.enabled, false)
+  assert.equal(b.track.readyState, 'ended')
+  assert.equal(b.state.micStream, null)
+  assert.ok(!b.events.includes('meter-started'))
+  assert.ok(!b.ws.sent.some((msg) => msg.type === 'booth:request-publish-ticket'))
+}
+
+{
+  // A local unmute while locked can supply the next turn's stream. The old
+  // request must neither replace that stream nor take over its meter.
+  const requests = []
+  const b = await joinedBooth({ getUserMedia: () => new Promise((resolve) => requests.push(resolve)) })
+  const previous = b.fireTimer()
+  b.update({ broadcast_unlocked: false })
+  await new Promise(setImmediate)
+  const unmute = b.toggleMicMute()
+  b.update({ broadcast_unlocked: false })
+  const current = micTrack()
+  requests[1]({ getAudioTracks: () => [current] })
+  await unmute
+  b.update()
+  const pc = await b.publish('next')
+  requests[0]({ getAudioTracks: () => [b.track] })
+  await previous
+  assert.equal(b.track.readyState, 'ended')
+  assert.equal(pc.track, current)
+  assert.equal(b.state.micStream.getAudioTracks()[0], current)
+  assert.equal(current.enabled, true)
+  assert.equal(b.events.filter((event) => event === 'meter-started').length, 1)
+}
+
+{
+  const b = await publishingBooth()
+  b.ws.close(4003)
+  assert.equal(b.elements.liveBadgeText.textContent, 'OFF LIVE')
+  assert.equal(b.track.readyState, 'ended')
+  assert.equal(b.state.micStream, null)
+  assert.ok(b.events.includes('meter-stopped'))
+}
+
+// The old WHIP session can be kicked before the handoff or Stop state arrives.
+for (const stop of stopPublishing) {
+  const b = await publishingBooth()
+  b.old.change('failed')
+  const replacement = b.fireTimer()
+  await new Promise(setImmediate)
+  assert.equal(b.ws.sent.at(-1).type, 'booth:request-publish-ticket')
+  b.ws.message({ type: 'booth:publish-ticket', error: 'Publish ticket refused' })
+  await replacement
+  assert.match(b.elements.errorBanner.textContent, /reload/i)
+  stop(b)
+  assert.equal(b.elements.errorBanner.textContent, '')
+  assert.equal(b.track.enabled, false)
+}
+
+// Losing the role, a Stop or a revocation must cancel even a queued recovery.
+for (const stop of endTurn) {
+  const b = await publishingBooth()
+  b.old.change('failed')
+  stop(b)
+  await new Promise(setImmediate)
+  assert.equal(b.timers.size, 0)
+  assert.equal(b.state.peerConnection, null)
+  assert.equal(b.track.enabled, false)
+  assert.deepEqual(b.tickets, ['Bearer first'])
+}
+
+for (const flag of ['stopReconnecting', 'relayingOut']) {
+  const b = await publishingBooth()
+  b.state[flag] = true
+  b.old.change('failed')
+  assert.equal(b.timers.size, 0, 'no recovery while leaving or stopping')
+}
+
+// A reload has no previous participant ID, but the session can reclaim a live seat.
+for (const denied of [true, false]) {
+  const track = micTrack()
+  let opens = 0
+  const b = await joinedBooth({
+    participants: [{ participant_id: 'A', mic_active: true, ingest_connected: true }],
+    getUserMedia: async () => {
+      opens++
+      if (denied) throw new Error('Permission denied')
+      return { getAudioTracks: () => [track] }
+    },
+  })
+  assert.equal(b.ws.sent[0].participant_id, null)
+  b.update()
+  const start = b.fireTimer()
+  await new Promise(setImmediate)
+  if (!denied) b.ws.message({ type: 'booth:publish-ticket', error: 'Publish ticket refused' })
+  await start
+  b.update({ participants: [{ participant_id: 'A', mic_active: false, ingest_connected: false }] })
+  const expected = [{ type: 'booth:update-state', mic_active: false, ingest_connected: false }]
+  if (!denied) expected.push({ type: 'booth:request-publish-ticket' })
+  assert.deepEqual(b.ws.sent.slice(1), expected)
+  assert.equal(opens, 1)
+  assert.equal(b.timers.size, 0, 'the corrective state cannot restart a failed relay')
+  assert.match(b.elements.errorBanner.textContent, /reload/i)
+}
+
+// Only a real WHIP conflict retries. Neither chat nor a socket reconnect
+// grants a fresh set of attempts for the same start.
+for (const status of [500, 409]) {
+  const attempts = status === 409 ? 8 : 1
+  const whipErrors = Array(attempts).fill({ ok: false, status, text: async () => 'resource 14097' })
+  const b = await joinedBooth({ whipErrors })
+  let ws = b.ws
+  const active = { active_interpreter_id: 'A', broadcast_unlocked: true }
+  for (let i = 0; i < attempts; i++) {
+    if (i === 7) {
+      ws.close()
+      await b.fireTimer()
+      ws = b.sockets.at(-1)
+      ws.open()
+      ws.message({ type: 'booth:joined', participant_id: 'A', state: active })
+    }
+    await b.publish('ticket-' + i, false)
+  }
+  ws.message({ type: 'booth:state', state: active })
+  assert.equal(b.timers.size, 0)
+  ws.message({ type: 'booth:state', state: { ...active, broadcast_unlocked: false } })
+  assert.equal(b.elements.errorBanner.textContent, '')
+  ws.message({ type: 'booth:state', state: active })
+  const next = await b.publish('new-turn')
+  next.change('failed')
+  await b.publish('recovery')
+}
+
+// The server retains live flags through socket grace. Correct them on rejoin
+// even if the dead peer cannot be replaced, without echoing booth:state.
+for (const outcome of ['refused', 'timeout', 'spent', 'healthy', 'reassigned']) {
+  const b = await publishingBooth()
+  let peer = b.old
+  if (outcome === 'spent') {
+    peer.change('failed')
+    peer = await b.publish('replacement')
+  }
+  b.ws.close()
+  const healthy = outcome === 'healthy'
+  if (!healthy) peer.change('failed')
+  await b.fireTimer()
+  const ws = b.sockets.at(-1)
+  ws.open()
+  const active = outcome === 'reassigned' ? 'B' : 'A'
+  const state = {
+    active_interpreter_id: active, broadcast_unlocked: true, ingest_status: 'connected',
+    participants: [{ participant_id: active, mic_active: true, ingest_connected: true }],
+  }
+  ws.message({ type: 'booth:joined', participant_id: 'A', state })
+  const updates = () => ws.sent.filter((message) => message.type === 'booth:update-state')
+  const expected = active === 'A' ? [{ type: 'booth:update-state', mic_active: healthy, ingest_connected: healthy }] : []
+  assert.deepEqual(updates(), expected, outcome)
+  if (outcome === 'refused' || outcome === 'timeout') {
+    const replacement = b.fireTimer()
+    await new Promise(setImmediate)
+    assert.equal(ws.sent.at(-1).type, 'booth:request-publish-ticket')
+    if (outcome === 'timeout') b.fireTimer()
+    else ws.message({ type: 'booth:publish-ticket', error: 'Publish ticket refused' })
+    await replacement
+  }
+  ws.message({ type: 'booth:state', state })
+  assert.deepEqual(updates(), expected, outcome)
+  assert.equal(b.timers.size, 0)
+}
+
+for (const failedBeforeSocketLoss of [false, true]) {
+  const b = await publishingBooth()
+  await b.toggleMicMute()
+  if (failedBeforeSocketLoss) b.old.change('failed')
+  b.ws.close()
+  if (!failedBeforeSocketLoss) {
+    assert.equal(b.elements.liveBadgeText.textContent, 'LIVE')
+    b.old.change('failed')
+  }
+  assert.equal(b.elements.liveBadgeText.textContent, 'OFF LIVE')
+  await b.fireTimer() // Only the booth socket can reconnect without authority.
+  const ws = b.sockets.at(-1)
+  ws.open()
+  assert.equal(b.timers.size, 0)
+  ws.message({ type: 'booth:joined', participant_id: 'A', state: {
+    active_interpreter_id: 'A', broadcast_unlocked: true,
+  } })
+  await b.publish('after-rejoin')
+  assert.deepEqual(b.tickets, ['Bearer first', 'Bearer after-rejoin'])
+  assert.equal(b.track.enabled, false)
+}
+
+{
+  const b = await publishingBooth()
+  b.state.micStream = null
+  b.old.change('failed')
+  await b.fireTimer()
+  b.update()
+  assert.equal(b.micOpens(), 0, 'an absent microphone requires user action')
+  assert.equal(b.timers.size, 0)
+  assert.equal(b.state.peerConnection, null)
+}
+
+// A late answer from a stopped replacement must release only its own session.
+{
+  let finish
+  const b = await publishingBooth(new Promise((resolve) => { finish = resolve }))
+  await b.toggleMicMute()
+  b.old.change('failed')
+  const pending = b.publish('pending')
+  await new Promise(setImmediate)
+  const stale = b.state.peerConnection
+  b.update({ broadcast_unlocked: false })
+  await new Promise(setImmediate)
+  b.update()
+  const current = await b.publish('current')
+  finish()
+  await pending
+  assert.ok(stale.closed)
+  assert.deepEqual(b.deleted, ['https://media.test/session/1', 'https://media.test/session/2'])
+  assert.equal(b.state.whipResourceUrl, 'https://media.test/session/3')
+  assert.equal(b.state.peerConnection, current)
+  assert.equal(current.track.enabled, false, 'a manual mute survives Stop and Go Live')
+}
+
 // The cough key (#1395) only cuts the microphone track; Mute and a handover always win over it.
 {
   /** Something that takes event listeners, like `document`, `window` or the Cough button. */
@@ -357,20 +712,10 @@ for (let attempt = 0; attempt < 3; attempt++) {
     }
   }
 
-  async function liveBooth({ broadcastUnlocked = true, getUserMedia } = {}) {
-    const booth = harness({ realBoothState: true, ...(getUserMedia ? { getUserMedia } : {}) })
-    booth.state.joinRequested = true
-    const opening = booth.connectWebSocket()
-    booth.sockets[0].open()
-    await opening
-    booth.sockets[0].message({ type: 'booth:joined', participant_id: 'me', state: {
-      active_interpreter_id: 'me', broadcast_unlocked: broadcastUnlocked, participants: [],
-    } })
-    booth.state.micMuted = false
-    const track = { enabled: true }
-    booth.state.micStream = { getAudioTracks: () => [track] }
-    booth.syncMicTracks()
-    booth.state.ingestConnected = true
+  async function liveBooth({ getUserMedia, connect = true } = {}) {
+    const booth = await joinedBooth({ getUserMedia })
+    booth.state.micStream = { getAudioTracks: () => [booth.track] }
+    const pc = connect ? await booth.publish('live') : null
     // The C key: the booth's own listeners, on stand-ins for document and window.
     const doc = eventTarget({ activeElement: null, hidden: false })
     const win = eventTarget()
@@ -380,13 +725,13 @@ for (let attempt = 0; attempt < 3; attempt++) {
     const button = eventTarget()
     booth.elements.coughBtn = button
     booth.bindCoughButton()
-    return { booth, track, doc, win, keyC, button }
+    return { booth, track: booth.track, pc, doc, win, keyC, button }
   }
 
   {
     const { booth, track, keyC } = await liveBooth()
     assert.equal(track.enabled, true)
-    const sent = booth.sockets[0].sent.length
+    const sent = booth.ws.sent.length
     keyC('keydown')
     assert.equal(track.enabled, false, 'holding C cuts the microphone')
     assert.equal(booth.currentMicActive(), true, 'the interpreter is still live while coughing')
@@ -395,7 +740,7 @@ for (let attempt = 0; attempt < 3; attempt++) {
     assert.equal(track.enabled, false, 'key repeat keeps the cough held')
     keyC('keyup')
     assert.equal(track.enabled, true, 'letting go of C brings the microphone back')
-    assert.equal(booth.sockets[0].sent.length, sent, 'a cough sends nothing to the server')
+    assert.equal(booth.ws.sent.length, sent, 'a cough sends nothing to the server')
   }
 
   {
@@ -519,7 +864,10 @@ for (let attempt = 0; attempt < 3; attempt++) {
   }
 
   {
-    const { booth, track, keyC, button } = await liveBooth({ broadcastUnlocked: false })
+    const { booth, track, keyC, button } = await liveBooth()
+    booth.update({ broadcast_unlocked: false })
+    await new Promise(setImmediate)
+    await booth.toggleMicMute() // A local test while locked.
     keyC('keydown')
     button.fire('pointerdown', { button: 0, pointerId: 1 })
     assert.equal(booth.coughKey.isHeld(), false, 'the cough key does nothing while broadcast is locked')
@@ -529,10 +877,10 @@ for (let attempt = 0; attempt < 3; attempt++) {
   {
     // A handover in the middle of a cough, before the publish connected: the passive
     // interpreter's microphone must stay off once the cough is let go.
-    const { booth, track, keyC } = await liveBooth()
-    booth.state.ingestConnected = false
+    const { booth, track, keyC } = await liveBooth({ connect: false })
+    assert.equal(track.enabled, true)
     keyC('keydown')
-    booth.applyBoothState({ active_interpreter_id: 'backup', broadcast_unlocked: true, participants: [] })
+    booth.update({ active_interpreter_id: 'B' })
     assert.equal(booth.state.micMuted, true)
     assert.equal(booth.coughKey.isHeld(), false, 'a handover ends the cough')
     keyC('keyup')
@@ -557,19 +905,35 @@ for (let attempt = 0; attempt < 3; attempt++) {
   }
 
   {
+    // The publish drops mid-cough and the booth recovers it with the same microphone: the
+    // replacement must stay silent until the cough is let go.
+    const { booth, track, pc, keyC } = await liveBooth()
+    keyC('keydown')
+    pc.change('failed')
+    const replacement = await booth.publish('recovered')
+    assert.notEqual(replacement, pc)
+    assert.equal(replacement.track, track)
+    assert.equal(track.enabled, false, 'a recovered publish keeps a held cough silent')
+    keyC('keyup')
+    assert.equal(track.enabled, true, 'letting go after a recovery brings the microphone back')
+  }
+
+  {
     // Mission Control locking the broadcast mid-cough ends the cough; the track stays off
     // until the publish has stopped.
     const { booth, track, keyC } = await liveBooth()
     keyC('keydown')
-    booth.applyBoothState({ active_interpreter_id: 'me', broadcast_unlocked: false, participants: [] })
+    booth.update({ broadcast_unlocked: false })
     assert.equal(booth.coughKey.isHeld(), false, 'locking the broadcast ends the cough')
     assert.equal(track.enabled, false, 'the microphone stays off while the publish stops')
-    await Promise.resolve()
-    await Promise.resolve()
+    await new Promise(setImmediate)
     assert.equal(booth.state.relayingOut, false, 'the publish stopped')
     keyC('keyup')
     keyC('keydown')
     assert.equal(booth.coughKey.isHeld(), false, 'no cough while locked')
+    booth.update()
+    await booth.publish('next')
+    assert.equal(track.enabled, true, 'going live again after the lock is not left muted')
   }
 
   {
@@ -604,12 +968,12 @@ for (let attempt = 0; attempt < 3; attempt++) {
       // An odd number of repeats, so toggling on each one would end on the wrong state.
       for (let i = 0; i < 5; i++) page.fire('keydown', { code: 'Space', repeat: true })
     }
-    const sent = booth.sockets[0].sent.length
+    const sent = booth.ws.sent.length
     holdSpace()
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(booth.state.micMuted, true, 'holding Space mutes once')
     assert.equal(track.enabled, false)
-    assert.equal(booth.sockets[0].sent.length, sent + 1, 'holding Space sends one update to the booth')
+    assert.equal(booth.ws.sent.length, sent + 1, 'holding Space sends one update to the booth')
     holdSpace()
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(booth.state.micMuted, false, 'holding Space again unmutes once')
@@ -620,7 +984,7 @@ for (let attempt = 0; attempt < 3; attempt++) {
     // A revoked session mutes for good, whatever the cough key is doing.
     const { booth, track, keyC } = await liveBooth()
     keyC('keydown')
-    booth.sockets[0].close(4003)
+    booth.ws.close(4003)
     assert.equal(booth.coughKey.isHeld(), false)
     keyC('keyup')
     assert.equal(track.enabled, false)
