@@ -516,6 +516,7 @@ export function initEmbedPlayer(env = {}) {
               },
               (err) => {
                 resumeInFlight = false;
+                if (reqId !== playRequestId || expired) return null;
                 throw err;
               },
             );

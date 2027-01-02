@@ -361,7 +361,9 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
             still_active = await _is_widget_token_active(widget_room_id, widget_key_hash)
         except SQLAlchemyError:
             _log.exception("Widget caption recheck failed")
-            still_active = False
+            listener_manager.remove(websocket, booth_id)
+            await websocket.close(code=1011)
+            return
         if not still_active:
             listener_manager.remove(websocket, booth_id)
             await websocket.close(code=4003)

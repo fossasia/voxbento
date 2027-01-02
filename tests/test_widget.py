@@ -250,10 +250,9 @@ def test_widget_routes_auth_headers_channels_and_session_refresh(monkeypatch):
     assert 'id="booth-widget-builder"' in booth_page.text
 
     # Coordinator sees read-only widget builder on room page, but not owner-only forms
-    coord_cookies, _ = _csrf_cookie_and_token(fx.coord_token, fx.event_id, fx.room_id)
     coord_room_page = client.get(
-        f"/mission-control/events/{fx.event_id}/rooms/{fx.room_id}/",
-        cookies=coord_cookies,
+        f"/admin/events/{fx.event_id}/rooms/{fx.room_id}/",
+        cookies={"user_token": fx.coord_token},
     )
     assert coord_room_page.status_code == 200
     assert 'id="room-widget-builder"' in coord_room_page.text
