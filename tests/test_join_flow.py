@@ -223,44 +223,72 @@ class TestTokenRedemption:
         assert redeemed is not None
         assert redeemed.is_used is True
 
-    @pytest.mark.anyio
-    async def test_competing_sessions_only_redeem_invite_once(self, tmp_path):
-        """Separate SQLite connections may race, but only one may claim the row."""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'invite-race.db'}")
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+@pytest.mark.anyio
+async def test_competing_sessions_only_redeem_invite_once(tmp_path, monkeypatch):
+    """Both sessions read the unused token before competing to redeem it."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'invite-race.db'}"
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with session_factory() as session, session.begin():
+            event = await create_event(
+                session, slug="invite-race", display_name="Invite race"
+            )
+            room = await create_room(
+                session, event_id=event.id, display_name="Hall"
+            )
+            booth = await create_booth(
+                session,
+                event_id=event.id,
+                room_id=room.id,
+                language_code="en",
+                language_name="English",
+            )
+            invite = await create_invite_token(
+                session, booth_id=booth.id, role="interpreter"
+            )
+            invite_token = invite.token
+
+        original_get = get_invite_token
+        both_read = asyncio.Barrier(2)
+
+        async def synchronized_get(session, token):
+            result = await original_get(session, token)
+            await asyncio.wait_for(both_read.wait(), timeout=10)
+            return result
+
+        monkeypatch.setattr(
+            "portal.database.get_invite_token",
+            synchronized_get,
+        )
+
+        async def redeem():
             async with session_factory() as session, session.begin():
-                event = await create_event(session, slug="invite-race", display_name="Invite race")
-                room = await create_room(session, event_id=event.id, display_name="Hall")
-                booth = await create_booth(
-                    session,
-                    event_id=event.id,
-                    room_id=room.id,
-                    language_code="en",
-                    language_name="English",
+                try:
+                    return await redeem_invite_token(session, invite_token)
+                except ValueError:
+                    return None
+
+        results = await asyncio.gather(redeem(), redeem())
+
+        assert sum(result is not None for result in results) == 1
+
+        async with session_factory() as session:
+            stored = await session.scalar(
+                select(InviteToken).where(
+                    InviteToken.token == invite_token
                 )
-                invite = await create_invite_token(session, booth_id=booth.id, role="interpreter")
-                invite_token = invite.token
-
-            ready = asyncio.Barrier(2)
-
-            async def redeem():
-                async with session_factory() as session, session.begin():
-                    await ready.wait()
-                    try:
-                        return await redeem_invite_token(session, invite_token)
-                    except ValueError:
-                        return None
-
-            results = await asyncio.gather(redeem(), redeem())
-            assert sum(result is not None for result in results) == 1
-            async with session_factory() as session:
-                stored = await session.scalar(select(InviteToken).where(InviteToken.token == invite_token))
-                assert stored is not None and stored.used_at is not None
-        finally:
-            await engine.dispose()
+            )
+            assert stored is not None
+            assert stored.used_at is not None
+    finally:
+        await engine.dispose()
 
 
 # ---------------------------------------------------------------------------
