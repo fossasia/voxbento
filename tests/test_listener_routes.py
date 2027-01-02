@@ -100,6 +100,18 @@ class TestListenerRoutes:
         assert b'<input type="hidden" name="lang" value="en">' in resp.content
 
     @pytest.mark.anyio
+    async def test_join_form_keeps_caption_choices_from_link(self, seed_event):
+        event, room, _ = seed_event
+        choices = {"translation": "fr", "mode": "translated", "aloud": "1"}
+
+        async with _client() as c:
+            resp = await c.get(f"/listener/{event.slug}", params={"room": str(room.id), "lang": "en", **choices})
+
+        assert resp.status_code == 200
+        for key, value in choices.items():
+            assert f'<input type="hidden" name="{key}" value="{value}">'.encode() in resp.content
+
+    @pytest.mark.anyio
     async def test_join_form_escapes_room_and_language_from_link(self, seed_event):
         event, _, _ = seed_event
 

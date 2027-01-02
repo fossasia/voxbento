@@ -991,6 +991,17 @@ function pumpSegmentQueue() {
     seqWaitTimer = null;
   }
 
+  // A link with aloud=1 turns the voice on without a tap, so the browser can keep it paused until
+  // "Tap to listen". Speech scheduled on a paused clock would all play after the tap, far behind the
+  // speaker, so it is skipped until then and the voice starts with the current sentence (#1724).
+  if (wantsSpokenTranslation() && audioCtx && audioCtx.state === "suspended") {
+    if (nextSeg.counter) nextSeg.counter.scheduledSeq = nextSeg.seq;
+    delete segmentStore[expectedSeq];
+    expectedSeq++;
+    pumpSegmentQueue();
+    return;
+  }
+
   isSegmentPlaying = true;
 
   if (wantsSpokenTranslation() && !nextSeg.error && audioCtx) {
@@ -1204,6 +1215,11 @@ captionModeSelect.addEventListener("change", function () {
     this.value !== "original" && translationLangSelect.value && languageSelect.value &&
     !ttsWs && !ttsRetryTimer && !ttsStatusHeld
   ) {
+    applyTtsOverlay();
+  } else if (
+    this.value === "original" && languageSelect.value && (ttsWs || ttsRetryTimer) && !wantsSpokenTranslation()
+  ) {
+    // Original captions with the voice off don't use the feed. A link can ask for this (#1724).
     applyTtsOverlay();
   }
   if (followLatest) scrollCaptionsToLatest();
@@ -1476,16 +1492,32 @@ function selectOption(select, matches) {
   return true;
 }
 
+var CAPTION_MODES = ["original", "translated", "stacked"];
+
+// Text-only translation languages can't be read aloud, so the voice choice only counts for the others.
+function selectedTranslationHasVoice() {
+  var opt = translationLangSelect.options[translationLangSelect.selectedIndex];
+  return Boolean(opt && opt.value && opt.dataset.voice !== "0");
+}
+
 function syncListenerLink() {
   var url = new URL(window.location.href);
-  url.searchParams.delete("code");
-  url.searchParams.delete("room");
-  url.searchParams.delete("lang");
+  ["code", "room", "lang", "translation", "mode", "aloud"].forEach(function (key) {
+    url.searchParams.delete(key);
+  });
   if (roomSelect.value) {
     url.searchParams.set("room", roomSelect.value);
     var selectedOpt = languageSelect.options[languageSelect.selectedIndex];
     if (selectedOpt && selectedOpt.dataset.languageCode) {
       url.searchParams.set("lang", selectedOpt.dataset.languageCode);
+      // The caption choices go in the link too, so a reload or a shared link keeps them (#1724).
+      if (translationLangSelect.value) {
+        url.searchParams.set("translation", translationLangSelect.value);
+        url.searchParams.set("mode", captionModeSelect.value);
+        if (ttsSyncToggle && ttsSyncToggle.checked && selectedTranslationHasVoice()) {
+          url.searchParams.set("aloud", "1");
+        }
+      }
     }
   }
   window.history.replaceState(null, "", url);
@@ -1509,10 +1541,42 @@ function applyListenerLink() {
       return opt.value === rooms[0].value;
     });
   }
-  if (roomSelected && requestedLang) {
+  var sourceSelected =
+    roomSelected &&
+    Boolean(requestedLang) &&
     selectOption(languageSelect, function (opt) {
       return opt.dataset.languageCode === requestedLang;
     });
+  if (sourceSelected) {
+    applyCaptionChoices(params);
+  }
+}
+
+// Selecting the source fills in its translation languages, so these are restored after it.
+// Audio follows the same autoplay rules as choosing these by hand.
+function applyCaptionChoices(params) {
+  var requestedTranslation = (params.get("translation") || "").toLowerCase();
+  var translationSelected =
+    Boolean(requestedTranslation) &&
+    selectOption(translationLangSelect, function (opt) {
+      return opt.value.toLowerCase() === requestedTranslation;
+    });
+  if (!translationSelected) return;
+  var requestedMode = params.get("mode");
+  if (CAPTION_MODES.indexOf(requestedMode) !== -1 && requestedMode !== captionModeSelect.value) {
+    captionModeSelect.value = requestedMode;
+    captionModeSelect.dispatchEvent(new Event("change"));
+  }
+  var ttsSyncGroup = document.getElementById("tts-sync-group");
+  if (
+    params.get("aloud") === "1" &&
+    ttsSyncToggle &&
+    ttsSyncGroup &&
+    !ttsSyncGroup.hidden &&
+    selectedTranslationHasVoice()
+  ) {
+    ttsSyncToggle.checked = true;
+    ttsSyncToggle.dispatchEvent(new Event("change"));
   }
 }
 
@@ -1520,3 +1584,6 @@ applyListenerLink();
 syncListenerLink();
 roomSelect.addEventListener("change", syncListenerLink);
 languageSelect.addEventListener("change", syncListenerLink);
+translationLangSelect.addEventListener("change", syncListenerLink);
+captionModeSelect.addEventListener("change", syncListenerLink);
+if (ttsSyncToggle) ttsSyncToggle.addEventListener("change", syncListenerLink);

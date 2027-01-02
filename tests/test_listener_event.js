@@ -1442,6 +1442,11 @@ async function run() {
   assert(tapButton.hidden === false, 'a feed waiting on a blocked audio context asks the listener to tap');
   feedSockets().pop().onclose({ code: 4003 });
   assert(tapButton.hidden === true, 'a refused feed no longer asks the listener to tap');
+  // The same when the listener turns the translation off: that feed is closed by the page itself.
+  choose(translationSelect, 'fr');
+  assert(tapButton.hidden === false, 'a new feed on a blocked audio context asks for a tap again');
+  choose(translationSelect, '');
+  assert(tapButton.hidden === true, 'a feed the listener turned off no longer asks for a tap');
   pageContext.state = 'running';
   choose(translationSelect, 'fr');
 
@@ -1509,6 +1514,106 @@ async function run() {
   feedSockets().pop().onclose({ code: 1006 });
   assert(pendingTimers(1000) === 1, 'the translation-only feed still reconnects');
   assert(statusText() === 'Live (WebRTC + Translation)', 'a translation-only feed drop leaves the WebRTC badge alone, got "' + statusText() + '"');
+
+  console.log('\n── Caption choices in the listener link (#1724) ──');
+  const linkParams = () => new URL(window.location.href).searchParams;
+  const aloudToggle = document.getElementById('tts-sync-toggle');
+  const setAloud = (on) => {
+    aloudToggle.checked = on;
+    aloudToggle.dispatchEvent(new Event('change'));
+  };
+  choose(roomSelect, '2');
+  choose(languageSelect, 'http://mtx/floor2/whep');
+  choose(translationSelect, 'fr');
+  choose(captionModeSelect, 'translated');
+  setAloud(true);
+  assert(linkParams().get('translation') === 'fr', 'the translation language goes in the link, got ' + window.location.href);
+  assert(linkParams().get('mode') === 'translated', 'the caption mode goes in the link');
+  assert(linkParams().get('aloud') === '1', 'Read translation aloud goes in the link');
+  const savedLink = window.location.href;
+  setAloud(false);
+  assert(!linkParams().has('aloud'), 'turning the voice off takes it out of the link');
+  choose(translationSelect, '');
+  assert(!linkParams().has('translation') && !linkParams().has('mode'), 'original captions leave no caption choices in the link');
+
+  // A reload runs the page script again with the saved link in the address bar.
+  choose(languageSelect, '');
+  choose(roomSelect, '');
+  window.location.href = savedLink;
+  window.location.search = new URL(savedLink).search;
+  await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href + '?reload=1724');
+  assert(translationSelect.value === 'fr', 'a reload restores the translation language, got "' + translationSelect.value + '"');
+  assert(captionModeSelect.value === 'translated', 'a reload restores the caption mode, got "' + captionModeSelect.value + '"');
+  assert(aloudToggle.checked === true, 'a reload restores Read translation aloud');
+  assert(linkParams().get('aloud') === '1' && linkParams().get('translation') === 'fr', 'the link keeps the restored choices');
+
+  // The reload turned the voice on without a tap, so a browser that blocks autoplay keeps it paused.
+  // Speech that arrives meanwhile is skipped, and after the tap the voice starts with the current sentence.
+  const restoredFeed = ttsSocket();
+  const waitingSentence = (seq) =>
+    restoredFeed.onmessage({
+      data: ttsFrame(
+        { seq, segment_id: 'tap-' + seq, caption: 'Waiting ' + seq, translation: 'Attente ' + seq, error: null, audio_pending: false },
+        true,
+      ),
+    });
+  const scheduledBeforeTap = scheduledSegments.length;
+  pageContext.state = 'suspended';
+  [1, 2, 3].forEach(waitingSentence);
+  assert(scheduledSegments.length === scheduledBeforeTap, 'speech that arrives before the tap is not queued');
+  assert(historyBox.textContent.includes('Attente 3'), 'its captions still show');
+  pageContext.state = 'running';
+  waitingSentence(4);
+  assert(
+    scheduledSegments.length === scheduledBeforeTap + 1 && scheduledSegments[scheduledSegments.length - 1] === 4,
+    'after the tap the voice starts with the current sentence, got ' + scheduledSegments.slice(scheduledBeforeTap),
+  );
+
+  window.location.href = 'http://portal.test/listener/demo?translation=de&mode=translated&aloud=1&room=2&lang=floor';
+  window.location.search = new URL(window.location.href).search;
+  setAloud(false);
+  choose(translationSelect, '');
+  await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href + '?reload=unknown-language');
+  assert(translationSelect.value === '', 'a language the room does not offer is ignored');
+  assert(aloudToggle.checked === false, 'without a translation language the voice is not turned on');
+
+  // A room with an uppercase code and a text-only language.
+  const originalListenerData = listenerData.textContent;
+  const textOnlyData = JSON.parse(originalListenerData);
+  textOnlyData.booths[2].translation_languages = [
+    { code: 'ES', name: 'Spanish', tts_enabled: true },
+    { code: 'pt', name: 'Portuguese', tts_enabled: false },
+  ];
+  listenerData.textContent = JSON.stringify(textOnlyData);
+  const reloadWith = async (search, tag) => {
+    choose(languageSelect, '');
+    choose(roomSelect, '');
+    setAloud(false);
+    window.location.href = 'http://portal.test/listener/demo' + search;
+    window.location.search = search;
+    await import(pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js')).href + '?reload=' + tag);
+  };
+  const feedsSince = (count) => sockets.slice(count).filter((s) => s.url.includes('/ws/tts/'));
+  const openFeed = (s) => s.readyState === FakeWebSocket.OPEN;
+  const beforeOriginalLink = sockets.length;
+  await reloadWith('?room=2&lang=floor&translation=es&mode=original', 'uppercase-code');
+  assert(translationSelect.value === 'ES', 'a language code is matched without case, got "' + translationSelect.value + '"');
+  assert(captionModeSelect.value === 'original', 'a reload restores the Original caption mode');
+  assert(!feedsSince(beforeOriginalLink).some(openFeed), 'Original captions from a link leave the translation feed closed');
+  const beforeModeSwitch = sockets.length;
+  choose(captionModeSelect, 'translated');
+  assert(feedsSince(beforeModeSwitch).some(openFeed), 'switching from Original to Translated opens the translation feed again');
+  choose(captionModeSelect, 'original');
+  assert(!feedsSince(beforeModeSwitch).some(openFeed), 'switching back to Original closes it again');
+  await reloadWith('?room=2&lang=floor&translation=pt&mode=translated&aloud=1', 'text-only');
+  assert(translationSelect.value === 'pt', 'a text-only language is restored');
+  assert(aloudToggle.checked === false, 'a text-only language does not turn the voice on');
+  assert(!linkParams().has('aloud'), 'a text-only language leaves the voice out of the link');
+  setAloud(true);
+  assert(!linkParams().has('aloud'), 'the voice is not saved for a text-only language');
+  setAloud(false);
+  listenerData.textContent = originalListenerData;
+  window.location.search = '';
 
   console.log('\n── Optional captions focus control ──');
   const focusButtonUrl = pathToFileURL(path.join(__dirname, '..', 'portal', 'static', 'js', 'listener-event.js'));

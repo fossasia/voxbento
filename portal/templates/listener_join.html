@@ -19,8 +19,10 @@
     {% endif %}
 
     <form action="/listener/{{ event.slug }}" method="GET">
-      {% if request.query_params.get('room') %}<input type="hidden" name="room" value="{{ request.query_params.get('room') }}">{% endif %}
-      {% if request.query_params.get('lang') %}<input type="hidden" name="lang" value="{{ request.query_params.get('lang') }}">{% endif %}
+      {# Keep the room, source and caption choices of a shared link through the join form. #}
+      {% for key in ['room', 'lang', 'translation', 'mode', 'aloud'] %}
+      {% if request.query_params.get(key) %}<input type="hidden" name="{{ key }}" value="{{ request.query_params.get(key) }}">{% endif %}
+      {% endfor %}
       <div>
         <label for="code" class="join-label">Join Code</label>
         <input type="text" id="code" name="code" required class="join-input" placeholder="Enter code here" autocapitalize="characters" autocomplete="off">
