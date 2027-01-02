@@ -42,7 +42,6 @@
   panel.style.cssText = 'display:none;margin-bottom:10px;width:' + width + 'px;max-width:calc(100vw - 32px);height:' + height + 'px;border-radius:12px;overflow:hidden;border:' + panelBorder + ';box-shadow:0 12px 32px rgba(16,24,40,0.12);background:' + panelBg + ';';
 
   var iframe = document.createElement('iframe');
-  iframe.src = iframeUrl.toString();
   iframe.title = label;
   iframe.allow = 'autoplay';
   iframe.style.cssText = 'width:100%;height:100%;border:0;display:block;';
@@ -55,8 +54,13 @@
   btn.style.cssText = 'display:inline-flex;align-items:center;gap:8px;padding:10px 16px;border:none;border-radius:999px;background:' + color + ';color:#fff;font-size:14px;font-weight:600;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.22);';
 
   var open = false;
+  var loaded = false;
   btn.addEventListener('click', function () {
     open = !open;
+    if (open && !loaded) {
+      loaded = true;
+      iframe.src = iframeUrl.toString();
+    }
     panel.style.display = open ? 'block' : 'none';
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   });

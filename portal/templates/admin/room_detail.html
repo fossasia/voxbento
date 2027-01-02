@@ -369,7 +369,7 @@
 {% endif %}
 </section>
 
-<section class="room-panel rs" id="room-panel-widget" role="tabpanel" aria-labelledby="room-tab-widget" data-room-panel="widget">
+<section class="room-panel rs" id="room-panel-widget"{% if is_event_owner %} role="tabpanel" aria-labelledby="room-tab-widget"{% endif %} data-room-panel="widget">
   <div class="room-card">
     <div class="room-card-head">
       <div>
@@ -377,7 +377,7 @@
         <p class="room-card-sub">Embed live audio and captions from <strong>{{ room.display_name }}</strong> into any website.</p>
       </div>
       <div class="room-header-actions">
-        {% if widget_key %}
+        {% if is_event_owner and widget_key %}
         <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/widget/enable" data-confirm="Regenerate widget key? Active widget captions and AI voice stop immediately, and embedded widgets will stop working on reload or reconnect until updated. Already-playing booth audio may continue until disconnected.">
           <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
           <input type="hidden" name="rotate" value="1" />
@@ -392,16 +392,19 @@
     </div>
 
     {% if not widget_key %}
-    <p class="muted">Website embedding is currently off for this room. Enable it to generate a revocable widget key and copyable embed code.</p>
+    <p class="muted">Website embedding is currently off for this room.{% if is_event_owner %} Enable it to generate a revocable widget key and copyable embed code.{% endif %}</p>
+    {% if is_event_owner %}
     <form method="post" action="{{ management_prefix }}/events/{{ event.id }}/rooms/{{ room.id }}/widget/enable">
       <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />
       <button type="submit" class="btn btn-primary">Enable website widget</button>
     </form>
+    {% endif %}
     {% else %}
     <div id="room-widget-builder"
          data-widget-base-url="{{ widget_base_url }}"
          data-widget-key="{{ widget_key }}"
-         data-widget-script-url="{{ widget_script_url }}">
+         data-widget-script-url="{{ widget_script_url }}"
+         data-has-captions-only="{{ 'true' if widget_channels|selectattr('audio_mode', 'equalto', 'none')|list else 'false' }}">
       <div class="field-row">
         <div class="field">
           <label for="room-widget-format">Widget type</label>
@@ -415,7 +418,7 @@
           <select id="room-widget-channel" data-widget-channel>
             <option value="">All room languages (with switcher)</option>
             {% for ch in widget_channels %}
-            <option value="{{ ch.key }}">{{ ch.label }}</option>
+            <option value="{{ ch.key }}" data-audio-mode="{{ ch.audio_mode | default('') }}">{{ ch.label }}</option>
             {% endfor %}
           </select>
         </div>

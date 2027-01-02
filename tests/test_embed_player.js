@@ -108,6 +108,7 @@ async function runTests() {
       close() {}
     }
 
+    let capturedPcm = null;
     class FakeAudioContext {
       constructor() {
         this.state = 'suspended';
@@ -118,7 +119,7 @@ async function runTests() {
         return masterGain;
       }
       createBuffer(ch, len, rate) {
-        return { ch, len, rate, copyToChannel() {} };
+        return { ch, len, rate, copyToChannel(samples) { capturedPcm = Array.from(samples); } };
       }
       resume() {
         resumeCalls++;
@@ -220,6 +221,10 @@ async function runTests() {
     assert(Boolean(delayTimer), 'Schedules 150ms delay timer for audio_delay_ms');
     delayTimer.fn();
     assert(scheduledBuffers.length === 1, 'Schedules decoded PCM buffer after audio_delay_ms timer fires');
+    assert(
+      Array.isArray(capturedPcm) && capturedPcm.length === 2 && capturedPcm[0] === 0 && Math.abs(capturedPcm[1] - 100 / 32768) < 1e-7,
+      'Decodes PCM fixture to [0, 100 / 32768]',
+    );
 
     // Pause suspends AudioContext and resets scheduler
     messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'pause' } });
@@ -663,6 +668,9 @@ async function runTests() {
       target_origin: '*',
       allowed_origins: [],
     });
+    const messageEl = { textContent: '', hidden: true };
+    const origGet = doc.getElementById;
+    doc.getElementById = (id) => (id === 'embed-message' ? messageEl : origGet(id));
     const freshToken = makeFakeJwt(Math.floor(Date.now() / 1000) + 1800);
     mod.initEmbedPlayer({
       document: doc,
@@ -684,7 +692,7 @@ async function runTests() {
     assert(sockets.length === 1, 'Opens caption socket for widget');
     // 4001 triggers session refresh with key=wk123 and reconnects with fresh token
     sockets[0].onclose({ code: 4001 });
-    for (let i = 0; i < 6; i++) await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
     assert(fetchedUrls.length === 1 && fetchedUrls[0] === '/widget/ev/1/session?key=wk123', 'Fetches session URL with widget key');
     assert(sockets.length === 2 && sockets[1].url.includes(encodeURIComponent(freshToken)), 'Reconnects caption socket with refreshed token');
     assert(whepStopped === 0, 'Does not stop WHEP on transient 4001 refresh');

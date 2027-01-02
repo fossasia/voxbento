@@ -46,6 +46,7 @@ export function initEmbedPlayer(env = {}) {
   let TTS_URL = config.tts_url || '';
   let CAPTION_URL = config.caption_url || '';
   const CAPTIONS_ON = Boolean(config.captions_enabled);
+  let captionsActive = CAPTIONS_ON;
   let EMBED_TOKEN = config.token || '';
   let TARGET_LANG = config.target_lang_code || '';
   let SOURCE_LANG = config.source_lang_code || '';
@@ -56,20 +57,27 @@ export function initEmbedPlayer(env = {}) {
   let channelGeneration = 0;
 
   function refreshWidgetSession() {
-    if (!SESSION_URL || !fetchFn || expired) return Promise.resolve(false);
+    if (!SESSION_URL || !fetchFn || expired) return Promise.resolve('revoked');
     if (refreshPromise) return refreshPromise;
     const widgetKey = new URLSearchParams(win.location.search || '').get('key') || '';
     const url = SESSION_URL + '?key=' + encodeURIComponent(widgetKey);
     refreshPromise = fetchFn(url, { cache: 'no-store' })
-      .then((res) => (res && res.ok ? res.json() : null))
-      .then((data) => {
+      .then((res) => {
+        if (!res) return { status: 'retry', data: null };
+        if (res.status === 401 || res.status === 403) return { status: 'revoked', data: null };
+        if (res.status === 429 || res.status >= 500) return { status: 'retry', data: null };
+        if (!res.ok) return { status: 'revoked', data: null };
+        return res.json().then((data) => ({ status: 'ok', data }));
+      })
+      .then(({ status, data }) => {
+        if (status !== 'ok') return status;
         if (data && data.token) {
           EMBED_TOKEN = data.token;
-          return true;
+          return 'ok';
         }
-        return false;
+        return 'revoked';
       })
-      .catch(() => false)
+      .catch(() => 'retry')
       .finally(() => {
         refreshPromise = null;
       });
@@ -190,6 +198,26 @@ export function initEmbedPlayer(env = {}) {
 
     let whepPlayRequestId = 0;
 
+    function onAudioPlaying() {
+      if (detached || expired) return;
+      playing = true;
+      setMessage('');
+      if (lastStatus) setStatus(lastStatus[0], lastStatus[1]);
+      setPlayBtnPlaying(true);
+    }
+
+    function onAudioPaused() {
+      if (detached || expired) return;
+      playing = false;
+      setPlayBtnPlaying(false);
+    }
+
+    if (audioEl && typeof audioEl.addEventListener === 'function') {
+      audioEl.addEventListener('playing', onAudioPlaying);
+      audioEl.addEventListener('pause', onAudioPaused);
+      audioEl.addEventListener('ended', onAudioPaused);
+    }
+
     return {
       play() {
         if (expired) return Promise.reject(new Error('Session expired'));
@@ -221,6 +249,11 @@ export function initEmbedPlayer(env = {}) {
       stop() {
         detached = true;
         whepPlayRequestId++;
+        if (audioEl && typeof audioEl.removeEventListener === 'function') {
+          audioEl.removeEventListener('playing', onAudioPlaying);
+          audioEl.removeEventListener('pause', onAudioPaused);
+          audioEl.removeEventListener('ended', onAudioPaused);
+        }
         if (whep && typeof whep.stop === 'function') whep.stop();
         audioEl.pause();
         playing = false;
@@ -425,10 +458,17 @@ export function initEmbedPlayer(env = {}) {
         if (ev.code === 4001 || (ev.code === 1006 && isJwtExpired(EMBED_TOKEN))) {
           if (SESSION_URL) {
             const gen = channelGeneration;
-            refreshWidgetSession().then((ok) => {
+            refreshWidgetSession().then((result) => {
               if (gen !== channelGeneration) return;
-              if (ok) openTtsWs();
-              else setExpired();
+              if (result === 'ok') {
+                openTtsWs();
+              } else if (result === 'retry') {
+                setStatus('connecting', 'Reconnecting\u2026');
+                ttsRetryTimer = schedule(openTtsWs, ttsRetryDelayMs * (0.5 + Math.random() / 2));
+                ttsRetryDelayMs = Math.min(ttsRetryDelayMs * 2, 15000);
+              } else {
+                setExpired();
+              }
             });
             return;
           }
@@ -658,7 +698,7 @@ export function initEmbedPlayer(env = {}) {
     }
 
   function openCaptionWs() {
-    if (expired || !CAPTIONS_ON || !(captionsEl || config.headless) || !CAPTION_URL) return;
+    if (expired || !captionsActive || !(captionsEl || config.headless) || !CAPTION_URL) return;
     const ws = new WebSocketCtor(buildWsUrl(CAPTION_URL));
     captionWs = ws;
     ws.onopen = function () {
@@ -679,10 +719,17 @@ export function initEmbedPlayer(env = {}) {
         if (SESSION_URL) {
           captionWs = null;
           const gen = channelGeneration;
-          refreshWidgetSession().then((ok) => {
+          refreshWidgetSession().then((result) => {
             if (gen !== channelGeneration) return;
-            if (ok) openCaptionWs();
-            else setExpired();
+            if (result === 'ok') {
+              openCaptionWs();
+            } else if (result === 'retry') {
+              if (AUDIO_MODE === 'none') setStatus('connecting', 'Reconnecting\u2026');
+              captionRetryTimer = schedule(openCaptionWs, captionRetryDelayMs * (0.5 + Math.random() / 2));
+              captionRetryDelayMs = Math.min(captionRetryDelayMs * 2, 15000);
+            } else {
+              setExpired();
+            }
           });
           return;
         }
@@ -738,6 +785,7 @@ export function initEmbedPlayer(env = {}) {
       CAPTION_URL = next.caption_url || '';
       SOURCE_LANG = next.source_lang_code || '';
       TARGET_LANG = next.target_lang_code || '';
+      captionsActive = CAPTIONS_ON || AUDIO_MODE === 'none';
       playing = false;
       setPlayBtnPlaying(false);
 
@@ -745,6 +793,7 @@ export function initEmbedPlayer(env = {}) {
         playBtn.hidden = AUDIO_MODE === 'none';
       }
       if (captionsEl) {
+        captionsEl.hidden = !captionsActive;
         if (historyEl) historyEl.textContent = '';
         if (currentEl) currentEl.textContent = '';
         captionsEl.classList.add('empty');
@@ -757,7 +806,7 @@ export function initEmbedPlayer(env = {}) {
       } else {
         audioController = createWhepController();
       }
-      if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
+      if (captionsActive && (captionsEl || config.headless) && CAPTION_URL) {
         openCaptionWs();
       }
     });

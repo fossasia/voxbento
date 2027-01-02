@@ -1879,22 +1879,19 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "widget_base_url": f"{settings.public_base_url.rstrip('/')}/widget/{event.slug}/{room.id}",
             "widget_script_url": f"{settings.public_base_url.rstrip('/')}/static/js/widget.js",
             "widget_channels": [
-                {"key": ch.code, "label": f"{ch.name} · {ch.source}"}
-                for ch in overlay_channels([room], db_booths)
-                if ch.code.lower()
-                in (
-                    {"floor"}
-                    | {b.language_code.lower() for b in db_booths}
-                    | (
-                        {lang.language_code.lower() for lang in room.translation_languages if lang.enabled}
-                        if room.floor_translation_enabled
-                        else set()
-                    )
-                )
+                {"key": ch["key"], "label": ch["label"], "audio_mode": ch["audio_mode"]}
+                for ch in await _widget_channels_for_room(session, event, room)
             ],
             **admin_flags,
         },
     )
+
+
+async def _widget_channels_for_room(session: AsyncSession, event: Event, room: Room) -> list[dict[str, str]]:
+    """Reuse the public widget channel resolver so admin choices match live channels."""
+    from portal.routers.listener import _resolve_widget_channels
+
+    return await _resolve_widget_channels(session, event, room)
 
 
 @router.post(

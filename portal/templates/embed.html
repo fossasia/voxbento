@@ -93,8 +93,8 @@
 
     <p id="embed-message" class="embed-message" hidden></p>
 
-    {% if captions_enabled %}
-    <div class="captions-box empty" id="captions-box">
+    {% if captions_enabled or (channels and channels|length > 1) %}
+    <div class="captions-box empty" id="captions-box"{% if not captions_enabled %} hidden{% endif %}>
       <div class="captions-inner" id="embed-caption-scroll">
         <div id="embed-caption-history" class="embed-caption-history"></div>
         <div id="embed-caption-current" class="embed-caption-current"></div>

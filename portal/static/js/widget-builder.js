@@ -74,7 +74,16 @@ export function initWidgetBuilder(rootId = 'widget-builder') {
           `  async\n` +
           `></script>`;
       } else {
-        const height = captionsEl && captionsEl.checked ? '320' : '160';
+        let forcesCaptions = false;
+        if (channelEl) {
+          if (channelEl.value) {
+            const opt = channelEl.options && channelEl.options[channelEl.selectedIndex];
+            forcesCaptions = Boolean(opt && opt.dataset && opt.dataset.audioMode === 'none');
+          } else {
+            forcesCaptions = root.dataset.hasCaptionsOnly === 'true';
+          }
+        }
+        const height = (captionsEl && captionsEl.checked) || forcesCaptions ? '320' : '160';
         codeOutput.value =
           `<iframe\n` +
           `  src="${escAttr(url)}"\n` +

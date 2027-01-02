@@ -496,7 +496,13 @@ async def _embed_listener_impl(
 
     whep_url = f"{settings.mediamtx_whip_base}/{channel.channel_id}/whep" if channel.audio_mode == "whep" else ""
     host = settings.public_base_url.replace("https://", "").replace("http://", "")
-    caption_url = f"wss://{host}/ws/captions/{channel.booth_id}"
+    caption_booth_id = channel.booth_id
+    if target_lang and target_lang.strip().lower() != language_code.strip().lower():
+        try:
+            caption_booth_id = make_booth_id(ev.slug, room.id, target_lang.strip().lower())
+        except ValueError:
+            caption_booth_id = channel.booth_id
+    caption_url = f"wss://{host}/ws/captions/{caption_booth_id}"
     tts_url = (
         f"wss://{host}/ws/tts/{room.id}/{channel.tts_language_code}/{channel.tts_booth_id}"
         if channel.audio_mode == "tts"
@@ -824,7 +830,13 @@ async def widget_channel_player(
 
     whep_url = f"{settings.mediamtx_whip_base}/{channel.channel_id}/whep" if channel.audio_mode == "whep" else ""
     host = settings.public_base_url.replace("https://", "").replace("http://", "")
-    caption_url = f"wss://{host}/ws/captions/{channel.booth_id}"
+    caption_booth_id = channel.booth_id
+    if target_lang and target_lang.strip().lower() != language_code.strip().lower():
+        try:
+            caption_booth_id = make_booth_id(ev.slug, room.id, target_lang.strip().lower())
+        except ValueError:
+            caption_booth_id = channel.booth_id
+    caption_url = f"wss://{host}/ws/captions/{caption_booth_id}"
     tts_url = (
         f"wss://{host}/ws/tts/{room.id}/{channel.tts_language_code}/{channel.tts_booth_id}"
         if channel.audio_mode == "tts"
