@@ -249,7 +249,7 @@ def test_widget_routes_auth_headers_channels_and_session_refresh(monkeypatch):
     assert booth_page.status_code == 200
     assert 'id="booth-widget-builder"' in booth_page.text
 
-    # Coordinator sees read-only widget builder on room page, but not owner-only forms
+    # Coordinator sees read-only widget builder on room and booth pages, but not owner-only forms
     coord_room_page = client.get(
         f"/admin/events/{fx.event_id}/rooms/{fx.room_id}/",
         cookies={"user_token": fx.coord_token},
@@ -258,6 +258,15 @@ def test_widget_routes_auth_headers_channels_and_session_refresh(monkeypatch):
     assert 'id="room-widget-builder"' in coord_room_page.text
     assert "/widget/enable" not in coord_room_page.text
     assert "/widget/disable" not in coord_room_page.text
+
+    coord_booth_page = client.get(
+        f"/admin/events/{fx.event_id}/rooms/{fx.room_id}/booths/{fx.booth_id}/",
+        cookies={"user_token": fx.coord_token},
+    )
+    assert coord_booth_page.status_code == 200
+    assert 'id="booth-widget-builder"' in coord_booth_page.text
+    assert "/widget/enable" not in coord_booth_page.text
+    assert "/widget/disable" not in coord_booth_page.text
 
     # When EMBED_ALLOWED_ORIGINS is set, widget routes still allow 'self' for admin live previews
     monkeypatch.setattr(settings, "embed_allowed_origins", "https://partner.example.com")
@@ -358,3 +367,53 @@ def test_widget_rotate_and_disable_revoke_active_streams():
             while True:
                 ws_tts2.receive_bytes()
         assert tts_exc2.value.code == 4003
+
+
+def test_widget_caption_post_add_db_error_closes_1011_and_recovers(monkeypatch):
+    """A DB failure during post-registration widget recheck closes with retryable 1011, then recovers."""
+    from sqlalchemy.exc import OperationalError
+
+    import portal.websockets.handlers as handlers
+
+    fx = _seed_widget_fixture("widget-db-blip")
+    owner_cookies, csrf = _csrf_cookie_and_token(fx.owner_token, fx.event_id, fx.room_id)
+    booth_id = make_booth_id(fx.event_slug, fx.room_id, "es")
+
+    client.post(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+        cookies=owner_cookies,
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    async def read_key() -> str | None:
+        async with get_session() as session:
+            r = await get_room_by_id(session, fx.room_id)
+            return r.widget_key if r else None
+
+    key = anyio.run(read_key)
+    assert key
+    token = client.get(f"/widget/{fx.event_slug}/{fx.room_id}/session?key={key}").json()["token"]
+
+    orig_check = handlers._is_widget_token_active
+    calls = 0
+
+    async def flaky_check(room_id: int, token_wkh: str) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OperationalError("SELECT 1", {}, RuntimeError("temporary db blip"))
+        return await orig_check(room_id, token_wkh)
+
+    monkeypatch.setattr(handlers, "_is_widget_token_active", flaky_check)
+
+    # First connection passes admission (call 1), fails post-add recheck (call 2) -> 1011
+    with client.websocket_connect(f"/ws/captions/{booth_id}?token={token}") as ws_fail:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws_fail.receive_text()
+        assert exc.value.code == 1011
+
+    # After DB recovers, a subsequent connection succeeds (calls 3 & 4)
+    with client.websocket_connect(f"/ws/captions/{booth_id}?token={token}") as ws_ok:
+        assert calls >= 4
+        ws_ok.close()

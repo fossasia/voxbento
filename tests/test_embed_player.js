@@ -707,6 +707,57 @@ async function runTests() {
     );
   }
 
+  // Test 10: Deferred AudioContext.resume rejection after expiry does not overwrite Ended
+  console.log('\nTest 10: Stale AudioContext.resume rejection ignored after expiry');
+  {
+    const sockets = [];
+    let rejectResume = null;
+    const FakeWS = class {
+      constructor(url) { this.url = url; this.closed = false; sockets.push(this); }
+      close() { this.closed = true; }
+    };
+    class DeferredRejectAudioCtx {
+      constructor() { this.state = 'suspended'; this.destination = {}; }
+      createGain() { return { gain: { value: 1 }, connect() {} }; }
+      resume() { return new Promise((_, reject) => { rejectResume = reject; }); }
+      suspend() { return Promise.resolve(); }
+    }
+    const doc = makeFakeDoc({
+      audio_mode: 'tts',
+      whep_url: '',
+      tts_url: 'wss://example.com/ws/tts/5/es/ev-5-floor',
+      caption_url: '',
+      captions_enabled: false,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
+      audio_delay_ms: 0,
+      source_lang_code: 'es',
+      target_lang_code: 'es',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    mod.initEmbedPlayer({
+      document: doc,
+      window: { location: { protocol: 'https:', host: 'example.com' }, setTimeout, clearTimeout },
+      WebSocket: FakeWS,
+      AudioContext: DeferredRejectAudioCtx,
+      AudioScheduler: { create() { return { scheduleBuffer() {}, reset() {} }; } },
+      TTSParser: { parseFrame() { return { header: { seq: 1 }, audioBytes: new Uint8Array(0) }; } },
+    });
+    sockets[0].onopen();
+    doc.getElementById('play-btn').listeners.click();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assert(typeof rejectResume === 'function', 'Deferred resume promise created');
+
+    // Expire before the pending resume rejects
+    sockets[0].onclose({ code: 4003 });
+    assert(doc.getElementById('status-text').textContent === 'Ended', 'Status becomes Ended on 4003');
+
+    rejectResume(new Error('NotAllowedError'));
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(doc.getElementById('status-text').textContent === 'Ended', 'Stale resume rejection does not restore Audio blocked');
+  }
+
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
