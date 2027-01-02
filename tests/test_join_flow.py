@@ -9,6 +9,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
@@ -17,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from portal.auth import create_participant_token, create_user_token, decode_token
@@ -28,7 +30,7 @@ from portal.database import (
     get_invite_token,
     redeem_invite_token,
 )
-from portal.models import Base, utc_now
+from portal.models import Base, InviteToken, utc_now
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -185,6 +187,16 @@ class TestTokenRedemption:
             await redeem_invite_token(db, tok.token)
 
     @pytest.mark.anyio
+    async def test_redeem_revoked_token_raises(self, db, sample_booth):
+        booth, _ = sample_booth
+        tok = await create_invite_token(db, booth_id=booth.id, role="interpreter")
+        tok.revoked_at = utc_now()
+        await db.flush()
+
+        with pytest.raises(ValueError, match="already been used"):
+            await redeem_invite_token(db, tok.token)
+
+    @pytest.mark.anyio
     async def test_redeem_nonexistent_returns_none(self, db):
         result = await redeem_invite_token(db, "a" * 64)
         assert result is None
@@ -210,6 +222,45 @@ class TestTokenRedemption:
         redeemed = await redeem_invite_token(db, tok.token)
         assert redeemed is not None
         assert redeemed.is_used is True
+
+    @pytest.mark.anyio
+    async def test_competing_sessions_only_redeem_invite_once(self, tmp_path):
+        """Separate SQLite connections may race, but only one may claim the row."""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'invite-race.db'}")
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(engine, expire_on_commit=False)
+            async with session_factory() as session, session.begin():
+                event = await create_event(session, slug="invite-race", display_name="Invite race")
+                room = await create_room(session, event_id=event.id, display_name="Hall")
+                booth = await create_booth(
+                    session,
+                    event_id=event.id,
+                    room_id=room.id,
+                    language_code="en",
+                    language_name="English",
+                )
+                invite = await create_invite_token(session, booth_id=booth.id, role="interpreter")
+                invite_token = invite.token
+
+            ready = asyncio.Barrier(2)
+
+            async def redeem():
+                async with session_factory() as session, session.begin():
+                    await ready.wait()
+                    try:
+                        return await redeem_invite_token(session, invite_token)
+                    except ValueError:
+                        return None
+
+            results = await asyncio.gather(redeem(), redeem())
+            assert sum(result is not None for result in results) == 1
+            async with session_factory() as session:
+                stored = await session.scalar(select(InviteToken).where(InviteToken.token == invite_token))
+                assert stored is not None and stored.used_at is not None
+        finally:
+            await engine.dispose()
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +386,7 @@ class TestJoinRoute:
             resp = await client.get(f"/join/{token_str}", follow_redirects=False)
         assert resp.status_code == 403
         assert "expired" in resp.json()["detail"].lower()
+        assert resp.cookies.get("session_token") is None
 
     @pytest.mark.anyio
     async def test_used_token_returns_403(self, _seed):

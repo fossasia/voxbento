@@ -544,10 +544,25 @@ async def redeem_invite_token(session: AsyncSession, token_str: str) -> InviteTo
         return None
     if tok.is_used:
         raise ValueError("Token has already been used.")
+    if tok.is_revoked:
+        raise ValueError("Token has already been used.")
     if tok.is_expired:
         raise ValueError("Token has expired.")
-    tok.used_at = utc_now()
-    await session.flush()
+
+    now = utc_now()
+    result = await session.execute(
+        sa.update(InviteToken)
+        .where(
+            InviteToken.token == token_str,
+            InviteToken.used_at.is_(None),
+            InviteToken.revoked_at.is_(None),
+            or_(InviteToken.expires_at.is_(None), InviteToken.expires_at > now),
+        )
+        .values(used_at=now)
+        .execution_options(synchronize_session="fetch")
+    )
+    if result.rowcount != 1:
+        raise ValueError("Token has already been used or has expired.")
     return tok
 
 
