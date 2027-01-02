@@ -46,6 +46,7 @@ export function initEmbedPlayer(env = {}) {
   let TTS_URL = config.tts_url || '';
   let CAPTION_URL = config.caption_url || '';
   const CAPTIONS_ON = Boolean(config.captions_enabled);
+  const CAPTIONS_REQUESTED = Boolean('captions_requested' in config ? config.captions_requested : config.captions_enabled);
   let captionsActive = CAPTIONS_ON;
   let EMBED_TOKEN = config.token || '';
   let TARGET_LANG = config.target_lang_code || '';
@@ -459,7 +460,7 @@ export function initEmbedPlayer(env = {}) {
           if (SESSION_URL) {
             const gen = channelGeneration;
             refreshWidgetSession().then((result) => {
-              if (gen !== channelGeneration) return;
+              if (expired || gen !== channelGeneration) return;
               if (result === 'ok') {
                 openTtsWs();
               } else if (result === 'retry') {
@@ -720,7 +721,7 @@ export function initEmbedPlayer(env = {}) {
           captionWs = null;
           const gen = channelGeneration;
           refreshWidgetSession().then((result) => {
-            if (gen !== channelGeneration) return;
+            if (expired || gen !== channelGeneration) return;
             if (result === 'ok') {
               openCaptionWs();
             } else if (result === 'retry') {
@@ -785,7 +786,16 @@ export function initEmbedPlayer(env = {}) {
       CAPTION_URL = next.caption_url || '';
       SOURCE_LANG = next.source_lang_code || '';
       TARGET_LANG = next.target_lang_code || '';
-      captionsActive = CAPTIONS_ON || AUDIO_MODE === 'none';
+      captionsActive = CAPTIONS_REQUESTED || AUDIO_MODE === 'none';
+      const codeUpper = (next.source_lang_code || next.key || '').toUpperCase();
+      const modeText = AUDIO_MODE === 'tts' ? ' · AI' : AUDIO_MODE === 'none' ? ' · CC' : '';
+      const modeSr = AUDIO_MODE === 'tts' ? ', AI voice' : AUDIO_MODE === 'none' ? ', captions only' : '';
+      const labelEl = doc.getElementById('channel-label');
+      const labelTextEl = doc.getElementById('channel-label-text');
+      const labelSrEl = doc.getElementById('channel-label-sr');
+      if (labelEl) labelEl.title = codeUpper + modeSr;
+      if (labelTextEl) labelTextEl.textContent = codeUpper + modeText;
+      if (labelSrEl) labelSrEl.textContent = codeUpper + modeSr;
       playing = false;
       setPlayBtnPlaying(false);
 

@@ -249,6 +249,17 @@ def test_widget_routes_auth_headers_channels_and_session_refresh(monkeypatch):
     assert booth_page.status_code == 200
     assert 'id="booth-widget-builder"' in booth_page.text
 
+    # Coordinator sees read-only widget builder on room page, but not owner-only forms
+    coord_cookies, _ = _csrf_cookie_and_token(fx.coord_token, fx.event_id, fx.room_id)
+    coord_room_page = client.get(
+        f"/mission-control/events/{fx.event_id}/rooms/{fx.room_id}/",
+        cookies=coord_cookies,
+    )
+    assert coord_room_page.status_code == 200
+    assert 'id="room-widget-builder"' in coord_room_page.text
+    assert "/widget/enable" not in coord_room_page.text
+    assert "/widget/disable" not in coord_room_page.text
+
     # When EMBED_ALLOWED_ORIGINS is set, widget routes still allow 'self' for admin live previews
     monkeypatch.setattr(settings, "embed_allowed_origins", "https://partner.example.com")
     res_scoped = client.get(f"/widget/{fx.event_slug}/{fx.room_id}?key={key}")

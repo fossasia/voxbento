@@ -39,7 +39,7 @@
   var panelBg = isDark ? '#0d0f10' : '#ffffff';
   var panelBorder = isDark ? '1px solid #2a2d32' : '1px solid #e2e7f0';
   var panel = document.createElement('div');
-  panel.style.cssText = 'display:none;margin-bottom:10px;width:' + width + 'px;max-width:calc(100vw - 32px);height:' + height + 'px;border-radius:12px;overflow:hidden;border:' + panelBorder + ';box-shadow:0 12px 32px rgba(16,24,40,0.12);background:' + panelBg + ';';
+  panel.style.cssText = 'display:none;margin-bottom:10px;width:' + width + 'px;max-width:calc(100vw - 32px);height:' + height + 'px;max-height:calc(100vh - 80px);border-radius:12px;overflow:hidden;border:' + panelBorder + ';box-shadow:0 12px 32px rgba(16,24,40,0.12);background:' + panelBg + ';';
 
   var iframe = document.createElement('iframe');
   iframe.title = label;

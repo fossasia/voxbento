@@ -254,6 +254,7 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
     token = websocket.query_params.get("token", "")
     is_anonymous = not bool(token)
     widget_room_id: int | None = None
+    widget_key_hash: str | None = None
 
     booth_event: str | None = None
     booth_room: int | None = None
@@ -286,6 +287,7 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
                         reject_code = 4003
                     else:
                         widget_room_id = booth_room
+                        widget_key_hash = str(token_wkh)
             elif not payload.get("event_slug") or not await resolve_booth_role(payload, booth_id):
                 reject_code = 4003
         except SQLAlchemyError:
@@ -352,6 +354,18 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
             listener_manager.cancel_reservation(websocket, booth_id)
 
     listener_manager.add(websocket, booth_id, is_anonymous=is_anonymous, widget_room_id=widget_room_id)
+    if widget_room_id is not None and widget_key_hash is not None:
+        # Recheck after registering so a key rotated/disabled between connect auth
+        # and registration cannot leave a revoked socket attached.
+        try:
+            still_active = await _is_widget_token_active(widget_room_id, widget_key_hash)
+        except SQLAlchemyError:
+            _log.exception("Widget caption recheck failed")
+            still_active = False
+        if not still_active:
+            listener_manager.remove(websocket, booth_id)
+            await websocket.close(code=4003)
+            return
 
     try:
         # Tell a newly connected listener whether the booth is already live, so

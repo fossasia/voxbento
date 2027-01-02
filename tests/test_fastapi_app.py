@@ -3692,6 +3692,7 @@ def test_build_embed_context_keys_and_fallbacks():
         "primary_color",
         "font_family",
         "captions_enabled",
+        "captions_requested",
         "custom_css_url",
         "target_lang_code",
         "js_version",
@@ -3699,9 +3700,18 @@ def test_build_embed_context_keys_and_fallbacks():
         "postmessage_target_origin",
         "allowed_origins_list",
         "audio_delay_ms",
+        "channels",
+        "session_url",
+        "compact",
+        "initial_channel_key",
     }
     assert ctx["audio_mode"] == "whep"
     assert ctx["tts_url"] == ""
+    assert ctx["captions_requested"] is True
+    assert ctx["channels"] == []
+    assert ctx["session_url"] == ""
+    assert ctx["compact"] is False
+    assert ctx["initial_channel_key"] == ""
     # font is capitalised for display
     assert ctx["font_family"] == "Inter"
     # target_lang=None must fall back to the lower-cased language code

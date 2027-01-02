@@ -368,6 +368,7 @@
   {% include 'admin/_ai_vocabulary.html' %}
 {% endif %}
 </section>
+{% endif %}
 
 <section class="room-panel rs" id="room-panel-widget"{% if is_event_owner %} role="tabpanel" aria-labelledby="room-tab-widget"{% endif %} data-room-panel="widget">
   <div class="room-card">
@@ -474,6 +475,7 @@
   </div>
 </section>
 
+{% if is_event_owner %}
 <section class="room-panel rs" id="room-panel-settings" role="tabpanel" aria-labelledby="room-tab-settings" data-room-panel="settings">
   <form method="post" action="{{ edit_url }}">
     <input type="hidden" name="csrf_token" value="{{ request.state.admin_csrf_token }}" />

@@ -437,6 +437,7 @@ def _build_embed_context(
     session_url: str = "",
     compact: bool = False,
     initial_channel_key: str = "",
+    captions_requested: bool | None = None,
 ) -> dict[str, Any]:
     """Assemble the Jinja2 context for the embed template."""
     return {
@@ -451,6 +452,7 @@ def _build_embed_context(
         "primary_color": safe_primary,
         "font_family": safe_font.capitalize(),
         "captions_enabled": captions,
+        "captions_requested": captions if captions_requested is None else captions_requested,
         "custom_css_url": safe_custom_css,
         "target_lang_code": target_lang.lower() if target_lang else language_code.lower(),
         "js_version": _JS_CACHE_BUST,
@@ -724,9 +726,10 @@ async def widget_session_refresh(
         if not room or room.event_id != ev.id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found.")
         _verify_widget_key(request, room, key)
+        stored_widget_key = room.widget_key or ""
 
     return JSONResponse(
-        {"token": create_embed_token(event_slug=ev.slug, room_id=room.id, widget_key_hash=hash_widget_key(key))},
+        {"token": create_embed_token(event_slug=ev.slug, room_id=room.id, widget_key_hash=hash_widget_key(stored_widget_key))},
         headers={"Cache-Control": "no-store, private", "Referrer-Policy": "no-referrer"},
     )
 
@@ -755,6 +758,7 @@ async def widget_room_player(
         if not room or room.event_id != ev.id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found.")
         _verify_widget_key(request, room, key)
+        stored_widget_key = room.widget_key or ""
         channels = await _resolve_widget_channels(session, ev, room)
         audio_delay_ms = room.audio_delay_ms
 
@@ -763,7 +767,7 @@ async def widget_room_player(
 
     req_lang = lang.lower() if lang else ""
     active = next((c for c in channels if c["key"] == req_lang), channels[0])
-    token = create_embed_token(event_slug=ev.slug, room_id=room.id, widget_key_hash=hash_widget_key(key))
+    token = create_embed_token(event_slug=ev.slug, room_id=room.id, widget_key_hash=hash_widget_key(stored_widget_key))
     safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(
         theme, font, primary_color, custom_css_url
     )
@@ -796,6 +800,7 @@ async def widget_room_player(
         session_url=f"/widget/{event_slug}/{room_id}/session",
         compact=compact,
         initial_channel_key=active["key"],
+        captions_requested=captions,
     )
     return templates.TemplateResponse(request=request, name="embed.html", context=context, headers=response_headers)
 
@@ -825,6 +830,7 @@ async def widget_channel_player(
         if not room or room.event_id != ev.id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found.")
         _verify_widget_key(request, room, key)
+        stored_widget_key = room.widget_key or ""
         channel = await _resolve_embed_channel(session, ev, event_slug, room, language_code)
         audio_delay_ms = room.audio_delay_ms
 
@@ -843,7 +849,7 @@ async def widget_channel_player(
         else ""
     )
     captions_effective = captions or (channel.audio_mode == "none" and not headless)
-    token = create_embed_token(event_slug=ev.slug, room_id=room.id, widget_key_hash=hash_widget_key(key))
+    token = create_embed_token(event_slug=ev.slug, room_id=room.id, widget_key_hash=hash_widget_key(stored_widget_key))
     safe_theme, safe_font, safe_primary, safe_custom_css = _sanitize_embed_theme(
         theme, font, primary_color, custom_css_url
     )
@@ -873,5 +879,6 @@ async def widget_channel_player(
         tts_url=tts_url,
         session_url=f"/widget/{event_slug}/{room_id}/session",
         compact=compact,
+        captions_requested=captions,
     )
     return templates.TemplateResponse(request=request, name="embed.html", context=context, headers=response_headers)

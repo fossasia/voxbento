@@ -70,9 +70,10 @@
       {% endif %}
 
       <span class="channel-label"
+            id="channel-label"
             title="{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}">
-        <span aria-hidden="true">{{- language_code | upper }}{% if audio_mode == 'tts' %} &middot; AI{% elif audio_mode == 'none' %} &middot; CC{% endif -%}</span>
-        <span class="sr-only">{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}</span>
+        <span id="channel-label-text" aria-hidden="true">{{- language_code | upper }}{% if audio_mode == 'tts' %} &middot; AI{% elif audio_mode == 'none' %} &middot; CC{% endif -%}</span>
+        <span id="channel-label-sr" class="sr-only">{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}</span>
       </span>
 
       <div class="status-row">
@@ -119,6 +120,7 @@
       "tts_url": {{ tts_url | tojson }},
       "audio_mode": {{ audio_mode | tojson }},
       "captions_enabled": {{ captions_enabled | tojson }},
+      "captions_requested": {{ captions_requested | tojson }},
       "token": {{ token | tojson }},
       "audio_delay_ms": {{ audio_delay_ms | tojson }},
       "source_lang_code": "{{ language_code | lower }}",

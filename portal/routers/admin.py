@@ -1830,6 +1830,7 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
     fallback_jitsi_url = _make_jitsi_url(settings.effective_jitsi_base_url, room_id_str)
     async with get_session() as session:
         memberships = await list_memberships_for_room(session, room_id)
+        widget_channels_raw = await _widget_channels_for_room(session, event, room)
     kept_live = [
         room_language_name(code) for code in request.query_params.get("kept_live", "").split(",") if code.strip()
     ]
@@ -1880,7 +1881,7 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             "widget_script_url": f"{settings.public_base_url.rstrip('/')}/static/js/widget.js",
             "widget_channels": [
                 {"key": ch["key"], "label": ch["label"], "audio_mode": ch["audio_mode"]}
-                for ch in await _widget_channels_for_room(session, event, room)
+                for ch in widget_channels_raw
             ],
             **admin_flags,
         },
