@@ -40,6 +40,10 @@ and the optional `nvidia-riva-client` dependency. Hosted services bill the demo'
 After Stop, OpenAI realtime and ElevenLabs speech allow up to three seconds for delayed
 final transcripts before closing the connection. A slower response can miss that deadline.
 
+When a try ends, the demo waits up to 30 seconds for the last captions, translations and
+audio. If that wait times out, visitors see a warning that some text or audio may be
+missing. The text on screen stays visible and any queued audio keeps playing.
+
 **Demo minutes per day** limits accepted audio, not currency; pricing depends on the chosen
 services and number of target languages. The UTC-day usage counter resets on portal restart.
 Migration 045 disables any older room-linked demo and removes its link. Configure the demo's

@@ -30,6 +30,7 @@ These variables control JWT token behavior and legacy endpoint access.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `JWT_SECRET` | _(falls back to `SECRET_KEY`)_ | A separate JWT signing secret. Leave this empty to reuse `SECRET_KEY` for JWT signing — the recommended approach unless you need independent rotation. |
+| `OAUTH_TRUSTED_CLIENT_IDS` | _(empty)_ | Comma-separated OAuth client IDs trusted to vouch for event organizers, normally only the Eventyay integration's client. Only these confidential clients can make the connecting user an Event owner, get owner scopes without a membership, and skip membership checks in API v1. Other apps get only the scopes the user's own role allows. Until Eventyay's client ID is listed here, its organizers who are not already Event owners on VoxBento get a 403 when they connect. |
 | `JWT_EXPIRY_SECONDS` | `86400` | Session token lifetime in seconds. The default is 24 hours. Reduce this value for higher-security deployments or increase it for longer interpreter sessions. |
 | `BOOTH_ACCESS_TOKEN` | _(none)_ | Required in production for the legacy `/api/auth/token` endpoint and protected legacy `/api/events/...` routes. Generate it with `openssl rand -hex 32`; it has global scope across those legacy endpoints, so share it only with trusted integrations. It may be empty for local debug-mode development. |
 
@@ -152,6 +153,16 @@ These variables control external encoder ingest and YouTube RTMPS forwarding.
 | `MEETING_ANALYSIS_AUTO_MIN_LINES` | `20` | Events with automatic meeting reports get one only for a session with at least this many transcript lines, so a sound check leaves no report. |
 
 The other `LIVE_DEMO_*` values are defaults: once an Admin saves **Admin → Live demo**, the saved settings are used instead (`LIVE_DEMO_TRANSLATION_MODEL` stays server-only). The demo runs Whisper, NLLB and, with voice on, Supertonic in the portal process: about 1.2 GB of models, downloaded on first use and kept in memory while in use.
+
+## Local Development Variables
+
+Use these to run Voxbento and an app that connects to it, like Eventyay, on one machine.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORTAL_PORT` | `8000` | Docker Compose only: the port of the portal on your machine. Eventyay also uses 8000, so set another one, like `8001`, to run both. |
+| `MEDIAMTX_WHIP_PORT` | `8889` | Docker Compose only: the port browsers send and get audio on. Eventyay's `video` profile also uses 8889. |
+| `ENVIRONMENT` | `production` | Set it to `development` to let webhooks go to an app on the same machine over plain HTTP: `localhost`, `127.0.0.1` or `host.docker.internal`. Never set it on a public server. |
 
 ## Email and Notification Variables
 

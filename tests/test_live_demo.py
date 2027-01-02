@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import threading
 from types import SimpleNamespace
 
@@ -645,7 +646,38 @@ def test_socket_runs_a_whole_demo(client):
     assert any('"type":"final"' in t.replace(" ", "") for t in texts)
     assert any('"type":"translation"' in t.replace(" ", "") for t in texts)
     assert any(isinstance(m, bytes) for m in messages)
-    assert '"reason":"stopped"' in texts[-1].replace(" ", "")
+    assert json.loads(texts[-1]) == {"type": "done", "reason": "stopped"}
+    assert live_demo.active_sessions() == 0
+
+
+def test_socket_marks_results_incomplete_when_voice_does_not_finish(client, monkeypatch):
+    cancelled = threading.Event()
+
+    async def stalled_voice(text: str, language: str) -> bytes:
+        try:
+            return await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    engines = dataclasses.replace(live_demo.LOCAL_ENGINES, synthesize=stalled_voice)
+    monkeypatch.setattr(live_demo, "LOCAL_ENGINES", engines)
+    monkeypatch.setattr("portal.routers.demo._FINISH_TIMEOUT_SECONDS", 0.01)
+    with client.websocket_connect("/ws/demo/live", headers=ORIGIN) as ws:
+        ws.send_json(START)
+        assert ws.receive_json()["type"] == "status"
+        assert ws.receive_json()["type"] == "ready"
+        # Pause so the caption and translation arrive before the finish deadline starts.
+        ws.send_bytes(speech_frame())
+        ws.send_bytes(silence_frame() * 8)
+        assert ws.receive_json()["type"] == "partial"
+        assert ws.receive_json()["type"] == "final"
+        assert ws.receive_json()["type"] == "translation"
+        ws.send_json({"type": "stop"})
+        assert ws.receive_json() == {"type": "done", "reason": "stopped", "incomplete": True}
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 1000
+    assert cancelled.is_set()
     assert live_demo.active_sessions() == 0
 
 

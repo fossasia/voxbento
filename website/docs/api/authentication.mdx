@@ -10,9 +10,15 @@ import TabItem from "@theme/TabItem";
 
 The Voxbento API uses bearer token authentication. You call the `voxbento.com` token endpoint once with your booth access token, receive a signed JWT in return, and then include that JWT as an `Authorization: Bearer {token}` header on every subsequent request. Tokens expire after 24 hours by default, at which point you request a fresh one.
 
+## Requiring a complete set of OAuth permissions
+
+By default, `GET /oauth/authorize` offers the subset of requested scopes the signed-in account and registered app can grant. If the integration needs every requested scope, send `require_all_scopes=true` with that request. VoxBento checks again on consent and returns HTTP 403 if any permission is missing. The browser can offer to switch accounts when the app has the required permissions.
+
+Always check the granted `scope` in the token response on the integration server before replacing a working connection.
+
 ## Binding an OAuth exchange to an event
 
-OAuth integrations using `/oauth/token` can send an `event` form field with
+OAuth integrations using `/oauth/token` send an `event` form field with
 `grant_type=authorization_code`. Its value must be the event slug retained by
 the integration's server when the flow started, alongside its validated OAuth
 state. Do not take this value from the returning browser or consent form.
@@ -22,11 +28,14 @@ code, creating tokens, or granting event membership. A mismatch returns HTTP 400
 with `error: "invalid_grant"`. Both successful authorization-code and refresh-token
 responses include `event`, the slug bound to the issued token.
 
-The parameter is optional for compatibility. Existing clients keep working, but
-omitting it does **not** prevent an event swap. Deploy the VoxBento support first,
-then update Eventyay or another integration to send its server-retained event on
-every authorization-code exchange. Also verify the returned event before storing
-the tokens. Checking only the response is too late to prevent a membership grant.
+Trusted clients, confidential clients listed in `OAUTH_TRUSTED_CLIENT_IDS` (the
+Eventyay integration), must send it: they make the connecting user an Event
+owner, and the event on the code comes from the consent form, which the browser
+controls. Without `event` they get HTTP 400 with `error: "invalid_request"` and
+the code stays unused. For other apps, including a public client whose ID is
+listed, the field is optional, because they only get the scopes the user's own
+role allows for that event, and their exchange never changes the user's
+membership.
 
 ## Obtaining a Token
 

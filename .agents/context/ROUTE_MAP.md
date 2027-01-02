@@ -14,10 +14,10 @@
 | GET | `/sitemap.xml` | open | — | XML sitemap; canonical URLs use `PUBLIC_BASE_URL` (default `https://voxbento.com`), not request `Host`; trailing slashes stripped, path prefix preserved, URLs XML-escaped |
 | GET | `/healthz` | open | — | JSON: `{ok, server, mediamtx_ok}` |
 | GET | `/api/demo/live/config` | open | — | Home-page live demo settings from `live_demo_settings` (cached ~10 s): `{enabled, languages:[{code,name,voice}], max_targets, max_seconds, sample_rate, max_glossary, glossary:[{term,lang,translation}]}`, or only `{enabled:false}` when it is off; `no-store` (`portal/live_demo.py`) |
-| GET | `/register` | open | `register.html` | Redirects to `/account` if already logged in |
-| POST | `/register` | open | `register.html` | Creates user, sets `user_token` cookie → `/account`; if `password` is set, `password_confirm` must match (422 otherwise) |
-| GET | `/login` | open | `login.html` | Redirects to `/account` or `?next=` if logged in |
-| POST | `/login` | open | `login.html` | Verifies bcrypt, sets `user_token` cookie |
+| GET | `/register` | open | `register.html` | If logged in, redirects to `?next=`, else `/admin/` (Admins) or `/workspace/` (everyone else) |
+| POST | `/register` | open | `register.html` | Creates an unverified user and emails a verification link, which carries `?next=`; if `password` is set, `password_confirm` must match (422 otherwise) |
+| GET | `/login` | open | `login.html` | If logged in, redirects to `?next=`, else `/admin/` (Admins) or `/workspace/` (everyone else) |
+| POST | `/login` | open | `login.html` | Verifies bcrypt, sets `user_token` cookie → `next_url`, else `/admin/` (Admins) or `/workspace/` (everyone else); email verification, sign-in links and password reset land the same way (`signed_in_home`), and their emailed links keep `?next=` (a sign-in link whose `next` is `/oauth/authorize…` renders `magic_success.html` instead of redirecting) |
 | GET | `/logout` | open | — | Deletes `user_token` cookie → `/` |
 | POST | `/auth/reset/{token}` | password-reset token | `reset_password.html` on error | Redeems token, changes password and advances the account session cutoff atomically; closes previous booth sockets after commit and sets a fresh `user_token` |
 | GET | `/account` | user | `account.html` | Account (#767): Profile (display name), Hosting events (Request access / Request sent / has access), Developer API (apply / pending / approved / rejected / suspended), Sign-in (change, set or remove password). Roles live on My events (`/workspace/`) |
@@ -88,7 +88,23 @@ user currently owns that event, so a client can retry an event it created.
 Removed or demoted public-client owners and inactive accounts get 403 before any
 event or membership changes. New-event creation checks and locks
 the grant's original event; a deleted authorizing event returns 404. Active Admins
-and trusted confidential clients retain their management access.
+and trusted clients (`OAUTH_TRUSTED_CLIENT_IDS`) retain their management access.
+
+`GET /api/v1/events/{event_slug}/rooms` accepts `events:read` or `rooms:read` and
+returns the VoxBento `id` and nullable `eventyay_room_id` for each visible room.
+
+`GET /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires `rooms:read`
+or `rooms:write` and returns the room with the settings `PUT` accepts.
+`target_languages` includes both booth and caption languages. Send
+`interpreter_only_languages` back with a saved room to keep booths without AI
+captions. A `PUT` with `enable_translation: true` and `target_languages` restores
+disabled targets in place except for those interpreter-only languages. `PUT` with
+`room_id` links a room made in the portal that has no eventyay ID yet.
+
+Saving a change to a room, its booths or its caption languages, or deleting an
+event, queues a `room.*` or `event.deleted` webhook in the same transaction
+(`portal/webhooks/room_changes.py`). It goes only to apps that hold a token for
+that event.
 
 `DELETE /api/v1/events/{event_slug}/rooms/{eventyay_room_id}` requires
 `rooms:write` and current event-management access. It uses the shared
@@ -96,13 +112,19 @@ room-deletion helper to clear self-relay and incoming relay references and delet
 dependent data. Publishing booths return 409; missing or foreign events/rooms
 return 404; successful deletion returns 204.
 
+`DELETE /api/v1/events/{event_slug}/rooms/{room_id}/booths/{language_code}`
+requires `booths:write` and management access. It returns 409 for connected
+ingest, a recorded WHIP publisher that MediaMTX has not confirmed ended, or
+a deletion already in progress. An open microphone alone does not count as
+publishing. An idle booth returns 200 after deletion.
+
 The event, room and booth deletes, from the admin pages or this API, the guided
 room setup and the v1 room update (`upsert_room`, for a language it drops) also
 close each removed booth's sockets, stop its transcription worker and drop its
 in-memory state.
 
 `GET /api/v1/events/{event_slug}/attendance` requires `events:read` and event
-ownership (or Admin / confidential client access). It merges saved
+ownership (or Admin / trusted client access). It merges saved
 `interpreter_attendance` rows with `AttendanceTracker.live_visits`, supports `day`,
 `tz`, `room_id`, `language_code`, `limit`/`offset`, and `format=json|csv` (UTF-8
 BOM with formula-escaped cells), and returns `Cache-Control: no-store`.
@@ -113,8 +135,8 @@ BOM with formula-escaped cells), and returns `Cache-Control: no-store`.
 |---|---|---|
 | `/ws/booth/{booth_id}` | optional JWT via `?token=` + cookies (`session_token` or `user_token`) | See WebSocket Protocol in `REPOSITORY_CONTEXT.md` |
 | `/ws/captions/{booth_id}` | optional JWT via `?token=` (always validated; user tokens must belong to an active account issued after its session cutoff); listener token, join code (cookie or `?code=`), or current user session required when event has `listener_join_code`; events without a join code retain public caption access with an anonymous connection cap | Receives `booth:state` (listener-safe live/lock status, sent on connect and on change), `caption`, and `translated_caption` messages; listener captions feed. Supports `{event_slug}-{room_id}-{language_code}` (`floor-{room_id}` allowed only in unauthenticated dev). Closes 1011 when the session lookup fails so clients can retry |
-| `/ws/tts/{room_id}/{language_code}/{booth_id}` | JWT query param, session/user token, or listener join code cookie (a cookie code spends the shared join-code budget when connecting); current account state and session cutoff checked for user tokens, credentials rechecked at most every 5 s while bundles are sent (a listener-code recheck only compares the code and spends no budget); a failed DB check withholds the bundle | Receives framed binary bundle messages (1-byte version `0x01`, 4-byte big-endian header length `L`, `L`-byte UTF-8 JSON header, optional 24 kHz 16-bit mono PCM payload) |
-| `/ws/demo/live` | none; same-origin `Origin` required (else 403/4003); refused (close 1008) when the Admin or `LIVE_DEMO_ENABLED=false` switched it off; per-server session cap (close 1013), per-IP hourly budget by ASGI client address (close 1008), daily minutes cap (`daily_limit`, close 1008; a running try ends with `done` reason `daily_limit`) and time limit, all from `/admin/live-demo/` (env defaults until saved) | Home-page live demo on local models (faster-whisper → NLLB → Supertonic), or in room mode on a room's own speech, translation and voice services with its event's keys (the speech service's `run_stream` reads the audio through `AudioPipe`; nothing is saved to the room). Client sends JSON `start` `{source, targets (≤ admin limit), listen, names, glossary:[{term, lang (all or a target), translation}] (≤10)}`, then binary 16 kHz s16le mono frames (≤1 s each), optional `listen`, and `stop`. Server sends `status`, `ready`, `notice` (a speech service's status line), `partial`/`final` captions, `translation`, `audio` header followed by one binary 24 kHz PCM frame, `error`, and `done` before closing |
+| `/ws/tts/{room_id}/{language_code}/{booth_id}` | A query JWT must authorize the subscription on its own. Without one, cookies grant access for an Admin, an account with any role in the event, an invite for this room in the source or target language, or a listener token matching the event and any specified room. Otherwise the event’s join code cookie can grant access. User tokens must pass the active account and session cutoff checks. Credentials are rechecked at most every 5 s during delivery. The first use of a code on each socket checks the shared attempt budget, even after session or invite access lapses. Throttling closes the socket with 1008 at admission or during delivery so the listener can retry. An invalid code closes it with 4003. Later checks compare the verified code to the current event code without using the budget. A failed DB check withholds the bundle. | Receives framed binary bundle messages (1-byte version `0x01`, 4-byte big-endian header length `L`, `L`-byte UTF-8 JSON header, optional 24 kHz 16-bit mono PCM payload) |
+| `/ws/demo/live` | none; same-origin `Origin` required (else 403/4003); refused (close 1008) when the Admin or `LIVE_DEMO_ENABLED=false` switched it off; per-server session cap (close 1013), per-IP hourly budget by ASGI client address (close 1008), daily minutes cap (`daily_limit`, close 1008; a running try ends with `done` reason `daily_limit`) and time limit, all from `/admin/live-demo/` (env defaults until saved) | Home-page live demo on local models (faster-whisper → NLLB → Supertonic), or in room mode on a room's own speech, translation and voice services with its event's keys (the speech service's `run_stream` reads the audio through `AudioPipe`; nothing is saved to the room). Client sends JSON `start` `{source, targets (≤ admin limit), listen, names, glossary:[{term, lang (all or a target), translation}] (≤10)}`, then binary 16 kHz s16le mono frames (≤1 s each), optional `listen`, and `stop`. Server sends `status`, `ready`, `notice` (a speech service's status line), `partial`/`final` captions, `translation`, `audio` header followed by one binary 24 kHz PCM frame, `error`, and `done` before closing. If the final results time out, `done` adds `incomplete: true` and keeps the original `reason` and close code 1000. |
 
 ---
 
@@ -145,6 +167,7 @@ with `?error=invalid_role&role=…` and the page explains why.
 | POST | `/admin/events/` | — | Creates event (slug + display_name) |
 | GET | `/admin/events/{event_id}/` | `admin/event_detail.html` | Event + rooms + booths |
 | GET | `/admin/events/{event_id}/caption-overlays/` | `admin/caption_overlays.html` | Owner-only caption preview, appearance and OBS/vMix URLs; canonical `/workspace` mapping; no-store; linked from event quick actions |
+| POST | `/admin/events/{event_id}/apps/{client_id}/disconnect` | redirect | Owner-only: ends a connected OAuth app's access to the event and sends it `connection.revoked`; canonical `/workspace` mapping |
 | GET | `/admin/events/{event_id}/attendance/` | `admin/attendance.html` | Owner-only interpreter attendance (#1215): join/leave, time in booth, interpreting time; `day`/`booth` filters, days in the `vb_tz` cookie's time zone; canonical `/workspace` mapping; no-store |
 | GET | `/admin/events/{event_id}/attendance/export` | CSV | Owner-only per-visit CSV (UTC) honouring the same filters; formula cells neutralized |
 | GET | `/admin/events/{event_id}/usage/` | `admin/usage.html` | Owner-only usage (#1166): transcription, translation, AI voice and listening totals per room and provider, saved plus not yet saved; `start`/`end` UTC days; canonical `/workspace` mapping; no-store |
@@ -159,7 +182,12 @@ with `?error=invalid_role&role=…` and the page explains why.
 | GET/POST | `/admin/events/{event_id}/setup/rooms` | `admin/wizard_rooms.html` | Rooms & languages step; GET links to guided room creation, legacy POST still creates a room |
 | GET/POST | `/admin/events/{event_id}/setup/booths` | — | Legacy GET redirects to Rooms & languages; legacy POST still creates a booth in this event and redirects there |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/` | `admin/room_detail.html` | Room + booths |
+| GET | `/admin/events/by-slug/{event_slug}/rooms/{room_id}/`, `…/rooms/by-eventyay/{eventyay_room_id}/` | — | Redirects a room link by event slug or display name (also under `/workspace`). The handler checks access after the lookup, since the event is only known then: Admins and event owners go to the room page in the link's namespace; room coordinators go to the `/admin` room page, or to Mission Control from a `/workspace` link. Signed out gets 403 (a browser goes to `/login`); anyone else gets the same 403 for real, deleted and unknown events (#1476). |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/edit` | — | Updates jitsi_url + relay_booth_id |
+| GET | `/admin/events/{event_id}/ai-vocabulary/` | `admin/event_vocabulary.html` | Event owner or Admin, also under `/workspace`. Lists only event terms |
+| POST | `/admin/events/{event_id}/ai-vocabulary/upload` | — | Owner or Admin + CSRF. Append or replace event terms from CSV |
+| GET | `/admin/events/{event_id}/ai-vocabulary/export` | — | Owner or Admin. Export event terms as CSV |
+| POST | `/admin/events/{event_id}/ai-vocabulary/delete` | — | Owner or Admin + CSRF. Delete one or all event terms, retaining room and booth entries |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/upload` | — | Upload CSV glossary entries for room AI interpretation |
 | GET | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/export` | — | Export room AI interpretation glossary as CSV |
 | POST | `/admin/events/{event_id}/rooms/{room_id}/ai-vocabulary/delete` | — | Delete specific entry or clear all room glossary entries |
@@ -366,5 +394,6 @@ route). Going over the IP limit returns 429 with `Retry-After`.
 
 ## OAuth Routes (#980)
 
+- `GET /oauth/authorize` offers eligible permissions or a 403 with account recovery. `require_all_scopes=true` requires all requested scopes on GET and on consent POST. Rejected requests do not create events.
 - `POST /oauth/token`: exchanges authorization code for access and refresh tokens. Validates client, PKCE verifier, and enforces `auth_code.is_expired` with portable UTC timezone normalization.
 - Protected API endpoints (`portal/routers/api_v1.py`) use `require_oauth_scope`, verifying client active status, scope membership, and `oauth_token.is_expired` boundary.

@@ -186,14 +186,26 @@ def create_listener_token(*, event_slug: str) -> str:
     return jwt.encode(payload, settings.effective_jwt_secret, algorithm="HS256")
 
 
-def create_embed_token(*, event_slug: str, room_id: int | None = None) -> str:
+def hash_widget_key(widget_key: str) -> str:
+    """Return a short SHA-256 fingerprint of a room widget key for JWT claims."""
+    return hashlib.sha256(widget_key.encode("utf-8")).hexdigest()[:16]
+
+
+def create_embed_token(
+    *,
+    event_slug: str,
+    room_id: int | None = None,
+    widget_key_hash: str | None = None,
+) -> str:
     """Create a short-lived JWT for embed iframe access.
 
-    Identical claim shape to create_listener_token (kind='listener', event_slug)
-    so it passes both the embed route's claim checks and the /ws/captions
-    WebSocket auth's booth_id.startswith(event_slug + '-') check.
-    When ``room_id`` is provided, /embed, /ws/captions, and /ws/tts enforce
-    that the target channel belongs to that room.
+    Carries listener claims (kind='listener', event_slug, plus optional room_id)
+    so it passes both the embed route's claim checks and /ws/captions or /ws/tts
+    WebSocket authorization. When ``room_id`` is provided, /embed, /ws/captions,
+    and /ws/tts enforce that the target channel belongs to that room.
+    When ``widget_key_hash`` is provided, WebSocket endpoints also verify the
+    room's current widget key fingerprint and revoke active sockets on rotation
+    or disable.
     Uses a shorter expiry (embed_token_expiry_seconds, default 30 min) because
     the token is visible in the iframe src= attribute in the third party's HTML.
     """
@@ -208,6 +220,8 @@ def create_embed_token(*, event_slug: str, room_id: int | None = None) -> str:
     }
     if room_id is not None:
         payload["room_id"] = room_id
+    if widget_key_hash is not None:
+        payload["wkh"] = widget_key_hash
     return jwt.encode(payload, settings.effective_jwt_secret, algorithm="HS256")
 
 
@@ -1155,8 +1169,8 @@ def can_perform_role(granted_role: str | None, requested_role: str) -> bool:
 oauth2_bearer = HTTPBearer(auto_error=False)
 
 
-def require_oauth_scope(required_scope: str):
-    """Return a FastAPI dependency verifying the Bearer token has the required OAuth scope."""
+def require_oauth_scope(*required_scopes: str):
+    """Return a FastAPI dependency verifying the Bearer token has one of the required OAuth scopes."""
 
     async def dependency(
         request: Request,
@@ -1190,8 +1204,8 @@ def require_oauth_scope(required_scope: str):
         if oauth_token.is_expired:
             raise HTTPException(status_code=401, detail="Token expired")
 
-        if required_scope not in oauth_token.scopes:
-            raise HTTPException(status_code=403, detail=f"Token missing required scope: {required_scope}")
+        if not any(scope in oauth_token.scopes for scope in required_scopes):
+            raise HTTPException(status_code=403, detail=f"Token missing required scope: {' or '.join(required_scopes)}")
 
         # Optional: Update last_used_at
         # oauth_token.last_used_at = datetime.now(timezone.utc)

@@ -21,7 +21,7 @@ from fastapi.websockets import WebSocketDisconnect
 from fastapi_app import app
 from portal.auth import create_participant_token, create_user_token
 from portal.database import create_booth, create_event, create_room, get_session
-from portal.models import RoomTranslationLanguage
+from portal.models import Room, RoomTranslationLanguage
 from portal.websockets.manager import listener_manager, tts_manager
 
 client = TestClient(app)
@@ -606,7 +606,7 @@ def test_ws_join_rejects_room_id_not_matching_booth(booth_id, room_id):
         )
         msg = json.loads(ws.receive_text())
 
-    assert msg == {"type": "booth:error", "message": "room_id does not match this booth."}
+    assert msg == {"type": "booth:error", "request_type": "booth:join", "message": "room_id does not match this booth."}
     assert booths.get_booth_sync(booth_id) is None
 
 
@@ -626,7 +626,7 @@ def test_ws_join_rejects_malformed_booth_id(booth_id, extra):
         ws.send_text(json.dumps({"type": "booth:join", "display_name": "Ana", "language": "French", **extra}))
         msg = json.loads(ws.receive_text())
 
-    assert msg == {"type": "booth:error", "message": "Invalid booth_id format."}
+    assert msg == {"type": "booth:error", "request_type": "booth:join", "message": "Invalid booth_id format."}
     assert booths.get_booth_sync(booth_id) is None
 
 
@@ -691,7 +691,7 @@ def test_ws_join_rejects_invalid_fields(field, value, error):
         with client.websocket_connect(f"/ws/booth/{booth_id}", cookies=_ws_auth()) as ws:
             ws.send_text(json.dumps({**join, field: value}))
             msg = json.loads(ws.receive_text())
-            assert msg == {"type": "booth:error", "message": error}
+            assert msg == {"type": "booth:error", "request_type": "booth:join", "message": error}
 
             ws.send_text(json.dumps(join))
             types = {json.loads(ws.receive_text())["type"], json.loads(ws.receive_text())["type"]}
@@ -1194,9 +1194,10 @@ def test_ws_auth_required_with_token(monkeypatch):
     jwt_token = res.json()["access_token"]
 
     # WebSocket WITHOUT a token should be rejected (closed with code 4001).
-    with pytest.raises(Exception):
-        with client.websocket_connect(f"/ws/booth/{booth_id}") as ws:
-            ws.receive_text()
+    with client.websocket_connect(f"/ws/booth/{booth_id}") as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            _expect_refusal(ws)
+        assert exc_info.value.code == 4001
 
     # WebSocket WITH a valid JWT should be accepted.
     with client.websocket_connect(f"/ws/booth/{booth_id}?token={jwt_token}", cookies=_ws_auth()) as ws:
@@ -1985,12 +1986,12 @@ def test_whip_url_active_coordinator_passes():
 
 def test_whip_url_unknown_participant_returns_404():
     """Unknown participant_id returns 404."""
-    client.post("/api/events/whip-404/booths", json={"language_code": "en", "room_id": 1, "language": "English"})
+    _ws_booth("whip-404", "en", "English")
     res = client.get(
         "/api/events/whip-404/booths/en/whip-url",
         params={"participant_id": "nonexistent"},
     )
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
 
 
 def test_whip_url_missing_participant_id_returns_422():
@@ -2030,6 +2031,55 @@ def test_create_event_booth_duplicate_returns_existing():
     res = client.post("/api/events/duptest/booths", json={"language_code": "fr", "language": "French"})
     assert res.status_code == 201
     assert res.json()["booth_id"] == "duptest-1-fr"
+
+
+@pytest.mark.parametrize(
+    ("case", "room_fields", "expected_name"),
+    [
+        ("omitted", {}, "Main Plenary Hall"),
+        ("null", {"room_name": None}, "Main Plenary Hall"),
+        ("empty", {"room_name": ""}, "Main Plenary Hall"),
+        ("rename", {"room_name": "Renamed Hall"}, "Renamed Hall"),
+    ],
+)
+def test_create_event_booth_preserves_existing_room_name(case, room_fields, expected_name):
+    """An optional room name must not overwrite a saved name when omitted or empty."""
+    url = f"/api/events/room-name-{case}/booths"
+    first = client.post(url, json={"language_code": "en", "room_name": "Main Plenary Hall"})
+    assert first.status_code == 201, first.text
+    room_id = first.json()["room_id"]
+
+    second = client.post(url, json={"language_code": "fr", "room_id": room_id, **room_fields})
+    assert second.status_code == 201, second.text
+    assert second.json()["room_id"] == room_id
+    assert second.json()["language_code"] == "fr"
+
+    async def saved_name():
+        async with get_session() as session:
+            room = await session.get(Room, room_id)
+            assert room is not None
+            return room.display_name
+
+    assert anyio.run(saved_name) == expected_name
+
+
+@pytest.mark.parametrize(
+    ("case", "room_fields", "expected_name"),
+    [("implicit", {}, "Main Room"), ("explicit", {"room_id": 99}, "Room 99")],
+)
+def test_create_event_booth_keeps_new_room_default_name(case, room_fields, expected_name):
+    """New rooms still receive their usual fallback names."""
+    response = client.post(f"/api/events/new-room-{case}/booths", json={"language_code": "en", **room_fields})
+    assert response.status_code == 201, response.text
+    room_id = response.json()["room_id"]
+
+    async def saved_name():
+        async with get_session() as session:
+            room = await session.get(Room, room_id)
+            assert room is not None
+            return room.display_name
+
+    assert anyio.run(saved_name) == expected_name
 
 
 def test_create_event_booth_gives_each_room_it_adds_a_meeting_of_its_own():
@@ -2140,11 +2190,13 @@ def test_interpreter_booth_by_identity_whip_whep_urls():
 
 def test_interpreter_booth_players_are_marked_as_staff_monitoring():
     """Listening usage leaves out interpreters hearing their booth or the floor (#1166)."""
+    from portal.config import settings
+
     res = client.get("/interpreter/fossasia/1/fr", cookies=_interpreter_cookie("fossasia", "fr"))
     assert res.status_code == 200, res.text
     content = res.content.decode()
-    assert "data-whep-url='http://localhost:8889/fossasia/1/fr/whep?monitor=1'" in content
-    assert "data-url='http://localhost:8889/fossasia/1/floor/whep?monitor=1'" in content
+    assert f"data-whep-url='{settings.mediamtx_whip_base}/fossasia/1/fr/whep?monitor=1'" in content
+    assert f"data-url='{settings.mediamtx_whip_base}/fossasia/1/floor/whep?monitor=1'" in content
     assert "/whep'" not in content, "an unmarked player URL"
 
 
@@ -2235,15 +2287,15 @@ def test_event_booth_state_returns_existing():
 def test_event_booth_state_404_for_missing():
     """Event-scoped state returns 404 when booth does not exist."""
     res = client.get("/api/events/nosuchevent/booths/en/state")
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
     assert "No booth" in res.json()["detail"]
 
 
 def test_event_booth_state_404_wrong_language():
     """Event-scoped state returns 404 when language not registered."""
-    client.post("/api/events/langtest/booths", json={"language_code": "fr", "language": "French"})
+    _ws_booth("langtest", "fr", "French")
     res = client.get("/api/events/langtest/booths/de/state")
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
 
 
 def test_event_booth_state_does_not_autocreate():
@@ -2452,10 +2504,10 @@ def test_cross_event_listing_isolation():
 
 def test_cross_event_state_isolation():
     """Event-scoped state endpoint must not leak booths across events."""
-    client.post("/api/events/eventx/booths", json={"language_code": "en", "room_id": 1, "language": "English"})
+    _ws_booth("eventx", "en", "English")
     # eventx-en exists, but asking eventy for 'en' must return 404
     res = client.get("/api/events/eventy/booths/en/state")
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
 
 
 def test_cross_event_mediamtx_path_isolation():
@@ -2690,7 +2742,7 @@ def test_404_html_page_renders_unified_template():
     """Unknown paths render the unified error template with no Tailwind CDN."""
     res = client.get("/no-such-page-xyz-123", headers={"accept": "text/html"})
 
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
     assert "Page Not Found" in res.text
     assert "cdn.tailwindcss.com" not in res.text
     assert "/static/css/error.css" in res.text
@@ -2712,10 +2764,11 @@ def _seed_embed_event(event_slug: str = "test-event", language_code: str = "en")
     Uses client.post() so the booth is recorded in SQLite, where the embed
     route's list_booths_for_event() will find it.
     """
-    client.post(
+    res = client.post(
         f"/api/events/{event_slug}/booths",
         json={"language_code": language_code, "language": language_code.upper()},
     )
+    assert res.status_code in (200, 201), res.text
 
 
 def test_embed_no_token_returns_403():
@@ -2780,7 +2833,7 @@ def test_embed_valid_token_unknown_language_returns_404():
 
     token = _embed_listener_token(event_slug="test-event")
     res = client.get(f"/embed/test-event/zz?token={token}")  # 'zz' not seeded
-    assert res.status_code in (404, 500)
+    assert res.status_code == 404, res.text
 
 
 def test_embed_valid_token_booth_offline_returns_200():
@@ -3646,10 +3699,6 @@ def test_build_embed_context_keys_and_fallbacks():
         "postmessage_target_origin",
         "allowed_origins_list",
         "audio_delay_ms",
-        "channels",
-        "session_url",
-        "compact",
-        "initial_channel_key",
     }
     assert ctx["audio_mode"] == "whep"
     assert ctx["tts_url"] == ""
@@ -3660,11 +3709,6 @@ def test_build_embed_context_keys_and_fallbacks():
     assert ctx["captions_enabled"] is True
     assert ctx["audio_delay_ms"] == 250
     assert ctx["custom_css_url"] is None
-    # Widget extension keys default to empty / falsy
-    assert ctx["channels"] == []
-    assert ctx["session_url"] == ""
-    assert ctx["compact"] is False
-    assert ctx["initial_channel_key"] == ""
 
     # An explicit target_lang must win and be lower-cased
     ctx2 = _build_embed_context(
@@ -3935,10 +3979,18 @@ def test_embed_room_scoped_token_enforces_room_on_page_and_ws():
     unscoped = create_embed_token(event_slug="scoped-ev")
 
     # Same-room /embed succeeds; cross-room /embed returns 403; unscoped works for both
-    assert client.get(f"/embed/scoped-ev/{r1_id}/de?token={scoped_r1}", headers={"accept": "text/html"}).status_code == 200
-    assert client.get(f"/embed/scoped-ev/{r2_id}/de?token={scoped_r1}", headers={"accept": "text/html"}).status_code == 403
-    assert client.get(f"/embed/scoped-ev/{r1_id}/de?token={unscoped}", headers={"accept": "text/html"}).status_code == 200
-    assert client.get(f"/embed/scoped-ev/{r2_id}/de?token={unscoped}", headers={"accept": "text/html"}).status_code == 200
+    assert (
+        client.get(f"/embed/scoped-ev/{r1_id}/de?token={scoped_r1}", headers={"accept": "text/html"}).status_code == 200
+    )
+    assert (
+        client.get(f"/embed/scoped-ev/{r2_id}/de?token={scoped_r1}", headers={"accept": "text/html"}).status_code == 403
+    )
+    assert (
+        client.get(f"/embed/scoped-ev/{r1_id}/de?token={unscoped}", headers={"accept": "text/html"}).status_code == 200
+    )
+    assert (
+        client.get(f"/embed/scoped-ev/{r2_id}/de?token={unscoped}", headers={"accept": "text/html"}).status_code == 200
+    )
 
     # Same-room /ws/captions connects; cross-room /ws/captions closes with 4003; unscoped works for both
     def _assert_caption_connects(booth_id: str, tok: str) -> None:
@@ -3968,13 +4020,25 @@ def test_embed_room_scoped_token_enforces_room_on_page_and_ws():
 
     _assert_caption_connects(f"scoped-ev-{r2_id}-de", unscoped)
 
+    # Same-room /ws/tts connects; cross-room /ws/tts closes with 4003; unscoped works for both
+    with client.websocket_connect(f"/ws/tts/{r1_id}/de/scoped-ev-{r1_id}-floor?token={scoped_r1}"):
+        pass
 
-def test_ws_tts_expired_embed_token_closes_with_4001_on_connect_and_midstream(monkeypatch):
+    with pytest.raises(WebSocketDisconnect) as tts_exc:
+        with client.websocket_connect(f"/ws/tts/{r2_id}/de/scoped-ev-{r2_id}-floor?token={scoped_r1}") as ws:
+            _expect_refusal(ws)
+    assert tts_exc.value.code == 4003
+
+    with client.websocket_connect(f"/ws/tts/{r2_id}/de/scoped-ev-{r2_id}-floor?token={unscoped}"):
+        pass
+
+
+def test_ws_tts_expired_embed_token_closes_with_4001_on_connect_and_continues_midstream(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     import jwt
 
-    from portal.auth import LISTENER_TOKEN_KIND
+    from portal.auth import LISTENER_TOKEN_KIND, create_listener_token
     from portal.config import settings
 
     room_id = _seed_ai_embed_room("tts-exp-ev", lang_code="es")
@@ -3997,18 +4061,17 @@ def test_ws_tts_expired_embed_token_closes_with_4001_on_connect_and_midstream(mo
             _expect_refusal(ws)
     assert exc_info.value.code == 4001
 
-    # Mid-stream expiry during 5s recheck closes with 4001
+    # Mid-stream expiry during 5s recheck keeps live embed TTS sockets open
     valid_tok = _embed_listener_token("tts-exp-ev")
     orig_reauth = tts_manager.reauthorize_seconds
     tts_manager.reauthorize_seconds = 0.0
     try:
+        import portal.auth as portal_auth
+
+        def _expired_decode(_token: str):
+            raise jwt.ExpiredSignatureError("Token expired mid-stream")
+
         with client.websocket_connect(f"/ws/tts/{room_id}/es/{booth_id}?token={valid_tok}") as ws:
-            # Force subsequent decode_token calls to raise ExpiredSignatureError
-            import portal.auth as portal_auth
-
-            def _expired_decode(_token: str):
-                raise jwt.ExpiredSignatureError("Token expired mid-stream")
-
             monkeypatch.setattr(portal_auth, "decode_token", _expired_decode)
             ws.portal.call(
                 lambda: tts_manager.broadcast_bundle(
@@ -4021,9 +4084,33 @@ def test_ws_tts_expired_embed_token_closes_with_4001_on_connect_and_midstream(mo
                     translation="Adios",
                 )
             )
-            with pytest.raises(WebSocketDisconnect) as mid_exc:
+            frames: list[bytes] = []
+            reader = threading.Thread(target=lambda: frames.append(ws.receive_bytes()), daemon=True)
+            reader.start()
+            reader.join(5.0)
+            assert not reader.is_alive() and len(frames) == 1
+            assert b"Adios" in frames[0] and frames[0].endswith(b"\x01\x02")
+
+        monkeypatch.undo()
+
+        # Non-embed listener token that expires mid-stream is still closed (4003) on recheck
+        listener_tok = create_listener_token(event_slug="tts-exp-ev")
+        with client.websocket_connect(f"/ws/tts/{room_id}/es/{booth_id}?token={listener_tok}") as ws:
+            monkeypatch.setattr(portal_auth, "decode_token", _expired_decode)
+            ws.portal.call(
+                lambda: tts_manager.broadcast_bundle(
+                    room_id,
+                    "es",
+                    booth_id,
+                    b"\x03\x04",
+                    "seg-exp-2",
+                    2,
+                    translation="Adios 2",
+                )
+            )
+            with pytest.raises(WebSocketDisconnect) as non_embed_exc:
                 _expect_refusal(ws)
-            assert mid_exc.value.code == 4001
+            assert non_embed_exc.value.code == 4003
     finally:
         tts_manager.reauthorize_seconds = orig_reauth
 

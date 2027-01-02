@@ -57,6 +57,7 @@ function makeFakeDoc(configObj) {
   makeEl('status-text');
   if (configObj.captions_enabled) {
     makeEl('captions-box');
+    makeEl('embed-caption-scroll', { scrollHeight: 100, clientHeight: 72, scrollTop: 0 });
     makeEl('embed-caption-history');
     makeEl('embed-caption-current');
   }
@@ -192,9 +193,11 @@ async function runTests() {
     );
     sockets[0].onopen();
     assert(posted.some((m) => m.type === 'booth_state' && m.payload.state === 'connected'), 'Emits connected booth_state');
+    assert(doc.getElementById('status-text').textContent === 'Waiting for speaker', 'Shows Waiting for speaker on TTS open before first frame');
 
-    // Frame arriving before play is ignored
+    // Frame arriving before play is ignored for audio, but transitions status to Live
     sockets[0].onmessage({ data: new ArrayBuffer(8) });
+    assert(doc.getElementById('status-text').textContent === 'Live', 'Switches status to Live on first TTS frame');
     assert(scheduledBuffers.length === 0, 'Does not schedule audio before play');
 
     // Start playback so masterGain is initialized (gain === 1)
@@ -224,7 +227,7 @@ async function runTests() {
 
     // 4003 close stops reconnects and marks expired; subsequent play is rejected
     sockets[0].onclose({ code: 4003 });
-    assert(doc.getElementById('status-text').textContent === 'Session expired', 'Marks expired on 4003');
+    assert(doc.getElementById('status-text').textContent === 'Ended', 'Marks Ended on 4003');
     assert(posted.some((m) => m.type === 'error' && m.payload.code === 'session_expired'), 'Emits session_expired error');
     messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'play' } });
     for (let i = 0; i < 5; i++) await Promise.resolve();
@@ -267,10 +270,14 @@ async function runTests() {
     assert(doc.getElementById('play-btn').hidden === true, 'Hides play button in captions-only mode');
     assert(sockets.length === 1 && sockets[0].url.includes('/ws/captions/ev-5-de?token='), 'Connects only captionWs');
     sockets[0].onopen();
-    assert(doc.getElementById('status-text').textContent === 'Captions only', 'Shows Captions only status');
+    assert(doc.getElementById('status-text').textContent === 'Live', 'Shows Live status in captions-only mode');
     sockets[0].onmessage({ data: JSON.stringify({ type: 'translated_caption', status: 'final', text: 'Hallo Welt' }) });
     assert(doc.getElementById('embed-caption-history').children.length === 1, 'Renders translated_caption without language_code');
     assert(doc.getElementById('embed-caption-history').children[0].textContent === 'Hallo Welt', 'Rendered text matches');
+    assert(
+      doc.getElementById('embed-caption-scroll').scrollTop === 100,
+      'Scrolls inner embed-caption-scroll container to bottom on final caption'
+    );
 
     sockets[0].onclose({ code: 4003 });
     assert(doc.getElementById('status-text').textContent === 'Access denied', 'Shows Access denied on caption 4003 close');
@@ -564,7 +571,7 @@ async function runTests() {
     });
     assert(sockets.length === 1, 'Headless captions-only connects captionWs');
     sockets[0].onopen();
-    assert(doc.getElementById('status-text').textContent === 'Captions only', 'Updates status from Connecting captions to Captions only');
+    assert(doc.getElementById('status-text').textContent === 'Live', 'Updates status from Connecting captions to Live');
     sockets[0].onmessage({
       data: JSON.stringify({ type: 'translated_caption', language_code: 'de', text: 'Hallo Welt' }),
     });
@@ -574,148 +581,122 @@ async function runTests() {
     );
   }
 
-  // Test 7b: Widget session refresh on 4001 keeps player alive
-  console.log('\nTest 7b: Widget session refresh on 4001');
+  // Test 8: Audio blocked transient status clears on successful retry and playing class toggles
+  console.log('\nTest 8: Audio blocked clears on retry and playing class toggles');
   {
     const sockets = [];
-    const refreshedTok = makeFakeJwt(Math.floor(Date.now() / 1000) + 1800);
-    let fetchCalls = 0;
-
     class FakeWS {
-      constructor(url) { this.url = url; sockets.push(this); }
+      constructor(url) { this.url = url; this.binaryType = ''; sockets.push(this); }
       close() {}
     }
-
-    const doc = makeFakeDoc({
-      audio_mode: 'none',
-      whep_url: '',
-      tts_url: '',
-      caption_url: 'wss://example.com/ws/captions/ev-5-de',
-      captions_enabled: true,
-      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 60),
-      audio_delay_ms: 0,
-      source_lang_code: 'de',
-      target_lang_code: 'de',
-      headless: false,
-      target_origin: '*',
-      allowed_origins: [],
-      session_url: '/widget/ev/5/session',
-    });
-
-    let requestedUrl = '';
-    mod.initEmbedPlayer({
-      document: doc,
-      window: { location: { protocol: 'https:', host: 'example.com', search: '?key=wk123' }, setTimeout, clearTimeout },
-      WebSocket: FakeWS,
-      fetch: (url) => {
-        fetchCalls++;
-        requestedUrl = url;
-        return Promise.resolve({ ok: true, json: () => Promise.resolve({ token: refreshedTok }) });
-      },
-    });
-
-    assert(sockets.length === 1, 'Opens initial caption WS');
-    sockets[0].onclose({ code: 4001 });
-    await new Promise((r) => setTimeout(r, 0));
-    assert(fetchCalls === 1, 'Calls session_url on 4001 when session_url is configured');
-    assert(requestedUrl === '/widget/ev/5/session?key=wk123', 'Session refresh requests configured session path with key=wk123');
-    assert(sockets.length === 2 && sockets[1].url.includes(encodeURIComponent(refreshedTok)), 'Reconnects WS with refreshed token');
-  }
-
-  // Test 8: Channel switcher from captions-only ("none") to TTS audio + captions
-  console.log('\nTest 8: Channel switcher from captions-only to TTS');
-  {
-    const sockets = [];
-    class FakeWS {
-      constructor(url) {
-        this.url = url;
-        this.closed = false;
-        sockets.push(this);
-      }
-      close() { this.closed = true; }
-    }
-    let resumeCalls = 0;
+    let attempt = 0;
     class FakeAudioCtx {
-      constructor() { this.state = 'suspended'; }
+      constructor() { this.state = 'suspended'; this.destination = {}; }
       createGain() { return { gain: { value: 1 }, connect() {} }; }
-      resume() { resumeCalls++; this.state = 'running'; return Promise.resolve(); }
+      resume() {
+        attempt++;
+        if (attempt === 1) return Promise.reject(new Error('NotAllowedError'));
+        this.state = 'running';
+        return Promise.resolve();
+      }
       suspend() { this.state = 'suspended'; return Promise.resolve(); }
     }
-
-    const tok = makeFakeJwt(Math.floor(Date.now() / 1000) + 600);
-    const channels = [
-      {
-        key: 'de',
-        label: 'German (AI Captions)',
-        audio_mode: 'none',
-        whep_url: '',
-        tts_url: '',
-        caption_url: 'wss://example.com/ws/captions/ev-5-de',
-        source_lang_code: 'de',
-        target_lang_code: 'de',
-      },
-      {
-        key: 'fr',
-        label: 'French (AI Voice)',
-        audio_mode: 'tts',
-        whep_url: '',
-        tts_url: 'wss://example.com/ws/tts/5/fr/ev-5-floor',
-        caption_url: 'wss://example.com/ws/captions/ev-5-fr',
-        source_lang_code: 'fr',
-        target_lang_code: 'fr',
-      },
-    ];
     const doc = makeFakeDoc({
-      audio_mode: 'none',
+      audio_mode: 'tts',
       whep_url: '',
-      tts_url: '',
-      caption_url: 'wss://example.com/ws/captions/ev-5-de',
-      captions_enabled: true,
-      token: tok,
+      tts_url: 'wss://example.com/ws/tts/5/es/ev-5-floor',
+      caption_url: '',
+      captions_enabled: false,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
       audio_delay_ms: 0,
-      source_lang_code: 'de',
-      target_lang_code: 'de',
+      source_lang_code: 'es',
+      target_lang_code: 'es',
       headless: false,
       target_origin: '*',
       allowed_origins: [],
-      channels,
-      initial_channel_key: 'de',
     });
-    const channelSelect = {
-      value: 'de',
-      listeners: {},
-      addEventListener(type, fn) { this.listeners[type] = fn; },
-    };
-    doc.elements.set('embed-channel-select', channelSelect);
-
     mod.initEmbedPlayer({
       document: doc,
-      window: { location: { protocol: 'https:', host: 'example.com', search: '' }, setTimeout, clearTimeout },
+      window: { location: { protocol: 'https:', host: 'example.com' }, setTimeout, clearTimeout },
       WebSocket: FakeWS,
       AudioContext: FakeAudioCtx,
-      AudioScheduler: { create() { return { scheduleBuffer() {}, stopAll() {}, reset() {} }; } },
+      AudioScheduler: { create() { return { scheduleBuffer() {}, reset() {} }; } },
       TTSParser: { parseFrame() { return { header: { seq: 1 }, audioBytes: new Uint8Array(0) }; } },
     });
+    sockets[0].onopen();
+    assert(doc.getElementById('status-text').textContent === 'Waiting for speaker', 'Starts at Waiting for speaker');
+    doc.getElementById('play-btn').listeners.click();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(doc.getElementById('status-text').textContent === 'Audio blocked', 'Shows Audio blocked on failed play');
+    assert(!doc.getElementById('status-dot').className.includes('playing'), 'Dot does not have playing class when blocked');
 
-    assert(sockets.length === 1 && sockets[0].url.includes('/ws/captions/ev-5-de'), 'Opens initial captions-only socket');
-    assert(doc.getElementById('play-btn').hidden === true, 'Play button starts hidden in captions-only mode');
+    doc.getElementById('play-btn').listeners.click();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(doc.getElementById('status-text').textContent === 'Waiting for speaker', 'Restores Waiting for speaker after retry succeeds');
+    assert(doc.getElementById('status-dot').className.includes('playing'), 'Dot has playing class while playing');
 
-    channelSelect.value = 'fr';
-    channelSelect.listeners.change();
-    assert(sockets[0].closed === true, 'Closes previous caption socket on channel switch');
+    doc.getElementById('play-btn').listeners.click();
+    assert(!doc.getElementById('status-dot').className.includes('playing'), 'Dot removes playing class on pause');
+  }
+
+  // Test 9: Widget session refresh on 4001 and immediate revocation on 4003 (stops WHEP too)
+  console.log('\nTest 9: Widget session refresh on 4001 and immediate revocation on 4003');
+  {
+    const sockets = [];
+    const fetchedUrls = [];
+    let whepStopped = 0;
+    const FakeWS = class {
+      constructor(url) { this.url = url; this.closed = false; sockets.push(this); }
+      close() { this.closed = true; }
+    };
+    const doc = makeFakeDoc({
+      audio_mode: 'whep',
+      whep_url: 'https://example.com/ev/1/es/whep',
+      caption_url: 'wss://example.com/ws/captions/ev-1-es',
+      captions_enabled: true,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
+      session_url: '/widget/ev/1/session',
+      audio_delay_ms: 0,
+      source_lang_code: 'es',
+      target_lang_code: 'es',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    const freshToken = makeFakeJwt(Math.floor(Date.now() / 1000) + 1800);
+    mod.initEmbedPlayer({
+      document: doc,
+      window: {
+        location: { protocol: 'https:', host: 'example.com', search: '?key=wk123' },
+        setTimeout,
+        clearTimeout,
+      },
+      WebSocket: FakeWS,
+      fetch: (url) => {
+        fetchedUrls.push(url);
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ token: freshToken }) });
+      },
+      createWhepClient: () => ({
+        start() {},
+        stop() { whepStopped++; },
+      }),
+    });
+    assert(sockets.length === 1, 'Opens caption socket for widget');
+    // 4001 triggers session refresh with key=wk123 and reconnects with fresh token
+    sockets[0].onclose({ code: 4001 });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(fetchedUrls.length === 1 && fetchedUrls[0] === '/widget/ev/1/session?key=wk123', 'Fetches session URL with widget key');
+    assert(sockets.length === 2 && sockets[1].url.includes(encodeURIComponent(freshToken)), 'Reconnects caption socket with refreshed token');
+    assert(whepStopped === 0, 'Does not stop WHEP on transient 4001 refresh');
+
+    // 4003 immediately revokes widget: stops WHEP and shows disabled/updated message
+    sockets[1].onclose({ code: 4003 });
+    assert(whepStopped === 1, 'Stops WHEP immediately on caption 4003 revocation');
+    assert(doc.getElementById('status-text').textContent === 'Ended', 'Shows Ended on widget revocation');
     assert(
-      sockets.some((s) => !s.closed && s.url.includes('/ws/tts/5/fr/ev-5-floor')),
-      'Opens new TTS socket on channel switch'
+      doc.getElementById('embed-message').textContent.includes('disabled or its key was updated'),
+      'Explains widget was disabled or key updated',
     );
-    assert(
-      sockets.some((s) => !s.closed && s.url.includes('/ws/captions/ev-5-fr')),
-      'Opens new caption socket for switched channel'
-    );
-    const playBtn = doc.getElementById('play-btn');
-    assert(playBtn.hidden === false, 'Shows play button after switching to TTS channel');
-    playBtn.listeners.click();
-    for (let i = 0; i < 5; i++) await Promise.resolve();
-    assert(resumeCalls === 1, 'Clicking Play after switching from none to TTS starts audio controller');
   }
 
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

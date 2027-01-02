@@ -53,6 +53,7 @@ export function initEmbedPlayer(env = {}) {
   const SESSION_URL = config.session_url || '';
   const fetchFn = env.fetch || (typeof win.fetch === 'function' ? win.fetch.bind(win) : null);
   let refreshPromise = null;
+  let channelGeneration = 0;
 
   function refreshWidgetSession() {
     if (!SESSION_URL || !fetchFn || expired) return Promise.resolve(false);
@@ -79,11 +80,40 @@ export function initEmbedPlayer(env = {}) {
   const playBtn = doc.getElementById('play-btn');
   const statusDot = doc.getElementById('status-dot');
   const statusText = doc.getElementById('status-text');
+  const messageEl = doc.getElementById('embed-message');
   const captionsEl = doc.getElementById('captions-box') || null;
+  const captionsScrollEl = doc.getElementById('embed-caption-scroll') || captionsEl;
+
+  const PLAY_SVG = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.75a.75.75 0 0 1 1.14-.64l8.5 5.25a.75.75 0 0 1 0 1.28l-8.5 5.25A.75.75 0 0 1 4 13.25V2.75Z"/></svg>';
+  const PAUSE_SVG = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.25 3a.75.75 0 0 0-.75.75v8.5c0 .414.336.75.75.75h1.5a.75.75 0 0 0 .75-.75v-8.5A.75.75 0 0 0 5.75 3h-1.5Zm6 0a.75.75 0 0 0-.75.75v8.5c0 .414.336.75.75.75h1.5a.75.75 0 0 0 .75-.75v-8.5a.75.75 0 0 0-.75-.75h-1.5Z"/></svg>';
+
+  function syncPlayingDotClass() {
+    if (!statusDot) return;
+    const base = (statusDot.className || '').replace(/\s*\bplaying\b/g, '').trim();
+    statusDot.className = playing ? base + ' playing' : base;
+  }
+
+  function setPlayBtnPlaying(isPlaying) {
+    syncPlayingDotClass();
+    if (!playBtn) return;
+    if (typeof playBtn.setAttribute === 'function') {
+      playBtn.setAttribute('aria-label', isPlaying ? 'Pause audio' : 'Play audio');
+    }
+    if ('innerHTML' in playBtn) {
+      playBtn.innerHTML = isPlaying ? PAUSE_SVG : PLAY_SVG;
+    } else {
+      playBtn.textContent = isPlaying ? 'Pause' : 'Play';
+    }
+  }
+
+  function setMessage(text) {
+    if (!messageEl) return;
+    messageEl.textContent = text || '';
+    messageEl.hidden = !text;
+  }
 
   let playing = false;
   let expired = false;
-  let channelGeneration = 0;
   let captionWs = null;
   let ttsWs = null;
   let captionRetryTimer = null;
@@ -97,26 +127,33 @@ export function initEmbedPlayer(env = {}) {
     );
   }
 
-  function setStatus(state, text) {
-    statusDot.className = 'status-dot ' + (state || '');
+  let lastStatus = null;
+
+  function setStatus(state, text, transient = false) {
+    if (!transient) lastStatus = [state, text];
+    statusDot.className = 'status-dot ' + (state || '') + (playing ? ' playing' : '');
     statusText.textContent = text;
   }
 
-  function setExpired() {
+  function setExpired(reason) {
     if (expired) return;
     expired = true;
     playing = false;
-    setStatus('error', 'Session expired');
+    setStatus('error', 'Ended');
     if (playBtn) {
-      playBtn.textContent = '\u26a0 Session Expired \u2014 Reload Host Page';
+      playBtn.hidden = true;
       playBtn.disabled = true;
     }
+    const hint = (reason && reason.hint) || 'Reload the page to keep listening.';
+    const code = (reason && reason.code) || 'session_expired';
+    const message = (reason && reason.message) || 'Embed token expired';
+    setMessage(hint);
     if (audioController && audioController.stop) audioController.stop();
     if (captionRetryTimer) { cancel(captionRetryTimer); captionRetryTimer = null; }
     if (ttsRetryTimer) { cancel(ttsRetryTimer); ttsRetryTimer = null; }
     if (captionWs) { const ws = captionWs; captionWs = null; ws.close(); }
     if (ttsWs) { const ws = ttsWs; ttsWs = null; ws.close(); }
-    postToParent('error', { code: 'session_expired', message: 'Embed token expired' });
+    postToParent('error', { code, message });
   }
 
   function buildWsUrl(httpOrWsUrl) {
@@ -139,11 +176,11 @@ export function initEmbedPlayer(env = {}) {
         postToParent('booth_state', { state: s.peerConnection });
         if (s.peerConnection === 'connected') {
           setStatus('live', 'Live');
-          playBtn.disabled = false;
-          playBtn.textContent = playing ? '\u23f8  Pause' : '\u25b6  Play Audio';
+          if (playBtn) playBtn.disabled = false;
+          setPlayBtnPlaying(playing);
         } else if (s.peerConnection === 'failed' || s.peerConnection === 'closed') {
           setStatus('error', 'Stream unavailable');
-          playBtn.disabled = false;
+          if (playBtn) playBtn.disabled = false;
         } else {
           setStatus('connecting', 'Connecting\u2026');
         }
@@ -165,7 +202,9 @@ export function initEmbedPlayer(env = {}) {
               return;
             }
             playing = true;
-            playBtn.textContent = '\u23f8  Pause';
+            setMessage('');
+            if (lastStatus) setStatus(lastStatus[0], lastStatus[1]);
+            setPlayBtnPlaying(true);
           },
           (err) => {
             if (reqId !== whepPlayRequestId || expired) return;
@@ -177,7 +216,7 @@ export function initEmbedPlayer(env = {}) {
         whepPlayRequestId++;
         audioEl.pause();
         playing = false;
-        playBtn.textContent = '\u25b6  Play Audio';
+        setPlayBtnPlaying(false);
       },
       stop() {
         detached = true;
@@ -339,6 +378,7 @@ export function initEmbedPlayer(env = {}) {
 
     function openTtsWs() {
       if (expired || !TTS_URL) return;
+      let receivedFrame = false;
       const ws = new WebSocketCtor(buildWsUrl(TTS_URL));
       ws.binaryType = 'arraybuffer';
       ttsWs = ws;
@@ -347,16 +387,21 @@ export function initEmbedPlayer(env = {}) {
 
       ws.onopen = function () {
         if (ttsWs !== ws) return;
-        setStatus('live', 'Live');
-        playBtn.disabled = false;
-        playBtn.textContent = playing ? '\u23f8  Pause' : '\u25b6  Play Audio';
+        setStatus('connecting', 'Waiting for speaker');
+        if (playBtn) playBtn.disabled = false;
+        setPlayBtnPlaying(playing);
         postToParent('booth_state', { state: 'connected' });
       };
 
       ws.onmessage = function (ev) {
         if (ttsWs !== ws) return;
         ttsRetryDelayMs = 1000;
-        if (!(ev.data instanceof ArrayBuffer) || !playing) return;
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        if (!receivedFrame) {
+          receivedFrame = true;
+          setStatus('live', 'Live');
+        }
+        if (!playing) return;
         try {
           const frame = ttsParser.parseFrame(ev.data);
           if (AUDIO_DELAY_MS > 0) {
@@ -391,7 +436,15 @@ export function initEmbedPlayer(env = {}) {
           return;
         }
         if (ev.code === 4003) {
-          setExpired();
+          if (SESSION_URL) {
+            setExpired({
+              code: 'access_denied',
+              message: 'Audio access denied',
+              hint: 'This widget has been disabled or its key was updated.',
+            });
+          } else {
+            setExpired();
+          }
           return;
         }
         setStatus('connecting', 'Reconnecting\u2026');
@@ -432,7 +485,9 @@ export function initEmbedPlayer(env = {}) {
               throw new Error('AudioContext resume blocked');
             }
             playing = true;
-            playBtn.textContent = '\u23f8  Pause';
+            setMessage('');
+            if (lastStatus) setStatus(lastStatus[0], lastStatus[1]);
+            setPlayBtnPlaying(true);
           });
       },
       pause() {
@@ -444,7 +499,7 @@ export function initEmbedPlayer(env = {}) {
             if (reqId === playRequestId) console.error('AudioContext suspend failed:', err);
           });
         }
-        playBtn.textContent = '\u25b6  Play Audio';
+        setPlayBtnPlaying(false);
       },
       stop() {
         const reqId = ++playRequestId;
@@ -500,7 +555,8 @@ export function initEmbedPlayer(env = {}) {
       if (!playing) {
         audioController.play().catch((err) => {
           console.error('Playback blocked:', err);
-          setStatus('error', 'Playback blocked \u2014 check browser permissions');
+          setStatus('error', 'Audio blocked', true);
+          setMessage('Tap play to allow sound');
         });
       } else {
         audioController.pause();
@@ -534,81 +590,81 @@ export function initEmbedPlayer(env = {}) {
     return msg.type === 'caption';
   }
 
-  function handleCaptionMessage(ev) {
-    let msg;
-    try {
-      msg = JSON.parse(ev.data);
-    } catch (err) {
-      console.error('Invalid caption JSON:', err);
-      return;
-    }
-    if (!isCaptionRelevant(msg)) return;
+    function handleCaptionMessage(ev) {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch (err) {
+        console.error('Invalid caption JSON:', err);
+        return;
+      }
+      if (!isCaptionRelevant(msg)) return;
 
-    const status = (msg.type === 'translation' || msg.type === 'translated_caption')
-      ? 'final'
-      : (msg.status || 'final');
-    let text = (msg.text || '').trim();
+      const status = (msg.type === 'translation' || msg.type === 'translated_caption')
+        ? 'final'
+        : (msg.status || 'final');
+      let text = (msg.text || '').trim();
 
-    if (config.headless) {
+      if (config.headless) {
+        if (status === 'clear') {
+          captionHistoryHeadless = [];
+          text = '';
+        } else if (status === 'final') {
+          if (text) {
+            captionHistoryHeadless.push(text);
+            if (captionHistoryHeadless.length > maxHistoryHeadless) {
+              captionHistoryHeadless.shift();
+            }
+          }
+          text = '';
+        }
+        const displayText = captionHistoryHeadless.concat(text ? [text] : []).join(' ');
+        postToParent('subtitle', {
+          text: displayText,
+          language: msg.language_code || TARGET_LANG || SOURCE_LANG,
+          msg_type: msg.type,
+          raw_status: status,
+          raw_text: msg.text,
+        });
+        return;
+      }
+
+      const followLatest =
+        captionsScrollEl.scrollHeight - captionsScrollEl.scrollTop - captionsScrollEl.clientHeight <= FOLLOW_THRESHOLD_PX;
       if (status === 'clear') {
-        captionHistoryHeadless = [];
-        text = '';
+        currentEl.textContent = '';
       } else if (status === 'final') {
         if (text) {
-          captionHistoryHeadless.push(text);
-          if (captionHistoryHeadless.length > maxHistoryHeadless) {
-            captionHistoryHeadless.shift();
+          const p = doc.createElement('div');
+          p.textContent = text;
+          historyEl.appendChild(p);
+          while (historyEl.children.length > maxHistoryDOM) {
+            historyEl.removeChild(historyEl.firstChild);
           }
         }
-        text = '';
+        currentEl.textContent = '';
+      } else if (status === 'partial') {
+        currentEl.textContent = text;
       }
-      const displayText = captionHistoryHeadless.concat(text ? [text] : []).join(' ');
-      postToParent('subtitle', {
-        text: displayText,
-        language: msg.language_code || TARGET_LANG || SOURCE_LANG,
-        msg_type: msg.type,
-        raw_status: status,
-        raw_text: msg.text,
-      });
-      return;
-    }
 
-    const followLatest =
-      captionsEl.scrollHeight - captionsEl.scrollTop - captionsEl.clientHeight <= FOLLOW_THRESHOLD_PX;
-    if (status === 'clear') {
-      currentEl.textContent = '';
-    } else if (status === 'final') {
-      if (text) {
-        const p = doc.createElement('div');
-        p.textContent = text;
-        historyEl.appendChild(p);
-        while (historyEl.children.length > maxHistoryDOM) {
-          historyEl.removeChild(historyEl.firstChild);
-        }
+      if (historyEl.children.length === 0 && !currentEl.textContent) {
+        captionsEl.classList.add('empty');
+      } else {
+        captionsEl.classList.remove('empty');
       }
-      currentEl.textContent = '';
-    } else if (status === 'partial') {
-      currentEl.textContent = text;
+      if (followLatest) {
+        captionsScrollEl.scrollTop = captionsScrollEl.scrollHeight;
+      }
     }
-
-    if (historyEl.children.length === 0 && !currentEl.textContent) {
-      captionsEl.classList.add('empty');
-    } else {
-      captionsEl.classList.remove('empty');
-    }
-    if (followLatest) {
-      captionsEl.scrollTop = captionsEl.scrollHeight;
-    }
-  }
 
   function openCaptionWs() {
-    if (expired || !CAPTIONS_ON || !captionsEl || !CAPTION_URL) return;
+    if (expired || !CAPTIONS_ON || !(captionsEl || config.headless) || !CAPTION_URL) return;
     const ws = new WebSocketCtor(buildWsUrl(CAPTION_URL));
     captionWs = ws;
     ws.onopen = function () {
       if (captionWs !== ws) return;
       if (AUDIO_MODE === 'none') {
-        setStatus('captions', 'Captions only');
+        setStatus('captions', 'Live');
         postToParent('booth_state', { state: 'connected' });
       }
     };
@@ -635,6 +691,14 @@ export function initEmbedPlayer(env = {}) {
       }
       if (ev.code === 4003) {
         captionWs = null;
+        if (SESSION_URL) {
+          setExpired({
+            code: 'access_denied',
+            message: 'Captions access denied',
+            hint: 'This widget has been disabled or its key was updated.',
+          });
+          return;
+        }
         if (AUDIO_MODE === 'none') setStatus('error', 'Access denied');
         postToParent('error', { code: 'access_denied', message: 'Captions access denied' });
         return;
@@ -649,7 +713,7 @@ export function initEmbedPlayer(env = {}) {
     };
   }
 
-  if (CAPTIONS_ON && captionsEl && CAPTION_URL) {
+  if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
     openCaptionWs();
   }
 
@@ -674,16 +738,15 @@ export function initEmbedPlayer(env = {}) {
       CAPTION_URL = next.caption_url || '';
       SOURCE_LANG = next.source_lang_code || '';
       TARGET_LANG = next.target_lang_code || '';
+      playing = false;
+      setPlayBtnPlaying(false);
 
       if (playBtn) {
         playBtn.hidden = AUDIO_MODE === 'none';
-        playBtn.textContent = '\u25b6  Play Audio';
       }
       if (captionsEl) {
-        const hist = doc.getElementById('embed-caption-history');
-        const curr = doc.getElementById('embed-caption-current');
-        if (hist) hist.textContent = '';
-        if (curr) curr.textContent = '';
+        if (historyEl) historyEl.textContent = '';
+        if (currentEl) currentEl.textContent = '';
         captionsEl.classList.add('empty');
       }
 
@@ -694,7 +757,9 @@ export function initEmbedPlayer(env = {}) {
       } else {
         audioController = createWhepController();
       }
-      openCaptionWs();
+      if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
+        openCaptionWs();
+      }
     });
   }
 

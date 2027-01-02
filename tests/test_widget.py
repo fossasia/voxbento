@@ -10,9 +10,11 @@ from types import SimpleNamespace
 import anyio
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from fastapi_app import app
-from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token
+from portal.auth import ADMIN_CSRF_COOKIE, create_user_token, decode_token, generate_admin_csrf_token, hash_widget_key
+from portal.booth_identity import make_booth_id
 from portal.config import settings
 from portal.database import (
     configure,
@@ -255,3 +257,94 @@ def test_widget_routes_auth_headers_channels_and_session_refresh(monkeypatch):
     res_booth_scoped = client.get(f"/widget/{fx.event_slug}/{fx.room_id}/es?key={key}")
     assert res_booth_scoped.status_code == 200
     assert res_booth_scoped.headers.get("content-security-policy") == "frame-ancestors 'self' https://partner.example.com"
+
+
+def test_widget_rotate_and_disable_revoke_active_streams():
+    """Rotating or disabling a widget key immediately closes active caption and TTS sockets with 4003."""
+    fx = _seed_widget_fixture("widget-revoke")
+    owner_cookies, csrf = _csrf_cookie_and_token(fx.owner_token, fx.event_id, fx.room_id)
+    booth_id = make_booth_id(fx.event_slug, fx.room_id, "es")
+
+    client.post(
+        f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+        cookies=owner_cookies,
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    async def read_key() -> str | None:
+        async with get_session() as session:
+            r = await get_room_by_id(session, fx.room_id)
+            return r.widget_key if r else None
+
+    key1 = anyio.run(read_key)
+    assert key1
+
+    # Mint widget token carrying key1's fingerprint
+    res_sess = client.get(f"/widget/{fx.event_slug}/{fx.room_id}/session?key={key1}")
+    assert res_sess.status_code == 200
+    token1 = res_sess.json()["token"]
+    assert decode_token(token1)["wkh"] == hash_widget_key(key1)
+
+    # Rotate while both caption and TTS WebSockets are connected -> both close immediately with 4003
+    with (
+        client.websocket_connect(f"/ws/captions/{booth_id}?token={token1}") as ws_cap,
+        client.websocket_connect(f"/ws/tts/{fx.room_id}/es/{booth_id}?token={token1}") as ws_tts,
+    ):
+        res = client.post(
+            f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/enable",
+            cookies=owner_cookies,
+            data={"csrf_token": csrf, "rotate": "1"},
+            follow_redirects=False,
+        )
+        assert res.status_code == 303
+
+        with pytest.raises(WebSocketDisconnect) as cap_exc:
+            while True:
+                ws_cap.receive_text()
+        assert cap_exc.value.code == 4003
+
+        with pytest.raises(WebSocketDisconnect) as tts_exc:
+            while True:
+                ws_tts.receive_bytes()
+        assert tts_exc.value.code == 4003
+
+    # Reconnecting with the rotated-out token is rejected with 4003
+    with client.websocket_connect(f"/ws/captions/{booth_id}?token={token1}") as ws_cap_old:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws_cap_old.receive_text()
+        assert exc.value.code == 4003
+
+    with client.websocket_connect(f"/ws/tts/{fx.room_id}/es/{booth_id}?token={token1}") as ws_tts_old:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws_tts_old.receive_bytes()
+        assert exc.value.code == 4003
+
+    # Obtain a fresh token for the rotated key, then disable while connected -> closes with 4003
+    key2 = anyio.run(read_key)
+    assert key2 and key2 != key1
+    res_sess2 = client.get(f"/widget/{fx.event_slug}/{fx.room_id}/session?key={key2}")
+    assert res_sess2.status_code == 200
+    token2 = res_sess2.json()["token"]
+
+    with (
+        client.websocket_connect(f"/ws/captions/{booth_id}?token={token2}") as ws_cap2,
+        client.websocket_connect(f"/ws/tts/{fx.room_id}/es/{booth_id}?token={token2}") as ws_tts2,
+    ):
+        res_dis = client.post(
+            f"/workspace/events/{fx.event_id}/rooms/{fx.room_id}/widget/disable",
+            cookies=owner_cookies,
+            data={"csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert res_dis.status_code == 303
+
+        with pytest.raises(WebSocketDisconnect) as cap_exc2:
+            while True:
+                ws_cap2.receive_text()
+        assert cap_exc2.value.code == 4003
+
+        with pytest.raises(WebSocketDisconnect) as tts_exc2:
+            while True:
+                ws_tts2.receive_bytes()
+        assert tts_exc2.value.code == 4003

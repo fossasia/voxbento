@@ -49,14 +49,24 @@ def fit_keyterms(terms: Sequence[str]) -> list[str]:
     return fit_speech_terms(terms, max_terms=MAX_KEYTERMS, budget=MAX_KEYTERM_CHARS, cost=keyterm_cost)
 
 
-def build_realtime_url(model: str, language_code: str, keyterms: Sequence[str] = ()) -> str:
-    params = [
-        ("model_id", model),
-        ("language_code", language_code),
-        ("audio_format", "pcm_16000"),
-        ("commit_strategy", "vad"),
-    ]
+def build_realtime_url(
+    model: str,
+    language_code: str | None,
+    keyterms: Sequence[str] = (),
+) -> str:
+    params: list[tuple[str, str]] = [("model_id", model)]
+
+    if language_code and language_code != "floor":
+        params.append(("language_code", language_code))
+
+    params.extend(
+        [
+            ("audio_format", "pcm_16000"),
+            ("commit_strategy", "vad"),
+        ]
+    )
     params.extend(("keyterms", term) for term in keyterms)
+
     return f"{REALTIME_URL}?{urlencode(params)}"
 
 
@@ -117,7 +127,7 @@ class ElevenLabsProvider(TranscriptionProvider):
     ) -> None:
         import websockets
 
-        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id)
+        aggregator = CaptionAggregator(broadcast_callback, room_id=room_id, vocabulary=config.vocabulary)
         api_key = config.get_key()
         if not api_key:
             logger.error("ElevenLabs API key missing")
@@ -127,9 +137,13 @@ class ElevenLabsProvider(TranscriptionProvider):
         # Normalise any legacy "scribe_v2" value stored in the DB.
         model_variant = "scribe_v2_realtime"
 
-        keyterms = fit_keyterms(config.keyterms) if config.keyterms else await load_keyterms(room_id)
+        if config.vocabulary is not None:
+            keyterms = fit_keyterms(config.vocabulary.keyterms)
+        else:
+            keyterms = fit_keyterms(config.keyterms) if config.keyterms else await load_keyterms(room_id)
         if keyterms:
             logger.info("[%s] ElevenLabs listening for %d glossary terms", booth_id, len(keyterms))
+
         url = build_realtime_url(model_variant, language_code, keyterms)
         headers = {"xi-api-key": api_key}
 

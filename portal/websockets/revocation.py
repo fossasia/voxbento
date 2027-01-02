@@ -11,9 +11,21 @@ from portal.booth_identity import make_booth_id
 from portal.globals import booths
 from portal.models import DBBooth
 from portal.transcription.worker import stop_transcription_worker
-from portal.websockets.manager import REASON_MEMBERSHIP_REMOVED, manager
+from portal.websockets.manager import REASON_MEMBERSHIP_REMOVED, listener_manager, manager, tts_manager
 
 logger = logging.getLogger(__name__)
+
+
+async def revoke_widget_room_sessions(room_id: int) -> None:
+    """Close active widget caption and TTS WebSocket sessions for *room_id*."""
+    try:
+        await listener_manager.close_widget_room_sessions(room_id)
+    except Exception:
+        logger.exception("Failed to close widget caption sessions for room %d", room_id)
+    try:
+        await tts_manager.close_widget_room_sessions(room_id)
+    except Exception:
+        logger.exception("Failed to close widget TTS sessions for room %d", room_id)
 
 
 async def revoke_membership_push(
