@@ -865,15 +865,17 @@ async def test_rotate_client_secret_overlapping_rotations_preserve_both_secrets(
     async with _client() as c:
         for k, v in cookies.items():
             c.cookies.set(k, v)
-        # Browser receives both Set-Cookie responses from the overlapping rotations (path="/developer")
-        c.cookies.set(cookie1, r1.cookies[cookie1], path="/developer")
-        c.cookies.set(cookie2, r2.cookies[cookie2], path="/developer")
+        # Browser receives both Set-Cookie responses from the overlapping rotations
+        c.cookies.extract_cookies(r1)
+        c.cookies.extract_cookies(r2)
 
         # First tab follows its own redirect: shows client 1 and consumes only cookie 1
         get1 = await c.get(loc1)
         assert get1.status_code == 200
         assert f"The secret for OAuth Client <strong>{client1.name}</strong> has been rotated." in get1.text
         secret1 = re.search(r'data-copy-text="(secret_[^"]+)"', get1.text).group(1)
+        assert cookie1 not in c.cookies
+        assert cookie2 in c.cookies
 
         # Refreshing tab 1 must NOT steal client 2's pending secret
         get1_refresh = await c.get(loc1)
