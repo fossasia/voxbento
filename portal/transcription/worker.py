@@ -166,11 +166,11 @@ class TranscriptionWorkerSession:
             # Looked up once for the whole session: ffmpeg retries below reuse the same terms.
             if self.state != State.STOPPING:
                 vocabulary = await load_speech_vocabulary(self.event_slug, self.room_id, self.language_code)
-                if vocabulary.keyterms or isinstance(self.provider, (DeepgramProvider, ElevenLabsProvider)):
-                    # Even an empty snapshot prevents a second, room-wide lookup by streaming providers.
-                    self.config = dataclasses.replace(
-                        self.config, terms=vocabulary.terms, vocabulary=vocabulary
-                    )
+                if vocabulary.keyterms or isinstance(
+                    self.provider, (DeepgramProvider, ElevenLabsProvider, OpenAIProvider)
+                ):
+                    # An empty snapshot prevents a room-wide lookup that could include another booth's terms.
+                    self.config = dataclasses.replace(self.config, terms=vocabulary.terms, vocabulary=vocabulary)
             while self.state != State.STOPPING:
                 # Narrow the race window: check STOPPING immediately before spawning ffmpeg
                 if self.state == State.STOPPING:

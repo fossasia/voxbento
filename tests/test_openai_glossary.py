@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 
 import httpx
 import numpy as np
@@ -15,7 +17,8 @@ from sqlalchemy.exc import OperationalError
 import portal.globals as pg
 from portal.database import configure, dispose, get_session, init_db
 from portal.live_demo import AudioPipe
-from portal.models import AIVocabularyEntry, Event, Room
+from portal.models import AIVocabularyEntry, DBBooth, Event, Room
+from portal.transcription import worker
 from portal.transcription.providers import base
 from portal.transcription.providers import openai as stt
 from portal.transcription.providers.base import ProviderConfig
@@ -612,6 +615,58 @@ async def test_the_workers_glossary_is_used_without_a_room_lookup(monkeypatch, r
     await _run_batch(ProviderConfig("key", vocabulary=SpeechVocabulary(keyterms=keyterms)))
     assert looked_up == []
     assert {_fields(r).get("prompt") for r in requests} == {prompt, None}
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("db")
+@pytest.mark.parametrize("channel", ["floor", "de", "fr"])
+async def test_worker_only_prompts_the_booth_that_owns_the_term(monkeypatch, requests, channel):
+    async with get_session() as session:
+        event = Event(slug="oa-glossary", display_name="OpenAI glossary")
+        session.add(event)
+        await session.flush()
+        room = Room(event_id=event.id, display_name="Main Hall")
+        session.add(room)
+        await session.flush()
+        room_id = room.id
+        fr = DBBooth(event_id=event.id, room_id=room_id, language_code="fr", language_name="French")
+        de = DBBooth(event_id=event.id, room_id=room_id, language_code="de", language_name="German")
+        session.add_all([fr, de])
+        await session.flush()
+        session.add(
+            AIVocabularyEntry(
+                event_id=event.id, room_id=room_id, booth_id=fr.id, source_term="Eventyay", target_term="x"
+            )
+        )
+
+    worker_session = worker.TranscriptionWorkerSession(
+        "oa-glossary",
+        channel,
+        f"oa-glossary-{room_id}-{channel}",
+        AsyncMock(),
+        "openai",
+        "whisper-1",
+        ProviderConfig("key"),
+        room_id=room_id,
+    )
+
+    @asynccontextmanager
+    async def one_chunk(*args):
+        yield _pipe(1)
+        worker_session.stop()
+
+    lookup = AsyncMock(wraps=stt.load_glossary_terms)
+    monkeypatch.setattr(stt, "load_glossary_terms", lookup)
+    monkeypatch.setattr(worker, "FfmpegProcess", one_chunk)
+    monkeypatch.setattr(worker._wh_worker, "enqueue_webhook", AsyncMock())
+    await asyncio.wait_for(worker_session._run_loop(), 5)
+
+    if channel == "fr":
+        assert sorted((_fields(r).get("prompt") for r in requests), key=str) == ["Glossary: Eventyay.", None]
+    else:
+        assert len(requests) == 1
+        assert "prompt" not in _fields(requests[0])
+    lookup.assert_not_awaited()
 
 
 @pytest.mark.anyio
