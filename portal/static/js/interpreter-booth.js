@@ -1,4 +1,5 @@
 import { createBackoff, finalCloseMessage } from './booth-reconnect.js'
+import { createInterpreterAssist } from './interpreter-assist.js'
 import { micIsActive, watchMicTracks } from './mic-activity.js'
 
 const portal = document.getElementById('interpreter-portal')
@@ -59,6 +60,7 @@ const state = {
 }
 
 const reconnectBackoff = createBackoff()
+const assist = createInterpreterAssist(document)
 
 const elements = {
   connectionStatus: document.getElementById('connection-status'),
@@ -294,6 +296,7 @@ function handleServerMessage(data) {
     // being unlocked from Mission Control — never by the act of joining itself,
     // because a booth defaults to locked (Off) until a coordinator turns it on.
     applyBoothState(data.state)
+    if (data.glossary) assist.setGlossary(data.glossary)
     reconcileIngestAfterJoin()
     if (!state.monitoringStarted) {
       state.monitoringStarted = true
@@ -310,6 +313,10 @@ function handleServerMessage(data) {
   } else if (type === 'booth:chat') {
     state.chatMessages.push(data.message)
     renderChat()
+  } else if (type === 'booth:glossary') {
+    assist.setGlossary(data)
+  } else if (type === 'booth:floor-caption') {
+    assist.handleFloorCaption(data)
   } else if (type === 'booth:error') {
     if (!state.joined && data.request_type === 'booth:join') setBadge(elements.connectionStatus, 'Booth join failed', 'danger')
     showError(data.message || 'An unknown booth error occurred.')
