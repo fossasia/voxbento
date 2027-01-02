@@ -60,19 +60,20 @@
 
   <audio id="embed-audio" class="embed-audio"></audio>
 
-  <div class="player {% if headless %}headless{% endif %}">
+  <div class="player {% if headless %}headless{% endif %}{% if compact %} compact{% endif %}">
 
     <div class="player-row">
-      {% if audio_mode != 'none' %}
-      <button class="play-btn" id="play-btn" type="button" aria-label="Play audio" disabled>
+      {% if audio_mode != 'none' or (channels and channels|length > 1) %}
+      <button class="play-btn" id="play-btn" type="button" aria-label="Play audio"{% if audio_mode == 'none' %} hidden{% endif %} disabled>
         <svg class="icon-play" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.75a.75.75 0 0 1 1.14-.64l8.5 5.25a.75.75 0 0 1 0 1.28l-8.5 5.25A.75.75 0 0 1 4 13.25V2.75Z"/></svg>
       </button>
       {% endif %}
 
       <span class="channel-label"
+            id="channel-label"
             title="{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}">
-        <span aria-hidden="true">{{- language_code | upper }}{% if audio_mode == 'tts' %} &middot; AI{% elif audio_mode == 'none' %} &middot; CC{% endif -%}</span>
-        <span class="sr-only">{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}</span>
+        <span id="channel-label-text" aria-hidden="true">{{- language_code | upper }}{% if audio_mode == 'tts' %} &middot; AI{% elif audio_mode == 'none' %} &middot; CC{% endif -%}</span>
+        <span id="channel-label-sr" class="sr-only">{{ language_code | upper }}{% if audio_mode == 'tts' %}, AI voice{% elif audio_mode == 'none' %}, captions only{% endif %}</span>
       </span>
 
       <div class="status-row">
@@ -83,10 +84,18 @@
       </div>
     </div>
 
+    {% if channels and channels|length > 1 %}
+    <select id="embed-channel-select" class="channel-select" aria-label="Language">
+      {% for ch in channels %}
+      <option value="{{ ch.key }}"{% if ch.key == initial_channel_key %} selected{% endif %}>{{ ch.label }}</option>
+      {% endfor %}
+    </select>
+    {% endif %}
+
     <p id="embed-message" class="embed-message" hidden></p>
 
-    {% if captions_enabled %}
-    <div class="captions-box empty" id="captions-box">
+    {% if captions_enabled or (channels and channels|length > 1) %}
+    <div class="captions-box empty" id="captions-box"{% if not captions_enabled %} hidden{% endif %}>
       <div class="captions-inner" id="embed-caption-scroll">
         <div id="embed-caption-history" class="embed-caption-history"></div>
         <div id="embed-caption-current" class="embed-caption-current"></div>
@@ -111,13 +120,17 @@
       "tts_url": {{ tts_url | tojson }},
       "audio_mode": {{ audio_mode | tojson }},
       "captions_enabled": {{ captions_enabled | tojson }},
+      "captions_requested": {{ captions_requested | tojson }},
       "token": {{ token | tojson }},
       "audio_delay_ms": {{ audio_delay_ms | tojson }},
       "source_lang_code": "{{ language_code | lower }}",
       "target_lang_code": "{{ target_lang_code }}",
       "headless": {{ headless | tojson }},
       "target_origin": {{ postmessage_target_origin | tojson }},
-      "allowed_origins": {{ allowed_origins_list | tojson }}
+      "allowed_origins": {{ allowed_origins_list | tojson }},
+      "channels": {{ channels | tojson }},
+      "initial_channel_key": {{ initial_channel_key | tojson }},
+      "session_url": {{ session_url | tojson }}
     }
   </script>
   <script type="module" src="/static/js/embed-player.js?v={{ js_version }}"></script>

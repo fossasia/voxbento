@@ -41,15 +41,49 @@ export function initEmbedPlayer(env = {}) {
     return null;
   }
 
-  const AUDIO_MODE = config.audio_mode || 'whep';
-  const WHEP_URL = config.whep_url || '';
-  const TTS_URL = config.tts_url || '';
-  const CAPTION_URL = config.caption_url || '';
+  let AUDIO_MODE = config.audio_mode || 'whep';
+  let WHEP_URL = config.whep_url || '';
+  let TTS_URL = config.tts_url || '';
+  let CAPTION_URL = config.caption_url || '';
   const CAPTIONS_ON = Boolean(config.captions_enabled);
-  const EMBED_TOKEN = config.token || '';
-  const TARGET_LANG = config.target_lang_code || '';
-  const SOURCE_LANG = config.source_lang_code || '';
+  const CAPTIONS_REQUESTED = Boolean('captions_requested' in config ? config.captions_requested : config.captions_enabled);
+  let captionsActive = CAPTIONS_ON;
+  let EMBED_TOKEN = config.token || '';
+  let TARGET_LANG = config.target_lang_code || '';
+  let SOURCE_LANG = config.source_lang_code || '';
   const AUDIO_DELAY_MS = Math.min(Math.max(Number(config.audio_delay_ms) || 0, 0), 10000);
+  const SESSION_URL = config.session_url || '';
+  const fetchFn = env.fetch || (typeof win.fetch === 'function' ? win.fetch.bind(win) : null);
+  let refreshPromise = null;
+  let channelGeneration = 0;
+
+  function refreshWidgetSession() {
+    if (!SESSION_URL || !fetchFn || expired) return Promise.resolve('revoked');
+    if (refreshPromise) return refreshPromise;
+    const widgetKey = new URLSearchParams(win.location.search || '').get('key') || '';
+    const url = SESSION_URL + '?key=' + encodeURIComponent(widgetKey);
+    refreshPromise = fetchFn(url, { cache: 'no-store' })
+      .then((res) => {
+        if (!res) return { status: 'retry', data: null };
+        if (res.status === 401 || res.status === 403) return { status: 'revoked', data: null };
+        if (res.status === 429 || res.status >= 500) return { status: 'retry', data: null };
+        if (!res.ok) return { status: 'revoked', data: null };
+        return res.json().then((data) => ({ status: 'ok', data }));
+      })
+      .then(({ status, data }) => {
+        if (status !== 'ok') return status;
+        if (data && data.token) {
+          EMBED_TOKEN = data.token;
+          return 'ok';
+        }
+        return 'revoked';
+      })
+      .catch(() => 'retry')
+      .finally(() => {
+        refreshPromise = null;
+      });
+    return refreshPromise;
+  }
 
   const audioEl = doc.getElementById('embed-audio');
   const playBtn = doc.getElementById('play-btn');
@@ -110,7 +144,7 @@ export function initEmbedPlayer(env = {}) {
     statusText.textContent = text;
   }
 
-  function setExpired() {
+  function setExpired(reason) {
     if (expired) return;
     expired = true;
     playing = false;
@@ -119,13 +153,16 @@ export function initEmbedPlayer(env = {}) {
       playBtn.hidden = true;
       playBtn.disabled = true;
     }
-    setMessage('Reload the page to keep listening.');
+    const hint = (reason && reason.hint) || 'Reload the page to keep listening.';
+    const code = (reason && reason.code) || 'session_expired';
+    const message = (reason && reason.message) || 'Embed token expired';
+    setMessage(hint);
     if (audioController && audioController.stop) audioController.stop();
     if (captionRetryTimer) { cancel(captionRetryTimer); captionRetryTimer = null; }
     if (ttsRetryTimer) { cancel(ttsRetryTimer); ttsRetryTimer = null; }
     if (captionWs) { const ws = captionWs; captionWs = null; ws.close(); }
     if (ttsWs) { const ws = ttsWs; ttsWs = null; ws.close(); }
-    postToParent('error', { code: 'session_expired', message: 'Embed token expired' });
+    postToParent('error', { code, message });
   }
 
   function buildWsUrl(httpOrWsUrl) {
@@ -162,6 +199,26 @@ export function initEmbedPlayer(env = {}) {
 
     let whepPlayRequestId = 0;
 
+    function onAudioPlaying() {
+      if (detached || expired) return;
+      playing = true;
+      setMessage('');
+      if (lastStatus) setStatus(lastStatus[0], lastStatus[1]);
+      setPlayBtnPlaying(true);
+    }
+
+    function onAudioPaused() {
+      if (detached || expired) return;
+      playing = false;
+      setPlayBtnPlaying(false);
+    }
+
+    if (audioEl && typeof audioEl.addEventListener === 'function') {
+      audioEl.addEventListener('playing', onAudioPlaying);
+      audioEl.addEventListener('pause', onAudioPaused);
+      audioEl.addEventListener('ended', onAudioPaused);
+    }
+
     return {
       play() {
         if (expired) return Promise.reject(new Error('Session expired'));
@@ -193,6 +250,11 @@ export function initEmbedPlayer(env = {}) {
       stop() {
         detached = true;
         whepPlayRequestId++;
+        if (audioEl && typeof audioEl.removeEventListener === 'function') {
+          audioEl.removeEventListener('playing', onAudioPlaying);
+          audioEl.removeEventListener('pause', onAudioPaused);
+          audioEl.removeEventListener('ended', onAudioPaused);
+        }
         if (whep && typeof whep.stop === 'function') whep.stop();
         audioEl.pause();
         playing = false;
@@ -394,8 +456,36 @@ export function initEmbedPlayer(env = {}) {
         if (ttsWs !== ws) return;
         ttsWs = null;
         clearPendingPlayback();
-        if (ev.code === 4001 || ev.code === 4003 || (ev.code === 1006 && isJwtExpired(EMBED_TOKEN))) {
+        if (ev.code === 4001 || (ev.code === 1006 && isJwtExpired(EMBED_TOKEN))) {
+          if (SESSION_URL) {
+            const gen = channelGeneration;
+            refreshWidgetSession().then((result) => {
+              if (expired || gen !== channelGeneration) return;
+              if (result === 'ok') {
+                openTtsWs();
+              } else if (result === 'retry') {
+                setStatus('connecting', 'Reconnecting\u2026');
+                ttsRetryTimer = schedule(openTtsWs, ttsRetryDelayMs * (0.5 + Math.random() / 2));
+                ttsRetryDelayMs = Math.min(ttsRetryDelayMs * 2, 15000);
+              } else {
+                setExpired();
+              }
+            });
+            return;
+          }
           setExpired();
+          return;
+        }
+        if (ev.code === 4003) {
+          if (SESSION_URL) {
+            setExpired({
+              code: 'access_denied',
+              message: 'Audio access denied',
+              hint: 'This widget has been disabled or its key was updated.',
+            });
+          } else {
+            setExpired();
+          }
           return;
         }
         setStatus('connecting', 'Reconnecting\u2026');
@@ -426,6 +516,7 @@ export function initEmbedPlayer(env = {}) {
               },
               (err) => {
                 resumeInFlight = false;
+                if (reqId !== playRequestId || expired) return null;
                 throw err;
               },
             );
@@ -493,15 +584,16 @@ export function initEmbedPlayer(env = {}) {
     };
   }
 
-  const audioController =
+  let audioController =
     AUDIO_MODE === 'tts'
       ? createTtsController()
       : AUDIO_MODE === 'none'
         ? createNoneController()
         : createWhepController();
 
-  if (playBtn && AUDIO_MODE !== 'none') {
+  if (playBtn) {
     playBtn.addEventListener('click', function () {
+      if (AUDIO_MODE === 'none') return;
       if (!playing) {
         audioController.play().catch((err) => {
           console.error('Playback blocked:', err);
@@ -516,31 +608,29 @@ export function initEmbedPlayer(env = {}) {
 
   // ── Captions WebSocket ─────────────────────────────────────────────────
 
-  if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
-    const wsUrl = buildWsUrl(CAPTION_URL);
-    let captionRetryDelayMs = 1000;
-    const historyEl = doc.getElementById('embed-caption-history');
-    const currentEl = doc.getElementById('embed-caption-current');
-    const maxHistoryDOM = 50;
-    const FOLLOW_THRESHOLD_PX = 40;
-    let captionHistoryHeadless = [];
-    const maxHistoryHeadless = 2;
+  let captionRetryDelayMs = 1000;
+  const historyEl = doc.getElementById('embed-caption-history');
+  const currentEl = doc.getElementById('embed-caption-current');
+  const maxHistoryDOM = 50;
+  const FOLLOW_THRESHOLD_PX = 40;
+  let captionHistoryHeadless = [];
+  const maxHistoryHeadless = 2;
 
-    function isCaptionRelevant(msg) {
-      if (config.headless) {
-        if (msg.type === 'caption') return true;
-        if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
-        if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
-        return false;
-      }
-      const isTranslating = Boolean(TARGET_LANG && TARGET_LANG !== SOURCE_LANG) || AUDIO_MODE !== 'whep';
-      if (isTranslating) {
-        if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
-        if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
-        return false;
-      }
-      return msg.type === 'caption';
+  function isCaptionRelevant(msg) {
+    if (config.headless) {
+      if (msg.type === 'caption') return true;
+      if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
+      if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
+      return false;
     }
+    const isTranslating = Boolean(TARGET_LANG && TARGET_LANG !== SOURCE_LANG) || AUDIO_MODE !== 'whep';
+    if (isTranslating) {
+      if (msg.type === 'translated_caption' && (!msg.language_code || msg.language_code === TARGET_LANG)) return true;
+      if (msg.type === 'translation' && msg.language_code === TARGET_LANG) return true;
+      return false;
+    }
+    return msg.type === 'caption';
+  }
 
     function handleCaptionMessage(ev) {
       let msg;
@@ -609,42 +699,128 @@ export function initEmbedPlayer(env = {}) {
       }
     }
 
-    function openCaptionWs() {
-      if (expired) return;
-      const ws = new WebSocketCtor(wsUrl);
-      captionWs = ws;
-      ws.onopen = function () {
-        if (captionWs !== ws) return;
-        if (AUDIO_MODE === 'none') {
-          setStatus('captions', 'Live');
-          postToParent('booth_state', { state: 'connected' });
-        }
-      };
-      ws.onmessage = function (ev) {
-        if (captionWs !== ws) return;
-        captionRetryDelayMs = 1000;
-        handleCaptionMessage(ev);
-      };
-      ws.onclose = function (ev) {
-        if (captionWs !== ws) return;
-        if (ev.code === 4001) { setExpired(); return; }
-        if (ev.code === 4003) {
+  function openCaptionWs() {
+    if (expired || !captionsActive || !(captionsEl || config.headless) || !CAPTION_URL) return;
+    const ws = new WebSocketCtor(buildWsUrl(CAPTION_URL));
+    captionWs = ws;
+    ws.onopen = function () {
+      if (captionWs !== ws) return;
+      if (AUDIO_MODE === 'none') {
+        setStatus('captions', 'Live');
+        postToParent('booth_state', { state: 'connected' });
+      }
+    };
+    ws.onmessage = function (ev) {
+      if (captionWs !== ws) return;
+      captionRetryDelayMs = 1000;
+      handleCaptionMessage(ev);
+    };
+    ws.onclose = function (ev) {
+      if (captionWs !== ws) return;
+      if (ev.code === 4001) {
+        if (SESSION_URL) {
           captionWs = null;
-          if (AUDIO_MODE === 'none') setStatus('error', 'Access denied');
-          postToParent('error', { code: 'access_denied', message: 'Captions access denied' });
+          const gen = channelGeneration;
+          refreshWidgetSession().then((result) => {
+            if (expired || gen !== channelGeneration) return;
+            if (result === 'ok') {
+              openCaptionWs();
+            } else if (result === 'retry') {
+              if (AUDIO_MODE === 'none') setStatus('connecting', 'Reconnecting\u2026');
+              captionRetryTimer = schedule(openCaptionWs, captionRetryDelayMs * (0.5 + Math.random() / 2));
+              captionRetryDelayMs = Math.min(captionRetryDelayMs * 2, 15000);
+            } else {
+              setExpired();
+            }
+          });
           return;
         }
+        setExpired();
+        return;
+      }
+      if (ev.code === 4003) {
         captionWs = null;
-        if (AUDIO_MODE === 'none') {
-          setStatus('connecting', 'Reconnecting\u2026');
-          postToParent('booth_state', { state: 'connecting' });
+        if (SESSION_URL) {
+          setExpired({
+            code: 'access_denied',
+            message: 'Captions access denied',
+            hint: 'This widget has been disabled or its key was updated.',
+          });
+          return;
         }
-        captionRetryTimer = schedule(openCaptionWs, captionRetryDelayMs * (0.5 + Math.random() / 2));
-        captionRetryDelayMs = Math.min(captionRetryDelayMs * 2, 15000);
-      };
-    }
+        if (AUDIO_MODE === 'none') setStatus('error', 'Access denied');
+        postToParent('error', { code: 'access_denied', message: 'Captions access denied' });
+        return;
+      }
+      captionWs = null;
+      if (AUDIO_MODE === 'none') {
+        setStatus('connecting', 'Reconnecting\u2026');
+        postToParent('booth_state', { state: 'connecting' });
+      }
+      captionRetryTimer = schedule(openCaptionWs, captionRetryDelayMs * (0.5 + Math.random() / 2));
+      captionRetryDelayMs = Math.min(captionRetryDelayMs * 2, 15000);
+    };
+  }
 
+  if (CAPTIONS_ON && (captionsEl || config.headless) && CAPTION_URL) {
     openCaptionWs();
+  }
+
+  // ── Channel Switcher (Multi-Language Room Widget) ─────────────────────
+
+  const channelSelect = doc.getElementById('embed-channel-select');
+  if (channelSelect && Array.isArray(config.channels) && config.channels.length > 1) {
+    channelSelect.addEventListener('change', function () {
+      if (expired) return;
+      const next = config.channels.find((c) => c.key === channelSelect.value);
+      if (!next) return;
+      channelGeneration++;
+      if (audioController && audioController.stop) audioController.stop();
+      if (ttsRetryTimer) { cancel(ttsRetryTimer); ttsRetryTimer = null; }
+      if (captionRetryTimer) { cancel(captionRetryTimer); captionRetryTimer = null; }
+      if (ttsWs) { const ws = ttsWs; ttsWs = null; ws.close(); }
+      if (captionWs) { const ws = captionWs; captionWs = null; ws.close(); }
+
+      AUDIO_MODE = next.audio_mode || 'whep';
+      WHEP_URL = next.whep_url || '';
+      TTS_URL = next.tts_url || '';
+      CAPTION_URL = next.caption_url || '';
+      SOURCE_LANG = next.source_lang_code || '';
+      TARGET_LANG = next.target_lang_code || '';
+      captionsActive = CAPTIONS_REQUESTED || AUDIO_MODE === 'none';
+      const codeUpper = (next.source_lang_code || next.key || '').toUpperCase();
+      const modeText = AUDIO_MODE === 'tts' ? ' · AI' : AUDIO_MODE === 'none' ? ' · CC' : '';
+      const modeSr = AUDIO_MODE === 'tts' ? ', AI voice' : AUDIO_MODE === 'none' ? ', captions only' : '';
+      const labelEl = doc.getElementById('channel-label');
+      const labelTextEl = doc.getElementById('channel-label-text');
+      const labelSrEl = doc.getElementById('channel-label-sr');
+      if (labelEl) labelEl.title = codeUpper + modeSr;
+      if (labelTextEl) labelTextEl.textContent = codeUpper + modeText;
+      if (labelSrEl) labelSrEl.textContent = codeUpper + modeSr;
+      playing = false;
+      setPlayBtnPlaying(false);
+
+      if (playBtn) {
+        playBtn.hidden = AUDIO_MODE === 'none';
+      }
+      if (captionsEl) {
+        captionsEl.hidden = !captionsActive;
+        if (historyEl) historyEl.textContent = '';
+        if (currentEl) currentEl.textContent = '';
+        captionsEl.classList.add('empty');
+      }
+
+      if (AUDIO_MODE === 'none') {
+        audioController = createNoneController();
+      } else if (AUDIO_MODE === 'tts') {
+        audioController = createTtsController();
+      } else {
+        audioController = createWhepController();
+      }
+      if (captionsActive && (captionsEl || config.headless) && CAPTION_URL) {
+        openCaptionWs();
+      }
+    });
   }
 
   // ── Headless Parent Commands ───────────────────────────────────────────

@@ -108,6 +108,7 @@ async function runTests() {
       close() {}
     }
 
+    let capturedPcm = null;
     class FakeAudioContext {
       constructor() {
         this.state = 'suspended';
@@ -118,7 +119,7 @@ async function runTests() {
         return masterGain;
       }
       createBuffer(ch, len, rate) {
-        return { ch, len, rate, copyToChannel() {} };
+        return { ch, len, rate, copyToChannel(samples) { capturedPcm = Array.from(samples); } };
       }
       resume() {
         resumeCalls++;
@@ -220,6 +221,10 @@ async function runTests() {
     assert(Boolean(delayTimer), 'Schedules 150ms delay timer for audio_delay_ms');
     delayTimer.fn();
     assert(scheduledBuffers.length === 1, 'Schedules decoded PCM buffer after audio_delay_ms timer fires');
+    assert(
+      Array.isArray(capturedPcm) && capturedPcm.length === 2 && capturedPcm[0] === 0 && Math.abs(capturedPcm[1] - 100 / 32768) < 1e-7,
+      'Decodes PCM fixture to [0, 100 / 32768]',
+    );
 
     // Pause suspends AudioContext and resets scheduler
     messageListeners[0]({ source: fakeWin.parent, origin: 'https://parent', data: { source: 'voxbento-parent', type: 'pause' } });
@@ -637,6 +642,120 @@ async function runTests() {
 
     doc.getElementById('play-btn').listeners.click();
     assert(!doc.getElementById('status-dot').className.includes('playing'), 'Dot removes playing class on pause');
+  }
+
+  // Test 9: Widget session refresh on 4001 and immediate revocation on 4003 (stops WHEP too)
+  console.log('\nTest 9: Widget session refresh on 4001 and immediate revocation on 4003');
+  {
+    const sockets = [];
+    const fetchedUrls = [];
+    let whepStopped = 0;
+    const FakeWS = class {
+      constructor(url) { this.url = url; this.closed = false; sockets.push(this); }
+      close() { this.closed = true; }
+    };
+    const doc = makeFakeDoc({
+      audio_mode: 'whep',
+      whep_url: 'https://example.com/ev/1/es/whep',
+      caption_url: 'wss://example.com/ws/captions/ev-1-es',
+      captions_enabled: true,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
+      session_url: '/widget/ev/1/session',
+      audio_delay_ms: 0,
+      source_lang_code: 'es',
+      target_lang_code: 'es',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    const messageEl = { textContent: '', hidden: true };
+    const origGet = doc.getElementById;
+    doc.getElementById = (id) => (id === 'embed-message' ? messageEl : origGet(id));
+    const freshToken = makeFakeJwt(Math.floor(Date.now() / 1000) + 1800);
+    mod.initEmbedPlayer({
+      document: doc,
+      window: {
+        location: { protocol: 'https:', host: 'example.com', search: '?key=wk123' },
+        setTimeout,
+        clearTimeout,
+      },
+      WebSocket: FakeWS,
+      fetch: (url) => {
+        fetchedUrls.push(url);
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ token: freshToken }) });
+      },
+      createWhepClient: () => ({
+        start() {},
+        stop() { whepStopped++; },
+      }),
+    });
+    assert(sockets.length === 1, 'Opens caption socket for widget');
+    // 4001 triggers session refresh with key=wk123 and reconnects with fresh token
+    sockets[0].onclose({ code: 4001 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert(fetchedUrls.length === 1 && fetchedUrls[0] === '/widget/ev/1/session?key=wk123', 'Fetches session URL with widget key');
+    assert(sockets.length === 2 && sockets[1].url.includes(encodeURIComponent(freshToken)), 'Reconnects caption socket with refreshed token');
+    assert(whepStopped === 0, 'Does not stop WHEP on transient 4001 refresh');
+
+    // 4003 immediately revokes widget: stops WHEP and shows disabled/updated message
+    sockets[1].onclose({ code: 4003 });
+    assert(whepStopped === 1, 'Stops WHEP immediately on caption 4003 revocation');
+    assert(doc.getElementById('status-text').textContent === 'Ended', 'Shows Ended on widget revocation');
+    assert(
+      doc.getElementById('embed-message').textContent.includes('disabled or its key was updated'),
+      'Explains widget was disabled or key updated',
+    );
+  }
+
+  // Test 10: Deferred AudioContext.resume rejection after expiry does not overwrite Ended
+  console.log('\nTest 10: Stale AudioContext.resume rejection ignored after expiry');
+  {
+    const sockets = [];
+    let rejectResume = null;
+    const FakeWS = class {
+      constructor(url) { this.url = url; this.closed = false; sockets.push(this); }
+      close() { this.closed = true; }
+    };
+    class DeferredRejectAudioCtx {
+      constructor() { this.state = 'suspended'; this.destination = {}; }
+      createGain() { return { gain: { value: 1 }, connect() {} }; }
+      resume() { return new Promise((_, reject) => { rejectResume = reject; }); }
+      suspend() { return Promise.resolve(); }
+    }
+    const doc = makeFakeDoc({
+      audio_mode: 'tts',
+      whep_url: '',
+      tts_url: 'wss://example.com/ws/tts/5/es/ev-5-floor',
+      caption_url: '',
+      captions_enabled: false,
+      token: makeFakeJwt(Math.floor(Date.now() / 1000) + 600),
+      audio_delay_ms: 0,
+      source_lang_code: 'es',
+      target_lang_code: 'es',
+      headless: false,
+      target_origin: '*',
+      allowed_origins: [],
+    });
+    mod.initEmbedPlayer({
+      document: doc,
+      window: { location: { protocol: 'https:', host: 'example.com' }, setTimeout, clearTimeout },
+      WebSocket: FakeWS,
+      AudioContext: DeferredRejectAudioCtx,
+      AudioScheduler: { create() { return { scheduleBuffer() {}, reset() {} }; } },
+      TTSParser: { parseFrame() { return { header: { seq: 1 }, audioBytes: new Uint8Array(0) }; } },
+    });
+    sockets[0].onopen();
+    doc.getElementById('play-btn').listeners.click();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assert(typeof rejectResume === 'function', 'Deferred resume promise created');
+
+    // Expire before the pending resume rejects
+    sockets[0].onclose({ code: 4003 });
+    assert(doc.getElementById('status-text').textContent === 'Ended', 'Status becomes Ended on 4003');
+
+    rejectResume(new Error('NotAllowedError'));
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(doc.getElementById('status-text').textContent === 'Ended', 'Stale resume rejection does not restore Audio blocked');
   }
 
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

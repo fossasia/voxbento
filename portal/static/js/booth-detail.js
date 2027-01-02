@@ -5,6 +5,7 @@
 import { initLangPicker } from './lang-picker.js';
 import { bindModelFilter } from './model-filter.js';
 import { initTabs } from './tabs.js';
+import { initWidgetBuilder } from './widget-builder.js';
 
 const root = document.getElementById('booth-detail');
 
@@ -34,3 +35,5 @@ if (configEl) {
     inputName: 'translation_languages',
   });
 }
+
+initWidgetBuilder('booth-widget-builder');

@@ -1830,6 +1830,7 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
     fallback_jitsi_url = _make_jitsi_url(settings.effective_jitsi_base_url, room_id_str)
     async with get_session() as session:
         memberships = await list_memberships_for_room(session, room_id)
+        widget_channels_raw = await _widget_channels_for_room(session, event, room)
     kept_live = [
         room_language_name(code) for code in request.query_params.get("kept_live", "").split(",") if code.strip()
     ]
@@ -1875,8 +1876,72 @@ async def admin_room_detail(request: Request, event_id: int, room_id: int):
             ],
             **glossary_context(request, vocabulary_entries),
             "memberships": memberships,
+            "widget_key": room.widget_key or "",
+            "widget_base_url": f"{settings.public_base_url.rstrip('/')}/widget/{event.slug}/{room.id}",
+            "widget_script_url": f"{settings.public_base_url.rstrip('/')}/static/js/widget.js",
+            "widget_channels": [
+                {"key": ch["key"], "label": ch["label"], "audio_mode": ch["audio_mode"]}
+                for ch in widget_channels_raw
+            ],
             **admin_flags,
         },
+    )
+
+
+async def _widget_channels_for_room(session: AsyncSession, event: Event, room: Room) -> list[dict[str, str]]:
+    """Reuse the public widget channel resolver so admin choices match live channels."""
+    from portal.routers.listener import _resolve_widget_channels
+
+    return await _resolve_widget_channels(session, event, room)
+
+
+@router.post(
+    "/admin/events/{event_id}/rooms/{room_id}/widget/enable",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_enable_room_widget(request: Request, event_id: int, room_id: int):
+    """Enable the room's website widget, or rotate its key when rotate=1."""
+    form = await request.form()
+    booth_id_raw = str(form.get("booth_id", "")).strip()
+    rotate = str(form.get("rotate", "")).strip() == "1"
+    async with get_session() as session:
+        room = await room_in_event(session, event_id, room_id)
+        new_key = secrets.token_urlsafe(24)
+        if rotate:
+            room.widget_key = new_key
+            await session.flush()
+        else:
+            await session.execute(
+                update(Room).where(Room.id == room.id, Room.widget_key.is_(None)).values(widget_key=new_key)
+            )
+            await session.refresh(room)
+    if rotate:
+        from portal.websockets.revocation import revoke_widget_room_sessions
+
+        await revoke_widget_room_sessions(room_id)
+    if booth_id_raw.isdigit():
+        target = f"/events/{event_id}/rooms/{room_id}/booths/{int(booth_id_raw)}/"
+    else:
+        target = f"/events/{event_id}/rooms/{room_id}/#widget"
+    return safe_redirect(url=management_url(request, target), status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post(
+    "/admin/events/{event_id}/rooms/{room_id}/widget/disable",
+    dependencies=[Depends(require_event_owner), Depends(require_admin_csrf)],
+)
+async def admin_disable_room_widget(request: Request, event_id: int, room_id: int):
+    """Disable the room's website widget by clearing its key."""
+    async with get_session() as session:
+        room = await room_in_event(session, event_id, room_id)
+        room.widget_key = None
+        await session.flush()
+    from portal.websockets.revocation import revoke_widget_room_sessions
+
+    await revoke_widget_room_sessions(room_id)
+    return safe_redirect(
+        url=management_url(request, f"/events/{event_id}/rooms/{room_id}/#widget"),
+        status_code=status.HTTP_303_SEE_OTHER,
     )
 
 
@@ -2908,6 +2973,9 @@ async def admin_booth_detail(request: Request, event_id: int, room_id: int, boot
             "membership_map": membership_map,
             "translation_languages_dataset": translation_languages_dataset,
             "enabled_translation_language_codes": enabled_translation_language_codes,
+            "widget_key": room.widget_key or "",
+            "booth_widget_url": f"{settings.public_base_url.rstrip('/')}/widget/{event.slug}/{db_booth.room_id}/{db_booth.language_code.lower()}",
+            "widget_script_url": f"{settings.public_base_url.rstrip('/')}/static/js/widget.js",
             **admin_flags,
         },
     )

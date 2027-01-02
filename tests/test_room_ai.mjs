@@ -65,6 +65,8 @@ for (const details of [null, { hidden: false }]) {
   const provider = { value: 'local', addEventListener() {} };
   const options = [{ dataset: { provider: 'local' } }, { dataset: { provider: 'openai' } }];
   vm.runInNewContext(roomDetail, {
+    initWidgetBuilder() {},
+    initTabs() {},
     document: {
       querySelector: () => null,
       getElementById: (id) => ({
@@ -97,6 +99,7 @@ for (const [provider, saved, listLoads, expected, selected] of [
   vm.runInNewContext(roomDetail, {
     console: { error() {} },
     initTabs() {},
+    initWidgetBuilder() {},
     Option: class { constructor(text, value, defaultSelected, isSelected) { this.value = value; this.selected = Boolean(isSelected); } },
     fetch: async () => ({ ok: listLoads, json: async () => catalog }),
     document: { querySelector: () => null, querySelectorAll: () => [], getElementById: (id) => elements[id] },
@@ -121,6 +124,7 @@ for (const [reverse, newerFails] of [[false, false], [true, false], [false, true
   vm.runInNewContext(roomDetail, {
     console: { error() {} },
     initTabs() {},
+    initWidgetBuilder() {},
     Option: class { constructor(text, value, defaultSelected, isSelected) { this.value = value; this.selected = Boolean(isSelected); } },
     fetch: () => new Promise((resolve) => pending.push(resolve)),
     document: { querySelector: () => null, querySelectorAll: () => [], getElementById: (id) => elements[id] },

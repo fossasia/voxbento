@@ -234,11 +234,27 @@ async def ws_booth(websocket: WebSocket, booth_id: str) -> None:
         await release_participant(session, immediate=access_ended or session.revoked)
 
 
+async def _is_widget_token_active(room_id: int, token_wkh: str) -> bool:
+    """Return True if *token_wkh* matches *room_id*'s current widget key fingerprint."""
+    import hmac
+
+    from portal.auth import hash_widget_key
+    from portal.database import get_room_by_id, get_session
+
+    async with get_session() as db_session:
+        room = await get_room_by_id(db_session, room_id)
+    if room is None or not room.widget_key:
+        return False
+    return hmac.compare_digest(hash_widget_key(room.widget_key), token_wkh)
+
+
 @router.websocket("/ws/captions/{booth_id}")
 async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
     """WebSocket endpoint for live captions. Listener tokens are limited to their own event"""
     token = websocket.query_params.get("token", "")
     is_anonymous = not bool(token)
+    widget_room_id: int | None = None
+    widget_key_hash: str | None = None
 
     booth_event: str | None = None
     booth_room: int | None = None
@@ -261,10 +277,17 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
                     reject_code = 4001
             elif is_listener_token(payload):
                 token_room = payload.get("room_id")
+                token_wkh = payload.get("wkh")
                 if not payload.get("event_slug") or booth_event != payload["event_slug"]:
                     reject_code = 4003
                 elif token_room is not None and (booth_room is None or str(token_room) != str(booth_room)):
                     reject_code = 4003
+                elif token_wkh is not None:
+                    if booth_room is None or not await _is_widget_token_active(booth_room, str(token_wkh)):
+                        reject_code = 4003
+                    else:
+                        widget_room_id = booth_room
+                        widget_key_hash = str(token_wkh)
             elif not payload.get("event_slug") or not await resolve_booth_role(payload, booth_id):
                 reject_code = 4003
         except SQLAlchemyError:
@@ -330,7 +353,21 @@ async def ws_captions(websocket: WebSocket, booth_id: str) -> None:
         if not accepted and is_anonymous:
             listener_manager.cancel_reservation(websocket, booth_id)
 
-    listener_manager.add(websocket, booth_id, is_anonymous=is_anonymous)
+    listener_manager.add(websocket, booth_id, is_anonymous=is_anonymous, widget_room_id=widget_room_id)
+    if widget_room_id is not None and widget_key_hash is not None:
+        # Recheck after registering so a key rotated/disabled between connect auth
+        # and registration cannot leave a revoked socket attached.
+        try:
+            still_active = await _is_widget_token_active(widget_room_id, widget_key_hash)
+        except SQLAlchemyError:
+            _log.exception("Widget caption recheck failed")
+            listener_manager.remove(websocket, booth_id)
+            await websocket.close(code=1011)
+            return
+        if not still_active:
+            listener_manager.remove(websocket, booth_id)
+            await websocket.close(code=4003)
+            return
 
     try:
         # Tell a newly connected listener whether the booth is already live, so
@@ -411,6 +448,11 @@ async def _authorize_tts(
             token_room = payload.get("room_id")
             if token_room is not None and str(token_room) != str(actual_room):
                 raise WSAuthError("Listener token room_id does not match.")
+            token_wkh = payload.get("wkh")
+            if token_wkh is not None:
+                if not await _is_widget_token_active(actual_room, str(token_wkh)):
+                    raise WSAuthError("Widget key has been revoked.")
+                websocket.state.widget_room_id = actual_room
             return
 
         token_lang = payload.get("language_code", "")
@@ -548,7 +590,8 @@ async def ws_tts(websocket: WebSocket, room_id: int, language_code: str, booth_i
         await _authorize_tts(websocket, room_id, language_code, booth_id, recheck=True)
 
     await websocket.accept()
-    tts_manager.add(websocket, room_id, language_code, booth_id, authorize=authorize)
+    widget_room_id = getattr(websocket.state, "widget_room_id", None)
+    tts_manager.add(websocket, room_id, language_code, booth_id, authorize=authorize, widget_room_id=widget_room_id)
     try:
         while True:
             await websocket.receive_text()

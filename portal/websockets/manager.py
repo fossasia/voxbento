@@ -536,11 +536,22 @@ class ListenerConnectionManager:
         # booth IDs from the captions endpoint don't accumulate.
         self._state_locks: dict[str, _StateLock] = {}
         self._anon_rooms: dict[str, set[WebSocket]] = {}
+        # Widget-scoped caption sockets mapped to their room_id for immediate key revocation.
+        self._widget_rooms: dict[WebSocket, int] = {}
 
-    def add(self, ws: WebSocket, booth_id: str, *, is_anonymous: bool = False) -> None:
+    def add(
+        self,
+        ws: WebSocket,
+        booth_id: str,
+        *,
+        is_anonymous: bool = False,
+        widget_room_id: int | None = None,
+    ) -> None:
         self._rooms.setdefault(booth_id, set()).add(ws)
         if is_anonymous:
             self._anon_rooms.setdefault(booth_id, set()).add(ws)
+        if widget_room_id is not None:
+            self._widget_rooms[ws] = widget_room_id
 
     def count_anonymous(self, booth_id: str) -> int:
         return len(self._anon_rooms.get(booth_id, set()))
@@ -577,6 +588,23 @@ class ListenerConnectionManager:
         anon_set.discard(ws)
         if not anon_set:
             self._anon_rooms.pop(booth_id, None)
+
+        self._widget_rooms.pop(ws, None)
+
+    async def close_widget_room_sessions(self, room_id: int, *, code: int = WS_CLOSE_REVOKED) -> int:
+        """Close all active widget-authenticated caption sockets for *room_id*."""
+        targets: list[tuple[WebSocket, str]] = []
+        for booth_id, sockets in list(self._rooms.items()):
+            for ws in list(sockets):
+                if self._widget_rooms.get(ws) == room_id:
+                    targets.append((ws, booth_id))
+        for ws, booth_id in targets:
+            self.remove(ws, booth_id)
+            try:
+                await asyncio.wait_for(ws.close(code=code), timeout=2.0)
+            except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+                pass
+        return len(targets)
 
     @asynccontextmanager
     async def _state_lock(self, booth_id: str) -> AsyncIterator[None]:
@@ -642,6 +670,8 @@ class TTSConnectionManager:
         self._authorization_slots = asyncio.Semaphore(max_concurrent_authorizations)
         # What each socket listens to and since when, for listening time (#1166).
         self._subscribed: dict[WebSocket, tuple[int, str, str, datetime]] = {}
+        # Widget-scoped TTS sockets mapped to their room_id for immediate key revocation.
+        self._widget_rooms: dict[WebSocket, int] = {}
 
     def _get_key(self, room_id: int, language_code: str, booth_id: str) -> str:
         return f"{room_id}-{language_code}-{booth_id}"
@@ -654,22 +684,40 @@ class TTSConnectionManager:
         booth_id: str,
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
+        widget_room_id: int | None = None,
     ) -> None:
         key = self._get_key(room_id, language_code, booth_id)
         self._rooms.setdefault(key, set()).add(ws)
         self._subscribed[ws] = (room_id, language_code, booth_id, datetime.now(tz=timezone.utc))
         if authorize is not None:
             self._authorizers[ws] = authorize
+        if widget_room_id is not None:
+            self._widget_rooms[ws] = widget_room_id
 
     def remove(self, ws: WebSocket, room_id: int, language_code: str, booth_id: str) -> None:
         self._authorizers.pop(ws, None)
         self._authorized_at.pop(ws, None)
         self._subscribed.pop(ws, None)
+        self._widget_rooms.pop(ws, None)
         key = self._get_key(room_id, language_code, booth_id)
         room = self._rooms.get(key, set())
         room.discard(ws)
         if not room:
             self._rooms.pop(key, None)
+
+    async def close_widget_room_sessions(self, room_id: int, *, code: int = WS_CLOSE_REVOKED) -> int:
+        """Close all active widget-authenticated TTS sockets for *room_id*."""
+        targets: list[tuple[WebSocket, int, str, str]] = []
+        for ws, sub in list(self._subscribed.items()):
+            if self._widget_rooms.get(ws) == room_id:
+                targets.append((ws, sub[0], sub[1], sub[2]))
+        for ws, r_id, lang, booth_id in targets:
+            self.remove(ws, r_id, lang, booth_id)
+            try:
+                await asyncio.wait_for(ws.close(code=code), timeout=2.0)
+            except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+                pass
+        return len(targets)
 
     def has_listeners(self, room_id: int, language_code: str, booth_id: str) -> bool:
         key = self._get_key(room_id, language_code, booth_id)

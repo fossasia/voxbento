@@ -3,6 +3,7 @@
 
 import { bindModelFilter } from './model-filter.js';
 import { initTabs } from './tabs.js';
+import { initWidgetBuilder } from './widget-builder.js';
 
 const root = document.getElementById('room-detail');
 
@@ -118,3 +119,4 @@ if (root) {
 }
 initAudioChooser();
 initAiSettings();
+initWidgetBuilder('room-widget-builder');

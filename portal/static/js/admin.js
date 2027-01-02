@@ -76,14 +76,14 @@ async function copyToClipboard(targetId, btn) {
   const orig = copyOriginalLabels.get(btn);
   clearTimeout(copyResetTimers.get(btn));
 
-  const text = (el instanceof HTMLInputElement ? el.value : el.textContent).trim();
+  const text = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : el.textContent).trim();
   const fullUrl = text.startsWith('/') ? window.location.origin + text : text;
   try {
     await copyText(fullUrl);
   } catch (error) {
     console.error(`Failed to copy #${targetId} to the clipboard`, error);
     // Select the source field so the admin can copy manually as a last resort.
-    if (el instanceof HTMLInputElement) {
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
       el.select();
     }
     showToast('Could not copy the link. Select the text and copy it manually.', 'error');
@@ -91,7 +91,7 @@ async function copyToClipboard(targetId, btn) {
   }
   btn.textContent = 'Copied!';
   copyResetTimers.set(btn, setTimeout(() => { btn.textContent = orig; }, 1500));
-  showToast('Link copied to clipboard.', 'success');
+  showToast(btn.dataset.copyToast || 'Link copied to clipboard.', 'success');
 }
 
 document.addEventListener('DOMContentLoaded', () => {
