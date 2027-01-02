@@ -194,7 +194,7 @@ class RelayManager:
             "copy",
             *self.tls_options(),
             "-rw_timeout",
-            str(int(self.io_timeout_secs * 1_000_000)),
+            str(int(self.start_timeout_secs * 1_000_000)),
             "-f",
             "flv",
             "-flvflags",

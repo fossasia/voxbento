@@ -150,7 +150,8 @@ def test_command_relays_untouched_first_video_and_audio(relay_service):
     assert argv.index("-tls_verify") < argv.index(DESTINATION)
     # Neither a silent source nor a destination that stops reading can block FFmpeg forever.
     assert argv[argv.index("-timeout") + 1] == "10000000" and argv.index("-timeout") < argv.index("-i")
-    assert argv[argv.index("-rw_timeout") + 1] == "10000000" and argv.index("-rw_timeout") > argv.index("-i")
+    assert argv[argv.index("-rw_timeout") + 1] == str(int(manager.start_timeout_secs * 1_000_000))
+    assert argv.index("-rw_timeout") > argv.index("-i")
     assert KEY not in repr(relay)
 
 
