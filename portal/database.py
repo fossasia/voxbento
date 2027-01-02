@@ -534,21 +534,81 @@ async def get_invite_token_by_public_id(session: AsyncSession, public_id: str) -
     return result.scalar_one_or_none()
 
 
+
 async def redeem_invite_token(session: AsyncSession, token_str: str) -> InviteToken | None:
     """Mark an invite token as used. Returns the token or None if not found.
 
-    Raises ``ValueError`` if the token is already used or expired.
+    Raises ValueError if the token is already used, revoked, or expired.
     """
     tok = await get_invite_token(session, token_str)
     if tok is None:
         return None
     if tok.is_used:
         raise ValueError("Token has already been used.")
+    if tok.is_revoked:
+        raise ValueError("Token has already been used.")
     if tok.is_expired:
         raise ValueError("Token has expired.")
-    tok.used_at = utc_now()
-    await session.flush()
+
+    dialect = session.get_bind().dialect.name
+    now = utc_now()
+
+    # Evaluate expiry using database time when the UPDATE executes.
+    # PostgreSQL needs clock_timestamp(), not transaction-stable now().
+    if dialect == "postgresql":
+        expiry_check = func.clock_timestamp()
+    elif dialect == "sqlite":
+        # julianday() provides fractional-second precision for SQLite.
+        expiry_check = func.julianday("now")
+    else:
+        expiry_check = func.current_timestamp()
+
+    if dialect == "sqlite":
+        expiry_condition = or_(
+            InviteToken.expires_at.is_(None),
+            func.julianday(InviteToken.expires_at) > expiry_check,
+        )
+    else:
+        expiry_condition = or_(
+            InviteToken.expires_at.is_(None),
+            InviteToken.expires_at > expiry_check,
+        )
+
+    try:
+        result = await session.execute(
+            sa.update(InviteToken)
+            .where(
+                InviteToken.token == token_str,
+                InviteToken.used_at.is_(None),
+                InviteToken.revoked_at.is_(None),
+                expiry_condition,
+            )
+            .values(used_at=now)
+            .execution_options(synchronize_session="fetch")
+        )
+    except sa.exc.OperationalError as exc:
+        # Concurrent SQLite readers can encounter SQLITE_BUSY when
+        # upgrading their read transactions to write transactions.
+        original = exc.orig
+        error_code = getattr(original, "sqlite_errorcode", None)
+        is_lock_error = (
+            error_code is not None and (error_code & 0xFF) in (5, 6)
+        ) or any(
+            message in str(original).lower()
+            for message in ("database is locked", "database table is locked")
+        )
+
+        if dialect == "sqlite" and is_lock_error:
+            raise ValueError(
+                "Token has already been used or has expired."
+            ) from exc
+        raise
+
+    if result.rowcount != 1:
+        raise ValueError("Token has already been used or has expired.")
+
     return tok
+
 
 
 async def list_tokens_for_booth(session: AsyncSession, booth_id: int) -> list[InviteToken]:
