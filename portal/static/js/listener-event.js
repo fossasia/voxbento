@@ -991,6 +991,17 @@ function pumpSegmentQueue() {
     seqWaitTimer = null;
   }
 
+  // A link with aloud=1 turns the voice on without a tap, so the browser can keep it paused until
+  // "Tap to listen". Speech scheduled on a paused clock would all play after the tap, far behind the
+  // speaker, so it is skipped until then and the voice starts with the current sentence (#1724).
+  if (wantsSpokenTranslation() && audioCtx && audioCtx.state === "suspended") {
+    if (nextSeg.counter) nextSeg.counter.scheduledSeq = nextSeg.seq;
+    delete segmentStore[expectedSeq];
+    expectedSeq++;
+    pumpSegmentQueue();
+    return;
+  }
+
   isSegmentPlaying = true;
 
   if (wantsSpokenTranslation() && !nextSeg.error && audioCtx) {

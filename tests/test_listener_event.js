@@ -1547,6 +1547,28 @@ async function run() {
   assert(aloudToggle.checked === true, 'a reload restores Read translation aloud');
   assert(linkParams().get('aloud') === '1' && linkParams().get('translation') === 'fr', 'the link keeps the restored choices');
 
+  // The reload turned the voice on without a tap, so a browser that blocks autoplay keeps it paused.
+  // Speech that arrives meanwhile is skipped, and after the tap the voice starts with the current sentence.
+  const restoredFeed = ttsSocket();
+  const waitingSentence = (seq) =>
+    restoredFeed.onmessage({
+      data: ttsFrame(
+        { seq, segment_id: 'tap-' + seq, caption: 'Waiting ' + seq, translation: 'Attente ' + seq, error: null, audio_pending: false },
+        true,
+      ),
+    });
+  const scheduledBeforeTap = scheduledSegments.length;
+  pageContext.state = 'suspended';
+  [1, 2, 3].forEach(waitingSentence);
+  assert(scheduledSegments.length === scheduledBeforeTap, 'speech that arrives before the tap is not queued');
+  assert(historyBox.textContent.includes('Attente 3'), 'its captions still show');
+  pageContext.state = 'running';
+  waitingSentence(4);
+  assert(
+    scheduledSegments.length === scheduledBeforeTap + 1 && scheduledSegments[scheduledSegments.length - 1] === 4,
+    'after the tap the voice starts with the current sentence, got ' + scheduledSegments.slice(scheduledBeforeTap),
+  );
+
   window.location.href = 'http://portal.test/listener/demo?translation=de&mode=translated&aloud=1&room=2&lang=floor';
   window.location.search = new URL(window.location.href).search;
   setAloud(false);
