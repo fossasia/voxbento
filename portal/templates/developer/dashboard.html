@@ -161,6 +161,7 @@
             <thead>
               <tr>
                 <th class="dev-th">Target URL</th>
+                <th class="dev-th">Event</th>
                 <th class="dev-th">Status</th>
                 <th class="dev-th dev-th--narrow"></th>
               </tr>
@@ -170,6 +171,13 @@
               <tr class="dev-row">
                 <td class="dev-td dev-td--wrap">
                   <strong class="dev-webhook-url">{{ webhook.target_url }}</strong>
+                </td>
+                <td class="dev-td">
+                  {% if webhook.event %}
+                    <span>{{ webhook.event.display_name }}</span> <code>{{ webhook.event.slug }}</code>
+                  {% else %}
+                    <span class="dev-muted">Unscoped (disabled)</span>
+                  {% endif %}
                 </td>
                 <td class="dev-td">
                   {% if webhook.is_active %}

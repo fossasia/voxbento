@@ -11,16 +11,17 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import exists, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from portal.booth_identity import parse_booth_id
 from portal.database import get_session
 from portal.models import (
+    DeveloperAccount,
     Event,
     OAuthAuditLog,
     OAuthClient,
-    OAuthToken,
+    User,
     WebhookDelivery,
     WebhookSubscription,
 )
@@ -37,33 +38,94 @@ MAX_ATTEMPTS = 13
 MAX_BACKOFF_SECONDS = 300
 
 
+async def _resolve_active_event_id(db, payload: dict) -> int | None:
+    """Resolve the active, non-deleted Event ID for a webhook payload, or None to fail closed."""
+    if not isinstance(payload, dict):
+        return None
+    raw_event_slug = payload.get("event_slug")
+    slug_from_field = (
+        raw_event_slug.strip().lower() if isinstance(raw_event_slug, str) and raw_event_slug.strip() else None
+    )
+    slug_from_booth = None
+    booth_id = payload.get("booth_id")
+    if isinstance(booth_id, str) and booth_id.strip():
+        try:
+            slug_from_booth, _, _ = parse_booth_id(booth_id)
+            slug_from_booth = slug_from_booth.strip().lower()
+        except ValueError:
+            slug_from_booth = None
+
+    if slug_from_field and slug_from_booth and slug_from_field != slug_from_booth:
+        logger.warning(
+            "Skipping webhook: payload event_slug %r does not match booth_id event %r",
+            slug_from_field,
+            slug_from_booth,
+        )
+        return None
+
+    event_slug = slug_from_field or slug_from_booth
+    if not event_slug:
+        logger.warning("Skipping webhook: unable to resolve event_slug from payload")
+        return None
+
+    return await db.scalar(select(Event.id).where(Event.slug == event_slug, Event.deleted_at.is_(None)))
+
+
+async def _subscription_eligible(db, subscription_id: int) -> tuple[WebhookSubscription | None, str | None]:
+    """Verify at dispatch time that the subscription, event, developer account, owner user, and OAuth client remain authorized."""
+    row = (
+        await db.execute(
+            select(WebhookSubscription, DeveloperAccount, User, Event, OAuthClient)
+            .outerjoin(DeveloperAccount, WebhookSubscription.developer_account_id == DeveloperAccount.id)
+            .outerjoin(User, DeveloperAccount.user_id == User.id)
+            .outerjoin(Event, WebhookSubscription.event_id == Event.id)
+            .outerjoin(OAuthClient, WebhookSubscription.oauth_client_id == OAuthClient.id)
+            .where(WebhookSubscription.id == subscription_id)
+        )
+    ).first()
+    if row is None:
+        return None, "Subscription is inactive or deleted."
+    sub, dev_account, user, event, oauth_client = row
+    if not sub.is_active or sub.event_id is None:
+        return None, "Subscription is inactive or unscoped."
+    if event is None or event.deleted_at is not None:
+        return None, "Event is deleted or unavailable."
+    if dev_account is None or dev_account.status != "approved":
+        return None, "Developer account is not approved."
+    if user is None or not user.is_active:
+        return None, "Developer account owner is inactive."
+    if oauth_client is None or oauth_client.status != "active":
+        return None, "OAuth client is missing or inactive."
+    return sub, None
+
+
 async def enqueue_webhook(event_type: str, payload: dict) -> None:
     """Helper to insert a new webhook delivery into the queue.
 
-    Validates that the event type is supported before looking up active
-    subscriptions and creating pending delivery records in the database.
-    Only apps connected to the booth's event receive it: other apps must not
-    learn about its booths. A payload without a valid booth ID is sent to nobody.
+    Validates that the event type is supported and resolves an active event
+    before looking up event-scoped subscriptions for approved developers
+    with active owners and active OAuth clients.
     """
     if event_type not in SUPPORTED_EVENT_TYPES:
         raise ValueError(f"Unknown webhook event type: {event_type!r}")
     try:
-        event_slug, _room_id, _language_code = parse_booth_id(str(payload.get("booth_id", "")))
-    except ValueError:
-        logger.warning("Not sending %s webhook: the payload names no valid booth", event_type)
-        return
-    try:
         async with get_session() as db:
-            connected = exists().where(
-                OAuthClient.developer_account_id == WebhookSubscription.developer_account_id,
-                OAuthToken.client_id == OAuthClient.id,
-                OAuthToken.event_id == Event.id,
-                OAuthToken.revoked.is_(False),
-                Event.slug == event_slug,
-                Event.deleted_at.is_(None),
-            )
+            event_id = await _resolve_active_event_id(db, payload)
+            if event_id is None:
+                return
+
             result = await db.execute(
-                select(WebhookSubscription).where(WebhookSubscription.is_active.is_(True), connected)
+                select(WebhookSubscription)
+                .join(DeveloperAccount, WebhookSubscription.developer_account_id == DeveloperAccount.id)
+                .join(User, DeveloperAccount.user_id == User.id)
+                .join(OAuthClient, WebhookSubscription.oauth_client_id == OAuthClient.id)
+                .where(
+                    WebhookSubscription.is_active.is_(True),
+                    WebhookSubscription.event_id == event_id,
+                    DeveloperAccount.status == "approved",
+                    User.is_active.is_(True),
+                    OAuthClient.status == "active",
+                )
             )
             subs = result.scalars().all()
 
@@ -120,12 +182,17 @@ async def post_to_vetted_ip(
 
 
 async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDelivery) -> None:
-    result = await db.execute(select(WebhookSubscription).where(WebhookSubscription.id == delivery.subscription_id))
-    sub = result.scalars().first()
+    sub, ineligible_reason = await _subscription_eligible(db, delivery.subscription_id)
 
-    if not sub or not sub.is_active:
+    if sub is None:
         delivery.status = "dead"
-        delivery.last_error = "Subscription is inactive or deleted."
+        delivery.last_error = ineligible_reason or "Subscription is inactive or deleted."
+        return
+
+    payload_event_id = await _resolve_active_event_id(db, delivery.payload)
+    if payload_event_id is None or payload_event_id != sub.event_id:
+        delivery.status = "dead"
+        delivery.last_error = "Queued payload event does not match subscription event."
         return
 
     last_error = None
@@ -184,17 +251,18 @@ async def process_delivery(client: httpx.AsyncClient, db, delivery: WebhookDeliv
                 if sub.consecutive_failures >= 5:
                     sub.is_active = False
 
-                    from portal.models import OAuthClient
-
-                    client_result = await db.execute(
-                        select(OAuthClient)
-                        .where(OAuthClient.developer_account_id == sub.developer_account_id)
-                        .order_by(OAuthClient.id)
-                    )
-                    dev_client = client_result.scalars().first()
+                    audit_client_id = sub.oauth_client_id
+                    if audit_client_id is None:
+                        client_result = await db.execute(
+                            select(OAuthClient.id)
+                            .where(OAuthClient.developer_account_id == sub.developer_account_id)
+                            .order_by(OAuthClient.id)
+                        )
+                        audit_client_id = client_result.scalars().first()
 
                     audit = OAuthAuditLog(
-                        client_id=dev_client.id if dev_client else None,
+                        client_id=audit_client_id,
+                        event_id=sub.event_id,
                         action="webhook.circuit_breaker_tripped",
                         request_path=f"/dispatch/{sub.id}",
                         status_code=500,
