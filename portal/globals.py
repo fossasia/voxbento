@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 
 import httpx
 
@@ -11,12 +12,13 @@ _JS_CACHE_BUST = str(int(time.time()))
 
 
 def asset_version_context(_request: object) -> dict[str, str]:
-    """Jinja context processor: version for static URLs (``?v={{ asset_version }}``).
+    """Shared Jinja context: static URL version and current UTC copyright year.
 
     Static files are cached for hours by browsers and the CDN; a new value on
     every deploy makes them fetch the stylesheets and scripts that match the HTML.
     """
-    return {"asset_version": _JS_CACHE_BUST}
+    return {"asset_version": _JS_CACHE_BUST, "copyright_year": str(datetime.now(UTC).year)}
+
 
 # Shared connection pool for outbound API calls (LLM translation, TTS, floor-bot,
 # MediaMTX). Set by the FastAPI lifespan handler on startup and closed on
