@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
+from unittest.mock import Mock
 
 os.environ["BOOTH_ACCESS_TOKEN"] = ""
 
 import pytest
 from fastapi.testclient import TestClient
 
+import portal.globals as portal_globals
 from fastapi_app import app
 
 client = TestClient(app)
@@ -49,3 +52,14 @@ def test_home_page_contains_local_download_links():
     assert "/local" in html
     assert "Local App" in html
     assert "Download App" in html
+
+
+@pytest.mark.parametrize("path", ["/", "/local", "/login"])
+def test_copyright_year_updates_without_restarting(path, monkeypatch):
+    clock = Mock()
+    monkeypatch.setattr(portal_globals, "datetime", clock, raising=False)
+    for year in (2026, 2027, 2028):
+        clock.now.return_value = datetime(year, 1, 1, tzinfo=UTC)
+        response = client.get(path)
+        assert response.status_code == 200
+        assert f"&copy; {year} VoxBento." in response.text
