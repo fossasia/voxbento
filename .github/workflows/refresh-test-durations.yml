@@ -26,6 +26,7 @@ jobs:
       baseline: ${{ steps.compare.outputs.baseline }}
     env:
       MEDIAMTX_AUTH_HOOK_SECRET: ci-test-mediamtx-hook-secret
+      PYTHONHASHSEED: "0"
       API_KEY_ENCRYPTION_KEY: ci-test-encryption-key-must-be-32-chars-long
     steps:
       - uses: actions/checkout@v7.0.1
@@ -40,8 +41,7 @@ jobs:
         id: compare
         shell: bash
         run: |
-          uv run pytest tests/ --collect-only -q -p no:warnings > "$RUNNER_TEMP/collection"
-          uv run python .github/scripts/duration-gain.py tests/.test_durations "$RUNNER_TEMP/durations.json" "$RUNNER_TEMP/collection" 6 | tee "$RUNNER_TEMP/comparison"
+          uv run python .github/scripts/duration-gain.py tests/.test_durations "$RUNNER_TEMP/durations.json" 18 | tee "$RUNNER_TEMP/comparison"
           cat "$RUNNER_TEMP/comparison" >> "$GITHUB_STEP_SUMMARY"
           echo "baseline=$(git rev-parse HEAD:tests/.test_durations)" >> "$GITHUB_OUTPUT"
           grep '^refresh=' "$RUNNER_TEMP/comparison" >> "$GITHUB_OUTPUT"
@@ -84,5 +84,5 @@ jobs:
           add-paths: tests/.test_durations
           commit-message: Refresh stable pytest durations
           title: Refresh stable pytest durations
-          body: Updates the six pytest shards using the [Linux timing run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+          body: Updates the 18 pytest groups using the [Linux timing run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
           delete-branch: true

@@ -90,7 +90,7 @@ Jitsi Meet Floor Conference
 | `portal/transcription/providers/nvidia.py` | `NVIDIAProvider` — Parakeet-RNNT/CTC via Riva gRPC |
 | `portal/transcription/providers/elevenlabs.py` | `ElevenLabsProvider` — scribe_v2_realtime WebSocket; glossary source terms (100 terms, 1,000 characters and an encoded URL budget) sent as repeated `keyterms`; reconnects without them if refused |
 | `portal/translations/worker.py` | `TranslationWorker`: per-language translation dispatch (or one multi-target batch for capable registered models), timeouts and delivery; `ENGINES` maps each provider to its `TranslationEngine`; `scheduler_for` gives each local model, the self-hosted server and each event on a hosted provider one shared `TranslationScheduler` |
-| `portal/translations/scheduler.py` | `TranslationScheduler`: at most `max_concurrency` engine calls in flight; rooms take turns, then languages, and a room below its fair share of slots goes first; per-language limits (2 running, 15 admitted in all, waiting or running). Batched worker segments use one shared source-stream channel (same 2-running/15-admitted bounds) rather than one queue entry per language.; listeners are rechecked on engine admission and stale jobs obey the configured lag budget. The live demo's local translations use it too |
+| `portal/translations/scheduler.py` | `TranslationScheduler`: at most `max_concurrency` engine calls in flight; rooms take turns, then languages, and a room below its fair share of slots goes first; per-language limits (2 running, 15 admitted in all, waiting or running; a segment beyond that is dropped as `stale`, like one past the lag budget). Batched worker segments use one shared source-stream channel (same 2-running/15-admitted bounds) rather than one queue entry per language.; listeners are rechecked on engine admission and stale jobs obey the configured lag budget. The live demo's local translations use it too |
 | `portal/translations/metrics.py` | `translation_metrics` (#1194): in-memory outcomes of the last 5 minutes (`translated`, `failed`, `stale`) per provider, model and room, with start lag and inference time. The worker records each segment once, and each language of a batched segment once; `by_model()` feeds the Admin **Translation health** section and `room()` the Mission Control status (`idle` / `healthy` / `lagging` / `failing`). Keeps at most 100,000 outcomes and reports `complete=False` while that cap cuts into the window. Resets when the portal restarts |
 | `portal/translations/engine.py` | `TranslationEngine` interface (`translate_batch`, `translate_text`), `Language`, `TranslationContext`, `EngineKind`; the worker calls engines only through it |
 | `portal/translations/providers/` | Backends: `LocalProvider` (NLLB-200, MADLAD-400 and M2M100 through CTranslate2, an engine itself) and the prompt-based cloud providers, wrapped by `ProviderEngine` in `base.py` |
@@ -164,7 +164,7 @@ Cancels the asyncio Task and awaits it; removes from state dicts.
 |---|---|---|
 | `handle_partial(booth_id, text)` | streaming partial | Broadcasts `{type:"caption", status:"partial", text}`. Force-finalizes if ≥50 words or ≥15 seconds in same utterance, and returns whether it did |
 | `handle_final(booth_id, text)` | completed utterance | Broadcasts `{type:"caption", status:"final", text}`; resets state |
-| `handle_chunk(booth_id, text)` | Whisper text chunk | Appends to buffer; splits on sentence boundary (`[.?!]+`); broadcasts `final` for each sentence, `partial` for remainder |
+| `handle_chunk(booth_id, text)` | Whisper text chunk | Appends to buffer; splits on sentence boundary (`.?!`, the danda `।`/`॥`, Arabic `؟` and Urdu `۔`); broadcasts `final` for each sentence, `partial` for remainder |
 | `handle_clear(booth_id)` | silence/endpoint | Broadcasts `{type:"caption", status:"clear"}` |
 
 `RunningTranscript` (same module) sits in front of the aggregator for providers whose interim
@@ -199,6 +199,22 @@ without a room (the home-page demo) still number captions in memory. Migration
 051 starts every booth at 0 because the old in-memory value was never stored;
 as with the floor upgrade, a listener page left open across that deploy may
 need one reload before translated speech resumes.
+
+Each database-backed numbered final also carries `counter_id` and `source_order_us`.
+The opaque counter UUID identifies the source row across restarts and handovers.
+It incorporates the source kind, primary key and UTC creation time down to
+microseconds so a recreated room or booth can reuse a SQLite key. After the
+sequence commits, the aggregator stamps the original publication under the source
+lock. This Unix microsecond value increases across clock ties and backsteps in
+the single portal process. Ordering across restarts assumes a normally advancing
+system clock. Compare `seq` within a counter and use publication order to
+recognize late messages from a previous counter.
+
+`transcription/timing.py` keeps `segment_counter` separate from program-only
+`segment_timing`. Asynchronous tasks inherit both. `timing_metadata()` copies the
+same counter and order into translated captions and every TTS header, including
+pending, PCM, empty and error results. Demo, partial, clear and unnumbered
+captions omit both fields.
 
 Every published floor final is also offered to the room's YouTube caption track
 (`youtube_captions.offer`, non-blocking), inside the same per-room lock so posts

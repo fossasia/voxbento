@@ -10,6 +10,12 @@ import TabItem from "@theme/TabItem";
 
 The Voxbento API uses bearer token authentication. You call the `voxbento.com` token endpoint once with your booth access token, receive a signed JWT in return, and then include that JWT as an `Authorization: Bearer {token}` header on every subsequent request. Tokens expire after 24 hours by default, at which point you request a fresh one.
 
+## Requiring a complete set of OAuth permissions
+
+By default, `GET /oauth/authorize` offers the subset of requested scopes the signed-in account and registered app can grant. If the integration needs every requested scope, send `require_all_scopes=true` with that request. VoxBento checks again on consent and returns HTTP 403 if any permission is missing. The browser can offer to switch accounts when the app has the required permissions.
+
+Always check the granted `scope` in the token response on the integration server before replacing a working connection.
+
 ## Binding an OAuth exchange to an event
 
 OAuth integrations using `/oauth/token` send an `event` form field with

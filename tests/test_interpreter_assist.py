@@ -1070,3 +1070,35 @@ async def test_the_event_glossary_page_pushes_uploads_and_deletes_to_the_whole_e
         await _until(lambda: pushed == [("conf", None)] * 2)
     finally:
         await dispose()
+
+
+@pytest.mark.anyio
+async def test_a_join_that_waited_for_its_glossary_carries_the_current_booth_state(monkeypatch):
+    from portal.booth_state import BoothRegistry
+    from portal.websockets import manager as manager_module
+
+    registry = BoothRegistry()
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_loader(_booth_id: str) -> BoothGlossary:
+        reading.set()
+        await release.wait()
+        return BoothGlossary()
+
+    monkeypatch.setattr(manager_module, "booths", registry)
+    monkeypatch.setattr(manager_module, "glossary_cache", GlossaryCache(loader=slow_loader))
+    ws = _MockWebSocket()
+    join = asyncio.create_task(
+        manager_module._handle_join(
+            ws, _booth_session("conf-1-de"), {"display_name": "Ana", "role": "interpreter", "language": "German"}
+        )
+    )
+    await asyncio.wait_for(reading.wait(), 1)
+    # Mission Control goes live while the join is still waiting for the glossary.
+    registry.get_booth_sync("conf-1-de").broadcast_unlocked = True
+    release.set()
+    await asyncio.wait_for(join, 1)
+
+    joined = next(m for m in ws.sent if m["type"] == "booth:joined")
+    assert joined["state"]["broadcast_unlocked"] is True

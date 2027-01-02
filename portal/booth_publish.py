@@ -14,19 +14,21 @@ kicks that session itself instead of relying on the interpreter's browser (#1285
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import secrets
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 import httpx
 from fastapi import HTTPException
 
 from portal.booth_identity import booth_id_to_mediamtx_path
-from portal.globals import booths
+from portal.config import settings
+from portal.globals import booths, get_http_client
 from portal.roles import Permission, has_permission
 
 logger = logging.getLogger(__name__)
@@ -51,11 +53,14 @@ class Publisher:
     participant_id: str
     path: str
     session_id: str
+    # Keep one original ID across repeated retries, never a chain of old records.
+    evicted_session_id: str | None = None
+    lost_session_history: bool = False
 
 
 # Keyed by SHA-256 of the ticket so raw secrets never sit in memory.
 _tickets: OrderedDict[str, PublishTicket] = OrderedDict()
-# Authorized sessions per booth, newest last, keyed by session id. More than one is kept
+# Authorized sessions per booth, keyed by session id. More than one is kept
 # because a retry can be authorized and then fail while the earlier session stays live.
 _publishers: dict[str, OrderedDict[str, Publisher]] = {}
 MAX_SESSIONS_PER_BOOTH = 8
@@ -131,12 +136,22 @@ async def authorize_booth_publish(path: str, secret: str, session_id: str = "") 
     return True
 
 
-def _remember(publisher: Publisher) -> None:
+def _remember(publisher: Publisher, *, failed_kick: bool = False) -> None:
     sessions = _publishers.setdefault(publisher.booth_id, OrderedDict())
     sessions[publisher.session_id] = publisher
-    sessions.move_to_end(publisher.session_id)
+    # Evict failed kicks first. Otherwise a failed cleanup can displace a fresh
+    # authorization and make the new live source look unowned.
+    sessions.move_to_end(publisher.session_id, last=not failed_kick)
     while len(sessions) > MAX_SESSIONS_PER_BOOTH:
-        sessions.popitem(last=False)
+        _, evicted = sessions.popitem(last=False)
+        if not failed_kick and evicted.participant_id == publisher.participant_id and publisher.session_id in sessions:
+            # The first eviction preserves both IDs. Only displacing a record
+            # that already carries an earlier ID loses track of a session.
+            sessions[publisher.session_id] = replace(
+                publisher,
+                evicted_session_id=evicted.evicted_session_id or evicted.session_id,
+                lost_session_history=evicted.evicted_session_id is not None,
+            )
 
 
 def take_departed_publishers(booth_id: str, state: dict) -> list[Publisher]:
@@ -177,6 +192,46 @@ def take_replaced_publishers(booth_id: str, active_id: str | None) -> list[Publi
     return replaced
 
 
+async def has_recorded_publisher(booth_id: str) -> bool:
+    """Protect authorized WHIP sessions even before the browser reports connected ingest.
+
+    A failed negotiation or a disconnected browser can leave stale records. Only forget
+    them when MediaMTX confirms every recorded session is gone and the path has no source.
+    """
+    from portal import program_ingest  # circular import, see _kick_session
+
+    sessions = _publishers.get(booth_id)
+    if not sessions:
+        return False
+    snapshot = tuple(sessions.values())
+    try:
+        async with asyncio.timeout(program_ingest.MEDIA_CONTROL_TIMEOUT):
+            for publisher in reversed(snapshot):
+                response = await get_http_client().get(
+                    f"{settings.mediamtx_api_base}/v3/webrtcsessions/get/{publisher.session_id}",
+                    timeout=program_ingest.MEDIA_CONTROL_TIMEOUT,
+                )
+                if response.status_code != 404:
+                    response.raise_for_status()
+                    return True
+            # Repeated retries can evict an earlier, still-live session from the bounded store.
+            current = await program_ingest.media_path(snapshot[0].path)
+            if current is not None and current.source is not None:
+                return True
+    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        logger.warning("Could not verify the publisher of booth %s (%s)", booth_id, type(exc).__name__)
+        return True
+
+    # A new ticket may have been redeemed during either lookup. Remove only the exact
+    # records we checked, then let the caller reserve the booth without another await.
+    for publisher in snapshot:
+        if sessions.get(publisher.session_id) is publisher:
+            del sessions[publisher.session_id]
+    if not sessions and _publishers.get(booth_id) is sessions:
+        del _publishers[booth_id]
+    return bool(_publishers.get(booth_id))
+
+
 def take_booth_publishers(booth_id: str) -> list[Publisher]:
     """Claim every recorded session of the booth (Mission Control Stop, booth deletion)."""
     return list(_publishers.pop(booth_id, {}).values())
@@ -189,7 +244,9 @@ async def _kick_session(path: str, source_type: str, session_id: str) -> None:
     await program_ingest.kick(path, program_ingest.MediaSource(type=source_type, id=session_id))
 
 
-async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool = False) -> None:
+async def end_publishers(
+    publishers: list[Publisher], *, only_while_locked: bool = False, protect_incoming: bool = False
+) -> None:
     """Best effort: kick each recorded WHIP session in MediaMTX.
 
     Kicking by session id leaves a newer publisher on the same path alone, and it
@@ -197,30 +254,56 @@ async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool
     is already gone counts as ended. A failed kick is recorded again, so the next
     removal in the booth, Stop or deletion retries it.
 
-    The path's current source is ended too when no remaining record owns it: the
-    per-booth cap can evict a live session after repeated failed retries.
+    A retry can evict the live session from the bounded store. Check the path
+    for such a source. Handoff and direct assignment protect the incoming
+    interpreter. Departure and revocation must still end an unknown live source.
     """
+    if not publishers:
+        return
+    if protect_incoming and any(p.lost_session_history for p in publishers):
+        # Identify a missing outgoing ID before slow kicks give the incoming
+        # interpreter time to lose their own history and make it ambiguous.
+        await _end_unowned_source(
+            publishers, only_while_locked=only_while_locked, protect_incoming=True, before_kicks=True
+        )
     for publisher in publishers:
         try:
             await _kick_session(publisher.path, "webRTCSession", publisher.session_id)
         except (httpx.HTTPError, HTTPException, ValueError) as exc:
             logger.warning("Could not end the publisher of booth %s (%s)", publisher.booth_id, type(exc).__name__)
-            _remember(publisher)
-    if publishers:
-        await _end_unowned_source(publishers[0].booth_id, publishers[0].path, only_while_locked=only_while_locked)
+            _remember(publisher, failed_kick=True)
+    await _end_unowned_source(publishers, only_while_locked=only_while_locked, protect_incoming=protect_incoming)
 
 
-async def _end_unowned_source(booth_id: str, path: str, *, only_while_locked: bool = False) -> None:
+async def _end_unowned_source(
+    publishers: list[Publisher], *, only_while_locked: bool, protect_incoming: bool, before_kicks: bool = False
+) -> None:
     from portal import program_ingest  # circular import, see _kick_session
 
+    booth_id, path = publishers[0].booth_id, publishers[0].path
     try:
         current = await program_ingest.media_path(path)
         source = current.source if current else None
-        if source is not None and source.id not in _publishers.get(booth_id, {}):
-            booth = booths.get_booth_sync(booth_id)
-            if only_while_locked and booth is not None and booth.broadcast_unlocked:
+        sessions = _publishers.get(booth_id, {})
+        if source is None or source.id in sessions:
+            return
+        if before_kicks and any(p.session_id == source.id for p in publishers):
+            return  # Already claimed and about to be kicked by ID.
+        booth = booths.get_booth_sync(booth_id)
+        if booth is not None and booth.broadcast_unlocked:
+            if only_while_locked:
                 return
-            await _kick_session(path, source.type, source.id)
+            if protect_incoming:
+                known_outgoing = any(source.id in (p.session_id, p.evicted_session_id) for p in publishers)
+                # Both sides can retry during the lookup. A retained ID protects
+                # only its own source unless the active interpreter also lost IDs.
+                if not known_outgoing and any(
+                    p.participant_id == booth.active_interpreter_id
+                    and (source.id == p.evicted_session_id or p.lost_session_history)
+                    for p in sessions.values()
+                ):
+                    return
+        await _kick_session(path, source.type, source.id)
     except (httpx.HTTPError, HTTPException, ValueError) as exc:
         logger.warning("Could not check the source of booth %s (%s)", booth_id, type(exc).__name__)
 
